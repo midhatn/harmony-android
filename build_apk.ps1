@@ -44,6 +44,11 @@ $env:ANDROID_SDK_ROOT = $sdkDir
 Set-Content -Path (Join-Path $RepoRoot "local.properties") -Value ("sdk.dir=" + ($sdkDir -replace "\\", "\\\\")) -Encoding ASCII
 
 # 3. Stage verified engine binaries unless -CpuUiOnly
+if ($FetchEngine -and [string]::IsNullOrWhiteSpace($EngineTag) -and -not [string]::IsNullOrWhiteSpace($EngineDir) -and -not (Test-Path $EngineDir)) {
+    # Allow shorthand `build_apk.ps1 -FetchEngine v0.4.0-arm24a`
+    $EngineTag = $EngineDir
+    $EngineDir = ""
+}
 $fetchScript = Join-Path $RepoRoot "scripts\fetch_engine.ps1"
 if ($CpuUiOnly) {
     Write-Host "[build_apk] -CpuUiOnly mode: skipping native .so staging (pure JVM/Compose UI build)."

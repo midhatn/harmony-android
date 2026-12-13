@@ -3,7 +3,7 @@
 
 ## Connected Three-Repo Model
 1. **Android UI & Distribution (`midhatn/harmony-android`)** — this repository. Pure Kotlin / Jetpack Compose / Gradle source only.
-2. **Bare-Metal Native & Hexagon Engine (`midhatn/harmony-hexagon-v81`)** — produces `libharmony_engine.so`, `arm23b_p12_loop_v81.so`, and `arm23b_p12_loop_v79.so`.
+2. **Bare-Metal Native & Hexagon Engine (`midhatn/harmony-hexagon-v81`)** — produces `libharmony_engine.so`, `arm24a_fitq4code_v81.so`, and `arm24a_fitq4code_v79.so`.
 3. **Official Model Hub (`MidhatN/Qwen4-35B-A3B-HexagonV81`)** — single primary model weights source enforced in `ModelCatalog.kt`.
 
 ## Hard Invariants (Never Violate)

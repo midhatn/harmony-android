@@ -38,7 +38,7 @@ flowchart LR
 
 ## 1-Command Build Instructions (JDK 21 + Android SDK 36)
 
-Binary `.so` files are **never committed to git**. Instead, [`ENGINE_VERSION.json`](ENGINE_VERSION.json) pins exact SHA-256 hashes for `libharmony_engine.so`, `arm23b_p12_loop_v81.so`, and `arm23b_p12_loop_v79.so`.
+Binary `.so` files are **never committed to git**. Instead, [`ENGINE_VERSION.json`](ENGINE_VERSION.json) pins exact SHA-256 hashes for `v0.4.0-arm24a` (`libharmony_engine.so`, `arm24a_fitq4code_v81.so`, and `arm24a_fitq4code_v79.so`).
 
 ### Mode 1: Fetch Prebuilt Engine Release (No Hexagon SDK / Docker Needed!)
 

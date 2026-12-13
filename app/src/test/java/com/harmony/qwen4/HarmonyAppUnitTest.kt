@@ -72,7 +72,7 @@ class HarmonyAppUnitTest {
     fun modelCatalogEnforcesOfficialHfSingleSourceOfTruth() {
         assertTrue(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}V4_fitq_10g_base.q4rm"))
         assertTrue(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}manifest.json"))
-        assertTrue(ModelCatalog.isAllowedDownloadUrl("https://github.com/midhatn/harmony-hexagon-v81/releases/download/v0.3.0-arm23b/tokenizer.q4t"))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("https://github.com/midhatn/harmony-hexagon-v81/releases/download/v0.4.0-arm24a/tokenizer.q4t"))
         assertTrue(ModelCatalog.isAllowedDownloadUrl("https://github.com/midhatn/harmony-android/releases/download/v1.0.0/tokenizer.q4t"))
         // Strictly reject third-party hosts, cleartext HTTP, and path traversal
         assertFalse(ModelCatalog.isAllowedDownloadUrl("https://huggingface.co/OtherUser/Model/resolve/main/a.q4rm"))
