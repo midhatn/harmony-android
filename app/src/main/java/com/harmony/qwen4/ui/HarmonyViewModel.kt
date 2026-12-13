@@ -1,0 +1,1662 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.ui
+
+import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.MainActivity
+import com.harmony.qwen4.R
+import com.harmony.qwen4.data.ChatHistoryStore
+import com.harmony.qwen4.data.ChatStreamEvent
+import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ConversationSummary
+import com.harmony.qwen4.data.EndpointConfig
+import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.FlagReportStore
+import com.harmony.qwen4.data.HarmonyApiClient
+import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.MediaAttachment
+import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.RepetitionLoopBreaker
+import com.harmony.qwen4.data.StoredMessage
+import com.harmony.qwen4.data.StreamingThinkTracker
+import com.harmony.qwen4.data.ThinkingMode
+import com.harmony.qwen4.data.ToolCallRecord
+import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.engine.DeviceProbe
+import com.harmony.qwen4.engine.DspSkelExtractor
+import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.engine.FastRpcProbeResult
+import com.harmony.qwen4.engine.HarmonyEngineService
+import com.harmony.qwen4.engine.HarmonyNative
+import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.engine.OemBackgroundGuidance
+import com.harmony.qwen4.models.DownloadProgressBus
+import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.LocalModelFile
+import com.harmony.qwen4.models.ModelArtifact
+import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelDownloadWorker
+import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.StorageSummary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val role: String, // "user" or "assistant"
+    val content: String = "",
+    val reasoning: String = "",
+    val thinkingMs: Long = 0L,
+    val hasAnswerStarted: Boolean = false,
+    val loopStopped: Boolean = false,
+    val toolCalls: List<ToolCallRecord> = emptyList(),
+    val attachments: List<MediaAttachment> = emptyList(),
+    val attachmentLabels: List<String> = emptyList(),
+    val ttftMs: Long? = null,
+    val tokPerSec: Double? = null,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val flagged: Boolean = false,
+    val redacted: Boolean = false,
+    val flagCategory: String = "",
+)
+
+data class DownloadUiState(
+    val filename: String,
+    val state: String,
+    val percent: Int = 0,
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val speedBps: Long = 0L,
+    val activeStreams: Int = 1,
+    val maxStreams: Int = 1,
+    val etaSeconds: Long = -1L,
+    val error: String = "",
+)
+
+data class HarmonyUiState(
+    val telemetry: EngineTelemetry = EngineTelemetry(),
+    val deviceProbe: DeviceProbe = DeviceProbe(),
+    val fastRpcProbe: FastRpcProbeResult? = null,
+    val isProbingNpu: Boolean = false,
+    val socProfile: DspSkelExtractor.SocProfile = DspSkelExtractor.SocProfile(
+        tier = DspSkelExtractor.SupportTier.UNSUPPORTED,
+        targetArch = null,
+        detectedSoc = "Detecting…",
+        badgeLabel = "Detecting SoC…",
+    ),
+    val memTotalMb: Long = 0L,
+    val memAvailMb: Long = 0L,
+    val swapTotalMb: Long = 0L,
+    val selfHealBanner: String = "",
+    val engineStatusBanner: String = "",
+    val messages: List<ChatMessage> = emptyList(),
+    val conversations: List<ConversationSummary> = emptyList(),
+    val activeConversationId: String = "",
+    val activeConversationTitle: String = "New Chat",
+    val historySearchQuery: String = "",
+    val contextUsedTokens: Int = 0,
+    val contextMaxTokens: Int = 8192,
+    val showContextWarning: Boolean = false,
+    val composerText: String = "",
+    val pendingAttachments: List<MediaAttachment> = emptyList(),
+    val reasoningEffort: String = "medium",
+    val thinkingMode: ThinkingMode = ThinkingMode.THINK,
+    val visionPreset: VisionPreset = VisionPreset.BALANCED,
+    val visionFreedNotice: Boolean = false,
+    val pendingPhotoQaShortcut: Boolean = false,
+    val isGenerating: Boolean = false,
+    val lastTtftMs: Long? = null,
+    val catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts,
+    val localFiles: List<LocalModelFile> = emptyList(),
+    val storageSummary: StorageSummary = StorageSummary("", 0L, 0L, 0L),
+    val downloads: Map<String, DownloadUiState> = emptyMap(),
+    val wifiOnlyDownloads: Boolean = true,
+    val onboardingEngram: EngramChoice = EngramChoice.Q4_FAST,
+    val onboardingIncludeDflash2: Boolean = true,
+    val onboardingIncludeVision: Boolean = true,
+    val onboardingBundleFiles: List<String> = emptyList(),
+    val onboardingAutoStartPending: Boolean = false,
+    val manifestNotice: String? = null,
+    val importBanner: String? = null,
+    val verifyBanner: String? = null,
+    val port: Int = HarmonyPreferences.DEFAULT_PORT,
+    val lanEnabled: Boolean = false,
+    val apiKey: String = "",
+    val keepEngineLoaded: Boolean = false,
+    val endpointMode: EndpointMode = EndpointMode.LOCAL_NPU,
+    val customEndpointUrl: String = "",
+    val customEndpointApiKey: String = "",
+    val selectedModelFile: String = "",
+    val customExternalModelDir: String = "",
+    val disclaimerAccepted: Boolean = false,
+    val ignoringBatteryOpt: Boolean = false,
+    val oemGuide: OemBackgroundGuidance.Guide = OemBackgroundGuidance.forManufacturer(),
+    val flagCount: Int = 0,
+)
+
+class HarmonyViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val prefs = HarmonyPreferences(appContext)
+    private val repo = ModelRepository(appContext)
+    private val api = HarmonyApiClient()
+    private val historyStore = ChatHistoryStore(appContext)
+    private val flagStoreFile = File(appContext.filesDir, "ai_flag_reports.json")
+
+    private val uiForeground = MutableStateFlow(false)
+
+    private val _ui = MutableStateFlow(
+        run {
+            val mem = MemoryGuard.readPhysicalMemInfo(appContext)
+            val initMode = ThinkingMode.fromWire(prefs.reasoningEffort)
+            HarmonyUiState(
+                reasoningEffort = initMode.wireEffort,
+                thinkingMode = initMode,
+                visionPreset = VisionPreset.fromName(prefs.visionPresetName),
+                contextMaxTokens = prefs.maxContext,
+                port = prefs.port,
+                lanEnabled = prefs.lanEnabled,
+                apiKey = prefs.apiKey,
+                keepEngineLoaded = prefs.keepEngineLoaded,
+                endpointMode = EndpointMode.fromName(prefs.endpointModeName),
+                customEndpointUrl = prefs.customEndpointUrl,
+                customEndpointApiKey = prefs.customEndpointApiKey,
+                selectedModelFile = prefs.selectedModelFile,
+                customExternalModelDir = prefs.customExternalModelDir,
+                disclaimerAccepted = prefs.disclaimerAccepted,
+                wifiOnlyDownloads = prefs.wifiOnlyDownloads,
+                memTotalMb = mem.memTotalMb,
+                memAvailMb = mem.memAvailMb,
+                swapTotalMb = mem.swapTotalMb,
+                ignoringBatteryOpt = readBatteryOptIgnored(),
+                oemGuide = OemBackgroundGuidance.forManufacturer(),
+                flagCount = FlagReportStore.listReports(flagStoreFile).size,
+            )
+        },
+    )
+    val ui: StateFlow<HarmonyUiState> = _ui.asStateFlow()
+
+    private var streamJob: Job? = null
+    private var pollJob: Job? = null
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                HarmonyEngineService.ACTION_ENGINE_STATE_BROADCAST -> {
+                    val json = intent.getStringExtra(HarmonyEngineService.EXTRA_STATE_JSON) ?: return
+                    val parsed = EngineTelemetry.fromJson(json, fallbackPort = prefs.port, fallbackHost = prefs.bindHost)
+                    _ui.update { cur ->
+                        cur.copy(
+                            telemetry = if (parsed.running) {
+                                cur.telemetry.copy(
+                                    running = true,
+                                    attachedExternal = parsed.attachedExternal,
+                                    port = parsed.port,
+                                    bindHost = parsed.bindHost,
+                                    loadStage = parsed.loadStage,
+                                    errorMsg = parsed.errorMsg,
+                                )
+                            } else {
+                                parsed
+                            },
+                            engineStatusBanner = parsed.errorMsg.ifBlank { parsed.loadStage },
+                        )
+                    }
+                }
+                HarmonyEngineService.ACTION_PROBE_RESULT_BROADCAST -> {
+                    val json = intent.getStringExtra(HarmonyEngineService.EXTRA_PROBE_JSON) ?: return
+                    val probeRes = FastRpcProbeResult.fromJson(json)
+                    _ui.update { cur ->
+                        cur.copy(
+                            fastRpcProbe = probeRes,
+                            isProbingNpu = false,
+                            memTotalMb = if (probeRes.memTotalMb > 0L) probeRes.memTotalMb else cur.memTotalMb,
+                            memAvailMb = if (probeRes.memAvailMb > 0L) probeRes.memAvailMb else cur.memAvailMb,
+                            swapTotalMb = if (probeRes.swapTotalMb > 0L) probeRes.swapTotalMb else cur.swapTotalMb,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        registerEngineReceiver()
+        checkLmkdSelfHeal()
+        loadInitialChatHistory()
+        refreshLocalModels()
+        refreshRemoteManifest()
+        runSafeDeviceProbe()
+        observeSharedDownloadBus()
+        observeWorkDownloads()
+    }
+
+    private fun registerEngineReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(HarmonyEngineService.ACTION_ENGINE_STATE_BROADCAST)
+            addAction(HarmonyEngineService.ACTION_PROBE_RESULT_BROADCAST)
+        }
+        ContextCompat.registerReceiver(
+            appContext,
+            stateReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    private fun checkLmkdSelfHeal() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val exits = MemoryGuard.inspectHistoricalEngineExits(appContext)
+            val decision = MemoryGuard.evaluateEngineExitHistory(
+                exits = exits,
+                lastHandledTs = prefs.lastHandledCrashTimestampMs,
+                currentBudgetMb = prefs.ramBudgetMb,
+            )
+            if (decision.latestTimestampMs > prefs.lastHandledCrashTimestampMs) {
+                prefs.lastHandledCrashTimestampMs = decision.latestTimestampMs
+            }
+            if (decision.detectedCrash) {
+                if (decision.recommendCpuFallback) {
+                    prefs.cachedCpuFallback = true
+                } else if (decision.newRamBudgetMb != prefs.ramBudgetMb) {
+                    prefs.ramBudgetMb = decision.newRamBudgetMb
+                }
+                _ui.update { it.copy(selfHealBanner = decision.userBanner) }
+            }
+        }
+    }
+
+    private fun runSafeDeviceProbe() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val skel = DspSkelExtractor.extractIfNeeded(appContext)
+            val probe = DeviceProbe.fromJson(HarmonyNative.safeProbeDeviceJson(skel.dspDirPath))
+            val mem = MemoryGuard.readPhysicalMemInfo(appContext)
+            _ui.update {
+                it.copy(
+                    deviceProbe = probe,
+                    socProfile = skel.socProfile,
+                    memTotalMb = mem.memTotalMb,
+                    memAvailMb = mem.memAvailMb,
+                    swapTotalMb = mem.swapTotalMb,
+                    ignoringBatteryOpt = readBatteryOptIgnored(),
+                )
+            }
+        }
+    }
+
+    /**
+     * Triggers the <1s live FastRPC Unsigned PD + Q4_OP_PING + 64 KiB dma40 probe inside
+     * the isolated `:engine` process BEFORE downloading 21 GB of weights.
+     */
+    fun runFastRpcSelfTest() {
+        _ui.update { it.copy(isProbingNpu = true) }
+        runCatching {
+            appContext.startService(HarmonyEngineService.buildProbeIntent(appContext))
+        }.onFailure { err ->
+            _ui.update {
+                it.copy(
+                    isProbingNpu = false,
+                    fastRpcProbe = FastRpcProbeResult(
+                        ok = false,
+                        stage = "service_launch",
+                        reason = err.message ?: "Unable to launch isolated probe service",
+                    ),
+                )
+            }
+        }
+    }
+
+    /**
+     * Lifecycle-gated polling: ZERO background UI wakeups when Activity is stopped!
+     */
+    fun setUiForeground(foreground: Boolean) {
+        uiForeground.value = foreground
+        if (foreground) {
+            _ui.update { it.copy(ignoringBatteryOpt = readBatteryOptIgnored()) }
+            startTelemetryPolling()
+        } else {
+            pollJob?.cancel()
+            pollJob = null
+        }
+    }
+
+    fun onUiMemoryTrim() {
+        // Release transient non-essential UI banners while leaving :engine untouched
+        _ui.update { it.copy(verifyBanner = null, importBanner = null) }
+    }
+
+    private fun startTelemetryPolling() {
+        pollJob?.cancel()
+        pollJob = viewModelScope.launch {
+            while (isActive && uiForeground.value) {
+                val cur = _ui.value
+                val mem = withContext(Dispatchers.IO) { MemoryGuard.readPhysicalMemInfo(appContext) }
+                if (cur.endpointMode == EndpointMode.LOCAL_NPU) {
+                    val stats = api.fetchStats(cur.port, cur.apiKey)
+                    val health = stats ?: api.fetchHealth(cur.port, cur.apiKey)
+                    if (health != null) {
+                        _ui.update { s ->
+                            s.copy(
+                                telemetry = health.copy(
+                                    running = true,
+                                    port = s.port,
+                                    bindHost = if (s.lanEnabled) "0.0.0.0" else "127.0.0.1",
+                                    memTotalMb = if (health.memTotalMb > 0.0) health.memTotalMb else mem.memTotalMb.toDouble(),
+                                    memAvailMb = if (health.memAvailMb > 0.0) health.memAvailMb else mem.memAvailMb.toDouble(),
+                                ),
+                                memTotalMb = mem.memTotalMb,
+                                memAvailMb = mem.memAvailMb,
+                                swapTotalMb = mem.swapTotalMb,
+                            )
+                        }
+                    } else {
+                        _ui.update { s ->
+                            s.copy(
+                                telemetry = s.telemetry.copy(
+                                    running = false,
+                                    busy = false,
+                                    memAvailMb = mem.memAvailMb.toDouble(),
+                                ),
+                                memTotalMb = mem.memTotalMb,
+                                memAvailMb = mem.memAvailMb,
+                                swapTotalMb = mem.swapTotalMb,
+                            )
+                        }
+                    }
+                } else {
+                    _ui.update { s ->
+                        s.copy(
+                            memTotalMb = mem.memTotalMb,
+                            memAvailMb = mem.memAvailMb,
+                            swapTotalMb = mem.swapTotalMb,
+                        )
+                    }
+                }
+                delay(2000L)
+            }
+        }
+    }
+
+    private fun observeSharedDownloadBus() {
+        viewModelScope.launch {
+            DownloadProgressBus.transfers.collect { map ->
+                val uiMap = map.mapValues { (_, st) ->
+                    DownloadUiState(
+                        filename = st.filename,
+                        state = st.state,
+                        percent = st.percent,
+                        bytesDone = st.bytesDone,
+                        bytesTotal = st.bytesTotal,
+                        speedBps = st.speedBps,
+                        activeStreams = st.activeStreams,
+                        maxStreams = st.maxStreams,
+                        etaSeconds = st.etaSeconds,
+                        error = st.error,
+                    )
+                }
+                _ui.update { it.copy(downloads = uiMap) }
+            }
+        }
+        viewModelScope.launch {
+            DownloadProgressBus.completedCount.collect { count ->
+                if (count > 0L) {
+                    onDownloadCompletedRefresh()
+                }
+            }
+        }
+    }
+
+    private fun observeWorkDownloads() {
+        viewModelScope.launch {
+            WorkManager.getInstance(appContext)
+                .getWorkInfosByTagFlow(ModelRepository.WORK_TAG_MODEL_DL)
+                .collect { infos ->
+                    var anyFinished = false
+                    val wmMap = mutableMapOf<String, DownloadUiState>()
+                    for (info in infos) {
+                        val fileTag = info.tags.firstOrNull { it.startsWith("file:") }?.removePrefix("file:")
+                        val fname = info.progress.getString(ModelDownloadWorker.KEY_FILENAME)
+                            ?: info.outputData.getString(ModelDownloadWorker.KEY_FILENAME)
+                            ?: fileTag
+                            ?: continue
+                        if (info.state == WorkInfo.State.SUCCEEDED) anyFinished = true
+                        if (info.state == WorkInfo.State.RUNNING || info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.FAILED) {
+                            wmMap[fname] = DownloadUiState(
+                                filename = fname,
+                                state = info.state.name,
+                                percent = info.progress.getInt(ModelDownloadWorker.KEY_PERCENT, 0),
+                                bytesDone = info.progress.getLong(ModelDownloadWorker.KEY_BYTES_DONE, 0L),
+                                bytesTotal = info.progress.getLong(ModelDownloadWorker.KEY_BYTES_TOTAL, 0L),
+                                speedBps = info.progress.getLong(ModelDownloadWorker.KEY_SPEED_BPS, 0L),
+                                activeStreams = info.progress.getInt(ModelDownloadWorker.KEY_ACTIVE_STREAMS, 1),
+                                maxStreams = info.progress.getInt(ModelDownloadWorker.KEY_MAX_STREAMS, 1),
+                                etaSeconds = info.progress.getLong(ModelDownloadWorker.KEY_ETA_SECONDS, -1L),
+                                error = info.outputData.getString(ModelDownloadWorker.KEY_ERROR).orEmpty(),
+                            )
+                        }
+                    }
+                    if (wmMap.isNotEmpty()) {
+                        _ui.update { cur -> cur.copy(downloads = cur.downloads + wmMap) }
+                    }
+                    if (anyFinished) {
+                        onDownloadCompletedRefresh()
+                    }
+                }
+        }
+    }
+
+    private suspend fun onDownloadCompletedRefresh() {
+        val files = withContext(Dispatchers.IO) { repo.listLocalFiles(prefs.customExternalModelDir) }
+        refreshLocalModels()
+        val cur = _ui.value
+        if (cur.onboardingAutoStartPending && cur.onboardingBundleFiles.isNotEmpty()) {
+            val installedNames = files.filter { !it.isPartial }.map { it.file.name }.toSet()
+            if (cur.onboardingBundleFiles.all { it in installedNames }) {
+                _ui.update {
+                    it.copy(
+                        onboardingAutoStartPending = false,
+                        engineStatusBanner = "Download verified! Starting local Qwen4 engine…",
+                    )
+                }
+                startEngine()
+            }
+        }
+    }
+
+    fun isActiveNetworkMetered(): Boolean {
+        return runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.isActiveNetworkMetered == true
+        }.getOrDefault(false)
+    }
+
+    private fun readBatteryOptIgnored(): Boolean {
+        return runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true
+        }.getOrDefault(false)
+    }
+
+    fun acceptDisclaimer() {
+        prefs.disclaimerAccepted = true
+        _ui.update { it.copy(disclaimerAccepted = true) }
+    }
+
+    fun dismissSelfHealBanner() {
+        _ui.update { it.copy(selfHealBanner = "") }
+    }
+
+    fun updateComposerText(text: String) {
+        _ui.update { it.copy(composerText = text) }
+    }
+
+    fun setReasoningEffort(effort: String) {
+        val mode = ThinkingMode.fromWire(effort)
+        prefs.reasoningEffort = mode.wireEffort
+        _ui.update { it.copy(reasoningEffort = mode.wireEffort, thinkingMode = mode) }
+    }
+
+    fun setThinkingMode(mode: ThinkingMode) {
+        prefs.reasoningEffort = mode.wireEffort
+        _ui.update { it.copy(reasoningEffort = mode.wireEffort, thinkingMode = mode) }
+    }
+
+    fun cycleThinkingMode() {
+        setThinkingMode(_ui.value.thinkingMode.next())
+    }
+
+    fun setVisionPreset(preset: VisionPreset) {
+        prefs.visionPresetName = preset.name
+        _ui.update { it.copy(visionPreset = preset) }
+    }
+
+    fun cycleVisionPreset() {
+        setVisionPreset(_ui.value.visionPreset.next())
+    }
+
+    fun appendVoiceTranscript(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        _ui.update { cur ->
+            val merged = if (cur.composerText.isBlank()) clean else "${cur.composerText.trimEnd()} $clean"
+            cur.copy(composerText = merged)
+        }
+    }
+
+    fun setEndpointMode(mode: EndpointMode) {
+        prefs.endpointModeName = mode.name
+        _ui.update { it.copy(endpointMode = mode, engineStatusBanner = "") }
+    }
+
+    fun enterPreviewDemoMode() {
+        setEndpointMode(EndpointMode.DEMO_REPLAY)
+        _ui.update {
+            it.copy(
+                composerText = "What is 17 times 23? Show Harmony preview.",
+                engineStatusBanner = "Preview Demo Mode active (zero download required).",
+            )
+        }
+    }
+
+    fun setCustomEndpoint(url: String, apiKey: String) {
+        prefs.customEndpointUrl = url
+        prefs.customEndpointApiKey = apiKey
+        _ui.update { it.copy(customEndpointUrl = url.trim(), customEndpointApiKey = apiKey.trim()) }
+    }
+
+    fun setKeepEngineLoaded(enabled: Boolean) {
+        prefs.keepEngineLoaded = enabled
+        _ui.update { it.copy(keepEngineLoaded = enabled) }
+    }
+
+    fun handleIncomingShareText(text: String) {
+        if (text.isBlank()) return
+        _ui.update { cur ->
+            val merged = if (cur.composerText.isBlank()) text else "${cur.composerText}\n$text"
+            cur.copy(composerText = merged)
+        }
+        autoStartColdEngineIfReady()
+    }
+
+    fun handleIncomingProcessText(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        _ui.update { cur ->
+            cur.copy(composerText = "Explain or answer concisely:\n\n$clean")
+        }
+        autoStartColdEngineIfReady()
+    }
+
+    fun handleShortcutAction(action: String) {
+        when (action) {
+            SHORTCUT_NEW_CHAT -> newChat()
+            SHORTCUT_PHOTO_QA -> {
+                newChat()
+                _ui.update { it.copy(pendingPhotoQaShortcut = true) }
+            }
+            SHORTCUT_TOGGLE_API -> {
+                if (_ui.value.telemetry.running) stopEngine() else startEngine()
+            }
+        }
+    }
+
+    fun consumePendingPhotoQaShortcut() {
+        _ui.update { it.copy(pendingPhotoQaShortcut = false) }
+    }
+
+    private fun autoStartColdEngineIfReady() {
+        val s = _ui.value
+        if (s.endpointMode != EndpointMode.LOCAL_NPU || s.telemetry.running) return
+        val hasTrunk = s.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+        if (hasTrunk) {
+            startEngine()
+        }
+    }
+
+    fun attachImageUri(uri: Uri) {
+        val maxDim = _ui.value.visionPreset.maxDim
+        viewModelScope.launch {
+            val res = MediaEncoder.encodeImageUri(appContext, uri, maxDim = maxDim)
+            res.onSuccess { att ->
+                _ui.update {
+                    it.copy(
+                        pendingAttachments = it.pendingAttachments + att,
+                        visionFreedNotice = false,
+                    )
+                }
+                autoStartColdEngineIfReady()
+            }.onFailure { err ->
+                _ui.update { it.copy(engineStatusBanner = "Image error: ${err.message}") }
+            }
+        }
+    }
+
+    fun attachCameraBitmap(bitmap: Bitmap) {
+        val maxDim = _ui.value.visionPreset.maxDim
+        viewModelScope.launch {
+            val res = MediaEncoder.encodeBitmap(bitmap, label = "Camera", maxDim = maxDim)
+            res.onSuccess { att ->
+                _ui.update {
+                    it.copy(
+                        pendingAttachments = it.pendingAttachments + att,
+                        visionFreedNotice = false,
+                    )
+                }
+                autoStartColdEngineIfReady()
+            }.onFailure { err ->
+                _ui.update { it.copy(engineStatusBanner = "Camera error: ${err.message}") }
+            }
+        }
+    }
+
+    fun attachVideoUri(uri: Uri) {
+        val maxDim = _ui.value.visionPreset.maxDim
+        viewModelScope.launch {
+            _ui.update { it.copy(engineStatusBanner = "Extracting 4 video frames…") }
+            val res = MediaEncoder.encodeVideo4Frames(appContext, uri, maxDim = maxDim)
+            res.onSuccess { att ->
+                _ui.update {
+                    it.copy(
+                        pendingAttachments = it.pendingAttachments + att,
+                        engineStatusBanner = "",
+                        visionFreedNotice = false,
+                    )
+                }
+                autoStartColdEngineIfReady()
+            }.onFailure { err ->
+                _ui.update { it.copy(engineStatusBanner = "Video error: ${err.message}") }
+            }
+        }
+    }
+
+    fun removeAttachment(index: Int) {
+        _ui.update { cur ->
+            val list = cur.pendingAttachments.toMutableList()
+            if (index in list.indices) list.removeAt(index)
+            cur.copy(pendingAttachments = list)
+        }
+    }
+
+    fun newChat() {
+        if (_ui.value.isGenerating) abortGeneration()
+        prefs.activeConversationId = ""
+        _ui.update {
+            it.copy(
+                activeConversationId = "",
+                activeConversationTitle = "New Chat",
+                messages = emptyList(),
+                lastTtftMs = null,
+                contextUsedTokens = 0,
+                showContextWarning = false,
+                visionFreedNotice = false,
+            )
+        }
+    }
+
+    fun clearChat() = newChat()
+
+    fun selectConversation(convId: String) {
+        if (_ui.value.isGenerating) abortGeneration()
+        viewModelScope.launch(Dispatchers.IO) {
+            val stored = runCatching { historyStore.loadMessages(convId) }.getOrDefault(emptyList())
+            val conv = _ui.value.conversations.firstOrNull { it.id == convId }
+            val loaded = stored.map { it.toChatMessage() }
+            prefs.activeConversationId = convId
+            val used = computeContextTokens(loaded)
+            val maxCtx = _ui.value.contextMaxTokens
+            _ui.update {
+                it.copy(
+                    activeConversationId = convId,
+                    activeConversationTitle = conv?.title ?: "Chat",
+                    messages = loaded,
+                    lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
+                    contextUsedTokens = used,
+                    showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                )
+            }
+        }
+    }
+
+    fun deleteConversation(convId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { historyStore.deleteConversation(convId) }
+            val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
+            val deletingActive = _ui.value.activeConversationId == convId
+            if (deletingActive) prefs.activeConversationId = ""
+            _ui.update { cur ->
+                cur.copy(
+                    conversations = list,
+                    activeConversationId = if (deletingActive) "" else cur.activeConversationId,
+                    activeConversationTitle = if (deletingActive) "New Chat" else cur.activeConversationTitle,
+                    messages = if (deletingActive) emptyList() else cur.messages,
+                    contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
+                    showContextWarning = if (deletingActive) false else cur.showContextWarning,
+                )
+            }
+        }
+    }
+
+    fun setHistorySearchQuery(query: String) {
+        _ui.update { it.copy(historySearchQuery = query) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = runCatching { historyStore.listConversations(query) }.getOrDefault(emptyList())
+            _ui.update { it.copy(conversations = list) }
+        }
+    }
+
+    fun exportActiveConversationMarkdown(): String {
+        val s = _ui.value
+        val convId = s.activeConversationId.ifBlank { "draft" }
+        val stored = s.messages.mapIndexed { idx, m -> m.toStoredMessage(convId, idx) }
+        return ChatHistoryStore.exportConversationMarkdown(
+            title = s.activeConversationTitle,
+            modelProfile = s.telemetry.modelProfile,
+            messages = stored,
+        )
+    }
+
+    fun summarizeAndContinue() {
+        val currentMsgs = _ui.value.messages
+        if (currentMsgs.isEmpty() || _ui.value.isGenerating) return
+        val digest = buildString {
+            appendLine("Continue our conversation cleanly using this compact recap:")
+            currentMsgs.takeLast(8).forEach { m ->
+                val who = if (m.role == "user") "User" else "Assistant"
+                val snippet = m.content.replace('\n', ' ').trim().take(240)
+                if (snippet.isNotBlank()) appendLine("- $who: $snippet")
+            }
+            append("\nPlease confirm you have this context in 2 bullet points and ask what to tackle next.")
+        }
+        newChat()
+        _ui.update { it.copy(composerText = digest) }
+        sendMessage()
+    }
+
+    private fun loadInitialChatHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = runCatching { historyStore.listConversations() }.getOrDefault(emptyList())
+            val activeId = prefs.activeConversationId.takeIf { id -> list.any { it.id == id } }.orEmpty()
+            val msgs = if (activeId.isNotBlank()) {
+                runCatching { historyStore.loadMessages(activeId).map { it.toChatMessage() } }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val used = computeContextTokens(msgs)
+            val maxCtx = prefs.maxContext
+            _ui.update { cur ->
+                cur.copy(
+                    conversations = list,
+                    activeConversationId = activeId,
+                    activeConversationTitle = list.firstOrNull { it.id == activeId }?.title ?: "New Chat",
+                    messages = msgs,
+                    contextUsedTokens = used,
+                    contextMaxTokens = maxCtx,
+                    showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                )
+            }
+        }
+    }
+
+    private fun persistActiveConversation(convId: String, title: String, messages: List<ChatMessage>) {
+        if (convId.isBlank()) return
+        val now = System.currentTimeMillis()
+        val modelProfile = _ui.value.telemetry.modelProfile
+        val existingCreated = _ui.value.conversations.firstOrNull { it.id == convId }?.createdAtMs ?: now
+        val lastPromptTok = messages.lastOrNull { it.promptTokens > 0 }?.promptTokens ?: 0
+        val lastCompTok = messages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                historyStore.upsertConversation(
+                    ConversationSummary(
+                        id = convId,
+                        title = title,
+                        createdAtMs = existingCreated,
+                        updatedAtMs = now,
+                        modelProfile = modelProfile,
+                        promptTokens = lastPromptTok,
+                        completionTokens = lastCompTok,
+                    ),
+                )
+                historyStore.replaceConversationMessages(
+                    convId = convId,
+                    messages = messages.mapIndexed { idx, m -> m.toStoredMessage(convId, idx) },
+                )
+                val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
+                _ui.update { it.copy(conversations = refreshed) }
+            }
+        }
+    }
+
+    fun sendMessage() {
+        val state = _ui.value
+        val prompt = state.composerText.trim()
+        val atts = state.pendingAttachments
+        if ((prompt.isEmpty() && atts.isEmpty()) || state.isGenerating) return
+
+        val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val convTitle = if (state.messages.isEmpty() || state.activeConversationTitle == "New Chat") {
+            ChatHistoryStore.autoTitleFromPrompt(prompt, atts.map { it.label })
+        } else {
+            state.activeConversationTitle
+        }
+        prefs.activeConversationId = convId
+
+        val userMsg = ChatMessage(
+            role = "user",
+            content = prompt,
+            attachments = atts,
+            attachmentLabels = atts.map { it.label },
+        )
+        val assistantMsg = ChatMessage(role = "assistant")
+        val updatedHistory = state.messages + userMsg + assistantMsg
+
+        _ui.update {
+            it.copy(
+                activeConversationId = convId,
+                activeConversationTitle = convTitle,
+                messages = updatedHistory,
+                composerText = "",
+                pendingAttachments = emptyList(),
+                isGenerating = true,
+                engineStatusBanner = "",
+                visionFreedNotice = false,
+            )
+        }
+        persistActiveConversation(convId, convTitle, updatedHistory)
+        launchAssistantGeneration(
+            convId = convId,
+            convTitle = convTitle,
+            promptHistory = state.messages + userMsg,
+            assistantMsgId = assistantMsg.id,
+            hadMedia = atts.isNotEmpty(),
+        )
+    }
+
+    fun regenerateFrom(assistantMessageId: String) {
+        val state = _ui.value
+        if (state.isGenerating) return
+        val idx = state.messages.indexOfFirst { it.id == assistantMessageId }
+        if (idx <= 0) return
+        val prefix = state.messages.subList(0, idx)
+        val freshAssistant = ChatMessage(role = "assistant")
+        val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val convTitle = state.activeConversationTitle
+        val updatedHistory = prefix + freshAssistant
+        _ui.update {
+            it.copy(
+                activeConversationId = convId,
+                messages = updatedHistory,
+                isGenerating = true,
+                engineStatusBanner = "",
+            )
+        }
+        persistActiveConversation(convId, convTitle, updatedHistory)
+        val hadMedia = prefix.lastOrNull()?.attachments?.isNotEmpty() == true
+        launchAssistantGeneration(convId, convTitle, prefix, freshAssistant.id, hadMedia)
+    }
+
+    fun editAndResend(userMessageId: String, newText: String) {
+        val trimmed = newText.trim()
+        val state = _ui.value
+        if (trimmed.isEmpty() || state.isGenerating) return
+        val idx = state.messages.indexOfFirst { it.id == userMessageId && it.role == "user" }
+        if (idx < 0) return
+        val oldMsg = state.messages[idx]
+        val editedUser = oldMsg.copy(content = trimmed)
+        val prefix = state.messages.subList(0, idx) + editedUser
+        val freshAssistant = ChatMessage(role = "assistant")
+        val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val convTitle = if (idx == 0) {
+            ChatHistoryStore.autoTitleFromPrompt(trimmed, editedUser.attachmentLabels)
+        } else {
+            state.activeConversationTitle
+        }
+        val updatedHistory = prefix + freshAssistant
+        _ui.update {
+            it.copy(
+                activeConversationId = convId,
+                activeConversationTitle = convTitle,
+                messages = updatedHistory,
+                isGenerating = true,
+                engineStatusBanner = "",
+            )
+        }
+        persistActiveConversation(convId, convTitle, updatedHistory)
+        launchAssistantGeneration(
+            convId = convId,
+            convTitle = convTitle,
+            promptHistory = prefix,
+            assistantMsgId = freshAssistant.id,
+            hadMedia = editedUser.attachments.isNotEmpty(),
+        )
+    }
+
+    private fun launchAssistantGeneration(
+        convId: String,
+        convTitle: String,
+        promptHistory: List<ChatMessage>,
+        assistantMsgId: String,
+        hadMedia: Boolean,
+    ) {
+        val state = _ui.value
+        val wireMsgs = promptHistory
+            .filter { !it.redacted }
+            .map { WireChatMessage(role = it.role, content = it.content, attachments = it.attachments) }
+
+        val endpoint = EndpointConfig(
+            mode = state.endpointMode,
+            localPort = state.port,
+            customBaseUrl = state.customEndpointUrl,
+            apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) state.customEndpointApiKey else state.apiKey,
+        )
+
+        val startedMs = SystemClock.elapsedRealtime()
+        var firstTokMs: Long? = null
+        val thinkTracker = StreamingThinkTracker()
+        val reasoningBuf = StringBuilder()
+        val contentBuf = StringBuilder()
+        val toolCallsAcc = mutableListOf<ToolCallRecord>()
+        var lastFlushMs = 0L
+        var dirty = false
+        var loopTriggered = false
+
+        fun flushUiNow(force: Boolean = false) {
+            val now = SystemClock.elapsedRealtime()
+            if (!force && (!dirty || now - lastFlushMs < FRAME_COALESCE_MS)) return
+            dirty = false
+            lastFlushMs = now
+            val rSnap = reasoningBuf.toString()
+            val cSnap = contentBuf.toString()
+            val tcSnap = toolCallsAcc.toList()
+            val tMs = thinkTracker.elapsedThinkingMs(now)
+            val ansStarted = thinkTracker.hasFirstAnswerToken
+            val fTok = firstTokMs
+            val lStopped = loopTriggered
+            _ui.update { cur ->
+                val updated = cur.messages.map { m ->
+                    if (m.id == assistantMsgId) {
+                        m.copy(
+                            reasoning = rSnap,
+                            content = cSnap,
+                            thinkingMs = tMs,
+                            hasAnswerStarted = ansStarted,
+                            loopStopped = lStopped,
+                            toolCalls = tcSnap,
+                            ttftMs = m.ttftMs ?: fTok,
+                        )
+                    } else {
+                        m
+                    }
+                }
+                val used = computeContextTokens(updated)
+                cur.copy(
+                    messages = updated,
+                    lastTtftMs = fTok ?: cur.lastTtftMs,
+                    contextUsedTokens = used,
+                    showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                )
+            }
+        }
+
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch {
+            try {
+                // Auto-reload :engine transparently if it auto-unloaded after 15m idle and local trunk exists
+                if (endpoint.mode == EndpointMode.LOCAL_NPU && !state.telemetry.running) {
+                    val hasTrunk = state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+                    if (hasTrunk) {
+                        startEngine()
+                        val waitEnd = System.currentTimeMillis() + 30_000L
+                        while (System.currentTimeMillis() < waitEnd && isActive) {
+                            val h = api.fetchHealth(state.port, state.apiKey)
+                            if (h != null && h.running && h.modelLoaded) break
+                            delay(500L)
+                        }
+                    }
+                }
+
+                api.streamChatCompletion(
+                    endpoint = endpoint,
+                    model = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                    messages = wireMsgs,
+                    reasoningEffort = state.thinkingMode.wireEffort,
+                    thinkingBudget = state.thinkingMode.budgetTokens,
+                    visionMaxTokens = state.visionPreset.maxTokens,
+                ).collect { ev ->
+                    val now = SystemClock.elapsedRealtime()
+                    when (ev) {
+                        is ChatStreamEvent.ReasoningDelta -> {
+                            if (firstTokMs == null) firstTokMs = now - startedMs
+                            val rAdded = thinkTracker.onExplicitReasoning(ev.text, now)
+                            if (rAdded.isNotEmpty()) {
+                                reasoningBuf.append(rAdded)
+                                dirty = true
+                            }
+                            val trig = RepetitionLoopBreaker.detect(reasoningBuf.toString())
+                            if (trig != null) {
+                                loopTriggered = true
+                                val trimmed = RepetitionLoopBreaker.stripTrailingLoop(reasoningBuf.toString(), trig)
+                                reasoningBuf.clear()
+                                reasoningBuf.append(trimmed)
+                                contentBuf.append("\n\n_[Auto-stopped: repetition loop detected (${trig.summary}) — tap Regenerate or switch Think mode]_")
+                                flushUiNow(force = true)
+                                if (endpoint.mode == EndpointMode.LOCAL_NPU) {
+                                    api.abortGeneration(state.port, state.apiKey)
+                                }
+                                streamJob?.cancel()
+                                return@collect
+                            }
+                            flushUiNow(force = false)
+                        }
+                        is ChatStreamEvent.ContentDelta -> {
+                            if (firstTokMs == null) firstTokMs = now - startedMs
+                            val wasAnsStarted = thinkTracker.hasFirstAnswerToken
+                            val split = thinkTracker.onContentDelta(ev.text, now)
+                            if (split.reasoningDelta.isNotEmpty()) {
+                                reasoningBuf.append(split.reasoningDelta)
+                                dirty = true
+                            }
+                            if (split.contentDelta.isNotEmpty()) {
+                                contentBuf.append(split.contentDelta)
+                                dirty = true
+                            }
+                            val trig = RepetitionLoopBreaker.detect(contentBuf.toString())
+                            if (trig != null) {
+                                loopTriggered = true
+                                val trimmed = RepetitionLoopBreaker.stripTrailingLoop(contentBuf.toString(), trig)
+                                contentBuf.clear()
+                                contentBuf.append(trimmed)
+                                if (contentBuf.isNotEmpty()) contentBuf.append("\n\n")
+                                contentBuf.append("_[Auto-stopped: repetition loop detected (${trig.summary}) — tap Regenerate or switch Think mode]_")
+                                flushUiNow(force = true)
+                                if (endpoint.mode == EndpointMode.LOCAL_NPU) {
+                                    api.abortGeneration(state.port, state.apiKey)
+                                }
+                                streamJob?.cancel()
+                                return@collect
+                            }
+                            // Force immediate flush when transitioning from thinking -> first answer token (instant auto-collapse!)
+                            flushUiNow(force = !wasAnsStarted && thinkTracker.hasFirstAnswerToken)
+                        }
+                        is ChatStreamEvent.ToolCallDelta -> {
+                            if (firstTokMs == null) firstTokMs = now - startedMs
+                            val idx = toolCallsAcc.indexOfFirst { it.index == ev.index }
+                            if (idx >= 0) {
+                                val old = toolCallsAcc[idx]
+                                toolCallsAcc[idx] = old.copy(
+                                    id = ev.id ?: old.id,
+                                    name = ev.name ?: old.name,
+                                    arguments = old.arguments + (ev.argumentsDelta ?: ""),
+                                )
+                            } else {
+                                toolCallsAcc += ToolCallRecord(
+                                    index = ev.index,
+                                    id = ev.id ?: "",
+                                    name = ev.name ?: "",
+                                    arguments = ev.argumentsDelta ?: "",
+                                )
+                            }
+                            dirty = true
+                            flushUiNow(force = true)
+                        }
+                        is ChatStreamEvent.TelemetryUpdate -> {
+                            _ui.update { cur ->
+                                cur.copy(
+                                    telemetry = ev.telemetry.copy(
+                                        running = true,
+                                        port = cur.port,
+                                        bindHost = if (cur.lanEnabled) "0.0.0.0" else "127.0.0.1",
+                                    ),
+                                )
+                            }
+                            if (ev.telemetry.lastWriteTps > 0.0) {
+                                updateAssistantMessage(assistantMsgId) { m ->
+                                    m.copy(tokPerSec = ev.telemetry.lastWriteTps)
+                                }
+                            }
+                        }
+                        is ChatStreamEvent.UsageUpdate -> {
+                            updateAssistantMessage(assistantMsgId) { m ->
+                                m.copy(
+                                    promptTokens = ev.promptTokens,
+                                    completionTokens = ev.completionTokens,
+                                )
+                            }
+                        }
+                        is ChatStreamEvent.Error -> {
+                            val tail = thinkTracker.flushTail(now)
+                            if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
+                            if (tail.contentDelta.isNotEmpty()) contentBuf.append(tail.contentDelta)
+                            if (contentBuf.isBlank()) {
+                                contentBuf.append(
+                                    "Endpoint unreachable (${endpoint.normalizedRootUrl}). " +
+                                        "Start Local NPU, check Custom HTTPS URL, or try Preview Demo.\n(${ev.message})",
+                                )
+                            } else {
+                                contentBuf.append("\n\n[Stream interrupted: ${ev.message}]")
+                            }
+                            dirty = true
+                            flushUiNow(force = true)
+                            _ui.update { it.copy(isGenerating = false) }
+                        }
+                        ChatStreamEvent.Done -> {
+                            val tail = thinkTracker.flushTail(now)
+                            if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
+                            if (tail.contentDelta.isNotEmpty()) contentBuf.append(tail.contentDelta)
+                            dirty = true
+                            flushUiNow(force = true)
+                            _ui.update { it.copy(isGenerating = false) }
+                        }
+                    }
+                }
+            } finally {
+                val tail = thinkTracker.flushTail(SystemClock.elapsedRealtime())
+                if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
+                if (tail.contentDelta.isNotEmpty()) contentBuf.append(tail.contentDelta)
+                dirty = true
+                flushUiNow(force = true)
+                val showVisionFreed = hadMedia && !_ui.value.telemetry.visionLoaded
+                _ui.update { cur ->
+                    cur.copy(
+                        isGenerating = false,
+                        visionFreedNotice = if (showVisionFreed) true else cur.visionFreedNotice,
+                    )
+                }
+                persistActiveConversation(convId, convTitle, _ui.value.messages)
+                if (!uiForeground.value && contentBuf.isNotBlank()) {
+                    postBackgroundReplyReadyNotification(convTitle, contentBuf.toString())
+                }
+            }
+        }
+    }
+
+    private fun postBackgroundReplyReadyNotification(title: String, replyBody: String) {
+        runCatching {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val ch = NotificationChannel(
+                REPLY_CHANNEL_ID,
+                "Harmony Replies",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "Notifies when an on-device reply finishes while Harmony is in the background."
+            }
+            nm.createNotificationChannel(ch)
+            val openIntent = Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                appContext,
+                REPLY_NOTIF_ID,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val preview = replyBody.replace('\n', ' ').trim().take(160)
+            val notif = NotificationCompat.Builder(appContext, REPLY_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_tile_harmony)
+                .setContentTitle("Harmony reply ready")
+                .setContentText(preview)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
+                .setSubText(title)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .addAction(0, "Open", pi)
+                .build()
+            nm.notify(REPLY_NOTIF_ID, notif)
+        }
+    }
+
+    private fun computeContextTokens(messages: List<ChatMessage>): Int {
+        val lastUsage = messages.lastOrNull { it.promptTokens > 0 || it.completionTokens > 0 }
+        if (lastUsage != null) {
+            val tailIdx = messages.indexOfLast { it.id == lastUsage.id }
+            val extra = messages.drop(tailIdx + 1).sumOf {
+                ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning)
+            }
+            return (lastUsage.promptTokens + lastUsage.completionTokens + extra).coerceAtLeast(0)
+        }
+        return messages.sumOf {
+            ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning) + 4
+        }
+    }
+
+    private fun ChatMessage.toStoredMessage(convId: String, seq: Int): StoredMessage = StoredMessage(
+        id = id,
+        convId = convId,
+        seq = seq,
+        role = role,
+        content = content,
+        reasoning = reasoning,
+        thinkingMs = thinkingMs,
+        toolCalls = toolCalls,
+        attachmentLabels = attachmentLabels.ifEmpty { attachments.map { it.label } },
+        ttftMs = ttftMs,
+        tokPerSec = tokPerSec,
+        promptTokens = promptTokens,
+        completionTokens = completionTokens,
+        flagged = flagged,
+        redacted = redacted,
+        flagCategory = flagCategory,
+    )
+
+    private fun StoredMessage.toChatMessage(): ChatMessage = ChatMessage(
+        id = id,
+        role = role,
+        content = content,
+        reasoning = reasoning,
+        thinkingMs = thinkingMs,
+        hasAnswerStarted = content.isNotBlank(),
+        toolCalls = toolCalls,
+        attachmentLabels = attachmentLabels,
+        ttftMs = ttftMs,
+        tokPerSec = tokPerSec,
+        promptTokens = promptTokens,
+        completionTokens = completionTokens,
+        flagged = flagged,
+        redacted = redacted,
+        flagCategory = flagCategory,
+    )
+
+    fun abortGeneration() {
+        streamJob?.cancel()
+        _ui.update { it.copy(isGenerating = false) }
+        if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
+            viewModelScope.launch {
+                api.abortGeneration(_ui.value.port, _ui.value.apiKey)
+            }
+        }
+    }
+
+    private fun updateAssistantMessage(id: String, transform: (ChatMessage) -> ChatMessage) {
+        _ui.update { cur ->
+            cur.copy(
+                messages = cur.messages.map { if (it.id == id) transform(it) else it },
+            )
+        }
+    }
+
+    fun flagAssistantMessage(messageId: String, category: String, note: String, redactLocally: Boolean) {
+        val target = _ui.value.messages.firstOrNull { it.id == messageId } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            FlagReportStore.saveReport(
+                storeFile = flagStoreFile,
+                category = category,
+                note = note,
+                assistantOutput = target.content,
+                modelProfile = _ui.value.telemetry.modelProfile,
+                redactLocally = redactLocally,
+            )
+            val total = FlagReportStore.listReports(flagStoreFile).size
+            _ui.update { cur ->
+                cur.copy(
+                    flagCount = total,
+                    messages = cur.messages.map { m ->
+                        if (m.id == messageId) {
+                            m.copy(
+                                flagged = true,
+                                redacted = redactLocally,
+                                flagCategory = category,
+                            )
+                        } else {
+                            m
+                        }
+                    },
+                )
+            }
+            persistActiveConversation(_ui.value.activeConversationId, _ui.value.activeConversationTitle, _ui.value.messages)
+        }
+    }
+
+    fun startEngine() {
+        if (prefs.lanEnabled) {
+            val key = prefs.ensureApiKeyForLan()
+            _ui.update { it.copy(apiKey = key) }
+        }
+        val err = HarmonyPreferences.validateBindConfig(prefs.bindHost, prefs.apiKey)
+        if (err != null) {
+            _ui.update { it.copy(engineStatusBanner = err) }
+            return
+        }
+        val cfg = repo.buildStartConfig(prefs)
+        ContextCompat.startForegroundService(
+            appContext,
+            HarmonyEngineService.buildStartIntent(appContext, cfg),
+        )
+        _ui.update { it.copy(engineStatusBanner = "1/4 Starting isolated :engine service…") }
+    }
+
+    fun stopEngine() {
+        appContext.startService(HarmonyEngineService.buildStopIntent(appContext))
+        _ui.update {
+            it.copy(
+                telemetry = it.telemetry.copy(running = false, busy = false),
+                engineStatusBanner = "Stopping engine & releasing RAM…",
+            )
+        }
+    }
+
+    fun refreshLocalModels() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val files = repo.listLocalFiles(prefs.customExternalModelDir)
+            val activeNames = _ui.value.downloads.keys
+            val storage = repo.getStorageSummary(activeNames)
+            var sel = prefs.selectedModelFile
+            if (sel.isBlank()) {
+                sel = files.firstOrNull { it.role == ModelRole.TRUNK && !it.isPartial }?.file?.name.orEmpty()
+                if (sel.isNotBlank()) prefs.selectedModelFile = sel
+            }
+            _ui.update {
+                it.copy(
+                    localFiles = files,
+                    storageSummary = storage,
+                    selectedModelFile = sel,
+                )
+            }
+        }
+    }
+
+    fun cleanOrphanTempFiles() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val active = _ui.value.downloads.keys
+            val (count, freed) = repo.cleanOrphanTempFiles(active)
+            val mb = freed / (1024.0 * 1024.0)
+            _ui.update {
+                it.copy(
+                    verifyBanner = if (count > 0) {
+                        String.format("Cleaned %d orphan temp file(s), reclaimed %.1f MiB.", count, mb)
+                    } else {
+                        "No orphan temporary files found."
+                    },
+                )
+            }
+            refreshLocalModels()
+        }
+    }
+
+    fun refreshRemoteManifest() {
+        viewModelScope.launch {
+            val (items, notice) = repo.fetchRemoteCatalog()
+            _ui.update { it.copy(catalog = items, manifestNotice = notice) }
+        }
+    }
+
+    fun setWifiOnlyDownloads(enabled: Boolean) {
+        prefs.wifiOnlyDownloads = enabled
+        _ui.update { it.copy(wifiOnlyDownloads = enabled) }
+    }
+
+    fun setOnboardingOptions(
+        engram: EngramChoice = _ui.value.onboardingEngram,
+        includeDflash2: Boolean = _ui.value.onboardingIncludeDflash2,
+        includeVision: Boolean = _ui.value.onboardingIncludeVision,
+    ) {
+        _ui.update {
+            it.copy(
+                onboardingEngram = engram,
+                onboardingIncludeDflash2 = includeDflash2,
+                onboardingIncludeVision = includeVision,
+            )
+        }
+    }
+
+    fun startOneTapOnboardingDownload() {
+        val cur = _ui.value
+        val bundle = ModelCatalog.resolveOnboardingBundle(
+            catalog = cur.catalog,
+            engramChoice = cur.onboardingEngram,
+            includeDflash2 = cur.onboardingIncludeDflash2,
+            includeVision = cur.onboardingIncludeVision,
+        )
+        if (bundle.isEmpty()) return
+        val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
+        val pending = bundle.filter { it.filename !in installedNames }
+        if (pending.isEmpty()) {
+            startEngine()
+            return
+        }
+        for (art in pending) {
+            repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
+        }
+        _ui.update {
+            it.copy(
+                onboardingBundleFiles = bundle.map { b -> b.filename },
+                onboardingAutoStartPending = true,
+                engineStatusBanner = "Downloading ${pending.size} files via 8-stream parallel HTTPS (UIDT)…",
+            )
+        }
+    }
+
+    fun pauseOnboardingDownloads() {
+        val cur = _ui.value
+        val targets = (cur.onboardingBundleFiles + cur.downloads.keys).distinct()
+        targets.forEach { repo.cancelDownload(it) }
+        _ui.update {
+            it.copy(
+                downloads = emptyMap(),
+                onboardingAutoStartPending = false,
+                engineStatusBanner = "Downloads paused (32 MiB chunk progress saved for resume).",
+            )
+        }
+        refreshLocalModels()
+    }
+
+    fun startArtifactDownload(artifact: ModelArtifact) {
+        try {
+            repo.enqueueDownload(artifact, preferUidt = true, wifiOnly = _ui.value.wifiOnlyDownloads)
+        } catch (t: Throwable) {
+            _ui.update { it.copy(manifestNotice = t.message ?: "Download blocked") }
+        }
+    }
+
+    fun cancelArtifactDownload(filename: String) {
+        repo.cancelDownload(filename)
+        _ui.update { it.copy(downloads = it.downloads - filename) }
+    }
+
+    fun selectActiveTrunk(filename: String) {
+        prefs.selectedModelFile = filename
+        _ui.update { it.copy(selectedModelFile = filename) }
+    }
+
+    fun importModelFromSaf(uri: Uri) {
+        viewModelScope.launch {
+            _ui.update { it.copy(importBanner = "Copying model into fast internal F2FS storage…") }
+            val res = repo.importFromSafUri(uri) { done, total ->
+                val pct = if (total > 0L) ((done * 100L) / total).toInt() else -1
+                val msg = if (pct >= 0) {
+                    "Importing into F2FS… $pct% (${done / (1024 * 1024)} MiB)"
+                } else {
+                    "Importing into F2FS… ${done / (1024 * 1024)} MiB"
+                }
+                _ui.update { it.copy(importBanner = msg) }
+            }
+            res.onSuccess { file ->
+                _ui.update { it.copy(importBanner = "Imported ${file.name} into native F2FS storage.") }
+                refreshLocalModels()
+            }.onFailure { err ->
+                _ui.update { it.copy(importBanner = "Import failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun verifyLocalArtifact(file: File, expectedSha256: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(verifyBanner = "Hashing ${file.name} (SHA-256)…") }
+            val (ok, sha) = repo.verifyFileSha256(file, expectedSha256)
+            val status = if (ok) {
+                "Verified ${file.name}: ${sha.take(16)}…"
+            } else {
+                "SHA-256 MISMATCH for ${file.name}: got ${sha.take(16)}…"
+            }
+            _ui.update { it.copy(verifyBanner = status) }
+        }
+    }
+
+    /**
+     * Safely stops `:engine` first if the user deletes an active/loaded weight file.
+     */
+    fun deleteLocalArtifact(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = _ui.value
+            if (cur.telemetry.running && !cur.telemetry.attachedExternal) {
+                withContext(Dispatchers.Main) { stopEngine() }
+                delay(600L)
+            }
+            repo.deleteLocalFile(file)
+            refreshLocalModels()
+        }
+    }
+
+    fun setPort(portText: String) {
+        val parsed = portText.toIntOrNull() ?: return
+        if (parsed in 1024..65535) {
+            prefs.port = parsed
+            _ui.update { it.copy(port = parsed) }
+        }
+    }
+
+    fun setLanEnabled(enabled: Boolean) {
+        var key = prefs.apiKey
+        if (enabled && key.length < HarmonyPreferences.MIN_LAN_KEY_LENGTH) {
+            key = prefs.ensureApiKeyForLan()
+        }
+        prefs.lanEnabled = enabled
+        _ui.update { it.copy(lanEnabled = enabled, apiKey = key) }
+    }
+
+    fun regenerateApiKey() {
+        val fresh = HarmonyPreferences.generateApiKey()
+        prefs.apiKey = fresh
+        _ui.update { it.copy(apiKey = fresh) }
+    }
+
+    fun clearApiKey() {
+        if (prefs.lanEnabled) {
+            _ui.update { it.copy(engineStatusBanner = "Disable LAN mode before clearing the Bearer API key.") }
+            return
+        }
+        prefs.apiKey = ""
+        _ui.update { it.copy(apiKey = "") }
+    }
+
+    fun setCustomExternalDir(path: String) {
+        prefs.customExternalModelDir = path
+        _ui.update { it.copy(customExternalModelDir = path) }
+        refreshLocalModels()
+    }
+
+    fun buildHermesConfigSnippet(): String {
+        val s = _ui.value
+        val keyHint = if (s.apiKey.isNotBlank()) s.apiKey else "harmony-local"
+        return """
+            {
+              "provider": "openai_compatible",
+              "name": "Harmony Qwen4-35B-A3B (On-Device)",
+              "base_url": "http://127.0.0.1:${s.port}/v1",
+              "api_key": "$keyHint",
+              "model": "${s.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }}"
+            }
+        """.trimIndent()
+    }
+
+    fun buildTermuxPythonSnippet(): String {
+        val s = _ui.value
+        val keyHint = if (s.apiKey.isNotBlank()) s.apiKey else "harmony-local"
+        val model = s.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }
+        return """
+            # Python OpenAI SDK (Termux / local client)
+            from openai import OpenAI
+
+            client = OpenAI(
+                base_url="http://127.0.0.1:${s.port}/v1",
+                api_key="$keyHint",
+            )
+            resp = client.chat.completions.create(
+                model="$model",
+                messages=[{"role": "user", "content": "Hello from Termux!"}],
+                extra_body={"reasoning_effort": "${s.reasoningEffort}"},
+                stream=True,
+            )
+            for chunk in resp:
+                delta = chunk.choices[0].delta
+                if getattr(delta, "content", None):
+                    print(delta.content, end="", flush=True)
+        """.trimIndent()
+    }
+
+    fun buildPiiFreeDiagnostics(): String {
+        val s = _ui.value
+        return buildDiagnosticsText(
+            appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR_LABEL})",
+            androidSdk = Build.VERSION.SDK_INT,
+            supportedAbis = Build.SUPPORTED_ABIS.joinToString(","),
+            probe = s.deviceProbe,
+            telemetry = s.telemetry,
+            memAvailMb = s.memAvailMb,
+            installedCount = s.localFiles.count { !it.isPartial },
+            modelsUsedMb = s.storageSummary.usedBytes / (1024L * 1024L),
+            storageFreeMb = s.storageSummary.freeBytes / (1024L * 1024L),
+            socTier = "${s.socProfile.tier.wire} (${s.socProfile.targetArch ?: "cpu"})",
+            memTotalMb = s.memTotalMb,
+            swapTotalMb = s.swapTotalMb,
+            fastRpcStage = s.fastRpcProbe?.let { "${it.stage}:${it.rcHex}" } ?: "not_run",
+        )
+    }
+
+    override fun onCleared() {
+        runCatching { appContext.unregisterReceiver(stateReceiver) }
+        pollJob?.cancel()
+        streamJob?.cancel()
+        super.onCleared()
+    }
+
+    companion object {
+        const val FRAME_COALESCE_MS = 40L
+        const val REPLY_CHANNEL_ID = "harmony_replies"
+        const val REPLY_NOTIF_ID = 7020
+        const val SHORTCUT_NEW_CHAT = "com.harmony.qwen4.SHORTCUT_NEW_CHAT"
+        const val SHORTCUT_PHOTO_QA = "com.harmony.qwen4.SHORTCUT_PHOTO_QA"
+        const val SHORTCUT_TOGGLE_API = "com.harmony.qwen4.SHORTCUT_TOGGLE_API"
+
+        fun buildDiagnosticsText(
+            appVersion: String,
+            androidSdk: Int,
+            supportedAbis: String,
+            probe: DeviceProbe,
+            telemetry: EngineTelemetry,
+            memAvailMb: Long,
+            installedCount: Int,
+            modelsUsedMb: Long,
+            storageFreeMb: Long,
+            socTier: String = "UNSUPPORTED (cpu)",
+            memTotalMb: Long = 0L,
+            swapTotalMb: Long = 0L,
+            fastRpcStage: String = "not_run",
+        ): String {
+            return buildString {
+                appendLine("=== Harmony: Chat with Qwen4 — Diagnostics (PII-Free) ===")
+                appendLine("App: $appVersion | Android API: $androidSdk | ABIs: $supportedAbis")
+                appendLine("SoC Tier: $socTier | PageSize: ${probe.pageSize} B | FastRPC libcdsprpc: ${probe.hasCdsprpc} ($fastRpcStage) | i8mm: ${probe.hasI8mm}")
+                appendLine("Engine: running=${telemetry.running} attached_external=${telemetry.attachedExternal} backend=${telemetry.backend}")
+                appendLine("Model: ${telemetry.modelProfile.ifBlank { "none" }} | Vision: ${telemetry.visionLoaded} | Engram O_DIRECT: ${telemetry.engramOdirect}")
+                appendLine("Memory: PhysicalMemTotal=${memTotalMb} MiB | MemAvail=${memAvailMb} MiB | SwapTotal=${swapTotalMb} MiB | VmRSS=${telemetry.vmRssMb.toInt()} MiB | DMA-BUF=${telemetry.dmaBufMb.toInt()} MiB")
+                appendLine("Perf: write=${String.format("%.2f", telemetry.lastWriteTps)} tok/s | read=${String.format("%.2f", telemetry.lastReadTps)} tok/s | zero_miss=${String.format("%.2f", telemetry.lastZeroMissTps)} tok/s")
+                appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
+                appendLine("App Repo: ${ModelCatalog.ANDROID_REPO_URL}")
+                appendLine("Source: ${ModelCatalog.GITHUB_REPO_URL}")
+                appendLine("Weights: ${ModelCatalog.HF_REPO_ID}")
+            }
+        }
+    }
+}

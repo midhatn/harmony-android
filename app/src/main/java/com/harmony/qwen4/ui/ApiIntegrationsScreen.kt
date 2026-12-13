@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.ui
+
+import android.app.StatusBarManager
+import android.content.ComponentName
+import android.content.Intent
+import android.graphics.drawable.Icon as AndroidIcon
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.DashboardCustomize
+import com.harmony.qwen4.R
+import com.harmony.qwen4.engine.HarmonyApiTileService
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.data.EndpointConfig
+import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.models.ModelCatalog
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ApiIntegrationsScreen(
+    state: HarmonyUiState,
+    vm: HarmonyViewModel,
+    onRequestNotifications: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
+    var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
+    var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
+
+    val copyWithToast: (String, String) -> Unit = { label, text ->
+        clipboard.setText(AnnotatedString(text))
+        onToast("Copied $label")
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // 1. Live Local OpenAI API Server Control
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Shared Local OpenAI API (:engine)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Endpoint: http://127.0.0.1:${state.port}/v1",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = if (state.telemetry.running) {
+                            "RUNNING • ${state.telemetry.backend} • ${state.telemetry.modelProfile.ifBlank { "loaded" }}" +
+                                if (state.telemetry.attachedExternal) " (attached to external daemon)" else ""
+                        } else {
+                            "STOPPED • Tip: Add the \"Harmony API\" Quick Settings tile for 1-tap launch."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                if (state.telemetry.running) {
+                                    vm.stopEngine()
+                                } else {
+                                    onRequestNotifications()
+                                    vm.startEngine()
+                                }
+                            },
+                        ) {
+                            Icon(
+                                if (state.telemetry.running) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                contentDescription = null,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (state.telemetry.running) "Stop & Unload" else "Start Local API")
+                        }
+                        OutlinedButton(
+                            onClick = { copyWithToast("Base URL", "http://127.0.0.1:${state.port}/v1") },
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy URL")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    runCatching {
+                                        val sbm = context.getSystemService(StatusBarManager::class.java)
+                                        sbm?.requestAddTileService(
+                                            ComponentName(context, HarmonyApiTileService::class.java),
+                                            context.getString(R.string.tile_api_label),
+                                            AndroidIcon.createWithResource(context, R.drawable.ic_tile_harmony),
+                                            context.mainExecutor,
+                                        ) { res ->
+                                            val msg = when (res) {
+                                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                                    "Pinned \"Harmony API\" to Quick Settings!"
+                                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                                    "\"Harmony API\" tile is already in Quick Settings."
+                                                else -> "Tile pin dismissed."
+                                            }
+                                            onToast(msg)
+                                        }
+                                    }.onFailure {
+                                        onToast("Open Quick Settings edit panel to add \"Harmony API\".")
+                                    }
+                                } else {
+                                    onToast("Swipe down Quick Settings -> Edit to pin \"Harmony API\".")
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Default.DashboardCustomize, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Pin Quick Settings Tile")
+                        }
+                    }
+
+                    // 15-minute Idle Auto-Unload vs Keep Loaded for Hermes/Termux
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Keep Engine Loaded (for Hermes / Termux)", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "When OFF, automatically unloads model after 15 min idle to free RAM.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.keepEngineLoaded,
+                            onCheckedChange = { vm.setKeepEngineLoaded(it) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1b. Endpoint Mode Switcher (Local NPU | Custom HTTPS | Preview Demo)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Chat Backend Mode",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        EndpointMode.entries.forEach { m ->
+                            val chipLabel = if (m == EndpointMode.DEMO_REPLAY) "Demo" else m.label
+                            FilterChip(
+                                selected = state.endpointMode == m,
+                                onClick = { vm.setEndpointMode(m) },
+                                label = {
+                                    Text(
+                                        text = chipLabel,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    if (state.endpointMode == EndpointMode.CUSTOM_URL) {
+                        OutlinedTextField(
+                            value = customUrlInput,
+                            onValueChange = { customUrlInput = it },
+                            label = { Text("HTTPS OpenAI Base URL (e.g. https://.../v1)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = customKeyInput,
+                            onValueChange = { customKeyInput = it },
+                            label = { Text("Optional Bearer API Key") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        val urlErr = EndpointConfig.validateCustomUrl(customUrlInput)
+                        if (urlErr != null && customUrlInput.isNotBlank()) {
+                            Text(urlErr, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        }
+                        Button(onClick = {
+                            vm.setCustomEndpoint(customUrlInput, customKeyInput)
+                            onToast("Saved Custom HTTPS endpoint")
+                        }) {
+                            Text("Save Custom Endpoint")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 1-Tap Hermes APK Integration
+        item {
+            val hermesSnippet = remember(state.port, state.apiKey, state.telemetry.modelProfile) {
+                vm.buildHermesConfigSnippet()
+            }
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Hermes APK Integration",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Point Hermes APK to Harmony's loopback endpoint so both apps share one loaded model in RAM.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = hermesSnippet,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                    Button(onClick = { copyWithToast("Hermes APK config", hermesSnippet) }) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy Hermes Config")
+                    }
+                }
+            }
+        }
+
+        // 3. 1-Tap Termux / Python OpenAI SDK Snippet
+        item {
+            val pythonSnippet = remember(state.port, state.apiKey, state.reasoningEffort, state.telemetry.modelProfile) {
+                vm.buildTermuxPythonSnippet()
+            }
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Termux & Python OpenAI SDK",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = pythonSnippet,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                    Button(onClick = { copyWithToast("Termux Python snippet", pythonSnippet) }) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy Python Snippet")
+                    }
+                }
+            }
+        }
+
+        // 4. Security, API Key & LAN Binding (Mandatory Bearer Key when LAN enabled!)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "API Security & Network Binding",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = {
+                                portInput = it.filter { ch -> ch.isDigit() }.take(5)
+                                vm.setPort(portInput)
+                            },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.width(120.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Expose on LAN (0.0.0.0)", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Requires mandatory Bearer API key",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.lanEnabled,
+                            onCheckedChange = { vm.setLanEnabled(it) },
+                        )
+                    }
+
+                    Text(
+                        text = if (state.apiKey.isBlank()) {
+                            "Bearer Key: disabled (loopback 127.0.0.1 open to local apps)"
+                        } else {
+                            "Bearer Key: ${state.apiKey.take(12)}••••••••"
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            vm.regenerateApiKey()
+                            onToast("Generated new 192-bit Bearer API key")
+                        }) {
+                            Icon(Icons.Default.Key, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Generate Key")
+                        }
+                        if (state.apiKey.isNotBlank()) {
+                            OutlinedButton(onClick = { copyWithToast("Bearer API key", state.apiKey) }) {
+                                Text("Copy Key")
+                            }
+                            if (!state.lanEnabled) {
+                                OutlinedButton(onClick = { vm.clearApiKey() }) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. PII-Free Diagnostics & Open-Source Provenance
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Hardware Diagnostics & Open-Source Build",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = state.socProfile.badgeLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = socTierColor(state.socProfile.tier),
+                    )
+                    if (state.socProfile.betaNote.isNotBlank()) {
+                        Text(
+                            text = state.socProfile.betaNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        text = "Flavor: ${BuildConfig.FLAVOR_LABEL} (${BuildConfig.APPLICATION_ID}) • " +
+                            "PageSize: ${state.deviceProbe.pageSize} B • " +
+                            "FastRPC: ${state.deviceProbe.hasCdsprpc} • i8mm: ${state.deviceProbe.hasI8mm}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "App: ${ModelCatalog.ANDROID_REPO_URL}\nEngine: ${ModelCatalog.GITHUB_REPO_URL}\nWeights: ${ModelCatalog.HF_REPO_ID}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    state.fastRpcProbe?.let { p ->
+                        Text(
+                            text = p.humanDiagnosis,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (p.ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { vm.runFastRpcSelfTest() },
+                            enabled = !state.isProbingNpu,
+                        ) {
+                            Text(if (state.isProbingNpu) "Probing…" else "Run 1s NPU Probe")
+                        }
+                        OutlinedButton(
+                            onClick = { copyWithToast("PII-free diagnostics", vm.buildPiiFreeDiagnostics()) },
+                        ) {
+                            Icon(Icons.Default.BugReport, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy Diagnostics")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Per-OEM Background Survival Guidance (Play-Safe: opens standard App Info only)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Background Survival (${state.oemGuide.oemName})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = if (state.ignoringBatteryOpt) {
+                            "Battery Optimization: Unrestricted (Recommended)"
+                        } else {
+                            "Battery Optimization: Optimized — ${state.oemGuide.steps}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(onClick = {
+                        runCatching {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            context.startActivity(intent)
+                        }
+                    }) {
+                        Text("Open App Battery Settings")
+                    }
+                }
+            }
+        }
+    }
+}

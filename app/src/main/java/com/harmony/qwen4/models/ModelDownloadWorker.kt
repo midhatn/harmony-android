@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.models
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
+import android.content.Context
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PersistableBundle
+import androidx.core.app.NotificationCompat
+import androidx.work.CoroutineWorker
+import androidx.work.Data
+import androidx.work.ForegroundInfo
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.harmony.qwen4.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * WorkManager CoroutineWorker for API 31–33 (and fallback when UIDT is unavailable).
+ * Uses `setForeground(ForegroundInfo(...))` on API 31–33 so multi-GB downloads are never
+ * killed at WorkManager's 10-minute background quota while avoiding Android 15/16's 6h
+ * `dataSync` cliff (API 34+ uses `ModelTransferJobService` UIDT as primary!).
+ */
+class ModelDownloadWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val url = inputData.getString(KEY_URL) ?: return@withContext Result.failure()
+        val mirrors = inputData.getStringArray(KEY_MIRRORS)?.toList().orEmpty()
+        val filename = ModelCatalog.sanitizeFilename(inputData.getString(KEY_FILENAME) ?: "")
+        val expectedSize = inputData.getLong(KEY_SIZE_BYTES, 0L)
+        val expectedSha = inputData.getString(KEY_SHA256) ?: ""
+
+        val modelsDir = File(applicationContext.noBackupFilesDir, "models").apply { mkdirs() }
+        val destFile = File(modelsDir, filename)
+        val notifId = notifIdFor(filename)
+        ensureDownloadChannel(applicationContext)
+
+        // Promote to ForegroundInfo on API 31-33 (zero 10-min kill, zero Android 14+ FGS-type clash)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                setForeground(
+                    ForegroundInfo(
+                        notifId,
+                        buildDownloadNotification(applicationContext, filename, 0, 0L, 1, 8, done = false),
+                    ),
+                )
+            }
+        }
+
+        DownloadProgressBus.update(
+            DownloadTransferStatus(
+                filename = filename,
+                state = "RUNNING",
+                bytesTotal = expectedSize,
+                maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
+                backend = "workmanager",
+            ),
+        )
+
+        val wifiLock = acquireDownloadWifiLock(applicationContext)
+        val result = try {
+            ResumableHttpDownloader.download(
+                url = url,
+                destFile = destFile,
+                expectedSizeBytes = expectedSize,
+                expectedSha256 = expectedSha,
+                mirrors = mirrors,
+                isCancelled = { isStopped },
+                onProgress = { prog ->
+                    val pct = if (prog.totalBytes > 0L) {
+                        ((prog.bytesDownloaded * 100L) / prog.totalBytes).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "RUNNING",
+                            percent = pct,
+                            bytesDone = prog.bytesDownloaded,
+                            bytesTotal = prog.totalBytes,
+                            speedBps = prog.bytesPerSec,
+                            activeStreams = prog.activeStreams,
+                            maxStreams = prog.maxStreams,
+                            etaSeconds = prog.etaSeconds,
+                            backend = "workmanager",
+                        ),
+                    )
+                    setProgressAsync(
+                        workDataOf(
+                            KEY_FILENAME to filename,
+                            KEY_BYTES_DONE to prog.bytesDownloaded,
+                            KEY_BYTES_TOTAL to prog.totalBytes,
+                            KEY_PERCENT to pct,
+                            KEY_SPEED_BPS to prog.bytesPerSec,
+                            KEY_ACTIVE_STREAMS to prog.activeStreams,
+                            KEY_MAX_STREAMS to prog.maxStreams,
+                            KEY_ETA_SECONDS to prog.etaSeconds,
+                        ),
+                    )
+                    postDownloadNotification(
+                        context = applicationContext,
+                        notifId = notifId,
+                        filename = filename,
+                        percent = pct,
+                        bytesPerSec = prog.bytesPerSec,
+                        activeStreams = prog.activeStreams,
+                        maxStreams = prog.maxStreams,
+                        done = false,
+                    )
+                },
+            )
+        } finally {
+            releaseWifiLock(wifiLock)
+        }
+
+        if (result.success) {
+            DownloadProgressBus.update(
+                DownloadTransferStatus(
+                    filename = filename,
+                    state = "SUCCEEDED",
+                    percent = 100,
+                    bytesDone = expectedSize,
+                    bytesTotal = expectedSize,
+                    backend = "workmanager",
+                ),
+            )
+            postDownloadNotification(applicationContext, notifId, filename, 100, 0L, 0, 0, done = true)
+            Result.success(
+                workDataOf(
+                    KEY_FILENAME to filename,
+                    KEY_SHA256 to result.sha256,
+                    KEY_PERCENT to 100,
+                ),
+            )
+        } else {
+            cancelDownloadNotification(applicationContext, notifId)
+            val errData = workDataOf(KEY_FILENAME to filename, KEY_ERROR to result.error)
+            if (isStopped) {
+                DownloadProgressBus.update(DownloadTransferStatus(filename, state = "CANCELLED", backend = "workmanager"))
+                Result.retry()
+            } else {
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(filename, state = "FAILED", error = result.error, backend = "workmanager"),
+                )
+                Result.failure(errData)
+            }
+        }
+    }
+
+    companion object {
+        const val KEY_URL = "url"
+        const val KEY_MIRRORS = "mirrors"
+        const val KEY_FILENAME = "filename"
+        const val KEY_SIZE_BYTES = "size_bytes"
+        const val KEY_SHA256 = "sha256"
+        const val KEY_BYTES_DONE = "bytes_done"
+        const val KEY_BYTES_TOTAL = "bytes_total"
+        const val KEY_PERCENT = "percent"
+        const val KEY_SPEED_BPS = "speed_bps"
+        const val KEY_ACTIVE_STREAMS = "active_streams"
+        const val KEY_MAX_STREAMS = "max_streams"
+        const val KEY_ETA_SECONDS = "eta_seconds"
+        const val KEY_ERROR = "error"
+        const val CHANNEL_ID = "harmony_model_downloads"
+
+        fun notifIdFor(filename: String): Int = (filename.hashCode() and 0x7FFF) + 5200
+
+        fun buildInputData(artifact: ModelArtifact): Data = workDataOf(
+            KEY_URL to artifact.downloadUrl,
+            KEY_MIRRORS to artifact.mirrors.toTypedArray(),
+            KEY_FILENAME to artifact.filename,
+            KEY_SIZE_BYTES to artifact.sizeBytes,
+            KEY_SHA256 to artifact.sha256,
+        )
+
+        fun acquireDownloadWifiLock(context: Context): WifiManager.WifiLock? {
+            return runCatching {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                val mode = WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                wm?.createWifiLock(mode, "HarmonyQwen4::ModelDownload")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+        }
+
+        fun releaseWifiLock(lock: WifiManager.WifiLock?) {
+            runCatching {
+                if (lock?.isHeld == true) lock.release()
+            }
+        }
+
+        fun ensureDownloadChannel(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                context.getString(R.string.notif_channel_download_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = context.getString(R.string.notif_channel_download_desc)
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(ch)
+        }
+
+        fun buildDownloadNotification(
+            context: Context,
+            filename: String,
+            percent: Int,
+            bytesPerSec: Long,
+            activeStreams: Int = 1,
+            maxStreams: Int = 1,
+            done: Boolean,
+        ): Notification {
+            val speedMb = bytesPerSec / (1024.0 * 1024.0)
+            val streamTag = if (maxStreams > 1) " • $activeStreams/$maxStreams streams" else ""
+            val contentText = if (done) {
+                "Verified & ready in native F2FS storage"
+            } else if (speedMb > 0.05) {
+                String.format("%d%% • %.1f MB/s%s", percent, speedMb, streamTag)
+            } else {
+                "$percent%$streamTag"
+            }
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_tile_harmony)
+                .setContentTitle(if (done) "Downloaded $filename" else "Downloading $filename")
+                .setContentText(contentText)
+                .setOnlyAlertOnce(true)
+                .setOngoing(!done)
+                .setProgress(100, percent, !done && percent == 0)
+                .build()
+        }
+
+        fun postDownloadNotification(
+            context: Context,
+            notifId: Int,
+            filename: String,
+            percent: Int,
+            bytesPerSec: Long,
+            activeStreams: Int = 1,
+            maxStreams: Int = 1,
+            done: Boolean,
+        ) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(
+                notifId,
+                buildDownloadNotification(context, filename, percent, bytesPerSec, activeStreams, maxStreams, done),
+            )
+        }
+
+        fun cancelDownloadNotification(context: Context, notifId: Int) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(notifId)
+        }
+    }
+}
+
+/**
+ * PRIMARY Android 14–16 User-Initiated Data Transfer Job (`RUN_USER_INITIATED_JOBS`).
+ *
+ * Uses `JobService.setNotification(params, notifId, notif, JOB_END_NOTIFICATION_POLICY_DETACH)`
+ * on every progress update (never `nm.notify()`), relays live `% / MB/s / streams / ETA`
+ * directly to `DownloadProgressBus`, and has NO 10-minute WorkManager or 6-hour `dataSync` cliff.
+ */
+class ModelTransferJobService : JobService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobs = mutableMapOf<Int, Job>()
+
+    override fun onStartJob(params: JobParameters): Boolean {
+        val extras = params.extras
+        val url = extras.getString(ModelDownloadWorker.KEY_URL) ?: return false
+        val mirrors = extras.getStringArray(ModelDownloadWorker.KEY_MIRRORS)?.toList().orEmpty()
+        val filename = ModelCatalog.sanitizeFilename(extras.getString(ModelDownloadWorker.KEY_FILENAME) ?: "")
+        val expectedSize = extras.getLong(ModelDownloadWorker.KEY_SIZE_BYTES, 0L)
+        val expectedSha = extras.getString(ModelDownloadWorker.KEY_SHA256) ?: ""
+        val notifId = ModelDownloadWorker.notifIdFor(filename)
+
+        ModelDownloadWorker.ensureDownloadChannel(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val initNotif = ModelDownloadWorker.buildDownloadNotification(
+                context = this,
+                filename = filename,
+                percent = 0,
+                bytesPerSec = 0L,
+                activeStreams = 1,
+                maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
+                done = false,
+            )
+            setNotification(params, notifId, initNotif, JOB_END_NOTIFICATION_POLICY_DETACH)
+        }
+
+        DownloadProgressBus.update(
+            DownloadTransferStatus(
+                filename = filename,
+                state = "RUNNING",
+                bytesTotal = expectedSize,
+                maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
+                backend = "uidt",
+            ),
+        )
+
+        val modelsDir = File(noBackupFilesDir, "models").apply { mkdirs() }
+        val destFile = File(modelsDir, filename)
+
+        val job = scope.launch {
+            val wifiLock = ModelDownloadWorker.acquireDownloadWifiLock(this@ModelTransferJobService)
+            var lastNotifMs = 0L
+            val res = try {
+                ResumableHttpDownloader.download(
+                    url = url,
+                    destFile = destFile,
+                    expectedSizeBytes = expectedSize,
+                    expectedSha256 = expectedSha,
+                    mirrors = mirrors,
+                    isCancelled = { jobs[params.jobId]?.isActive != true },
+                    onProgress = { prog ->
+                        val pct = if (prog.totalBytes > 0L) {
+                            ((prog.bytesDownloaded * 100L) / prog.totalBytes).toInt().coerceIn(0, 100)
+                        } else {
+                            0
+                        }
+                        DownloadProgressBus.update(
+                            DownloadTransferStatus(
+                                filename = filename,
+                                state = "RUNNING",
+                                percent = pct,
+                                bytesDone = prog.bytesDownloaded,
+                                bytesTotal = prog.totalBytes,
+                                speedBps = prog.bytesPerSec,
+                                activeStreams = prog.activeStreams,
+                                maxStreams = prog.maxStreams,
+                                etaSeconds = prog.etaSeconds,
+                                backend = "uidt",
+                            ),
+                        )
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifMs >= 500L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            lastNotifMs = now
+                            val notif = ModelDownloadWorker.buildDownloadNotification(
+                                context = this@ModelTransferJobService,
+                                filename = filename,
+                                percent = pct,
+                                bytesPerSec = prog.bytesPerSec,
+                                activeStreams = prog.activeStreams,
+                                maxStreams = prog.maxStreams,
+                                done = false,
+                            )
+                            runCatching {
+                                setNotification(params, notifId, notif, JOB_END_NOTIFICATION_POLICY_DETACH)
+                            }
+                        }
+                    },
+                )
+            } finally {
+                ModelDownloadWorker.releaseWifiLock(wifiLock)
+            }
+
+            if (res.success) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val doneNotif = ModelDownloadWorker.buildDownloadNotification(
+                        context = this@ModelTransferJobService,
+                        filename = filename,
+                        percent = 100,
+                        bytesPerSec = 0L,
+                        activeStreams = 0,
+                        maxStreams = 0,
+                        done = true,
+                    )
+                    runCatching {
+                        setNotification(params, notifId, doneNotif, JOB_END_NOTIFICATION_POLICY_DETACH)
+                    }
+                }
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "SUCCEEDED",
+                        percent = 100,
+                        bytesDone = expectedSize,
+                        bytesTotal = expectedSize,
+                        backend = "uidt",
+                    ),
+                )
+            } else {
+                val cancelled = jobs[params.jobId]?.isActive != true
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = if (cancelled) "CANCELLED" else "FAILED",
+                        error = if (cancelled) "" else res.error,
+                        backend = "uidt",
+                    ),
+                )
+            }
+            jobs.remove(params.jobId)
+            jobFinished(params, false)
+        }
+        jobs[params.jobId] = job
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters): Boolean {
+        val filename = ModelCatalog.sanitizeFilename(params.extras.getString(ModelDownloadWorker.KEY_FILENAME) ?: "")
+        jobs.remove(params.jobId)?.cancel()
+        if (filename.isNotBlank()) {
+            DownloadProgressBus.update(DownloadTransferStatus(filename, state = "CANCELLED", backend = "uidt"))
+        }
+        // Return true so system-preempted UIDT transfers resume automatically at the exact 32 MiB chunk boundary
+        return true
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        fun jobIdFor(filename: String): Int = 7100 + (ModelCatalog.sanitizeFilename(filename).hashCode() and 0x3FF)
+
+        fun scheduleUserInitiatedTransfer(
+            context: Context,
+            artifact: ModelArtifact,
+            wifiOnly: Boolean = false,
+        ): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+            return try {
+                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
+                val jobId = jobIdFor(artifact.filename)
+                val extras = PersistableBundle().apply {
+                    putString(ModelDownloadWorker.KEY_URL, artifact.downloadUrl)
+                    putStringArray(ModelDownloadWorker.KEY_MIRRORS, artifact.mirrors.toTypedArray())
+                    putString(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
+                    putLong(ModelDownloadWorker.KEY_SIZE_BYTES, artifact.sizeBytes)
+                    putString(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
+                }
+                val netReqBuilder = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (wifiOnly) {
+                    netReqBuilder.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                }
+                val info = JobInfo.Builder(jobId, ComponentName(context, ModelTransferJobService::class.java))
+                    .setUserInitiated(true)
+                    .setRequiredNetwork(netReqBuilder.build())
+                    .setEstimatedNetworkBytes(artifact.sizeBytes.coerceAtLeast(1024L * 1024L), 1024L * 1024L)
+                    .setExtras(extras)
+                    .build()
+                val ok = scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
+                if (ok) {
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = artifact.filename,
+                            state = "ENQUEUED",
+                            bytesTotal = artifact.sizeBytes,
+                            maxStreams = if (artifact.sizeBytes >= 64L * 1024L * 1024L) 8 else 1,
+                            backend = "uidt",
+                        ),
+                    )
+                }
+                ok
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun cancelUserInitiatedTransfer(context: Context, filename: String) {
+            runCatching {
+                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+                scheduler?.cancel(jobIdFor(filename))
+            }
+            DownloadProgressBus.remove(ModelCatalog.sanitizeFilename(filename))
+        }
+    }
+}

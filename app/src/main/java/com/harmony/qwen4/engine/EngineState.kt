@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.engine
+
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.content.Context
+import android.os.Build
+import org.json.JSONObject
+import java.io.File
+
+data class EngineTelemetry(
+    val running: Boolean = false,
+    val attachedExternal: Boolean = false,
+    val backend: String = "stopped",
+    val modelLoaded: Boolean = false,
+    val modelProfile: String = "",
+    val port: Int = 8080,
+    val bindHost: String = "127.0.0.1",
+    val memTotalMb: Double = 0.0,
+    val memAvailMb: Double = 0.0,
+    val swapTotalMb: Double = 0.0,
+    val dmaBufMb: Double = 0.0,
+    val vmRssMb: Double = 0.0,
+    val activeRequests: Int = 0,
+    val totalRequests: Long = 0,
+    val lastWriteTps: Double = 0.0,
+    val lastReadTps: Double = 0.0,
+    val lastZeroMissTps: Double = 0.0,
+    val engramOdirect: Boolean = false,
+    val dspAvailable: Boolean = false,
+    val visionLoaded: Boolean = false,
+    val busy: Boolean = false,
+    val thermalStatus: Int = 0,
+    val loadStage: String = "",
+    val errorMsg: String = "",
+) {
+    val baseUrl: String
+        get() = "http://127.0.0.1:$port/v1"
+
+    companion object {
+        fun fromJson(json: String, fallbackPort: Int = 8080, fallbackHost: String = "127.0.0.1"): EngineTelemetry {
+            return try {
+                val obj = JSONObject(json)
+                val statusOk = obj.optString("status", "") == "ok"
+                val running = obj.optBoolean("running", statusOk)
+                val backend = obj.optString("backend", if (running) "cpu-ref" else "stopped")
+                val modelName = obj.optString("model_profile", "").ifBlank { obj.optString("model", "") }
+                val rawPort = obj.optInt("port", fallbackPort)
+                val resolvedPort = if (rawPort > 0) rawPort else fallbackPort
+                val resolvedHost = obj.optString("bind_host", "").ifBlank { fallbackHost }
+                val busy = obj.optBoolean("busy", obj.optInt("active_requests", 0) > 0)
+                EngineTelemetry(
+                    running = running,
+                    attachedExternal = obj.optBoolean("attached_external", false),
+                    backend = backend,
+                    modelLoaded = obj.optBoolean("model_loaded", running && modelName.isNotBlank()),
+                    modelProfile = modelName,
+                    port = resolvedPort,
+                    bindHost = resolvedHost,
+                    memTotalMb = obj.optDouble("mem_total_mb", 0.0),
+                    memAvailMb = obj.optDouble("mem_avail_mb", 0.0),
+                    swapTotalMb = obj.optDouble("swap_total_mb", 0.0),
+                    dmaBufMb = obj.optDouble("dma_buf_mb", 0.0),
+                    vmRssMb = obj.optDouble("vm_rss_mb", 0.0),
+                    activeRequests = obj.optInt("active_requests", if (busy) 1 else 0),
+                    totalRequests = obj.optLong("total_requests", 0L),
+                    lastWriteTps = obj.optDouble("last_write_tps", obj.optDouble("write_tok_s", 0.0)),
+                    lastReadTps = obj.optDouble("last_read_tps", obj.optDouble("read_tok_s", 0.0)),
+                    lastZeroMissTps = obj.optDouble("last_zero_miss_tps", obj.optDouble("zero_miss_tok_s", 0.0)),
+                    engramOdirect = obj.optBoolean("engram_odirect", obj.optBoolean("engram_o_direct", false)),
+                    dspAvailable = obj.optBoolean(
+                        "dsp_available",
+                        backend.contains("dsp", ignoreCase = true) || backend.contains("hexagon", ignoreCase = true),
+                    ),
+                    visionLoaded = obj.optBoolean("vision", false),
+                    busy = busy,
+                    thermalStatus = obj.optInt("thermal_status", 0),
+                    loadStage = obj.optString("load_stage", ""),
+                    errorMsg = obj.optString("error_msg", ""),
+                )
+            } catch (_: Throwable) {
+                EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")
+            }
+        }
+    }
+}
+
+data class DeviceProbe(
+    val hasCdsprpc: Boolean = false,
+    val hasI8mm: Boolean = false,
+    val memTotalMb: Long = 0L,
+    val memAvailMb: Long = 0L,
+    val swapTotalMb: Long = 0L,
+    val pageSize: Long = 4096L,
+    val errorMsg: String = "",
+) {
+    companion object {
+        fun fromJson(json: String): DeviceProbe {
+            return try {
+                val obj = JSONObject(json)
+                DeviceProbe(
+                    hasCdsprpc = obj.optBoolean("has_cdsprpc", false),
+                    hasI8mm = obj.optBoolean("has_i8mm", false),
+                    memTotalMb = obj.optDouble("mem_total_mb", 0.0).toLong(),
+                    memAvailMb = obj.optDouble("mem_avail_mb", 0.0).toLong(),
+                    swapTotalMb = obj.optDouble("swap_total_mb", 0.0).toLong(),
+                    pageSize = obj.optLong("page_size", 4096L),
+                    errorMsg = obj.optString("error_msg", ""),
+                )
+            } catch (_: Throwable) {
+                DeviceProbe(errorMsg = "Malformed probe JSON")
+            }
+        }
+    }
+}
+
+/**
+ * Result of isolated `:engine` live FastRPC Unsigned PD + Q4_OP_PING + 64 KiB dma40 probe (<1 s).
+ */
+data class FastRpcProbeResult(
+    val ok: Boolean = false,
+    val stage: String = "untested",
+    val rc: Int = 0,
+    val rcHex: String = "0x0",
+    val reason: String = "",
+    val hasCdsprpc: Boolean = false,
+    val dspDevicePresent: Boolean = false,
+    val dspSkelFound: Boolean = false,
+    val unsignedPdOk: Boolean = false,
+    val pingOk: Boolean = false,
+    val vtcmMb: Double = 0.0,
+    val dma40Ok: Boolean = false,
+    val memTotalMb: Long = 0L,
+    val memAvailMb: Long = 0L,
+    val swapTotalMb: Long = 0L,
+) {
+    val humanDiagnosis: String
+        get() = explainAeeError(rcHex, reason, ok, stage, vtcmMb, dma40Ok)
+
+    companion object {
+        fun fromJson(json: String): FastRpcProbeResult {
+            return try {
+                val o = JSONObject(json)
+                FastRpcProbeResult(
+                    ok = o.optBoolean("ok", false),
+                    stage = o.optString("stage", "unknown"),
+                    rc = o.optInt("rc", 0),
+                    rcHex = o.optString("rc_hex", "0x0"),
+                    reason = o.optString("reason", ""),
+                    hasCdsprpc = o.optBoolean("has_cdsprpc", false),
+                    dspDevicePresent = o.optBoolean("dsp_device_present", false),
+                    dspSkelFound = o.optBoolean("dsp_skel_found", false),
+                    unsignedPdOk = o.optBoolean("unsigned_pd_ok", false),
+                    pingOk = o.optBoolean("ping_ok", false),
+                    vtcmMb = o.optDouble("vtcm_mb", 0.0),
+                    dma40Ok = o.optBoolean("dma40_ok", false),
+                    memTotalMb = o.optDouble("mem_total_mb", 0.0).toLong(),
+                    memAvailMb = o.optDouble("mem_avail_mb", 0.0).toLong(),
+                    swapTotalMb = o.optDouble("swap_total_mb", 0.0).toLong(),
+                )
+            } catch (_: Throwable) {
+                FastRpcProbeResult(ok = false, stage = "parse_error", reason = "Malformed FastRPC probe JSON")
+            }
+        }
+
+        fun explainAeeError(
+            rcHex: String,
+            rawReason: String,
+            ok: Boolean,
+            stage: String,
+            vtcmMb: Double = 0.0,
+            dma40Ok: Boolean = false,
+        ): String {
+            if (ok) {
+                val vtcm = if (vtcmMb > 0.0) String.format(" • %.1f MiB VTCM", vtcmMb) else ""
+                val dma = if (dma40Ok) " • dma40 OK" else ""
+                return "Hexagon NPU Unsigned PD verified$vtcm$dma"
+            }
+            val code = rcHex.lowercase().trim()
+            val mapped = when (code) {
+                "0x80000414" -> "AEE_EUNSUPPORTED (0x80000414): This OEM/SoC firmware does not expose Unsigned PD FastRPC; Harmony will use ARM64 CPU fallback."
+                "0x80000415" -> "AEE_EPRIVLEVEL (0x80000415): OEM firmware restricted DSP privilege level for apps; Harmony will use ARM64 CPU fallback."
+                "0x80000481" -> "AEE_EUNSIGNEDMOD (0x80000481): Unsigned Hexagon DSP module blocked by OEM policy; ARM64 CPU fallback active."
+                "0x80000600" -> "AEE_ERPC (0x80000600): FastRPC transport error opening CDSP session; ARM64 CPU fallback active."
+                "0x8000040d" -> "AEE_EBADSTATE (0x8000040D): Hexagon CDSP session reset or bad state; retry or use ARM64 CPU fallback."
+                "0x80000406" -> "AEE_ENOSUCHMOD (0x80000406): Matching Hexagon DSP skeleton not found for this SoC."
+                else -> null
+            }
+            return mapped ?: rawReason.ifBlank { "NPU probe stopped at stage '$stage' ($rcHex); ARM64 CPU fallback active." }
+        }
+    }
+}
+
+data class PhysicalMemInfo(
+    val memTotalMb: Long,
+    val memAvailMb: Long,
+    val swapTotalMb: Long,
+)
+
+data class MemoryPreflightResult(
+    val allowed: Boolean,
+    val memTotalMb: Long,
+    val memAvailMb: Long,
+    val swapTotalMb: Long,
+    val estimatedNeedMb: Long,
+    val recommendedRamBudgetMb: Int,
+    val reason: String,
+)
+
+data class LmkdExitEvent(
+    val processName: String,
+    val reason: Int,
+    val status: Int,
+    val timestampMs: Long,
+    val stateSummary: String,
+)
+
+data class SelfHealDecision(
+    val detectedCrash: Boolean,
+    val latestTimestampMs: Long,
+    val newRamBudgetMb: Int,
+    val recommendCpuFallback: Boolean,
+    val userBanner: String,
+)
+
+object MemoryGuard {
+    private const val MIN_OS_HEADROOM_MB = 1536L
+    private const val MIN_PHYSICAL_RAM_FOR_35B_MB = 9728L // 9.5 GiB physical DRAM floor (ignores OEM RAM Plus swap)
+    private const val TWELVE_GB_UPPER_MB = 13312L         // <= 13 GiB physical -> 12 GB phone tier
+    private const val TWELVE_GB_DMA40_CAP_MB = 6656L      // <= 6.5 GiB reclaim-exempt cap on 12 GB phones
+    const val MIN_SELF_HEAL_BUDGET_MB = 3072
+    const val SELF_HEAL_STEP_DOWN_MB = 1024
+
+    /**
+     * Parses Linux `/proc/meminfo` text to extract true physical `MemTotal`, `MemAvailable`,
+     * and `SwapTotal` (explicitly isolating OEM virtual RAM / RAM Plus / Memory Extension).
+     */
+    fun parseProcMemInfo(raw: String): PhysicalMemInfo {
+        var totalKb = 0L
+        var availKb = 0L
+        var swapKb = 0L
+        for (line in raw.lineSequence()) {
+            when {
+                line.startsWith("MemTotal:") -> totalKb = extractKb(line)
+                line.startsWith("MemAvailable:") -> availKb = extractKb(line)
+                line.startsWith("SwapTotal:") -> swapKb = extractKb(line)
+            }
+        }
+        return PhysicalMemInfo(
+            memTotalMb = totalKb / 1024L,
+            memAvailMb = availKb / 1024L,
+            swapTotalMb = swapKb / 1024L,
+        )
+    }
+
+    private fun extractKb(line: String): Long {
+        return line.substringAfter(":").trim().split(Regex("\\s+")).firstOrNull()?.toLongOrNull() ?: 0L
+    }
+
+    /**
+     * Evaluates whether loading a model trunk is safe strictly against **physical `MemTotal`**
+     * and kernel `MemAvailable` — ignoring OEM virtual RAM (`SwapTotal`) which cannot back
+     * reclaim-exempt `dma40` / `rpcmem` buffers.
+     */
+    fun evaluatePreflight(
+        memAvailMb: Long,
+        modelBytes: Long,
+        requestedBudgetMb: Int = 0,
+        memTotalMb: Long = 0L,
+        swapTotalMb: Long = 0L,
+    ): MemoryPreflightResult {
+        if (memAvailMb <= 0L) {
+            return MemoryPreflightResult(
+                allowed = false,
+                memTotalMb = memTotalMb,
+                memAvailMb = memAvailMb,
+                swapTotalMb = swapTotalMb,
+                estimatedNeedMb = 4096L,
+                recommendedRamBudgetMb = 0,
+                reason = "Unable to read available RAM; aborting load safely.",
+            )
+        }
+        val modelMb = (modelBytes + (1024L * 1024L - 1L)) / (1024L * 1024L)
+        val isLarge35B = modelMb >= 4096L
+
+        // Strict physical MemTotal guard (blocks < 9.5 GiB physical DRAM even if OEM RAM Plus adds +8 GB swap!)
+        if (isLarge35B && memTotalMb in 1L until MIN_PHYSICAL_RAM_FOR_35B_MB) {
+            val swapNote = if (swapTotalMb >= 2048L) {
+                " (OEM Virtual RAM/Swap ${swapTotalMb / 1024} GB cannot back NPU DMA buffers.)"
+            } else {
+                ""
+            }
+            return MemoryPreflightResult(
+                allowed = false,
+                memTotalMb = memTotalMb,
+                memAvailMb = memAvailMb,
+                swapTotalMb = swapTotalMb,
+                estimatedNeedMb = MIN_PHYSICAL_RAM_FOR_35B_MB,
+                recommendedRamBudgetMb = 0,
+                reason = "Physical RAM too low (${String.format("%.1f", memTotalMb / 1024.0)} GiB DRAM; >= 9.5 GiB required for Qwen4-35B).$swapNote Use Preview Demo or Custom HTTPS Endpoint mode.",
+            )
+        }
+
+        val minWorkingSetMb = if (isLarge35B) 2560L else maxOf(512L, modelMb / 2L)
+        val safeAvailBudgetMb = (memAvailMb - MIN_OS_HEADROOM_MB).coerceAtLeast(0L)
+
+        // Cap 12 GB physical phones strictly at <= 6.5 GiB reclaim-exempt dma40; unlock full budget on 16 GB+
+        val physicalTierCapMb = when {
+            memTotalMb in MIN_PHYSICAL_RAM_FOR_35B_MB..TWELVE_GB_UPPER_MB -> TWELVE_GB_DMA40_CAP_MB
+            else -> Long.MAX_VALUE
+        }
+        val effectiveCapMb = minOf(safeAvailBudgetMb, physicalTierCapMb)
+        val targetBudgetMb = if (requestedBudgetMb > 0) {
+            minOf(requestedBudgetMb.toLong(), effectiveCapMb)
+        } else {
+            minOf(modelMb + 1024L, effectiveCapMb)
+        }
+
+        if (effectiveCapMb < minWorkingSetMb) {
+            return MemoryPreflightResult(
+                allowed = false,
+                memTotalMb = memTotalMb,
+                memAvailMb = memAvailMb,
+                swapTotalMb = swapTotalMb,
+                estimatedNeedMb = minWorkingSetMb + MIN_OS_HEADROOM_MB,
+                recommendedRamBudgetMb = 0,
+                reason = "Insufficient MemAvailable (${memAvailMb} MiB). Need at least " +
+                    "${minWorkingSetMb + MIN_OS_HEADROOM_MB} MiB to load safely without OS OOM.",
+            )
+        }
+
+        val tierTag = if (physicalTierCapMb == TWELVE_GB_DMA40_CAP_MB) " [12 GB tier cap <= 6.5 GiB]" else ""
+        return MemoryPreflightResult(
+            allowed = true,
+            memTotalMb = memTotalMb,
+            memAvailMb = memAvailMb,
+            swapTotalMb = swapTotalMb,
+            estimatedNeedMb = minWorkingSetMb + MIN_OS_HEADROOM_MB,
+            recommendedRamBudgetMb = targetBudgetMb.toInt().coerceAtLeast(1024),
+            reason = "OK (${memAvailMb} MiB free, budget ${targetBudgetMb} MiB$tierTag)",
+        )
+    }
+
+    /**
+     * Pure deterministic evaluator for `ApplicationExitInfo` `:engine` crashes:
+     * steps down `ramBudgetMb` by `-1024 MiB` on `REASON_LOW_MEMORY` / `SIGKILL`, and caches
+     * CPU fallback if a native driver fault occurred during `phase=PROBE`.
+     */
+    fun evaluateEngineExitHistory(
+        exits: List<LmkdExitEvent>,
+        lastHandledTs: Long,
+        currentBudgetMb: Int,
+        defaultStartingBudgetMb: Int = 8192,
+    ): SelfHealDecision {
+        val relevant = exits
+            .filter { it.processName.endsWith(":engine") && it.timestampMs > lastHandledTs }
+            .maxByOrNull { it.timestampMs }
+            ?: return SelfHealDecision(false, lastHandledTs, currentBudgetMb, false, "")
+
+        val isLmkd = relevant.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+            (relevant.reason == ApplicationExitInfo.REASON_SIGNALED && relevant.status == 9)
+        val isNativeCrash = relevant.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+
+        if (isNativeCrash && relevant.stateSummary.contains("phase=PROBE", ignoreCase = true)) {
+            return SelfHealDecision(
+                detectedCrash = true,
+                latestTimestampMs = relevant.timestampMs,
+                newRamBudgetMb = currentBudgetMb,
+                recommendCpuFallback = true,
+                userBanner = "Self-healed: Vendor NPU driver faulted during probe; cached ARM64 CPU fallback cleanly.",
+            )
+        }
+
+        if (isLmkd || isNativeCrash) {
+            val baseBudget = if (currentBudgetMb > 0) currentBudgetMb else defaultStartingBudgetMb
+            val stepped = (baseBudget - SELF_HEAL_STEP_DOWN_MB).coerceAtLeast(MIN_SELF_HEAL_BUDGET_MB)
+            val cause = if (isLmkd) "Android lmkd low-memory kill" else "native engine termination"
+            return SelfHealDecision(
+                detectedCrash = true,
+                latestTimestampMs = relevant.timestampMs,
+                newRamBudgetMb = stepped,
+                recommendCpuFallback = false,
+                userBanner = "Self-healed after previous $cause: lowered RAM budget to ${stepped} MiB for stability.",
+            )
+        }
+
+        return SelfHealDecision(false, relevant.timestampMs, currentBudgetMb, false, "")
+    }
+
+    fun inspectHistoricalEngineExits(context: Context): List<LmkdExitEvent> {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return emptyList()
+            val list = am.getHistoricalProcessExitReasons(context.packageName, 0, 5)
+            list.map { info ->
+                val summary = info.processStateSummary?.toString(Charsets.UTF_8).orEmpty()
+                LmkdExitEvent(
+                    processName = info.processName.orEmpty(),
+                    reason = info.reason,
+                    status = info.status,
+                    timestampMs = info.timestamp,
+                    stateSummary = summary,
+                )
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun readPhysicalMemInfo(context: Context): PhysicalMemInfo {
+        try {
+            val file = File("/proc/meminfo")
+            if (file.canRead()) {
+                val parsed = parseProcMemInfo(file.readText())
+                if (parsed.memAvailMb > 0L || parsed.memTotalMb > 0L) {
+                    return parsed
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to ActivityManager
+        }
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            PhysicalMemInfo(
+                memTotalMb = mi.totalMem / (1024L * 1024L),
+                memAvailMb = mi.availMem / (1024L * 1024L),
+                swapTotalMb = 0L,
+            )
+        } catch (_: Throwable) {
+            PhysicalMemInfo(0L, 0L, 0L)
+        }
+    }
+
+    fun readMemAvailableMb(context: Context): Long = readPhysicalMemInfo(context).memAvailMb
+}
+
+/**
+ * Play-safe per-OEM background survival guidance (strictly opens standard App Info settings;
+ * NEVER declares `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`).
+ */
+object OemBackgroundGuidance {
+    data class Guide(
+        val oemName: String,
+        val steps: String,
+    )
+
+    fun forManufacturer(manufacturer: String = Build.MANUFACTURER.orEmpty()): Guide {
+        val m = manufacturer.lowercase()
+        return when {
+            m.contains("samsung") -> Guide(
+                oemName = "Samsung One UI",
+                steps = "App Info -> Battery -> Unrestricted (prevents Sleeping Apps from killing :engine during Hermes/Termux sessions).",
+            )
+            m.contains("xiaomi") || m.contains("redmi") || m.contains("poco") -> Guide(
+                oemName = "Xiaomi HyperOS",
+                steps = "App Info -> Battery Saver -> No restrictions, and enable Background Autostart if keeping the local API active.",
+            )
+            m.contains("oneplus") || m.contains("oppo") || m.contains("realme") -> Guide(
+                oemName = "OnePlus / OPPO ColorOS",
+                steps = "App Info -> Battery Usage -> Allow background activity (prevents Hans freezer from suspending :engine).",
+            )
+            m.contains("nubia") || m.contains("zte") || m.contains("redmagic") -> Guide(
+                oemName = "RedMagic OS",
+                steps = "App Info -> Battery -> Allow background running (recommended for persistent Hermes/Termux API serving).",
+            )
+            else -> Guide(
+                oemName = manufacturer.ifBlank { "Android" },
+                steps = "App Info -> App Battery Usage -> Allow background usage / Unrestricted for long local API sessions.",
+            )
+        }
+    }
+}

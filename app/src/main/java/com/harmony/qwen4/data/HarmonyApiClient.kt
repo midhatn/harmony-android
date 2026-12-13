@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.data
+
+import com.harmony.qwen4.engine.EngineTelemetry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
+
+enum class EndpointMode(val label: String) {
+    LOCAL_NPU("Local NPU"),
+    CUSTOM_URL("Custom HTTPS"),
+    DEMO_REPLAY("Preview Demo");
+
+    companion object {
+        fun fromName(raw: String): EndpointMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: LOCAL_NPU
+    }
+}
+
+/**
+ * Generalized OpenAI endpoint configuration enabling:
+ *  - `LOCAL_NPU`: zero-overhead loopback `http://127.0.0.1:<port>` (`:engine` Hexagon / ARM64)
+ *  - `CUSTOM_URL`: user-supplied HTTPS OpenAI-compatible server (BYO-Endpoint)
+ *  - `DEMO_REPLAY`: 0-download interactive preview exercising streaming, `<think>`, Vision,
+ *    Tool Calls, and mandatory Play Generative AI Flagging on any device (incl. Play Pixel tests)
+ */
+data class EndpointConfig(
+    val mode: EndpointMode = EndpointMode.LOCAL_NPU,
+    val localPort: Int = 8080,
+    val customBaseUrl: String = "",
+    val apiKey: String = "",
+) {
+    val normalizedRootUrl: String
+        get() = when (mode) {
+            EndpointMode.LOCAL_NPU -> "http://127.0.0.1:$localPort"
+            EndpointMode.CUSTOM_URL -> customBaseUrl.trim().trimEnd('/').removeSuffix("/v1")
+            EndpointMode.DEMO_REPLAY -> "demo://harmony-preview"
+        }
+
+    val chatCompletionsUrl: String
+        get() = when (mode) {
+            EndpointMode.LOCAL_NPU -> "http://127.0.0.1:$localPort/v1/chat/completions"
+            EndpointMode.CUSTOM_URL -> {
+                val base = customBaseUrl.trim().trimEnd('/')
+                if (base.endsWith("/v1")) "$base/chat/completions" else "$base/v1/chat/completions"
+            }
+            EndpointMode.DEMO_REPLAY -> "demo://harmony-preview/v1/chat/completions"
+        }
+
+    companion object {
+        fun validateCustomUrl(url: String): String? {
+            val u = url.trim()
+            if (u.isBlank()) return "Enter an HTTPS OpenAI-compatible base URL (e.g., https://api.example.com/v1)."
+            val okHttps = u.startsWith("https://")
+            val okLoopback = u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:")
+            if (!okHttps && !okLoopback) {
+                return "Custom endpoints must use HTTPS (cleartext HTTP is restricted to 127.0.0.1 / localhost)."
+            }
+            return null
+        }
+    }
+}
+
+data class ToolCallRecord(
+    val index: Int,
+    val id: String = "",
+    val name: String = "",
+    val arguments: String = "",
+)
+
+data class MediaAttachment(
+    val kind: Kind,
+    val label: String,
+    val dataUris: List<String>, // 1 URI for IMAGE, up to 4 frame URIs for VIDEO
+    val fps: Double = 1.0,
+) {
+    enum class Kind { IMAGE, VIDEO }
+}
+
+data class WireChatMessage(
+    val role: String,
+    val content: String,
+    val attachments: List<MediaAttachment> = emptyList(),
+)
+
+sealed interface ChatStreamEvent {
+    data class ReasoningDelta(val text: String) : ChatStreamEvent
+    data class ContentDelta(val text: String) : ChatStreamEvent
+    data class ToolCallDelta(
+        val index: Int,
+        val id: String?,
+        val name: String?,
+        val argumentsDelta: String?,
+    ) : ChatStreamEvent
+    data class TelemetryUpdate(val telemetry: EngineTelemetry) : ChatStreamEvent
+    data class UsageUpdate(val promptTokens: Int, val completionTokens: Int, val totalTokens: Int) : ChatStreamEvent
+    data object Done : ChatStreamEvent
+    data class Error(val message: String) : ChatStreamEvent
+}
+
+/**
+ * Generalized OpenAI HTTP/SSE client speaking to Harmony `:engine` (`LOCAL_NPU`),
+ * user-supplied HTTPS OpenAI servers (`CUSTOM_URL`), or zero-download interactive
+ * preview replay (`DEMO_REPLAY`).
+ */
+class HarmonyApiClient {
+
+    private val shortClient = OkHttpClient.Builder()
+        .connectTimeout(500, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val streamClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS) // Long-running SSE generation stream
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun fetchHealth(port: Int, apiKey: String = ""): EngineTelemetry? = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("http://127.0.0.1:$port/v1/health")
+                .applyAuth(apiKey)
+                .get()
+                .build()
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val body = resp.body?.string() ?: return@withContext null
+                EngineTelemetry.fromJson(body, fallbackPort = port)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun fetchStats(port: Int, apiKey: String = ""): EngineTelemetry? = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("http://127.0.0.1:$port/api/stats")
+                .applyAuth(apiKey)
+                .get()
+                .build()
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val body = resp.body?.string() ?: return@withContext null
+                EngineTelemetry.fromJson(body, fallbackPort = port)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun abortGeneration(port: Int, apiKey: String = ""): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("http://127.0.0.1:$port/api/abort")
+                .applyAuth(apiKey)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            shortClient.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun streamChatCompletion(
+        endpoint: EndpointConfig,
+        model: String,
+        messages: List<WireChatMessage>,
+        reasoningEffort: String,
+        maxTokens: Int = 2048,
+        temperature: Double = 0.7,
+        thinkingBudget: Int? = null,
+        visionMaxTokens: Int? = null,
+    ): Flow<ChatStreamEvent> {
+        if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
+            return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
+        }
+        return flow {
+            if (endpoint.mode == EndpointMode.CUSTOM_URL) {
+                val err = EndpointConfig.validateCustomUrl(endpoint.customBaseUrl)
+                if (err != null) {
+                    emit(ChatStreamEvent.Error(err))
+                    return@flow
+                }
+            }
+            val payload = buildChatRequestJson(
+                model = model,
+                messages = messages,
+                reasoningEffort = reasoningEffort,
+                maxTokens = maxTokens,
+                temperature = temperature,
+                thinkingBudget = thinkingBudget,
+                visionMaxTokens = visionMaxTokens,
+            )
+            val req = Request.Builder()
+                .url(endpoint.chatCompletionsUrl)
+                .header("Accept", "text/event-stream")
+                .applyAuth(endpoint.apiKey)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            try {
+                streamClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string()?.take(300).orEmpty()
+                        emit(ChatStreamEvent.Error("HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}"))
+                        return@flow
+                    }
+                    val body = resp.body ?: run {
+                        emit(ChatStreamEvent.Error("Empty response stream"))
+                        return@flow
+                    }
+                    BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            val events = parseSseLine(line, endpoint.localPort)
+                            for (ev in events) {
+                                emit(ev)
+                                if (ev is ChatStreamEvent.Done) return@flow
+                            }
+                        }
+                    }
+                    emit(ChatStreamEvent.Done)
+                }
+            } catch (t: Throwable) {
+                emit(ChatStreamEvent.Error(t.message ?: t::class.java.simpleName))
+            }
+        }.flowOn(Dispatchers.IO)
+    }
+
+    /**
+     * Zero-download interactive preview stream exercising collapsible `<think>`, structured
+     * `tool_calls`, Vision attachment confirmation, fenced Markdown code copy, telemetry, and
+     * Play-compliant Flag Output UI on non-Snapdragon / Play review devices.
+     */
+    fun streamDemoPreview(
+        messages: List<WireChatMessage>,
+        reasoningEffort: String,
+        delayMs: Long = 18L,
+    ): Flow<ChatStreamEvent> = flow {
+        val last = messages.lastOrNull()
+        val prompt = last?.content.orEmpty()
+        val hasMedia = last?.attachments?.isNotEmpty() == true
+
+        if (!reasoningEffort.equals("off", ignoreCase = true)) {
+            val thinkChunks = listOf(
+                "Running in offline Preview Demo mode (no 21 GB weights downloaded yet). ",
+                "Inspecting prompt intent and verifying streaming SSE, collapsible thinking, ",
+                "tool-call formatting, and in-app safety flagging.",
+            )
+            for (c in thinkChunks) {
+                emit(ChatStreamEvent.ReasoningDelta(c))
+                if (delayMs > 0L) delay(delayMs)
+            }
+        }
+
+        emit(
+            ChatStreamEvent.ToolCallDelta(
+                index = 0,
+                id = "call_demo_0",
+                name = "harmony_preview_check",
+                argumentsDelta = """{"mode":"demo_replay","media_attached":$hasMedia}""",
+            ),
+        )
+        if (delayMs > 0L) delay(delayMs)
+
+        val reply = buildString {
+            append("**Harmony Interactive Preview** (offline demo — zero network or model weights required)\n\n")
+            if (hasMedia) {
+                val labels = last!!.attachments.joinToString(", ") { it.label }
+                append("Attached media received ($labels): On Snapdragon 8 Elite / Gen 5 devices with the 27L Vision encoder installed, Harmony encodes images and 4-frame video directly on the Hexagon NPU.\n\n")
+            }
+            if (prompt.contains("17") && prompt.contains("23")) {
+                append("`17 × 23 = 391`\n\n")
+            } else if (prompt.isNotBlank()) {
+                append("Received prompt: *\"${prompt.take(120)}\"*\n\n")
+            }
+            append(
+                "To run live **Qwen4-35B-A3B** locally, switch Endpoint Mode to **Local NPU** (on 12–16 GB Snapdragon flagships) or connect any **Custom HTTPS** OpenAI-compatible endpoint in **API & Tools**.\n\n" +
+                    "```python\n" +
+                    "# Local OpenAI API exposed by Harmony :engine\n" +
+                    "base_url = \"http://127.0.0.1:8080/v1\"\n" +
+                    "```\n\n" +
+                    "Tap the **Flag** icon on this message to test Harmony's local privacy-preserving AI output reporting.",
+            )
+        }
+
+        val words = reply.split(" ")
+        for ((idx, w) in words.withIndex()) {
+            val chunk = if (idx == 0) w else " $w"
+            emit(ChatStreamEvent.ContentDelta(chunk))
+            if (delayMs > 0L) delay(delayMs)
+        }
+
+        emit(
+            ChatStreamEvent.TelemetryUpdate(
+                EngineTelemetry(
+                    running = true,
+                    backend = "preview-demo",
+                    modelLoaded = true,
+                    modelProfile = "harmony-preview-demo",
+                    lastWriteTps = 42.0,
+                    lastReadTps = 250.0,
+                ),
+            ),
+        )
+        emit(ChatStreamEvent.UsageUpdate(promptTokens = 24, completionTokens = words.size, totalTokens = 24 + words.size))
+        emit(ChatStreamEvent.Done)
+    }.flowOn(Dispatchers.Default)
+
+    private fun Request.Builder.applyAuth(apiKey: String): Request.Builder {
+        if (apiKey.isNotBlank()) {
+            header("Authorization", "Bearer ${apiKey.trim()}")
+        }
+        return this
+    }
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun buildChatRequestJson(
+            model: String,
+            messages: List<WireChatMessage>,
+            reasoningEffort: String,
+            maxTokens: Int = 2048,
+            temperature: Double = 0.7,
+            thinkingBudget: Int? = null,
+            visionMaxTokens: Int? = null,
+        ): String {
+            val msgsArr = JSONArray()
+            for (m in messages) {
+                val obj = JSONObject()
+                obj.put("role", m.role)
+                if (m.attachments.isEmpty()) {
+                    obj.put("content", m.content)
+                } else {
+                    val parts = JSONArray()
+                    for (att in m.attachments) {
+                        when (att.kind) {
+                            MediaAttachment.Kind.IMAGE -> {
+                                att.dataUris.firstOrNull()?.let { uri ->
+                                    parts.put(
+                                        JSONObject().apply {
+                                            put("type", "image_url")
+                                            put("image_url", JSONObject().put("url", uri))
+                                        },
+                                    )
+                                }
+                            }
+                            MediaAttachment.Kind.VIDEO -> {
+                                val framesArr = JSONArray()
+                                att.dataUris.forEach { framesArr.put(it) }
+                                parts.put(
+                                    JSONObject().apply {
+                                        put("type", "video")
+                                        put("frames", framesArr)
+                                        put("fps", att.fps)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    if (m.content.isNotBlank()) {
+                        parts.put(
+                            JSONObject().apply {
+                                put("type", "text")
+                                put("text", m.content)
+                            },
+                        )
+                    }
+                    obj.put("content", parts)
+                }
+                msgsArr.put(obj)
+            }
+
+            return JSONObject().apply {
+                put("model", model.ifBlank { "qwen4-35b-a3b" })
+                put("messages", msgsArr)
+                put("stream", true)
+                put("stream_options", JSONObject().put("include_usage", true))
+                put("reasoning_effort", reasoningEffort.lowercase())
+                if (thinkingBudget != null) {
+                    put("thinking_budget", thinkingBudget.coerceAtLeast(0))
+                    put(
+                        "chat_template_kwargs",
+                        JSONObject().apply {
+                            put("enable_thinking", thinkingBudget > 0)
+                            put("thinking_budget", thinkingBudget.coerceAtLeast(0))
+                        },
+                    )
+                }
+                if (visionMaxTokens != null && messages.any { it.attachments.isNotEmpty() }) {
+                    put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                }
+                put("max_tokens", maxTokens)
+                put("temperature", temperature)
+            }.toString()
+        }
+
+        fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> {
+            val line = rawLine.trim()
+            if (!line.startsWith("data:")) return emptyList()
+            val payload = line.removePrefix("data:").trim()
+            if (payload.isEmpty()) return emptyList()
+            if (payload == "[DONE]") return listOf(ChatStreamEvent.Done)
+
+            val events = mutableListOf<ChatStreamEvent>()
+            val obj = try {
+                JSONObject(payload)
+            } catch (_: Throwable) {
+                return emptyList()
+            }
+
+            val choices = obj.optJSONArray("choices")
+            if (choices != null && choices.length() > 0) {
+                val delta = choices.optJSONObject(0)?.optJSONObject("delta")
+                if (delta != null) {
+                    val reasoning = delta.optString("reasoning_content", "")
+                    if (reasoning.isNotEmpty()) {
+                        events += ChatStreamEvent.ReasoningDelta(reasoning)
+                    }
+                    val content = delta.optString("content", "")
+                    if (content.isNotEmpty()) {
+                        events += ChatStreamEvent.ContentDelta(content)
+                    }
+                    val toolCalls = delta.optJSONArray("tool_calls")
+                    if (toolCalls != null) {
+                        for (i in 0 until toolCalls.length()) {
+                            val tc = toolCalls.optJSONObject(i) ?: continue
+                            val fn = tc.optJSONObject("function")
+                            events += ChatStreamEvent.ToolCallDelta(
+                                index = tc.optInt("index", i),
+                                id = tc.optString("id", "").takeIf { it.isNotEmpty() },
+                                name = fn?.optString("name", "")?.takeIf { it.isNotEmpty() },
+                                argumentsDelta = fn?.optString("arguments", "")?.takeIf { it.isNotEmpty() },
+                            )
+                        }
+                    }
+                }
+            }
+
+            val timings = obj.optJSONObject("timings")
+            if (timings != null) {
+                events += ChatStreamEvent.TelemetryUpdate(
+                    EngineTelemetry.fromJson(timings.toString(), fallbackPort = port),
+                )
+            }
+
+            val usage = obj.optJSONObject("usage")
+            if (usage != null) {
+                events += ChatStreamEvent.UsageUpdate(
+                    promptTokens = usage.optInt("prompt_tokens", 0),
+                    completionTokens = usage.optInt("completion_tokens", 0),
+                    totalTokens = usage.optInt("total_tokens", 0),
+                )
+            }
+
+            return events
+        }
+    }
+}

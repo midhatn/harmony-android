@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<network-security-config>
+    <!-- Enforce strict HTTPS for all remote traffic (Hugging Face model downloads, etc.) -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Permit cleartext HTTP strictly for local loopback (:engine OpenAI API server) -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

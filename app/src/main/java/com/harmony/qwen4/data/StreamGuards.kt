@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 1-tap composer Reasoning budget presets wired to Harmony / OpenAI payloads.
+ */
+enum class ThinkingMode(
+    val label: String,
+    val wireEffort: String,
+    val budgetTokens: Int,
+) {
+    FAST("Fast", "off", 0),
+    THINK("Think", "medium", 1536),
+    DEEP("Deep", "high", 4096);
+
+    fun next(): ThinkingMode = when (this) {
+        FAST -> THINK
+        THINK -> DEEP
+        DEEP -> FAST
+    }
+
+    companion object {
+        fun fromWire(raw: String): ThinkingMode = when (raw.lowercase().trim()) {
+            "off", "none", "fast" -> FAST
+            "high", "deep" -> DEEP
+            else -> THINK
+        }
+    }
+}
+
+/**
+ * Vision token/resolution presets controlling image/video encoding cost and RAM footprint.
+ */
+enum class VisionPreset(
+    val label: String,
+    val shortLabel: String,
+    val maxTokens: Int,
+    val maxDim: Int,
+) {
+    FAST("Fast (64t)", "64t", 64, 512),
+    BALANCED("Balanced (128t)", "128t", 128, 768),
+    DETAILED("Detailed (256t)", "256t", 256, 1024);
+
+    fun next(): VisionPreset = when (this) {
+        FAST -> BALANCED
+        BALANCED -> DETAILED
+        DETAILED -> FAST
+    }
+
+    companion object {
+        fun fromName(raw: String): VisionPreset =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: BALANCED
+    }
+}
+
+/**
+ * O(1) bounded streaming repetition loop breaker operating strictly on the trailing
+ * `TAIL_WINDOW` (512) characters so it adds zero latency during 25-50 tok/s decode:
+ *  - Detects >= 24 consecutive identical non-whitespace characters at the stream tail.
+ *  - Detects >= 4 consecutive identical phrase repeats of length 12..64 at the stream tail.
+ */
+object RepetitionLoopBreaker {
+    const val TAIL_WINDOW = 512
+    const val CHAR_RUN_THRESHOLD = 24
+    const val PHRASE_MIN_LEN = 12
+    const val PHRASE_MAX_LEN = 64
+    const val PHRASE_REPEAT_THRESHOLD = 4
+
+    sealed interface LoopTrigger {
+        val trimChars: Int
+        val summary: String
+
+        data class CharRun(val ch: Char, val count: Int) : LoopTrigger {
+            override val trimChars: Int get() = count
+            override val summary: String get() = "${count}x repeated '${ch}'"
+        }
+
+        data class PhraseRepeat(val phraseLen: Int, val repeats: Int) : LoopTrigger {
+            override val trimChars: Int get() = phraseLen * (repeats - 1)
+            override val summary: String get() = "${repeats}x repeated ${phraseLen}-char phrase"
+        }
+    }
+
+    fun detect(text: String): LoopTrigger? {
+        if (text.length < CHAR_RUN_THRESHOLD) return null
+        val start = (text.length - TAIL_WINDOW).coerceAtLeast(0)
+        val tail = text.substring(start)
+        val n = tail.length
+
+        // 1. Check trailing repeated single non-whitespace character run (>= 24x)
+        val lastChar = tail[n - 1]
+        if (!lastChar.isWhitespace()) {
+            var run = 1
+            var i = n - 2
+            while (i >= 0 && tail[i] == lastChar) {
+                run++
+                i--
+            }
+            if (run >= CHAR_RUN_THRESHOLD) {
+                return LoopTrigger.CharRun(lastChar, run)
+            }
+        }
+
+        // 2. Check 4x consecutive repeated phrase of length 12..64 at the stream tail
+        val maxLen = minOf(PHRASE_MAX_LEN, n / PHRASE_REPEAT_THRESHOLD)
+        if (maxLen >= PHRASE_MIN_LEN) {
+            for (len in PHRASE_MIN_LEN..maxLen) {
+                val p0 = n - len
+                val p1 = n - 2 * len
+                val p2 = n - 3 * len
+                val p3 = n - 4 * len
+                if (
+                    tail.regionMatches(p0, tail, p1, len) &&
+                    tail.regionMatches(p0, tail, p2, len) &&
+                    tail.regionMatches(p0, tail, p3, len)
+                ) {
+                    val sample = tail.substring(p0, n)
+                    if (sample.any { !it.isWhitespace() }) {
+                        return LoopTrigger.PhraseRepeat(len, PHRASE_REPEAT_THRESHOLD)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun stripTrailingLoop(text: String, trigger: LoopTrigger): String {
+        val keep = (text.length - trigger.trimChars).coerceAtLeast(0)
+        return text.substring(0, keep).trimEnd()
+    }
+}
+
+/**
+ * Stateful streaming splitter that extracts inline `<think>...</think>` blocks if a backend
+ * emits reasoning tags inside `delta.content` rather than dedicated `delta.reasoning_content`,
+ * while also tracking exact thinking duration and the auto-collapse boundary on the first
+ * final-answer token.
+ */
+class StreamingThinkTracker {
+    private val pendingTagBuf = StringBuilder()
+    private var insideInlineThink = false
+
+    var thinkingStartedMs: Long? = null
+        private set
+    var thinkingFinishedMs: Long? = null
+        private set
+    var hasReasoning: Boolean = false
+        private set
+    var hasFirstAnswerToken: Boolean = false
+        private set
+
+    data class SplitResult(
+        val reasoningDelta: String,
+        val contentDelta: String,
+    )
+
+    fun onExplicitReasoning(text: String, nowMs: Long): String {
+        if (text.isEmpty()) return ""
+        if (thinkingStartedMs == null) thinkingStartedMs = nowMs
+        hasReasoning = true
+        return text
+    }
+
+    fun onContentDelta(delta: String, nowMs: Long): SplitResult {
+        if (delta.isEmpty()) return SplitResult("", "")
+        val rOut = StringBuilder()
+        val cOut = StringBuilder()
+        pendingTagBuf.append(delta)
+
+        while (pendingTagBuf.isNotEmpty()) {
+            val s = pendingTagBuf.toString()
+            if (!insideInlineThink) {
+                val openIdx = s.indexOf(OPEN_TAG)
+                if (openIdx >= 0) {
+                    val before = s.substring(0, openIdx)
+                    if (before.isNotEmpty()) cOut.append(before)
+                    pendingTagBuf.delete(0, openIdx + OPEN_TAG.length)
+                    insideInlineThink = true
+                    if (thinkingStartedMs == null) thinkingStartedMs = nowMs
+                    hasReasoning = true
+                } else {
+                    val hold = partialPrefixLength(s, OPEN_TAG)
+                    val emitLen = s.length - hold
+                    if (emitLen > 0) {
+                        cOut.append(s, 0, emitLen)
+                        pendingTagBuf.delete(0, emitLen)
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                val closeIdx = s.indexOf(CLOSE_TAG)
+                if (closeIdx >= 0) {
+                    val inside = s.substring(0, closeIdx)
+                    if (inside.isNotEmpty()) rOut.append(inside)
+                    pendingTagBuf.delete(0, closeIdx + CLOSE_TAG.length)
+                    insideInlineThink = false
+                    if (thinkingFinishedMs == null) thinkingFinishedMs = nowMs
+                } else {
+                    val hold = partialPrefixLength(s, CLOSE_TAG)
+                    val emitLen = s.length - hold
+                    if (emitLen > 0) {
+                        rOut.append(s, 0, emitLen)
+                        pendingTagBuf.delete(0, emitLen)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        val rStr = rOut.toString()
+        val cStr = cOut.toString()
+        if (rStr.isNotEmpty()) {
+            if (thinkingStartedMs == null) thinkingStartedMs = nowMs
+            hasReasoning = true
+        }
+        if (cStr.isNotBlank()) {
+            if (!hasFirstAnswerToken) {
+                hasFirstAnswerToken = true
+                if (thinkingStartedMs != null && thinkingFinishedMs == null) {
+                    thinkingFinishedMs = nowMs
+                }
+            }
+        }
+        return SplitResult(rStr, cStr)
+    }
+
+    fun flushTail(nowMs: Long): SplitResult {
+        if (pendingTagBuf.isEmpty()) return SplitResult("", "")
+        val rem = pendingTagBuf.toString()
+        pendingTagBuf.clear()
+        return if (insideInlineThink) {
+            if (thinkingFinishedMs == null) thinkingFinishedMs = nowMs
+            SplitResult(rem, "")
+        } else {
+            if (rem.isNotBlank() && !hasFirstAnswerToken) {
+                hasFirstAnswerToken = true
+                if (thinkingStartedMs != null && thinkingFinishedMs == null) {
+                    thinkingFinishedMs = nowMs
+                }
+            }
+            SplitResult("", rem)
+        }
+    }
+
+    fun elapsedThinkingMs(nowMs: Long): Long {
+        val start = thinkingStartedMs ?: return 0L
+        val end = thinkingFinishedMs ?: nowMs
+        return (end - start).coerceAtLeast(0L)
+    }
+
+    val shouldAutoCollapse: Boolean
+        get() = hasReasoning && hasFirstAnswerToken
+
+    companion object {
+        private const val OPEN_TAG = "<think>"
+        private const val CLOSE_TAG = "</think>"
+
+        private fun partialPrefixLength(text: String, tag: String): Int {
+            val max = minOf(text.length, tag.length - 1)
+            for (k in max downTo 1) {
+                if (text.endsWith(tag.substring(0, k))) return k
+            }
+            return 0
+        }
+    }
+}
+
+/**
+ * Safe formatter for streamed or model-emitted `tool_calls` JSON arguments that never throws
+ * on partial/malformed JSON.
+ */
+object ToolCallFormatter {
+    data class FormattedArgs(
+        val text: String,
+        val isValidJson: Boolean,
+    )
+
+    fun formatSafe(rawArgs: String): FormattedArgs {
+        val trimmed = rawArgs.trim()
+        if (trimmed.isEmpty()) return FormattedArgs("{}", true)
+        return try {
+            val pretty = when {
+                trimmed.startsWith("{") -> JSONObject(trimmed).toString(2)
+                trimmed.startsWith("[") -> JSONArray(trimmed).toString(2)
+                else -> return FormattedArgs(trimmed, false)
+            }
+            FormattedArgs(pretty, true)
+        } catch (_: Throwable) {
+            FormattedArgs(trimmed, false)
+        }
+    }
+}
+
+/**
+ * Lightweight context-window estimator used for the top-bar `2.4K / 32K` meter & 85% soft warning.
+ */
+object ContextMeter {
+    const val SOFT_WARNING_THRESHOLD = 0.85f
+
+    fun estimateTokens(text: String): Int {
+        if (text.isBlank()) return 0
+        return ((text.length + 3) / 4).coerceAtLeast(1)
+    }
+
+    fun formatCompact(tokens: Int): String = when {
+        tokens >= 10_000 -> String.format("%.0fK", tokens / 1000.0)
+        tokens >= 1_000 -> String.format("%.1fK", tokens / 1000.0)
+        else -> tokens.toString()
+    }
+}

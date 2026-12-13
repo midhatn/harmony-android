@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.models
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class ModelRole(val wire: String, val label: String) {
+    TRUNK("trunk", "Model Trunk (.q4rm)"),
+    ENGRAM("engram", "Engram Table (.q4e2)"),
+    VISION("vision", "Vision 27L ViT (.q4v)"),
+    DFLASH2("dflash2", "DFlash2 Drafter (.q4d)"),
+    TOKENIZER("tokenizer", "Tokenizer (.q4t)"),
+    PROFILE("profile", "Routing Profile (.q4p)"),
+    OTHER("other", "Model Artifact");
+
+    companion object {
+        fun fromWire(value: String, filename: String): ModelRole {
+            entries.firstOrNull { it.wire.equals(value, ignoreCase = true) }?.let { return it }
+            return when {
+                filename.endsWith(".q4rm", ignoreCase = true) -> TRUNK
+                filename.endsWith(".q4e2", ignoreCase = true) || filename.endsWith(".q4e", ignoreCase = true) -> ENGRAM
+                filename.endsWith(".q4v", ignoreCase = true) -> VISION
+                filename.endsWith(".q4d", ignoreCase = true) -> DFLASH2
+                filename.endsWith(".q4t", ignoreCase = true) -> TOKENIZER
+                filename.endsWith(".q4p", ignoreCase = true) -> PROFILE
+                else -> OTHER
+            }
+        }
+    }
+}
+
+enum class EngramChoice(val label: String) {
+    Q4_FAST("10.57 GB Q4 Engram (Recommended)"),
+    I8_MAX("21.14 GB INT8 Max-Fidelity Engram"),
+    NONE("Skip Engram (Smallest Download)"),
+}
+
+data class ModelArtifact(
+    val id: String,
+    val name: String,
+    val filename: String,
+    val role: ModelRole,
+    val sizeBytes: Long,
+    val sha256: String,
+    val description: String,
+    val required: Boolean = false,
+    val recommended: Boolean = false,
+    val mirrors: List<String> = emptyList(),
+) {
+    val downloadUrl: String
+        get() = "${ModelCatalog.HF_BASE_URL}$filename"
+
+    val candidateUrls: List<String>
+        get() = (listOf(downloadUrl) + mirrors.filter { ModelCatalog.isAllowedDownloadUrl(it) }).distinct()
+}
+
+/**
+ * Single source of truth for Harmony model downloads:
+ * exclusively `https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/`
+ * (plus strictly allowlisted official HTTPS mirrors verifying the exact same SHA-256).
+ */
+object ModelCatalog {
+    const val HF_REPO_ID = "MidhatN/Qwen4-35B-A3B-HexagonV81"
+    const val HF_BASE_URL = "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/"
+    const val MANIFEST_URL = "${HF_BASE_URL}manifest.json"
+    const val GITHUB_REPO_URL = "https://github.com/midhatn/harmony-hexagon-v81"
+    const val ANDROID_REPO_URL = "https://github.com/midhatn/harmony-android"
+
+    private val ALLOWED_HTTPS_PREFIXES: List<String> = listOf(
+        HF_BASE_URL,
+        "https://github.com/midhatn/harmony-hexagon-v81/releases/download/",
+        "https://github.com/midhatn/harmony-android/releases/download/",
+    )
+
+    fun isAllowedDownloadUrl(url: String): Boolean {
+        if (!url.startsWith("https://")) return false
+        val matchedPrefix = ALLOWED_HTTPS_PREFIXES.firstOrNull { url.startsWith(it) } ?: return false
+        val rel = url.removePrefix(matchedPrefix)
+        if (rel.isBlank() || rel.contains("..") || rel.contains("://") || rel.startsWith("/")) {
+            return false
+        }
+        return true
+    }
+
+    fun sanitizeFilename(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return cleaned.takeIf { it.isNotBlank() && it != "." && it != ".." } ?: "model.bin"
+    }
+
+    /**
+     * Built-in catalog pointing strictly to MidhatN/Qwen4-35B-A3B-HexagonV81,
+     * automatically refreshed when `manifest.json` is fetched over HTTPS.
+     */
+    val defaultArtifacts: List<ModelArtifact> = listOf(
+        ModelArtifact(
+            id = "trunk_v4_fitq_10g",
+            name = "Qwen4-35B-A3B V4 FitQ 10G (Recommended)",
+            filename = "V4_fitq_10g_base.q4rm",
+            role = ModelRole.TRUNK,
+            sizeBytes = 10_900_000_000L,
+            sha256 = "",
+            description = "100%-RAM Hexagon NPU FitQ profile (~10.15 GiB) for 16 GB Snapdragon flagships.",
+            required = true,
+            recommended = true,
+        ),
+        ModelArtifact(
+            id = "tokenizer",
+            name = "Qwen4 Binary Tokenizer",
+            filename = "tokenizer.q4t",
+            role = ModelRole.TOKENIZER,
+            sizeBytes = 10_900_000L,
+            sha256 = "",
+            description = "Zero-dependency 248,320-token BPE binary tokenizer with chat & tool templates.",
+            required = true,
+            recommended = true,
+        ),
+        ModelArtifact(
+            id = "engram_q4",
+            name = "Engram Page-4K Q4 Lloyd (10.57 GB • Recommended)",
+            filename = "engram_page4k_q4.q4e2",
+            role = ModelRole.ENGRAM,
+            sizeBytes = 10_570_530_816L,
+            sha256 = "",
+            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (10.57 GB, 62 rows/4K page, 1.87x denser RAM cache).",
+            required = false,
+            recommended = true,
+        ),
+        ModelArtifact(
+            id = "dflash2_drafter",
+            name = "DFlash2 Speculative Drafter (HVX W4/Q8)",
+            filename = "dflash2_oceanz_hvx_w4q8.q4d",
+            role = ModelRole.DFLASH2,
+            sizeBytes = 275_714_048L,
+            sha256 = "0f5f47fbfd097ce7e5e19a5328eeb8c0107ea69a06c269f24a6ab772a68a100e",
+            description = "5-layer parallel speculative drafter (~263 MiB) boosting decode throughput.",
+            required = false,
+            recommended = true,
+        ),
+        ModelArtifact(
+            id = "vision_27l",
+            name = "Qwen4 27L Vision Encoder (Q8)",
+            filename = "qwen4_vision_q8.q4v",
+            role = ModelRole.VISION,
+            sizeBytes = 451_000_000L,
+            sha256 = "",
+            description = "On-device Hexagon NPU Vision Transformer for image & 4-frame video understanding.",
+            required = false,
+            recommended = true,
+        ),
+        ModelArtifact(
+            id = "engram_q4e2",
+            name = "Engram Page-4K INT8 Max-Fidelity (21.14 GB)",
+            filename = "engram_page4k_i8.q4e2",
+            role = ModelRole.ENGRAM,
+            sizeBytes = 21_141_061_632L,
+            sha256 = "",
+            description = "Maximum-fidelity 8-bit 0-RAM UFS 4.1 O_DIRECT n-gram table (~21.14 GB).",
+            required = false,
+            recommended = false,
+        ),
+    )
+
+    /**
+     * Resolves the 1-tap onboarding bundle from the active catalog, preferring
+     * the compact 10.57 GB Q4 Engram by default when available.
+     */
+    fun resolveOnboardingBundle(
+        catalog: List<ModelArtifact>,
+        engramChoice: EngramChoice = EngramChoice.Q4_FAST,
+        includeDflash2: Boolean = true,
+        includeVision: Boolean = true,
+    ): List<ModelArtifact> {
+        val out = mutableListOf<ModelArtifact>()
+        val trunk = catalog.firstOrNull { it.role == ModelRole.TRUNK && it.recommended }
+            ?: catalog.firstOrNull { it.role == ModelRole.TRUNK }
+        val tok = catalog.firstOrNull { it.role == ModelRole.TOKENIZER }
+        if (trunk != null) out += trunk
+        if (tok != null) out += tok
+
+        when (engramChoice) {
+            EngramChoice.Q4_FAST -> {
+                val q4 = catalog.firstOrNull {
+                    it.role == ModelRole.ENGRAM &&
+                        (it.filename.contains("q4", ignoreCase = true) && !it.filename.contains("i8", ignoreCase = true))
+                } ?: catalog.firstOrNull { it.role == ModelRole.ENGRAM && it.recommended }
+                    ?: catalog.firstOrNull { it.role == ModelRole.ENGRAM }
+                if (q4 != null) out += q4
+            }
+            EngramChoice.I8_MAX -> {
+                val i8 = catalog.firstOrNull {
+                    it.role == ModelRole.ENGRAM && it.filename.contains("i8", ignoreCase = true)
+                } ?: catalog.firstOrNull { it.role == ModelRole.ENGRAM }
+                if (i8 != null) out += i8
+            }
+            EngramChoice.NONE -> Unit
+        }
+
+        if (includeDflash2) {
+            catalog.firstOrNull { it.role == ModelRole.DFLASH2 }?.let { out += it }
+        }
+        if (includeVision) {
+            catalog.firstOrNull { it.role == ModelRole.VISION }?.let { out += it }
+        }
+        return out
+    }
+
+    /**
+     * Parses `manifest.json` from MidhatN/Qwen4-35B-A3B-HexagonV81, enforcing that
+     * every primary URL and optional mirror remains strictly on our official allowlist.
+     */
+    fun parseManifestJson(json: String): List<ModelArtifact> {
+        val root = JSONObject(json)
+        val arr: JSONArray = root.optJSONArray("files")
+            ?: root.optJSONArray("artifacts")
+            ?: return defaultArtifacts
+
+        val parsed = mutableListOf<ModelArtifact>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val rawPath = item.optString("filename", item.optString("path", "")).trim()
+            if (rawPath.isBlank()) continue
+            val safeRel = rawPath.trimStart('/')
+            val url = "${HF_BASE_URL}$safeRel"
+            if (!isAllowedDownloadUrl(url)) continue
+            val filename = sanitizeFilename(safeRel)
+            val role = ModelRole.fromWire(item.optString("role", ""), filename)
+            val id = item.optString("id", filename.substringBeforeLast('.'))
+            val name = item.optString("name", filename)
+            val size = item.optLong("size_bytes", item.optLong("size", 0L)).coerceAtLeast(0L)
+            val sha = item.optString("sha256", "").trim().lowercase()
+            val desc = item.optString("description", role.label)
+            val required = item.optBoolean("required", role == ModelRole.TRUNK || role == ModelRole.TOKENIZER)
+            val recommended = item.optBoolean("recommended", required)
+            val mirrors = mutableListOf<String>()
+            val mArr = item.optJSONArray("mirrors")
+            if (mArr != null) {
+                for (mi in 0 until mArr.length()) {
+                    val mUrl = mArr.optString(mi, "").trim()
+                    if (isAllowedDownloadUrl(mUrl)) {
+                        mirrors += mUrl
+                    }
+                }
+            }
+            parsed += ModelArtifact(
+                id = id,
+                name = name,
+                filename = filename,
+                role = role,
+                sizeBytes = size,
+                sha256 = sha,
+                description = desc,
+                required = required,
+                recommended = recommended,
+                mirrors = mirrors,
+            )
+        }
+        return if (parsed.isNotEmpty()) parsed else defaultArtifacts
+    }
+}

@@ -1,0 +1,45 @@
+Harmony: Chat with Qwen4 (midhatn/harmony-android)
+Copyright 2026 MidhatN / Harmony Project Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+================================================================================
+CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS
+================================================================================
+
+This Android application repository is clean-room Apache-2.0 software with ZERO
+GPL, LGPL, AGPL, or proprietary tracking SDKs.
+
+1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
+   - Source:   https://github.com/midhatn/harmony-hexagon-v81
+   - License:  Apache License, Version 2.0
+   - Role:     Produces `libharmony_engine.so` (ARM64 JNI + HTTP server) and
+               Hexagon DSP skeletons (`arm23b_p12_loop_v81.so`,
+               `arm23b_p12_loop_v79.so`) pinned by SHA-256 in ENGINE_VERSION.json.
+
+2. Harmony Official Model Weights Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
+   - Source:   https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81
+   - License:  Apache License, Version 2.0
+   - Role:     Single official Hugging Face catalog (`manifest.json`) for
+               Qwen4-35B-A3B FitQ trunks, Engram tables, DFlash2 drafters,
+               27L Vision encoder, and tokenizer artifacts.
+
+3. Upstream Open-Weight Checkpoints & Formats
+   - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache-2.0)
+   - RadixArk/Qwen4-35B-A3B-Dflash2 (RadixArk — Apache-2.0)
+   - FITQ (Morrowmake/fitq — Apache-2.0 / CC-BY-4.0)
+
+4. Android Open-Source Libraries
+   - AndroidX Core / Lifecycle / Activity / WorkManager / Jetpack Compose M3 (Apache-2.0)
+   - Kotlin Standard Library & Coroutines (Apache-2.0)
+   - Square OkHttp 4 (Apache-2.0)

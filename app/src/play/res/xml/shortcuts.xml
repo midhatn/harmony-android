@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_harmony"
+        android:shortcutShortLabel="@string/shortcut_new_chat_short"
+        android:shortcutLongLabel="@string/shortcut_new_chat_long">
+        <intent
+            android:action="com.harmony.qwen4.SHORTCUT_NEW_CHAT"
+            android:targetPackage="com.harmony.qwen4"
+            android:targetClass="com.harmony.qwen4.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="photo_qa"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_harmony"
+        android:shortcutShortLabel="@string/shortcut_photo_qa_short"
+        android:shortcutLongLabel="@string/shortcut_photo_qa_long">
+        <intent
+            android:action="com.harmony.qwen4.SHORTCUT_PHOTO_QA"
+            android:targetPackage="com.harmony.qwen4"
+            android:targetClass="com.harmony.qwen4.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="toggle_api"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_harmony"
+        android:shortcutShortLabel="@string/shortcut_toggle_api_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_api_long">
+        <intent
+            android:action="com.harmony.qwen4.SHORTCUT_TOGGLE_API"
+            android:targetPackage="com.harmony.qwen4"
+            android:targetClass="com.harmony.qwen4.MainActivity" />
+    </shortcut>
+</shortcuts>

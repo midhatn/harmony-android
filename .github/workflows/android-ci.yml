@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Harmony Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Run JVM unit tests and process Play Release manifest
+        run: ./gradlew :app:testPlayDebugUnitTest :app:processPlayReleaseMainManifest --no-daemon
+
+      - name: Audit Play Release manifest, SPDX headers, binary hygiene, and PII safety
+        run: |
+          python3 - <<'PY'
+          import os, re, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = Path(".")
+          mpath = root / "app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml"
+          mroot = ET.parse(mpath).getroot()
+          AN = "{http://schemas.android.com/apk/res/android}"
+          perms = sorted(e.attrib.get(AN + "name", "") for e in mroot.findall("uses-permission"))
+          print("PLAY_RELEASE_PERMS:", perms)
+          banned = [
+              "android.permission.MANAGE_EXTERNAL_STORAGE",
+              "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "com.termux.permission.RUN_COMMAND",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.CAMERA",
+          ]
+          for b in banned:
+              assert b not in perms, f"BANNED PERMISSION IN PLAY RELEASE: {b}"
+          app_el = mroot.find("application")
+          assert app_el.attrib.get(AN + "appCategory", "") != "game", "appCategory=game forbidden"
+
+          # Verify zero binary blobs tracked in source tree
+          bad_blobs = [str(p) for p in root.rglob("*") if p.is_file() and ".git" not in p.parts and "build" not in p.parts and p.suffix.lower() in {".so", ".apk", ".aab", ".jks", ".keystore"}]
+          assert not bad_blobs, f"Binary blobs found in source tree: {bad_blobs}"
+
+          # Verify Apache-2.0 SPDX headers and zero private paths/IPs
+          skip_dirs = {".git", ".gradle", "build", ".idea", "wrapper"}
+          exts = {".kt", ".java", ".xml", ".kts", ".pro", ".ps1", ".sh", ".md", ".yml", ".yaml", ".py"}
+          bad_re = re.compile(r"([A-Za-z]:\\(Users|AI)\\|192\.168\.|10\.0\.0\.|172\.(1[6-9]|2[0-9]|3[01])\.)", re.I)
+          missing = []
+          hits = []
+          for dp, dn, fn in os.walk(root):
+              dn[:] = [d for d in dn if d not in skip_dirs]
+              for f in fn:
+                  fp = Path(dp) / f
+                  if fp.suffix.lower() not in exts:
+                      continue
+                  if f in ("gradlew", "gradlew.bat", "gradle.properties", "local.properties"):
+                      continue
+                  txt = fp.read_text(encoding="utf-8", errors="replace")
+                  if "SPDX-License-Identifier: Apache-2.0" not in txt[:500]:
+                      missing.append(str(fp))
+                  for ln, line in enumerate(txt.splitlines(), 1):
+                      if bad_re.search(line):
+                          hits.append((str(fp), ln, line.strip()[:100]))
+          assert not missing, f"Missing SPDX headers: {missing}"
+          assert not hits, f"Hygiene hits: {hits}"
+          print("CI_AUDIT_ALL_PASS: manifest clean, 0 blobs, 100% SPDX, 0 hygiene hits")
+          PY

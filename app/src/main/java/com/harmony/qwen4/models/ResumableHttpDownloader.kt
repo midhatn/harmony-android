@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.models
+
+import android.os.StatFs
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * High-throughput 8-stream parallel HTTP `Range` downloader with single-call HF CDN redirect
+ * resolution, persistent 32 MiB `.part.meta` chunk resume, `401/403` CDN token auto-refresh,
+ * `429 Retry-After` exponential backoff + concurrency step-down (`8 -> 4 -> 2 -> 1`),
+ * optional official-mirror fallback, disk-space preflight, and strict SHA-256 verification.
+ */
+object ResumableHttpDownloader {
+
+    const val DEFAULT_CHUNK_SIZE_BYTES: Long = 32L * 1024L * 1024L // 32 MiB chunks
+    const val DEFAULT_PARALLEL_THRESHOLD_BYTES: Long = 64L * 1024L * 1024L // >= 64 MiB uses parallel Range
+    const val DEFAULT_MAX_STREAMS: Int = 8
+    private const val MAX_REDIRECT_HOPS: Int = 10
+    private const val IO_BUF_BYTES: Int = 512 * 1024
+
+    private fun buildParallelClient(): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 12
+        }
+        return OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private val parallelClient: OkHttpClient = buildParallelClient()
+    private val noRedirectClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    data class ChunkRange(
+        val index: Int,
+        val start: Long,
+        val endInclusive: Long,
+    ) {
+        val length: Long
+            get() = endInclusive - start + 1L
+    }
+
+    data class ChunkMeta(
+        val totalBytes: Long,
+        val chunkSize: Long,
+        val completedChunks: Set<Int>,
+        val sourceUrl: String = "",
+    ) {
+        fun toJson(): String = JSONObject().apply {
+            put("total_bytes", totalBytes)
+            put("chunk_size", chunkSize)
+            put("source_url", sourceUrl)
+            val arr = JSONArray()
+            completedChunks.sorted().forEach { arr.put(it) }
+            put("completed_chunks", arr)
+        }.toString()
+
+        companion object {
+            fun fromJson(raw: String): ChunkMeta? = try {
+                val obj = JSONObject(raw)
+                val total = obj.optLong("total_bytes", 0L)
+                val csize = obj.optLong("chunk_size", DEFAULT_CHUNK_SIZE_BYTES)
+                val src = obj.optString("source_url", "")
+                val arr = obj.optJSONArray("completed_chunks")
+                val done = mutableSetOf<Int>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        done += arr.optInt(i)
+                    }
+                }
+                if (total > 0L && csize > 0L) ChunkMeta(total, csize, done, src) else null
+            } catch (_: Throwable) {
+                null
+            }
+
+            fun load(metaFile: File): ChunkMeta? {
+                if (!metaFile.isFile) return null
+                return runCatching { fromJson(metaFile.readText()) }.getOrNull()
+            }
+
+            fun save(metaFile: File, meta: ChunkMeta) {
+                val tmp = File(metaFile.parentFile, "${metaFile.name}.tmp")
+                tmp.writeText(meta.toJson())
+                if (metaFile.exists()) metaFile.delete()
+                if (!tmp.renameTo(metaFile)) {
+                    tmp.copyTo(metaFile, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    /**
+     * Tracks dynamic worker concurrency step-down (`8 -> 4 -> 2 -> 1`) and `429 Retry-After`
+     * exponential backoff cleanly across parallel workers.
+     */
+    class RateLimitController(initialStreams: Int = DEFAULT_MAX_STREAMS) {
+        private val allowedStreams = AtomicInteger(initialStreams.coerceIn(1, 12))
+        private val rateLimitHits = AtomicInteger(0)
+        private val backoffUntilMs = AtomicLong(0L)
+
+        val currentLimit: Int
+            get() = allowedStreams.get()
+
+        fun onRateLimited(retryAfterHeader: String?, nowMs: Long = System.currentTimeMillis()): Long {
+            val hits = rateLimitHits.incrementAndGet()
+            // Step down concurrency: 8 -> 4 -> 2 -> 1
+            while (true) {
+                val cur = allowedStreams.get()
+                val next = if (cur > 1) maxOf(1, cur / 2) else 1
+                if (allowedStreams.compareAndSet(cur, next)) break
+            }
+            val parsedSec = retryAfterHeader?.trim()?.toLongOrNull()
+            val delaySec = parsedSec?.coerceIn(1L, 60L) ?: minOf(30L, 1L shl (hits - 1).coerceAtMost(5))
+            val delayMs = delaySec * 1000L
+            val target = nowMs + delayMs
+            while (true) {
+                val prev = backoffUntilMs.get()
+                if (target <= prev || backoffUntilMs.compareAndSet(prev, target)) break
+            }
+            return delayMs
+        }
+
+        fun remainingBackoffMs(nowMs: Long = System.currentTimeMillis()): Long {
+            return (backoffUntilMs.get() - nowMs).coerceAtLeast(0L)
+        }
+    }
+
+    data class ResolvedEndpoint(
+        val resolvedUrl: String,
+        val totalBytes: Long,
+        val acceptsRanges: Boolean,
+    )
+
+    data class Progress(
+        val bytesDownloaded: Long,
+        val totalBytes: Long,
+        val bytesPerSec: Long,
+        val activeStreams: Int = 1,
+        val maxStreams: Int = 1,
+        val etaSeconds: Long = -1L,
+    )
+
+    data class Result(
+        val success: Boolean,
+        val destFile: File,
+        val sha256: String = "",
+        val error: String = "",
+        val usedUrl: String = "",
+        val parallelUsed: Boolean = false,
+        val chunksDownloaded: Int = 0,
+    )
+
+    fun computeChunkRanges(totalBytes: Long, chunkSize: Long = DEFAULT_CHUNK_SIZE_BYTES): List<ChunkRange> {
+        if (totalBytes <= 0L || chunkSize <= 0L) return emptyList()
+        val out = mutableListOf<ChunkRange>()
+        var start = 0L
+        var idx = 0
+        while (start < totalBytes) {
+            val end = minOf(totalBytes - 1L, start + chunkSize - 1L)
+            out += ChunkRange(idx++, start, end)
+            start = end + 1L
+        }
+        return out
+    }
+
+    fun parseContentRangeTotal(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        val slash = header.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= header.length) return -1L
+        val raw = header.substring(slash + 1).trim()
+        if (raw == "*") return -1L
+        return raw.toLongOrNull() ?: -1L
+    }
+
+    fun hasSufficientFreeSpace(
+        targetDir: File,
+        requiredRemainingBytes: Long,
+        marginBytes: Long = 512L * 1024L * 1024L,
+    ): Boolean {
+        return try {
+            targetDir.mkdirs()
+            val sf = StatFs(targetDir.absolutePath)
+            val avail = sf.availableBytes
+            avail >= requiredRemainingBytes.coerceAtLeast(0L) + marginBytes
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    /**
+     * Resolves an HF `/resolve/main/...` URL once via a single `Range: bytes=0-0` probe,
+     * following redirects manually to capture the final signed CDN URL + exact file size
+     * + `Accept-Ranges: bytes` capability using only ONE HF resolver request.
+     */
+    fun resolveEndpointOnce(sourceUrl: String): ResolvedEndpoint? {
+        var curUrl = sourceUrl
+        for (hop in 0 until MAX_REDIRECT_HOPS) {
+            val req = Request.Builder()
+                .url(curUrl)
+                .header("User-Agent", "HarmonyQwen4-Android/1.0")
+                .header("Range", "bytes=0-0")
+                .get()
+                .build()
+            noRedirectClient.newCall(req).execute().use { resp ->
+                if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = resp.header("Location") ?: return null
+                    val nextUrl = resp.request.url.resolve(loc)?.toString() ?: return null
+                    curUrl = nextUrl
+                    return@use
+                }
+                if (resp.code == 206) {
+                    val crTotal = parseContentRangeTotal(resp.header("Content-Range"))
+                    val total = if (crTotal > 0L) crTotal else resp.body?.contentLength() ?: -1L
+                    return ResolvedEndpoint(
+                        resolvedUrl = curUrl,
+                        totalBytes = total,
+                        acceptsRanges = total > 0L,
+                    )
+                }
+                if (resp.isSuccessful) {
+                    val cl = resp.header("Content-Length")?.toLongOrNull() ?: (resp.body?.contentLength() ?: -1L)
+                    val ar = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                    return ResolvedEndpoint(
+                        resolvedUrl = curUrl,
+                        totalBytes = cl,
+                        acceptsRanges = ar && cl > 0L,
+                    )
+                }
+                return null
+            }
+        }
+        return null
+    }
+
+    fun download(
+        url: String,
+        destFile: File,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        isCancelled: () -> Boolean,
+        onProgress: (Progress) -> Unit,
+        mirrors: List<String> = emptyList(),
+        maxStreams: Int = DEFAULT_MAX_STREAMS,
+        chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES,
+        parallelThresholdBytes: Long = DEFAULT_PARALLEL_THRESHOLD_BYTES,
+        allowLoopbackForTest: Boolean = false,
+    ): Result {
+        val allUrls = (listOf(url) + mirrors).distinct()
+        val allowedUrls = allUrls.filter { u ->
+            ModelCatalog.isAllowedDownloadUrl(u) ||
+                (allowLoopbackForTest && (u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:")))
+        }
+        if (allowedUrls.isEmpty()) {
+            return Result(
+                success = false,
+                destFile = destFile,
+                error = "Blocked non-official download URL. Only ${ModelCatalog.HF_REPO_ID} is permitted.",
+            )
+        }
+
+        var lastError = "Download failed"
+        for (candidateUrl in allowedUrls) {
+            if (isCancelled()) {
+                return Result(false, destFile, error = "Download paused/cancelled")
+            }
+            val attempt = downloadFromSingleSource(
+                sourceUrl = candidateUrl,
+                destFile = destFile,
+                expectedSizeBytes = expectedSizeBytes,
+                expectedSha256 = expectedSha256,
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+                maxStreams = maxStreams,
+                chunkSizeBytes = chunkSizeBytes,
+                parallelThresholdBytes = parallelThresholdBytes,
+            )
+            if (attempt.success || isCancelled()) {
+                return attempt
+            }
+            lastError = attempt.error
+        }
+        return Result(success = false, destFile = destFile, error = lastError)
+    }
+
+    private fun downloadFromSingleSource(
+        sourceUrl: String,
+        destFile: File,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        isCancelled: () -> Boolean,
+        onProgress: (Progress) -> Unit,
+        maxStreams: Int,
+        chunkSizeBytes: Long,
+        parallelThresholdBytes: Long,
+    ): Result {
+        val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
+        parent.mkdirs()
+        val partFile = File(parent, "${destFile.name}.part")
+        val metaFile = File(parent, "${destFile.name}.part.meta")
+
+        val resolved = runCatching { resolveEndpointOnce(sourceUrl) }.getOrNull()
+            ?: return Result(
+                success = false,
+                destFile = destFile,
+                error = "Endpoint unavailable for ${destFile.name}",
+                usedUrl = sourceUrl,
+            )
+        val totalBytes = when {
+            resolved.totalBytes > 0L -> resolved.totalBytes
+            expectedSizeBytes > 0L -> expectedSizeBytes
+            else -> 0L
+        }
+
+        if (resolved.acceptsRanges &&
+            totalBytes >= parallelThresholdBytes &&
+            maxStreams > 1
+        ) {
+            return downloadParallel(
+                sourceUrl = sourceUrl,
+                initialCdnUrl = resolved.resolvedUrl,
+                destFile = destFile,
+                partFile = partFile,
+                metaFile = metaFile,
+                totalBytes = totalBytes,
+                expectedSha256 = expectedSha256,
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+                maxStreams = maxStreams.coerceIn(2, 8),
+                chunkSizeBytes = chunkSizeBytes,
+            )
+        }
+
+        // Seamless fallback to single-stream resumable download for small files or non-Range hosts
+        if (metaFile.exists()) metaFile.delete()
+        return downloadSingleStream(
+            sourceUrl = resolved.resolvedUrl,
+            destFile = destFile,
+            partFile = partFile,
+            expectedSizeBytes = totalBytes,
+            expectedSha256 = expectedSha256,
+            isCancelled = isCancelled,
+            onProgress = onProgress,
+        )
+    }
+
+    private fun downloadParallel(
+        sourceUrl: String,
+        initialCdnUrl: String,
+        destFile: File,
+        partFile: File,
+        metaFile: File,
+        totalBytes: Long,
+        expectedSha256: String,
+        isCancelled: () -> Boolean,
+        onProgress: (Progress) -> Unit,
+        maxStreams: Int,
+        chunkSizeBytes: Long,
+    ): Result {
+        val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid parent dir")
+        val chunks = computeChunkRanges(totalBytes, chunkSizeBytes)
+
+        // Load or initialize persistent 32 MiB chunk completion bitmap
+        val existingMeta = ChunkMeta.load(metaFile)
+        val completedSet = mutableSetOf<Int>()
+        if (existingMeta != null &&
+            existingMeta.totalBytes == totalBytes &&
+            existingMeta.chunkSize == chunkSizeBytes &&
+            partFile.isFile &&
+            partFile.length() == totalBytes
+        ) {
+            completedSet.addAll(existingMeta.completedChunks.filter { it in chunks.indices })
+        } else {
+            val needBytes = (totalBytes - (if (partFile.isFile) partFile.length() else 0L)).coerceAtLeast(0L)
+            if (needBytes > 0L && !hasSufficientFreeSpace(parent, needBytes)) {
+                return Result(
+                    success = false,
+                    destFile = destFile,
+                    error = "Insufficient free F2FS storage for ${destFile.name} (${totalBytes / (1024 * 1024)} MiB needed).",
+                )
+            }
+            RandomAccessFile(partFile, "rw").use { raf ->
+                raf.setLength(totalBytes)
+            }
+            ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, emptySet(), sourceUrl))
+        }
+
+        val pendingQueue = ConcurrentLinkedQueue<ChunkRange>()
+        var alreadyDoneBytes = 0L
+        for (c in chunks) {
+            if (c.index in completedSet) {
+                alreadyDoneBytes += c.length
+            } else {
+                pendingQueue.add(c)
+            }
+        }
+
+        val totalWrittenBytes = AtomicLong(alreadyDoneBytes)
+        val activeWorkers = AtomicInteger(0)
+        val downloadedChunkCount = AtomicInteger(0)
+        val fatalError = AtomicReference<String?>(null)
+        val cdnUrlRef = AtomicReference(initialCdnUrl)
+        val cdnRefreshLock = Any()
+        val metaLock = Any()
+        val rateLimiter = RateLimitController(maxStreams)
+
+        val progressLock = Any()
+        var lastEmitMs = System.currentTimeMillis()
+        var lastEmitBytes = alreadyDoneBytes
+
+        fun emitProgress(force: Boolean = false) {
+            synchronized(progressLock) {
+                val now = System.currentTimeMillis()
+                if (!force && now - lastEmitMs < 350L) return
+                val cur = totalWrittenBytes.get().coerceAtMost(totalBytes)
+                val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
+                val bps = ((cur - lastEmitBytes).coerceAtLeast(0L) * 1000L) / dtMs
+                val rem = (totalBytes - cur).coerceAtLeast(0L)
+                val eta = if (bps > 0L) rem / bps else -1L
+                onProgress(
+                    Progress(
+                        bytesDownloaded = cur,
+                        totalBytes = totalBytes,
+                        bytesPerSec = bps,
+                        activeStreams = activeWorkers.get().coerceAtLeast(if (cur < totalBytes) 1 else 0),
+                        maxStreams = rateLimiter.currentLimit,
+                        etaSeconds = eta,
+                    ),
+                )
+                lastEmitMs = now
+                lastEmitBytes = cur
+            }
+        }
+
+        emitProgress(force = true)
+
+        if (pendingQueue.isNotEmpty()) {
+            val workerCount = minOf(maxStreams, pendingQueue.size)
+            val pool = Executors.newFixedThreadPool(workerCount)
+            val futures = (0 until workerCount).map { workerIdx ->
+                pool.submit {
+                    val buf = ByteArray(IO_BUF_BYTES)
+                    RandomAccessFile(partFile, "rw").use { raf ->
+                        val ch = raf.channel
+                        while (!isCancelled() && fatalError.get() == null) {
+                            // Enforce dynamic concurrency step-down when rate-limited (8 -> 4 -> 2 -> 1)
+                            if (workerIdx >= rateLimiter.currentLimit) {
+                                break
+                            }
+                            val waitMs = rateLimiter.remainingBackoffMs()
+                            if (waitMs > 0L) {
+                                runCatching { Thread.sleep(minOf(waitMs, 500L)) }
+                                continue
+                            }
+                            val chunk = pendingQueue.poll() ?: break
+                            var chunkOk = false
+                            var refreshedCdnOnce = false
+                            var attempts = 0
+                            while (attempts < 5 && !isCancelled() && fatalError.get() == null) {
+                                attempts++
+                                val backoff = rateLimiter.remainingBackoffMs()
+                                if (backoff > 0L) {
+                                    runCatching { Thread.sleep(minOf(backoff, 1000L)) }
+                                    continue
+                                }
+                                activeWorkers.incrementAndGet()
+                                var chunkBytesCommitted = 0L
+                                try {
+                                    val targetUrl = cdnUrlRef.get()
+                                    val req = Request.Builder()
+                                        .url(targetUrl)
+                                        .header("User-Agent", "HarmonyQwen4-Android/1.0")
+                                        .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
+                                        .get()
+                                        .build()
+                                    parallelClient.newCall(req).execute().use { resp ->
+                                        if ((resp.code == 401 || resp.code == 403) && !refreshedCdnOnce) {
+                                            refreshedCdnOnce = true
+                                            synchronized(cdnRefreshLock) {
+                                                if (cdnUrlRef.get() == targetUrl) {
+                                                    val fresh = runCatching { resolveEndpointOnce(sourceUrl) }.getOrNull()
+                                                    if (fresh != null) {
+                                                        cdnUrlRef.set(fresh.resolvedUrl)
+                                                    }
+                                                }
+                                            }
+                                            return@use
+                                        }
+                                        if (resp.code == 429 || resp.code == 503) {
+                                            rateLimiter.onRateLimited(resp.header("Retry-After"))
+                                            return@use
+                                        }
+                                        if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
+                                            throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
+                                        }
+                                        val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
+                                        var filePos = chunk.start
+                                        var remaining = chunk.length
+                                        body.byteStream().use { ins ->
+                                            while (remaining > 0L) {
+                                                if (isCancelled()) {
+                                                    totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                    return@use
+                                                }
+                                                val want = minOf(buf.size.toLong(), remaining).toInt()
+                                                val n = ins.read(buf, 0, want)
+                                                if (n <= 0) break
+                                                val bb = ByteBuffer.wrap(buf, 0, n)
+                                                while (bb.hasRemaining()) {
+                                                    filePos += ch.write(bb, filePos)
+                                                }
+                                                remaining -= n
+                                                chunkBytesCommitted += n
+                                                totalWrittenBytes.addAndGet(n.toLong())
+                                                emitProgress(force = false)
+                                            }
+                                        }
+                                        if (isCancelled()) {
+                                            return@use
+                                        }
+                                        if (remaining != 0L) {
+                                            totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                            throw IllegalStateException("Short read on chunk ${chunk.index} ($remaining B short)")
+                                        }
+                                        chunkOk = true
+                                    }
+                                } catch (t: Throwable) {
+                                    if (chunkBytesCommitted > 0L && !chunkOk) {
+                                        totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                    }
+                                    if (attempts >= 5 && !isCancelled()) {
+                                        fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
+                                    } else {
+                                        runCatching { Thread.sleep((250L * attempts).coerceAtMost(2000L)) }
+                                    }
+                                } finally {
+                                    activeWorkers.decrementAndGet()
+                                }
+                                if (chunkOk) break
+                            }
+                            if (chunkOk) {
+                                downloadedChunkCount.incrementAndGet()
+                                synchronized(metaLock) {
+                                    completedSet.add(chunk.index)
+                                    ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, completedSet.toSet(), sourceUrl))
+                                }
+                                emitProgress(force = false)
+                            } else if (!isCancelled() && fatalError.get() == null) {
+                                // Re-queue if this worker stepped down
+                                pendingQueue.add(chunk)
+                            }
+                        }
+                        runCatching { raf.fd.sync() }
+                    }
+                }
+            }
+            pool.shutdown()
+            futures.forEach { runCatching { it.get() } }
+            pool.awaitTermination(30, TimeUnit.SECONDS)
+        }
+
+        if (isCancelled()) {
+            return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl, parallelUsed = true)
+        }
+        fatalError.get()?.let { err ->
+            return Result(false, destFile, error = err, usedUrl = sourceUrl, parallelUsed = true)
+        }
+        if (completedSet.size != chunks.size) {
+            return Result(
+                false,
+                destFile,
+                error = "Incomplete parallel download (${completedSet.size}/${chunks.size} chunks)",
+                usedUrl = sourceUrl,
+                parallelUsed = true,
+            )
+        }
+
+        emitProgress(force = true)
+        return finalizeAndVerify(
+            partFile = partFile,
+            metaFile = metaFile,
+            destFile = destFile,
+            expectedSha256 = expectedSha256,
+            usedUrl = sourceUrl,
+            parallelUsed = true,
+            chunksDownloaded = downloadedChunkCount.get(),
+        )
+    }
+
+    private fun downloadSingleStream(
+        sourceUrl: String,
+        destFile: File,
+        partFile: File,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        isCancelled: () -> Boolean,
+        onProgress: (Progress) -> Unit,
+    ): Result {
+        val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
+        var existingBytes = if (partFile.isFile) partFile.length() else 0L
+        if (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) {
+            partFile.delete()
+            existingBytes = 0L
+        }
+        val remainingEstimate = if (expectedSizeBytes > 0L) (expectedSizeBytes - existingBytes).coerceAtLeast(0L) else 0L
+        if (remainingEstimate > 0L && !hasSufficientFreeSpace(parent, remainingEstimate)) {
+            return Result(false, destFile, error = "Insufficient free F2FS storage for ${destFile.name}.")
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(sourceUrl)
+            .header("User-Agent", "HarmonyQwen4-Android/1.0")
+        if (existingBytes > 0L) {
+            reqBuilder.header("Range", "bytes=$existingBytes-")
+        }
+
+        try {
+            parallelClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 416 && existingBytes > 0L) {
+                    // Already full
+                } else if (!resp.isSuccessful) {
+                    return Result(false, destFile, error = "HTTP ${resp.code} while downloading ${destFile.name}")
+                } else {
+                    val appendMode = resp.code == 206 && existingBytes > 0L
+                    if (!appendMode && existingBytes > 0L) {
+                        partFile.delete()
+                        existingBytes = 0L
+                    }
+                    val body = resp.body ?: return Result(false, destFile, error = "Empty response body")
+                    val contentLen = body.contentLength()
+                    val totalBytes = when {
+                        contentLen > 0L && appendMode -> existingBytes + contentLen
+                        contentLen > 0L -> contentLen
+                        expectedSizeBytes > 0L -> expectedSizeBytes
+                        else -> 0L
+                    }
+                    if (totalBytes > existingBytes && !hasSufficientFreeSpace(parent, totalBytes - existingBytes)) {
+                        return Result(false, destFile, error = "Insufficient free disk space.")
+                    }
+
+                    val buf = ByteArray(1024 * 1024)
+                    var written = existingBytes
+                    var lastEmitMs = System.currentTimeMillis()
+                    var lastEmitBytes = written
+
+                    FileOutputStream(partFile, appendMode).use { fos ->
+                        body.byteStream().use { ins ->
+                            while (true) {
+                                if (isCancelled()) {
+                                    fos.flush()
+                                    return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                                }
+                                val read = ins.read(buf)
+                                if (read <= 0) break
+                                fos.write(buf, 0, read)
+                                written += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 350L) {
+                                    val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
+                                    val bps = ((written - lastEmitBytes) * 1000L) / dtMs
+                                    val eta = if (bps > 0L && totalBytes > written) (totalBytes - written) / bps else -1L
+                                    onProgress(Progress(written, totalBytes, bps, activeStreams = 1, maxStreams = 1, etaSeconds = eta))
+                                    lastEmitMs = now
+                                    lastEmitBytes = written
+                                }
+                            }
+                        }
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                    onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
+                }
+            }
+        } catch (t: Throwable) {
+            return Result(false, destFile, error = "Network error: ${t.message ?: t::class.java.simpleName}", usedUrl = sourceUrl)
+        }
+
+        return finalizeAndVerify(
+            partFile = partFile,
+            metaFile = File(parent, "${destFile.name}.part.meta"),
+            destFile = destFile,
+            expectedSha256 = expectedSha256,
+            usedUrl = sourceUrl,
+            parallelUsed = false,
+            chunksDownloaded = 1,
+        )
+    }
+
+    private fun finalizeAndVerify(
+        partFile: File,
+        metaFile: File,
+        destFile: File,
+        expectedSha256: String,
+        usedUrl: String,
+        parallelUsed: Boolean,
+        chunksDownloaded: Int,
+    ): Result {
+        val actualSha = computeSha256(partFile)
+        val normExpected = expectedSha256.trim().lowercase()
+        if (normExpected.length == 64 && actualSha != normExpected) {
+            partFile.delete()
+            if (metaFile.exists()) metaFile.delete()
+            return Result(
+                success = false,
+                destFile = destFile,
+                sha256 = actualSha,
+                error = "SHA-256 mismatch for ${destFile.name}: got ${actualSha.take(12)}…, expected ${normExpected.take(12)}…",
+                usedUrl = usedUrl,
+                parallelUsed = parallelUsed,
+            )
+        }
+
+        if (destFile.exists()) destFile.delete()
+        if (!partFile.renameTo(destFile)) {
+            partFile.copyTo(destFile, overwrite = true)
+            partFile.delete()
+        }
+        if (metaFile.exists()) metaFile.delete()
+        return Result(
+            success = true,
+            destFile = destFile,
+            sha256 = actualSha,
+            usedUrl = usedUrl,
+            parallelUsed = parallelUsed,
+            chunksDownloaded = chunksDownloaded,
+        )
+    }
+
+    fun computeSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(2 * 1024 * 1024)
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        val digest = md.digest()
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format("%02x", b.toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+}

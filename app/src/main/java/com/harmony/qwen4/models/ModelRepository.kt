@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.models
+
+import android.content.Context
+import android.net.Uri
+import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.OpenableColumns
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.engine.HarmonyEngineService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+
+data class LocalModelFile(
+    val file: File,
+    val role: ModelRole,
+    val sizeBytes: Long,
+    val isPartial: Boolean = false,
+)
+
+data class StorageSummary(
+    val modelsDirPath: String,
+    val usedBytes: Long,
+    val freeBytes: Long,
+    val totalBytes: Long,
+    val orphanTempBytes: Long = 0L,
+    val orphanTempCount: Int = 0,
+) {
+    fun hasRoomFor(requiredBytes: Long, safetyFloorBytes: Long = ModelRepository.STORAGE_SAFETY_FLOOR_BYTES): Boolean {
+        if (freeBytes <= 0L) return true
+        return freeBytes >= requiredBytes.coerceAtLeast(0L) + safetyFloorBytes
+    }
+}
+
+/**
+ * Manages Harmony model files inside native F2FS (`context.noBackupFilesDir/models/`),
+ * fetches remote `manifest.json` strictly from `MidhatN/Qwen4-35B-A3B-HexagonV81`,
+ * routes API 34+ downloads primarily through `ModelTransferJobService` (UIDT) with
+ * API 31–33 `WorkManager` `setForeground()` fallback, and manages SAF import & orphan cleanup.
+ */
+class ModelRepository(private val context: Context) {
+
+    val modelsDir: File
+        get() = File(context.noBackupFilesDir, "models").apply { mkdirs() }
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun fetchRemoteCatalog(): Pair<List<ModelArtifact>, String?> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url(ModelCatalog.MANIFEST_URL)
+                .header("User-Agent", "HarmonyQwen4-Android/1.0")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext ModelCatalog.defaultArtifacts to
+                        "Manifest HTTP ${resp.code}; using built-in MidhatN catalog."
+                }
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) {
+                    return@withContext ModelCatalog.defaultArtifacts to "Empty manifest; using built-in catalog."
+                }
+                ModelCatalog.parseManifestJson(body) to null
+            }
+        } catch (t: Throwable) {
+            ModelCatalog.defaultArtifacts to "Offline or unreachable (${t.message ?: "network"}); using built-in catalog."
+        }
+    }
+
+    fun listLocalFiles(extraExternalDir: String = ""): List<LocalModelFile> {
+        val dirs = mutableListOf(modelsDir)
+        if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
+            val ext = File(extraExternalDir)
+            if (ext.isDirectory && ext.canRead()) {
+                dirs += ext
+            }
+        }
+        val out = mutableListOf<LocalModelFile>()
+        val seen = mutableSetOf<String>()
+        for (dir in dirs) {
+            val entries = dir.listFiles() ?: continue
+            for (f in entries) {
+                if (!f.isFile) continue
+                if (f.name.endsWith(".part.meta") || f.name.endsWith(".import.tmp") || f.name.endsWith(".tmp")) {
+                    continue
+                }
+                val isPart = f.name.endsWith(".part")
+                val logicalName = if (isPart) f.name.removeSuffix(".part") else f.name
+                val role = ModelRole.fromWire("", logicalName)
+                if (role == ModelRole.OTHER && !isPart) continue
+                if (seen.add(f.absolutePath)) {
+                    out += LocalModelFile(
+                        file = f,
+                        role = role,
+                        sizeBytes = f.length(),
+                        isPartial = isPart,
+                    )
+                }
+            }
+        }
+        return out.sortedBy { it.file.name.lowercase() }
+    }
+
+    fun listOrphanTempFiles(activeFilenames: Set<String> = emptySet()): List<File> {
+        val entries = modelsDir.listFiles() ?: return emptyList()
+        return entries.filter { f ->
+            if (!f.isFile) return@filter false
+            val isTemp = f.name.endsWith(".part") ||
+                f.name.endsWith(".part.meta") ||
+                f.name.endsWith(".import.tmp") ||
+                f.name.endsWith(".tmp")
+            if (!isTemp) return@filter false
+            val base = f.name
+                .removeSuffix(".part.meta")
+                .removeSuffix(".part")
+                .removeSuffix(".import.tmp")
+                .removeSuffix(".tmp")
+            base !in activeFilenames
+        }
+    }
+
+    fun cleanOrphanTempFiles(activeFilenames: Set<String> = emptySet()): Pair<Int, Long> {
+        val orphans = listOrphanTempFiles(activeFilenames)
+        var count = 0
+        var freed = 0L
+        for (f in orphans) {
+            val sz = f.length()
+            if (f.delete()) {
+                count++
+                freed += sz
+            }
+        }
+        return count to freed
+    }
+
+    /**
+     * Queries true allocatable space via Android `StorageManager.getAllocatableBytes(uuid)`
+     * (accounting for reclaimable OS caches), falling back cleanly to `StatFs`.
+     */
+    fun getStorageSummary(activeFilenames: Set<String> = emptySet()): StorageSummary {
+        val dir = modelsDir
+        val used = dir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        val orphans = listOrphanTempFiles(activeFilenames)
+        val orphanBytes = orphans.sumOf { it.length() }
+
+        var allocatable = -1L
+        runCatching {
+            val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+            if (sm != null) {
+                val uuid = sm.getUuidForPath(dir)
+                allocatable = sm.getAllocatableBytes(uuid)
+            }
+        }
+
+        return try {
+            val sf = StatFs(dir.absolutePath)
+            val free = if (allocatable > 0L) maxOf(allocatable, sf.availableBytes) else sf.availableBytes
+            StorageSummary(
+                modelsDirPath = dir.absolutePath,
+                usedBytes = used,
+                freeBytes = free,
+                totalBytes = sf.totalBytes,
+                orphanTempBytes = orphanBytes,
+                orphanTempCount = orphans.size,
+            )
+        } catch (_: Throwable) {
+            StorageSummary(dir.absolutePath, used, allocatable.coerceAtLeast(0L), 0L, orphanBytes, orphans.size)
+        }
+    }
+
+    /**
+     * Schedules download using Android 14–16 User-Initiated Data Transfer (`ModelTransferJobService`)
+     * as PRIMARY on API 34+ (zero 10-minute WorkManager timeout, zero 6-hour `dataSync` cliff!),
+     * with `WorkManager` `setForeground()` fallback on API 31–33.
+     */
+    fun enqueueDownload(
+        artifact: ModelArtifact,
+        preferUidt: Boolean = true,
+        wifiOnly: Boolean = false,
+    ): String {
+        if (!ModelCatalog.isAllowedDownloadUrl(artifact.downloadUrl)) {
+            throw IllegalArgumentException("Untrusted URL rejected: ${artifact.downloadUrl}")
+        }
+        if (preferUidt && ModelTransferJobService.scheduleUserInitiatedTransfer(context, artifact, wifiOnly = wifiOnly)) {
+            return "uidt:${artifact.filename}"
+        }
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
+        val req = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
+            .setConstraints(constraints)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setInputData(ModelDownloadWorker.buildInputData(artifact))
+            .addTag(WORK_TAG_MODEL_DL)
+            .addTag("file:${artifact.filename}")
+            .build()
+        val uniqueName = "dl_${artifact.filename}"
+        WorkManager.getInstance(context).enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, req)
+        DownloadProgressBus.update(
+            DownloadTransferStatus(
+                filename = artifact.filename,
+                state = "ENQUEUED",
+                bytesTotal = artifact.sizeBytes,
+                maxStreams = if (artifact.sizeBytes >= 64L * 1024L * 1024L) 8 else 1,
+                backend = "workmanager",
+            ),
+        )
+        return uniqueName
+    }
+
+    fun cancelDownload(filename: String) {
+        ModelTransferJobService.cancelUserInitiatedTransfer(context, filename)
+        WorkManager.getInstance(context).cancelUniqueWork("dl_$filename")
+        DownloadProgressBus.remove(filename)
+    }
+
+    suspend fun verifyFileSha256(file: File, expectedSha256: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (!file.isFile) return@withContext false to "File not found"
+        val actual = ResumableHttpDownloader.computeSha256(file)
+        val norm = expectedSha256.trim().lowercase()
+        if (norm.length == 64) {
+            (actual == norm) to actual
+        } else {
+            true to actual
+        }
+    }
+
+    suspend fun importFromSafUri(
+        uri: Uri,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            val cr = context.contentResolver
+            var displayName = "imported_model.q4rm"
+            var totalSize = -1L
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        val n = c.getString(nameIdx)
+                        if (!n.isNullOrBlank()) displayName = n
+                    }
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        totalSize = c.getLong(sizeIdx)
+                    }
+                }
+            }
+
+            val safeName = ModelCatalog.sanitizeFilename(displayName)
+            val destFile = File(modelsDir, safeName)
+            val tmpFile = File(modelsDir, "$safeName.import.tmp")
+
+            if (totalSize > 0L && !getStorageSummary().hasRoomFor(totalSize)) {
+                return@withContext Result.failure(
+                    IllegalStateException("Insufficient free F2FS storage for $safeName (requires file size + 2 GiB safety margin)."),
+                )
+            }
+
+            val input = cr.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalStateException("Unable to open selected document"))
+
+            val buf = ByteArray(4 * 1024 * 1024)
+            var copied = 0L
+            input.use { ins ->
+                FileOutputStream(tmpFile).use { fos ->
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                        copied += n
+                        onProgress(copied, totalSize)
+                    }
+                    fos.flush()
+                    fos.fd.sync()
+                }
+            }
+
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+            Result.success(destFile)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun deleteLocalFile(file: File): Boolean {
+        val canonical = runCatching { file.canonicalFile }.getOrElse { file }
+        val base = runCatching { modelsDir.canonicalFile }.getOrElse { modelsDir }
+        if (!canonical.path.startsWith(base.path)) {
+            return false
+        }
+        val meta = File(canonical.parentFile, "${canonical.name}.part.meta")
+        if (meta.isFile) meta.delete()
+        return canonical.delete()
+    }
+
+    fun buildStartConfig(prefs: HarmonyPreferences): HarmonyEngineService.StartConfig {
+        val files = listLocalFiles(prefs.customExternalModelDir).filter { !it.isPartial }
+        val selectedTrunk = files.firstOrNull {
+            it.role == ModelRole.TRUNK && it.file.name == prefs.selectedModelFile
+        } ?: files.firstOrNull { it.role == ModelRole.TRUNK }
+        val tok = files.firstOrNull { it.role == ModelRole.TOKENIZER }
+        val engram = files.firstOrNull {
+            it.role == ModelRole.ENGRAM && it.file.name.contains("q4", ignoreCase = true) && !it.file.name.contains("i8", ignoreCase = true)
+        } ?: files.firstOrNull { it.role == ModelRole.ENGRAM }
+        val dflash = files.firstOrNull { it.role == ModelRole.DFLASH2 }
+        val vision = files.firstOrNull { it.role == ModelRole.VISION }
+
+        return HarmonyEngineService.StartConfig(
+            modelPath = selectedTrunk?.file?.absolutePath ?: File(modelsDir, "V4_fitq_10g_base.q4rm").absolutePath,
+            engramPath = engram?.file?.absolutePath ?: "",
+            tokenizerPath = tok?.file?.absolutePath ?: File(modelsDir, "tokenizer.q4t").absolutePath,
+            dflash2Path = dflash?.file?.absolutePath ?: "",
+            visionPath = vision?.file?.absolutePath ?: "",
+            bindHost = prefs.bindHost,
+            port = prefs.port,
+            apiKey = prefs.apiKey,
+            maxContext = prefs.maxContext,
+            ramBudgetMb = prefs.ramBudgetMb,
+            enableShortlist = prefs.enableShortlist,
+            moeTier2Mode = prefs.moeTier2Mode,
+            keepEngineLoaded = prefs.keepEngineLoaded,
+            forceCpuFallback = prefs.cachedCpuFallback,
+        )
+    }
+
+    companion object {
+        const val WORK_TAG_MODEL_DL = "harmony_model_download"
+        const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
+    }
+}

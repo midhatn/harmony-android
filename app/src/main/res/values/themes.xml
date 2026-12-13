@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <!-- Android 15/16 edge-to-edge: transparent bars configured via enableEdgeToEdge() in MainActivity -->
+    <style name="Theme.HarmonyQwen4" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowSplashScreenBackground">#000000</item>
+    </style>
+</resources>

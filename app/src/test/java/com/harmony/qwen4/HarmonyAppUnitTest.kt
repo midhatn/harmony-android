@@ -1,0 +1,1015 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4
+
+import android.app.ApplicationExitInfo
+import com.harmony.qwen4.data.ChatHistoryStore
+import com.harmony.qwen4.data.ChatStreamEvent
+import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ConversationSummary
+import com.harmony.qwen4.data.EndpointConfig
+import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.FlagReportStore
+import com.harmony.qwen4.data.HarmonyApiClient
+import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.MediaAttachment
+import com.harmony.qwen4.data.RepetitionLoopBreaker
+import com.harmony.qwen4.data.StoredMessage
+import com.harmony.qwen4.data.StreamingThinkTracker
+import com.harmony.qwen4.data.ThinkingMode
+import com.harmony.qwen4.data.ToolCallFormatter
+import com.harmony.qwen4.data.ToolCallRecord
+import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.engine.DeviceProbe
+import com.harmony.qwen4.engine.DspSkelExtractor
+import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.engine.FastRpcProbeResult
+import com.harmony.qwen4.engine.HarmonyNative
+import com.harmony.qwen4.engine.LmkdExitEvent
+import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.engine.OemBackgroundGuidance
+import com.harmony.qwen4.models.DownloadProgressBus
+import com.harmony.qwen4.models.DownloadTransferStatus
+import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.ModelTransferJobService
+import com.harmony.qwen4.models.ResumableHttpDownloader
+import com.harmony.qwen4.models.StorageSummary
+import com.harmony.qwen4.ui.HarmonyViewModel
+import com.harmony.qwen4.ui.MarkdownParser
+import com.harmony.qwen4.ui.MdBlock
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.io.RandomAccessFile
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.Random
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class HarmonyAppUnitTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun modelCatalogEnforcesOfficialHfSingleSourceOfTruth() {
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}V4_fitq_10g_base.q4rm"))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}manifest.json"))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("https://github.com/midhatn/harmony-hexagon-v81/releases/download/v0.3.0-arm23b/tokenizer.q4t"))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("https://github.com/midhatn/harmony-android/releases/download/v1.0.0/tokenizer.q4t"))
+        // Strictly reject third-party hosts, cleartext HTTP, and path traversal
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("https://huggingface.co/OtherUser/Model/resolve/main/a.q4rm"))
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("http://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/a.q4rm"))
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}../escape.q4rm"))
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("https://example.com/model.bin"))
+
+        for (artifact in ModelCatalog.defaultArtifacts) {
+            assertTrue("Untrusted default artifact URL: ${artifact.downloadUrl}", ModelCatalog.isAllowedDownloadUrl(artifact.downloadUrl))
+        }
+    }
+
+    @Test
+    fun manifestParserParsesValidAndDropsTraversalEntries() {
+        val raw = """
+            {
+              "files": [
+                {
+                  "id": "trunk_main",
+                  "name": "Qwen4 V4 10G",
+                  "filename": "V4_fitq_10g_base.q4rm",
+                  "role": "trunk",
+                  "size_bytes": 10900000000,
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "required": true
+                },
+                {
+                  "id": "bad_escape",
+                  "name": "Malicious",
+                  "filename": "../../etc/passwd",
+                  "role": "other"
+                }
+              ]
+            }
+        """.trimIndent()
+        val list = ModelCatalog.parseManifestJson(raw)
+        assertEquals(1, list.size)
+        assertEquals("V4_fitq_10g_base.q4rm", list[0].filename)
+        assertEquals(ModelRole.TRUNK, list[0].role)
+        assertTrue(ModelCatalog.isAllowedDownloadUrl(list[0].downloadUrl))
+    }
+
+    @Test
+    fun sseParserHandlesReasoningContentToolCallsTimingsUsageAndDone() {
+        val reasonLine = """data: {"choices":[{"index":0,"delta":{"reasoning_content":"17 x 23 = 391"}}],"timings":{"write_tok_s":26.4,"read_tok_s":185.0,"mem_avail_mb":5120.0,"backend":"hexagon-v81-dsp"}}"""
+        val ev1 = HarmonyApiClient.parseSseLine(reasonLine, 8080)
+        assertEquals(2, ev1.size)
+        assertEquals("17 x 23 = 391", (ev1[0] as ChatStreamEvent.ReasoningDelta).text)
+        val tel = (ev1[1] as ChatStreamEvent.TelemetryUpdate).telemetry
+        assertEquals(26.4, tel.lastWriteTps, 0.01)
+        assertEquals("hexagon-v81-dsp", tel.backend)
+
+        val contentLine = """data: {"choices":[{"index":0,"delta":{"content":"391"}}]}"""
+        val ev2 = HarmonyApiClient.parseSseLine(contentLine, 8080)
+        assertEquals("391", (ev2[0] as ChatStreamEvent.ContentDelta).text)
+
+        val toolLine = """data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\"x\":17}"}}]}}]}"""
+        val ev3 = HarmonyApiClient.parseSseLine(toolLine, 8080)
+        val tc = ev3[0] as ChatStreamEvent.ToolCallDelta
+        assertEquals("calc", tc.name)
+        assertEquals("""{"x":17}""", tc.argumentsDelta)
+
+        val usageLine = """data: {"choices":[],"usage":{"prompt_tokens":24,"completion_tokens":12,"total_tokens":36}}"""
+        val ev4 = HarmonyApiClient.parseSseLine(usageLine, 8080)
+        val usage = ev4[0] as ChatStreamEvent.UsageUpdate
+        assertEquals(36, usage.totalTokens)
+
+        val doneEv = HarmonyApiClient.parseSseLine("data: [DONE]", 8080)
+        assertEquals(listOf(ChatStreamEvent.Done), doneEv)
+    }
+
+    @Test
+    fun chatRequestBuilderSupportsMultimodalImageAnd4FrameVideoWithoutThinkingConflict() {
+        val img = MediaAttachment(MediaAttachment.Kind.IMAGE, "Image", listOf("data:image/jpeg;base64,AAAA"))
+        val vid = MediaAttachment(
+            MediaAttachment.Kind.VIDEO,
+            "Video (4f)",
+            listOf(
+                "data:image/jpeg;base64,F1",
+                "data:image/jpeg;base64,F2",
+                "data:image/jpeg;base64,F3",
+                "data:image/jpeg;base64,F4",
+            ),
+            fps = 1.0,
+        )
+        val jsonStr = HarmonyApiClient.buildChatRequestJson(
+            model = "qwen4-35b-a3b",
+            messages = listOf(WireChatMessage("user", "Describe these", listOf(img, vid))),
+            reasoningEffort = "medium",
+        )
+        val root = JSONObject(jsonStr)
+        assertEquals("medium", root.getString("reasoning_effort"))
+        assertFalse("Must not emit conflicting enable_thinking alongside reasoning_effort", root.has("enable_thinking"))
+        assertTrue(root.getJSONObject("stream_options").getBoolean("include_usage"))
+
+        val parts = root.getJSONArray("messages").getJSONObject(0).getJSONArray("content")
+        assertEquals(3, parts.length())
+        assertEquals("image_url", parts.getJSONObject(0).getString("type"))
+        assertEquals("video", parts.getJSONObject(1).getString("type"))
+        assertEquals(4, parts.getJSONObject(1).getJSONArray("frames").length())
+        assertEquals("text", parts.getJSONObject(2).getString("type"))
+    }
+
+    @Test
+    fun memoryPreflightBlocksLowRamPreLaunchDevicesAndAllows16GbFlagships() {
+        val tenGib = 10L * 1024L * 1024L * 1024L
+        // 3.0 GiB available (typical 4–6 GB Play Pre-Launch test device): must block cleanly without OOM
+        val lowRam = MemoryGuard.evaluatePreflight(memAvailMb = 3072L, modelBytes = tenGib)
+        assertFalse(lowRam.allowed)
+        assertTrue(lowRam.reason.contains("Insufficient MemAvailable"))
+
+        // 12.0 GiB available (16 GB flagship): allowed with safe OS headroom preserved
+        val flagship = MemoryGuard.evaluatePreflight(memAvailMb = 12288L, modelBytes = tenGib)
+        assertTrue(flagship.allowed)
+        assertTrue(flagship.recommendedRamBudgetMb in 8192..10752)
+    }
+
+    @Test
+    fun lanBindingRequiresStrongBearerApiKey() {
+        assertNull(HarmonyPreferences.validateBindConfig("127.0.0.1", ""))
+        assertNotNull(HarmonyPreferences.validateBindConfig("0.0.0.0", ""))
+        assertNotNull(HarmonyPreferences.validateBindConfig("0.0.0.0", "short"))
+
+        val key = HarmonyPreferences.generateApiKey()
+        assertTrue(key.startsWith("hrm_"))
+        assertTrue(key.length >= HarmonyPreferences.MIN_LAN_KEY_LENGTH)
+        assertNull(HarmonyPreferences.validateBindConfig("0.0.0.0", key))
+    }
+
+    @Test
+    fun nativeJniWrappersAreSafeOnNonArm64Jvm() {
+        assertFalse(HarmonyNative.safeIsRunning())
+        assertFalse(HarmonyNative.safeIsBusy())
+        val tel = EngineTelemetry.fromJson(HarmonyNative.safeGetTelemetryJson())
+        assertFalse(tel.running)
+        val probe = DeviceProbe.fromJson(HarmonyNative.safeProbeDeviceJson("/tmp"))
+        assertFalse(probe.hasCdsprpc)
+        assertEquals(4096L, probe.pageSize)
+    }
+
+    @Test
+    fun flagReportStorePersistsLocallyWithHashOnly() {
+        val storeFile = File(tempFolder.root, "flags.json")
+        val secretOutput = "Sensitive generated text that should only be hashed"
+        val saved = FlagReportStore.saveReport(
+            storeFile = storeFile,
+            category = FlagReportStore.CATEGORIES.first(),
+            note = "Hallucinated arithmetic",
+            assistantOutput = secretOutput,
+            modelProfile = "V4_fitq_10g",
+            redactLocally = true,
+            nowMs = 1_765_065_600_000L,
+        )
+        assertEquals(16, saved.outputSha256Prefix.length)
+        val rawFile = storeFile.readText()
+        assertFalse("Raw output must NOT be duplicated in flag log", rawFile.contains(secretOutput))
+        val loaded = FlagReportStore.listReports(storeFile)
+        assertEquals(1, loaded.size)
+        assertEquals(saved.id, loaded[0].id)
+    }
+
+    @Test
+    fun diagnosticsFormatterIsStrictlyPiiFree() {
+        val diag = HarmonyViewModel.buildDiagnosticsText(
+            appVersion = "1.0.0 (play)",
+            androidSdk = 36,
+            supportedAbis = "arm64-v8a",
+            probe = DeviceProbe(hasCdsprpc = true, hasI8mm = true, memAvailMb = 12000L, pageSize = 16384L),
+            telemetry = EngineTelemetry(
+                running = true,
+                backend = "hexagon-v81",
+                modelProfile = "V4_fitq_10g",
+                lastWriteTps = 26.4,
+                engramOdirect = true,
+            ),
+            memAvailMb = 12000L,
+            installedCount = 4,
+            modelsUsedMb = 11000L,
+            storageFreeMb = 200000L,
+        )
+        assertTrue(diag.contains("PII-Free"))
+        assertTrue(diag.contains("FastRPC libcdsprpc: true"))
+        assertTrue(diag.contains(ModelCatalog.GITHUB_REPO_URL))
+        assertTrue(diag.contains(ModelCatalog.HF_REPO_ID))
+        assertFalse(diag.contains("hrm_"))
+    }
+
+    @Test
+    fun telemetryAndProbeParsersMatchNativeV50Json1To1() {
+        val nativeHealthJson = """
+            {
+              "status": "ok",
+              "running": true,
+              "backend": "hexagon-v81",
+              "model": "qwen4-35b-a3b-v4-fitq-10g",
+              "model_loaded": true,
+              "model_profile": "",
+              "bind_host": "127.0.0.1",
+              "port": 8080,
+              "busy": false,
+              "vision": true,
+              "ple_cache_mb": 64.0,
+              "mem_avail_mb": 5420.5,
+              "dma_buf_mb": 7439.2,
+              "vm_rss_mb": 48.3,
+              "active_requests": 0,
+              "total_requests": 12,
+              "last_write_tps": 26.40,
+              "last_read_tps": 192.50,
+              "last_zero_miss_tps": 27.10,
+              "engram_odirect": true,
+              "dsp_available": true,
+              "error_msg": ""
+            }
+        """.trimIndent()
+        val tel = EngineTelemetry.fromJson(nativeHealthJson)
+        assertTrue(tel.running)
+        assertEquals("hexagon-v81", tel.backend)
+        assertTrue(tel.modelLoaded)
+        assertEquals("qwen4-35b-a3b-v4-fitq-10g", tel.modelProfile)
+        assertEquals("127.0.0.1", tel.bindHost)
+        assertEquals(8080, tel.port)
+        assertEquals(5420.5, tel.memAvailMb, 0.01)
+        assertEquals(7439.2, tel.dmaBufMb, 0.01)
+        assertEquals(48.3, tel.vmRssMb, 0.01)
+        assertEquals(0, tel.activeRequests)
+        assertEquals(12L, tel.totalRequests)
+        assertEquals(26.40, tel.lastWriteTps, 0.01)
+        assertEquals(192.50, tel.lastReadTps, 0.01)
+        assertEquals(27.10, tel.lastZeroMissTps, 0.01)
+        assertTrue(tel.engramOdirect)
+        assertTrue(tel.dspAvailable)
+        assertTrue(tel.visionLoaded)
+        assertEquals("", tel.errorMsg)
+
+        val probeJson = """{"has_cdsprpc":true,"has_i8mm":true,"mem_avail_mb":11842.5,"page_size":16384}"""
+        val probe = DeviceProbe.fromJson(probeJson)
+        assertTrue(probe.hasCdsprpc)
+        assertTrue(probe.hasI8mm)
+        assertEquals(11842L, probe.memAvailMb)
+        assertEquals(16384L, probe.pageSize)
+    }
+
+    @Test
+    fun dspSkelExtractorMapsSocTiersCorrectlyAndPreventsCrossArchMismatch() {
+        // Verified SM8850 (Hexagon v81) aliases
+        val sm8850 = DspSkelExtractor.resolveSocProfile("SM8850", "SM8850", "kaanapali")
+        assertEquals(DspSkelExtractor.SupportTier.VERIFIED_SM8850, sm8850.tier)
+        assertEquals("v81", sm8850.targetArch)
+        assertTrue(sm8850.badgeLabel.contains("SM8850") && sm8850.badgeLabel.contains("Verified"))
+        assertEquals("", sm8850.betaNote)
+
+        val kaanapali = DspSkelExtractor.resolveSocProfile("", "Kaanapali", "")
+        assertEquals(DspSkelExtractor.SupportTier.VERIFIED_SM8850, kaanapali.tier)
+        assertEquals("v81", kaanapali.targetArch)
+
+        // Ensure sun_v2 maps strictly to v81 and NEVER misclassifies as v79 'sun'
+        val sunV2 = DspSkelExtractor.resolveSocProfile("", "", "sun_v2")
+        assertEquals(DspSkelExtractor.SupportTier.VERIFIED_SM8850, sunV2.tier)
+        assertEquals("v81", sunV2.targetArch)
+
+        // Beta / Community-Tested SM8750 (Hexagon v79) aliases
+        val sm8750 = DspSkelExtractor.resolveSocProfile("SM8750", "SM8750", "sun")
+        assertEquals(DspSkelExtractor.SupportTier.BETA_SM8750, sm8750.tier)
+        assertEquals("v79", sm8750.targetArch)
+        assertTrue(sm8750.badgeLabel.contains("SM8750") && sm8750.badgeLabel.contains("Beta"))
+        assertTrue(sm8750.betaNote.contains("community-tested", ignoreCase = true))
+
+        val pakala = DspSkelExtractor.resolveSocProfile("", "Pakala", "")
+        assertEquals(DspSkelExtractor.SupportTier.BETA_SM8750, pakala.tier)
+        assertEquals("v79", pakala.targetArch)
+
+        val sunBoard = DspSkelExtractor.resolveSocProfile("unknown", "", "sun")
+        assertEquals(DspSkelExtractor.SupportTier.BETA_SM8750, sunBoard.tier)
+        assertEquals("v79", sunBoard.targetArch)
+
+        // Unsupported / non-Snapdragon SoCs must fail closed to UNSUPPORTED (targetArch == null)
+        for (soc in listOf("SM8650", "Exynos 2500", "Tensor G4", "Dimensity 9400", "")) {
+            val res = DspSkelExtractor.resolveSocProfile(soc, soc, "")
+            assertEquals("Expected UNSUPPORTED for '$soc'", DspSkelExtractor.SupportTier.UNSUPPORTED, res.tier)
+            assertNull("Must not select Hexagon ELF for unsupported SoC '$soc'", res.targetArch)
+        }
+    }
+
+    @Test
+    fun chunkPlannerAndMetaResumePersistence() {
+        val sizes = listOf(1L, 32L * 1024 * 1024, 32L * 1024 * 1024 + 1L, 100L * 1024 * 1024 + 37L, 10_570_530_816L)
+        for (total in sizes) {
+            val chunks = ResumableHttpDownloader.computeChunkRanges(total, ResumableHttpDownloader.DEFAULT_CHUNK_SIZE_BYTES)
+            assertTrue(chunks.isNotEmpty())
+            var cursor = 0L
+            for ((idx, c) in chunks.withIndex()) {
+                assertEquals(idx, c.index)
+                assertEquals(cursor, c.start)
+                assertTrue(c.endInclusive >= c.start)
+                cursor = c.endInclusive + 1L
+            }
+            assertEquals(total, cursor)
+        }
+
+        val metaFile = File(tempFolder.root, "weights.part.meta")
+        val orig = ResumableHttpDownloader.ChunkMeta(
+            totalBytes = 10_570_530_816L,
+            chunkSize = ResumableHttpDownloader.DEFAULT_CHUNK_SIZE_BYTES,
+            completedChunks = setOf(0, 2, 5, 19),
+            sourceUrl = "${ModelCatalog.HF_BASE_URL}engram_page4k_q4.q4e2",
+        )
+        ResumableHttpDownloader.ChunkMeta.save(metaFile, orig)
+        val loaded = ResumableHttpDownloader.ChunkMeta.load(metaFile)
+        assertNotNull(loaded)
+        assertEquals(orig.totalBytes, loaded!!.totalBytes)
+        assertEquals(orig.chunkSize, loaded.chunkSize)
+        assertEquals(orig.completedChunks, loaded.completedChunks)
+        assertEquals(orig.sourceUrl, loaded.sourceUrl)
+    }
+
+    @Test
+    fun rateLimitControllerStepsDown8To4To2To1AndRespectsRetryAfter() {
+        val rl = ResumableHttpDownloader.RateLimitController(8)
+        assertEquals(8, rl.currentLimit)
+
+        val d1 = rl.onRateLimited("3", nowMs = 10_000L)
+        assertEquals(4, rl.currentLimit)
+        assertEquals(3_000L, d1)
+        assertEquals(3_000L, rl.remainingBackoffMs(10_000L))
+
+        val d2 = rl.onRateLimited(null, nowMs = 10_000L)
+        assertEquals(2, rl.currentLimit)
+        assertTrue(d2 >= 2_000L)
+
+        rl.onRateLimited(null, nowMs = 10_000L)
+        assertEquals(1, rl.currentLimit)
+
+        // Floor stays at 1 stream
+        rl.onRateLimited(null, nowMs = 10_000L)
+        assertEquals(1, rl.currentLimit)
+    }
+
+    @Test
+    fun onboardingBundleDefaultsToQ4EngramAndFiltersUntrustedMirrors() {
+        val q4Bundle = ModelCatalog.resolveOnboardingBundle(
+            ModelCatalog.defaultArtifacts,
+            engramChoice = EngramChoice.Q4_FAST,
+            includeDflash2 = true,
+            includeVision = true,
+        )
+        assertTrue(q4Bundle.any { it.filename == "engram_page4k_q4.q4e2" })
+        assertFalse(q4Bundle.any { it.filename == "engram_page4k_i8.q4e2" })
+
+        val i8Bundle = ModelCatalog.resolveOnboardingBundle(
+            ModelCatalog.defaultArtifacts,
+            engramChoice = EngramChoice.I8_MAX,
+            includeDflash2 = false,
+            includeVision = false,
+        )
+        assertTrue(i8Bundle.any { it.filename == "engram_page4k_i8.q4e2" })
+        assertFalse(i8Bundle.any { it.role == ModelRole.DFLASH2 || it.role == ModelRole.VISION })
+
+        val manifestJson = """
+            {
+              "files": [
+                {
+                  "id": "tok",
+                  "name": "Tokenizer",
+                  "filename": "tokenizer.q4t",
+                  "role": "tokenizer",
+                  "size_bytes": 1024,
+                  "mirrors": [
+                    "https://github.com/midhatn/harmony-hexagon-v81/releases/download/v1.0/tokenizer.q4t",
+                    "https://evil-mirror.example.com/tokenizer.q4t",
+                    "http://github.com/midhatn/harmony-hexagon-v81/releases/download/v1.0/tokenizer.q4t"
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = ModelCatalog.parseManifestJson(manifestJson)
+        assertEquals(1, parsed.size)
+        assertEquals(1, parsed[0].mirrors.size)
+        assertTrue(parsed[0].mirrors[0].startsWith("https://github.com/midhatn/harmony-hexagon-v81/releases/download/"))
+    }
+
+    @Test
+    fun parallelRangeDownloadResumesExactChunksAndFailsOverToMirror() {
+        val payload = ByteArray(10 * 65536 + 37)
+        Random(42L).nextBytes(payload)
+        val tmpSrc = File(tempFolder.root, "gold.bin").apply { writeBytes(payload) }
+        val expectedSha = ResumableHttpDownloader.computeSha256(tmpSrc)
+
+        val resolveHits = AtomicInteger(0)
+        val rangeHits = AtomicInteger(0)
+        val running = AtomicBoolean(true)
+
+        val server = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val exec = Executors.newCachedThreadPool()
+        val acceptThread = Thread {
+            while (running.get()) {
+                val sock = try {
+                    server.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                exec.submit {
+                    sock.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                        val reqLine = reader.readLine() ?: return@submit
+                        val parts = reqLine.split(" ")
+                        val path = parts.getOrNull(1) ?: "/"
+                        var rangeHdr: String? = null
+                        while (true) {
+                            val h = reader.readLine() ?: break
+                            if (h.isEmpty()) break
+                            if (h.startsWith("Range:", ignoreCase = true)) {
+                                rangeHdr = h.substringAfter(":").trim()
+                            }
+                        }
+                        val out = s.getOutputStream()
+                        when {
+                            path == "/bad-mirror" -> {
+                                out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                out.flush()
+                            }
+                            path == "/resolve/model.bin" -> {
+                                resolveHits.incrementAndGet()
+                                val loc = "http://127.0.0.1:$port/cdn/model.bin"
+                                out.write("HTTP/1.1 302 Found\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                out.flush()
+                            }
+                            path == "/cdn/model.bin" -> {
+                                if (rangeHdr != null && rangeHdr.startsWith("bytes=")) {
+                                    val spec = rangeHdr.removePrefix("bytes=").split("-")
+                                    val start = spec[0].toLong()
+                                    val end = if (spec.size > 1 && spec[1].isNotEmpty()) spec[1].toLong() else (payload.size - 1L)
+                                    if (start != 0L || end != 0L) rangeHits.incrementAndGet()
+                                    val len = (end - start + 1L).toInt()
+                                    val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                                        "Accept-Ranges: bytes\r\n" +
+                                        "Content-Range: bytes $start-$end/${payload.size}\r\n" +
+                                        "Content-Length: $len\r\nConnection: close\r\n\r\n"
+                                    out.write(hdr.toByteArray())
+                                    out.write(payload, start.toInt(), len)
+                                    out.flush()
+                                } else {
+                                    val hdr = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(hdr.toByteArray())
+                                    out.write(payload)
+                                    out.flush()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        acceptThread.start()
+
+        try {
+            // Pre-seed 4 completed 64 KiB chunks into .part + .part.meta to prove exact zero-redownload resume!
+            val dest = File(tempFolder.root, "out_parallel.bin")
+            val part = File(tempFolder.root, "out_parallel.bin.part")
+            val meta = File(tempFolder.root, "out_parallel.bin.part.meta")
+            val chunkSize = 65536L
+            val allChunks = ResumableHttpDownloader.computeChunkRanges(payload.size.toLong(), chunkSize)
+            assertEquals(11, allChunks.size)
+
+            RandomAccessFile(part, "rw").use { raf ->
+                raf.setLength(payload.size.toLong())
+                for (ci in listOf(0, 2, 5, 10)) {
+                    val c = allChunks[ci]
+                    raf.seek(c.start)
+                    raf.write(payload, c.start.toInt(), c.length.toInt())
+                }
+            }
+            ResumableHttpDownloader.ChunkMeta.save(
+                meta,
+                ResumableHttpDownloader.ChunkMeta(payload.size.toLong(), chunkSize, setOf(0, 2, 5, 10)),
+            )
+
+            // Primary fails with 503 -> seamlessly fails over to mirror (/resolve/model.bin -> 302 /cdn/model.bin)
+            val res = ResumableHttpDownloader.download(
+                url = "http://127.0.0.1:$port/bad-mirror",
+                mirrors = listOf("http://127.0.0.1:$port/resolve/model.bin"),
+                destFile = dest,
+                expectedSizeBytes = payload.size.toLong(),
+                expectedSha256 = expectedSha,
+                isCancelled = { false },
+                onProgress = {},
+                maxStreams = 8,
+                chunkSizeBytes = chunkSize,
+                parallelThresholdBytes = 131072L,
+                allowLoopbackForTest = true,
+            )
+
+            assertTrue("Expected parallel download success: ${res.error}", res.success)
+            assertTrue("Expected parallel Range mode used", res.parallelUsed)
+            assertEquals("Expected ONLY 1 HF resolve redirect call", 1, resolveHits.get())
+            assertEquals("Expected ONLY the 7 missing chunks fetched (0 re-downloads!)", 7, res.chunksDownloaded)
+            assertEquals(7, rangeHits.get())
+            assertEquals(expectedSha, res.sha256)
+            assertFalse("Expected .part.meta removed on verified completion", meta.exists())
+            assertArrayEquals(payload, dest.readBytes())
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun physicalMemTotalBlocksSub95GbEvenWithSwapAndCaps12GbTier() {
+        val raw8GbWithRamPlus = """
+            MemTotal:        8000000 kB
+            MemFree:         1200000 kB
+            MemAvailable:    5500000 kB
+            SwapTotal:       8388608 kB
+        """.trimIndent()
+        val parsed = MemoryGuard.parseProcMemInfo(raw8GbWithRamPlus)
+        assertEquals(7812L, parsed.memTotalMb)
+        assertEquals(5371L, parsed.memAvailMb)
+        assertEquals(8192L, parsed.swapTotalMb)
+
+        val tenGib = 10L * 1024L * 1024L * 1024L
+        // 8 GB phone with +8 GB OEM RAM Plus swap MUST still be blocked against physical MemTotal (< 9.5 GiB)
+        val blocked8Gb = MemoryGuard.evaluatePreflight(
+            memAvailMb = parsed.memAvailMb,
+            modelBytes = tenGib,
+            memTotalMb = parsed.memTotalMb,
+            swapTotalMb = parsed.swapTotalMb,
+        )
+        assertFalse(blocked8Gb.allowed)
+        assertTrue(blocked8Gb.reason.contains("Physical RAM too low"))
+        assertTrue(blocked8Gb.reason.contains("OEM Virtual RAM/Swap"))
+
+        // 12 GB phone (11.5 GiB physical, 9.2 GiB avail): allowed but strictly capped <= 6.5 GiB (6656 MiB)
+        val tier12Gb = MemoryGuard.evaluatePreflight(
+            memAvailMb = 9420L,
+            modelBytes = tenGib,
+            memTotalMb = 11776L,
+            swapTotalMb = 4096L,
+        )
+        assertTrue(tier12Gb.allowed)
+        assertTrue(
+            "Expected 12 GB tier cap <= 6656 MiB, got ${tier12Gb.recommendedRamBudgetMb}",
+            tier12Gb.recommendedRamBudgetMb <= 6656,
+        )
+        assertTrue(tier12Gb.reason.contains("12 GB tier cap"))
+
+        // 16 GB flagship (15.5 GiB physical, 12.0 GiB avail): unlocked above 6.5 GiB cap
+        val tier16Gb = MemoryGuard.evaluatePreflight(
+            memAvailMb = 12288L,
+            modelBytes = tenGib,
+            memTotalMb = 15872L,
+            swapTotalMb = 4096L,
+        )
+        assertTrue(tier16Gb.allowed)
+        assertTrue(
+            "Expected 16 GB flagship unlocked > 8192 MiB, got ${tier16Gb.recommendedRamBudgetMb}",
+            tier16Gb.recommendedRamBudgetMb > 8192,
+        )
+    }
+
+    @Test
+    fun lmkdSelfHealStepsDownBudgetAndCachesCpuFallbackOnProbeCrash() {
+        val exits = listOf(
+            LmkdExitEvent(
+                processName = "com.harmony.qwen4",
+                reason = ApplicationExitInfo.REASON_LOW_MEMORY,
+                status = 0,
+                timestampMs = 5_000L,
+                stateSummary = "ui",
+            ),
+            LmkdExitEvent(
+                processName = "com.harmony.qwen4:engine",
+                reason = ApplicationExitInfo.REASON_LOW_MEMORY,
+                status = 0,
+                timestampMs = 4_000L,
+                stateSummary = "phase=LOAD_WEIGHTS;budget=8192;port=8080",
+            ),
+        )
+        val heal1 = MemoryGuard.evaluateEngineExitHistory(
+            exits = exits,
+            lastHandledTs = 0L,
+            currentBudgetMb = 8192,
+        )
+        assertTrue(heal1.detectedCrash)
+        assertEquals(7168, heal1.newRamBudgetMb)
+        assertFalse(heal1.recommendCpuFallback)
+        assertEquals(4_000L, heal1.latestTimestampMs)
+        assertTrue(heal1.userBanner.contains("7168 MiB"))
+
+        // Idempotent when already handled
+        val replay = MemoryGuard.evaluateEngineExitHistory(
+            exits = exits,
+            lastHandledTs = 4_000L,
+            currentBudgetMb = 7168,
+        )
+        assertFalse(replay.detectedCrash)
+        assertEquals(7168, replay.newRamBudgetMb)
+
+        // SIGKILL(9) at floor stays clamped >= MIN_SELF_HEAL_BUDGET_MB
+        val floorHeal = MemoryGuard.evaluateEngineExitHistory(
+            exits = listOf(
+                LmkdExitEvent(
+                    processName = "com.harmony.qwen4:engine",
+                    reason = ApplicationExitInfo.REASON_SIGNALED,
+                    status = 9,
+                    timestampMs = 6_000L,
+                    stateSummary = "phase=SERVING",
+                ),
+            ),
+            lastHandledTs = 4_000L,
+            currentBudgetMb = 3584,
+        )
+        assertTrue(floorHeal.detectedCrash)
+        assertEquals(MemoryGuard.MIN_SELF_HEAL_BUDGET_MB, floorHeal.newRamBudgetMb)
+
+        // Native crash during phase=PROBE caches ARM64 CPU fallback cleanly
+        val probeCrash = MemoryGuard.evaluateEngineExitHistory(
+            exits = listOf(
+                LmkdExitEvent(
+                    processName = "com.harmony.qwen4:engine",
+                    reason = ApplicationExitInfo.REASON_CRASH_NATIVE,
+                    status = 11,
+                    timestampMs = 9_000L,
+                    stateSummary = "phase=PROBE;dsp=1",
+                ),
+            ),
+            lastHandledTs = 6_000L,
+            currentBudgetMb = 6144,
+        )
+        assertTrue(probeCrash.detectedCrash)
+        assertTrue(probeCrash.recommendCpuFallback)
+        assertEquals(6144, probeCrash.newRamBudgetMb)
+        assertTrue(probeCrash.userBanner.contains("ARM64 CPU fallback"))
+    }
+
+    @Test
+    fun fastRpcAeeErrorCodesMapToHumanDiagnosisAndSafeJniFallback() {
+        val codes = mapOf(
+            "0x80000414" to "AEE_EUNSUPPORTED",
+            "0x80000415" to "AEE_EPRIVLEVEL",
+            "0x80000481" to "AEE_EUNSIGNEDMOD",
+            "0x80000600" to "AEE_ERPC",
+            "0x8000040D" to "AEE_EBADSTATE",
+            "0x80000406" to "AEE_ENOSUCHMOD",
+        )
+        for ((hex, expectedName) in codes) {
+            val diag = FastRpcProbeResult.explainAeeError(hex, "", ok = false, stage = "open")
+            assertTrue("Expected $expectedName for $hex, got $diag", diag.contains(expectedName))
+        }
+
+        val okJson = """{"ok":true,"stage":"done","rc":0,"rc_hex":"0x0","has_cdsprpc":true,"dsp_device_present":true,"dsp_skel_found":true,"unsigned_pd_ok":true,"ping_ok":true,"vtcm_mb":8.0,"dma40_ok":true,"mem_total_mb":15872,"mem_avail_mb":11200,"swap_total_mb":4096}"""
+        val okRes = FastRpcProbeResult.fromJson(okJson)
+        assertTrue(okRes.ok)
+        assertTrue(okRes.unsignedPdOk)
+        assertTrue(okRes.pingOk)
+        assertTrue(okRes.dma40Ok)
+        assertEquals(8.0, okRes.vtcmMb, 0.01)
+        assertTrue(okRes.humanDiagnosis.contains("8.0 MiB VTCM"))
+        assertTrue(okRes.humanDiagnosis.contains("dma40 OK"))
+
+        val jvmProbe = FastRpcProbeResult.fromJson(HarmonyNative.safeProbeNpuFastRpc("/tmp"))
+        assertFalse(jvmProbe.ok)
+    }
+
+    @Test
+    fun endpointConfigValidatesHttpsAndDemoReplayStreamsThinkToolsAndContent() {
+        assertNull(EndpointConfig.validateCustomUrl("https://api.example.com/v1"))
+        assertNull(EndpointConfig.validateCustomUrl("http://127.0.0.1:8080/v1"))
+        assertNull(EndpointConfig.validateCustomUrl("http://localhost:8080"))
+        assertNotNull(EndpointConfig.validateCustomUrl(""))
+        assertNotNull(EndpointConfig.validateCustomUrl("http://198.51.100.10:8080/v1"))
+        assertNotNull(EndpointConfig.validateCustomUrl("http://api.example.com/v1"))
+
+        val customEp = EndpointConfig(mode = EndpointMode.CUSTOM_URL, customBaseUrl = "https://api.example.com")
+        assertEquals("https://api.example.com/v1/chat/completions", customEp.chatCompletionsUrl)
+        val customV1Ep = EndpointConfig(mode = EndpointMode.CUSTOM_URL, customBaseUrl = "https://api.example.com/v1/")
+        assertEquals("https://api.example.com/v1/chat/completions", customV1Ep.chatCompletionsUrl)
+
+        val img = MediaAttachment(MediaAttachment.Kind.IMAGE, "Test photo", listOf("data:image/jpeg;base64,AAAA"))
+        val events = runBlocking {
+            HarmonyApiClient().streamDemoPreview(
+                messages = listOf(WireChatMessage("user", "What is 17 x 23?", listOf(img))),
+                reasoningEffort = "medium",
+                delayMs = 0L,
+            ).toList()
+        }
+        assertTrue(events.any { it is ChatStreamEvent.ReasoningDelta })
+        assertTrue(events.any { it is ChatStreamEvent.ToolCallDelta && it.name == "harmony_preview_check" })
+        val fullText = events.filterIsInstance<ChatStreamEvent.ContentDelta>().joinToString("") { it.text }
+        assertTrue(fullText.contains("391"))
+        assertTrue(fullText.contains("Test photo"))
+        assertTrue(events.any { it is ChatStreamEvent.TelemetryUpdate && it.telemetry.backend == "preview-demo" })
+        assertTrue(events.any { it is ChatStreamEvent.UsageUpdate && it.totalTokens > 24 })
+        assertEquals(ChatStreamEvent.Done, events.last())
+    }
+
+    @Test
+    fun oemBackgroundGuidanceMapsMajorVendorsAndDownloadProgressBusWorks() {
+        assertTrue(OemBackgroundGuidance.forManufacturer("samsung").oemName.contains("Samsung"))
+        assertTrue(OemBackgroundGuidance.forManufacturer("Xiaomi").oemName.contains("HyperOS"))
+        assertTrue(OemBackgroundGuidance.forManufacturer("OnePlus").oemName.contains("ColorOS"))
+        assertTrue(OemBackgroundGuidance.forManufacturer("nubia").oemName.contains("RedMagic"))
+        assertTrue(OemBackgroundGuidance.forManufacturer("Google").steps.contains("App Info"))
+
+        DownloadProgressBus.clearAll()
+        val beforeCompleted = DownloadProgressBus.completedCount.value
+        DownloadProgressBus.update(
+            DownloadTransferStatus(
+                filename = "V4_fitq_10g_base.q4rm",
+                state = "RUNNING",
+                percent = 42,
+                bytesDone = 4_200_000_000L,
+                bytesTotal = 10_000_000_000L,
+                speedBps = 55_000_000L,
+                activeStreams = 8,
+                maxStreams = 8,
+                backend = "uidt",
+            ),
+        )
+        assertEquals(42, DownloadProgressBus.transfers.value["V4_fitq_10g_base.q4rm"]?.percent)
+        DownloadProgressBus.update(
+            DownloadTransferStatus(filename = "V4_fitq_10g_base.q4rm", state = "SUCCEEDED", percent = 100),
+        )
+        assertNull(DownloadProgressBus.transfers.value["V4_fitq_10g_base.q4rm"])
+        assertEquals(beforeCompleted + 1L, DownloadProgressBus.completedCount.value)
+
+        val j1 = ModelTransferJobService.jobIdFor("V4_fitq_10g_base.q4rm")
+        val j2 = ModelTransferJobService.jobIdFor("engram_page4k_q4.q4e2")
+        assertTrue(j1 in 7100..8123)
+        assertTrue(j2 in 7100..8123)
+        assertTrue(j1 != j2)
+    }
+
+    @Test
+    fun storageSummaryEnforcesTwoGibSafetyFloor() {
+        val tenGib = 10L * 1024L * 1024L * 1024L
+        val elevenGib = 11L * 1024L * 1024L * 1024L
+        val twelveGib = 12L * 1024L * 1024L * 1024L
+        assertEquals(2L * 1024L * 1024L * 1024L, ModelRepository.STORAGE_SAFETY_FLOOR_BYTES)
+
+        // 11 GiB free is NOT enough for a 10 GiB download because required + 2 GiB floor = 12 GiB
+        val tight = StorageSummary("/models", usedBytes = 0L, freeBytes = elevenGib, totalBytes = 256L * 1024 * 1024 * 1024)
+        assertFalse(tight.hasRoomFor(tenGib))
+
+        // 12 GiB free meets required + 2 GiB safety floor cleanly
+        val roomy = StorageSummary("/models", usedBytes = 0L, freeBytes = twelveGib, totalBytes = 256L * 1024 * 1024 * 1024)
+        assertTrue(roomy.hasRoomFor(tenGib))
+    }
+
+    @Test
+    fun repetitionLoopBreakerCatchesCharRunAndPhraseTailAndIgnoresNormalCode() {
+        // Normal prose and 3x repeat must NOT trigger
+        assertNull(RepetitionLoopBreaker.detect("Normal explanation with --- divider and clean code."))
+        assertNull(RepetitionLoopBreaker.detect("repeat phrase! repeat phrase! repeat phrase! "))
+
+        // 24x repeated character run MUST trigger and strip cleanly
+        val charSpam = "Result is ok: " + "x".repeat(24)
+        val charTrig = RepetitionLoopBreaker.detect(charSpam)
+        assertNotNull(charTrig)
+        assertTrue(charTrig is RepetitionLoopBreaker.LoopTrigger.CharRun)
+        assertEquals("Result is ok:", RepetitionLoopBreaker.stripTrailingLoop(charSpam, charTrig!!))
+
+        // 4x repeated 12..64 char phrase tail MUST trigger and strip duplicate copies
+        val phrase = "therefore we conclude "
+        val phraseSpam = "Intro text. " + phrase.repeat(4)
+        val phraseTrig = RepetitionLoopBreaker.detect(phraseSpam)
+        assertNotNull(phraseTrig)
+        assertTrue(phraseTrig is RepetitionLoopBreaker.LoopTrigger.PhraseRepeat)
+        val stripped = RepetitionLoopBreaker.stripTrailingLoop(phraseSpam, phraseTrig!!)
+        assertEquals("Intro text. therefore we conclude", stripped)
+    }
+
+    @Test
+    fun streamingThinkTrackerSplitsInlineTagsAutoCollapsesAndWiresBudgets() {
+        val tracker = StreamingThinkTracker()
+        val rOut = StringBuilder()
+        val cOut = StringBuilder()
+
+        // Split `<think>` and `</think>` awkwardly across tiny SSE chunks
+        val chunks = listOf("<th", "ink>Check ", "17*23=391", "</th", "ink>", "The answer ", "is 391.")
+        val times = listOf(1000L, 1200L, 2000L, 3100L, 4200L, 4300L, 4500L)
+        for (i in chunks.indices) {
+            val res = tracker.onContentDelta(chunks[i], times[i])
+            rOut.append(res.reasoningDelta)
+            cOut.append(res.contentDelta)
+            if (i < 5) {
+                assertFalse("Should not auto-collapse before first answer token", tracker.shouldAutoCollapse)
+            } else {
+                assertTrue("Must auto-collapse on first final-answer token", tracker.shouldAutoCollapse)
+            }
+        }
+        val tail = tracker.flushTail(4600L)
+        rOut.append(tail.reasoningDelta)
+        cOut.append(tail.contentDelta)
+
+        assertEquals("Check 17*23=391", rOut.toString())
+        assertEquals("The answer is 391.", cOut.toString())
+        assertEquals(3000L, tracker.elapsedThinkingMs(5000L))
+
+        // Verify ThinkingMode budgets and payload serialization
+        assertEquals(0, ThinkingMode.FAST.budgetTokens)
+        assertEquals(1536, ThinkingMode.THINK.budgetTokens)
+        assertEquals(4096, ThinkingMode.DEEP.budgetTokens)
+        assertEquals(64, VisionPreset.FAST.maxTokens)
+        assertEquals(128, VisionPreset.BALANCED.maxTokens)
+        assertEquals(256, VisionPreset.DETAILED.maxTokens)
+
+        val img = MediaAttachment(MediaAttachment.Kind.IMAGE, "Photo", listOf("data:image/jpeg;base64,AA"))
+        val reqJson = JSONObject(
+            HarmonyApiClient.buildChatRequestJson(
+                model = "qwen4-35b-a3b",
+                messages = listOf(WireChatMessage("user", "Inspect", listOf(img))),
+                reasoningEffort = ThinkingMode.THINK.wireEffort,
+                thinkingBudget = ThinkingMode.THINK.budgetTokens,
+                visionMaxTokens = VisionPreset.BALANCED.maxTokens,
+            ),
+        )
+        assertEquals(1536, reqJson.getInt("thinking_budget"))
+        assertTrue(reqJson.getJSONObject("chat_template_kwargs").getBoolean("enable_thinking"))
+        assertFalse(reqJson.has("enable_thinking"))
+        assertEquals(128, reqJson.getInt("vision_max_tokens"))
+    }
+
+    @Test
+    fun incrementalMarkdownParserHandlesHeadingsListsTablesFencesAndNoFlicker() {
+        val md = """
+            # Title Here
+
+            Hello **bold** and `code`.
+
+            - First bullet
+            - Second bullet
+
+            1. Step one
+            2. Step two
+
+            | Metric | Value |
+            | --- | --- |
+            | Decode | 26.4 tok/s |
+
+            ```kotlin
+            fun add(a: Int, b: Int) = a + b
+            ```
+
+            ```python
+            print("streaming unclosed
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(md)
+        assertEquals(7, blocks.size)
+        assertEquals(MdBlock.Heading(1, "Title Here"), blocks[0])
+        assertTrue(blocks[1] is MdBlock.Paragraph)
+        assertEquals(2, (blocks[2] as MdBlock.BulletList).items.size)
+        assertEquals(2, (blocks[3] as MdBlock.NumberedList).items.size)
+        val tbl = blocks[4] as MdBlock.Table
+        assertEquals(listOf("Metric", "Value"), tbl.headers)
+        assertEquals(listOf("Decode", "26.4 tok/s"), tbl.rows[0])
+        val closedCode = blocks[5] as MdBlock.CodeBlock
+        assertEquals("kotlin", closedCode.lang)
+        assertTrue(closedCode.closed)
+        assertTrue(closedCode.code.contains("fun add"))
+        val openCode = blocks[6] as MdBlock.CodeBlock
+        assertEquals("python", openCode.lang)
+        assertFalse(openCode.closed)
+
+        // Dangling inline markers stripped on live tail, closed markers preserved
+        assertEquals("Typing ", MarkdownParser.stripDanglingInlineMarkers("Typing **"))
+        assertEquals("Typing **bold**", MarkdownParser.stripDanglingInlineMarkers("Typing **bold**"))
+        assertEquals("Inline ", MarkdownParser.stripDanglingInlineMarkers("Inline `"))
+    }
+
+    @Test
+    fun chatHistoryStoreHelpersAutoTitleGroupBucketsFormatToolsAndExportMarkdown() {
+        assertEquals("Explain Hexagon v81 HVX", ChatHistoryStore.autoTitleFromPrompt("  Explain\nHexagon   v81 HVX  "))
+        assertEquals("Media: Video (4f)", ChatHistoryStore.autoTitleFromPrompt("", listOf("Video (4f)")))
+        assertTrue(ChatHistoryStore.autoTitleFromPrompt("a".repeat(80)).endsWith("…"))
+
+        val now = 1_765_500_000_000L
+        val day = 24L * 60L * 60L * 1000L
+        val convs = listOf(
+            ConversationSummary("c1", "Today chat", now - 1000L, now - 1000L),
+            ConversationSummary("c2", "Yesterday chat", now - day - 5000L, now - day - 5000L),
+            ConversationSummary("c3", "Week chat", now - 4 * day, now - 4 * day),
+            ConversationSummary("c4", "Old chat", now - 20 * day, now - 20 * day),
+        )
+        val grouped = ChatHistoryStore.groupByDateBucket(convs, nowMs = now)
+        assertEquals(listOf("Today", "Yesterday", "Previous 7 Days", "Older"), grouped.map { it.first })
+
+        // ToolCallFormatter safe fallback on malformed JSON + SQLite JSON round-trip
+        val validTool = ToolCallFormatter.formatSafe("""{"x":17,"y":23}""")
+        assertTrue(validTool.isValidJson)
+        assertTrue(validTool.text.contains("\"x\": 17"))
+        val brokenTool = ToolCallFormatter.formatSafe("""{"x": 17, "unclosed""")
+        assertFalse(brokenTool.isValidJson)
+        assertEquals("""{"x": 17, "unclosed""", brokenTool.text)
+
+        val tcList = listOf(ToolCallRecord(0, "id_1", "calc", """{"x":17}"""))
+        val decodedTc = ChatHistoryStore.decodeToolCallsJson(ChatHistoryStore.encodeToolCallsJson(tcList))
+        assertEquals(tcList, decodedTc)
+
+        // Context meter compact formatting
+        assertEquals("2.4K", ContextMeter.formatCompact(2400))
+        assertEquals("32K", ContextMeter.formatCompact(32000))
+        assertEquals("512", ContextMeter.formatCompact(512))
+
+        // Markdown conversation export includes <details> thinking, tool calls, and respects redacted flag
+        val md = ChatHistoryStore.exportConversationMarkdown(
+            title = "Math Check",
+            modelProfile = "V4_fitq_10g",
+            messages = listOf(
+                StoredMessage(convId = "c1", seq = 0, role = "user", content = "Compute 17*23"),
+                StoredMessage(
+                    convId = "c1",
+                    seq = 1,
+                    role = "assistant",
+                    content = "391",
+                    reasoning = "17*20 + 17*3 = 391",
+                    thinkingMs = 3200L,
+                    toolCalls = tcList,
+                ),
+                StoredMessage(
+                    convId = "c1",
+                    seq = 2,
+                    role = "assistant",
+                    content = "SECRET_SHOULD_NOT_EXPORT",
+                    flagged = true,
+                    redacted = true,
+                    flagCategory = "Inaccurate / Hallucination",
+                ),
+            ),
+        )
+        assertTrue(md.contains("# Math Check"))
+        assertTrue(md.contains("Thought for 3.2s"))
+        assertTrue(md.contains("// tool_call: calc"))
+        assertTrue(md.contains("391"))
+        assertFalse("Redacted output must NOT leak into Markdown export", md.contains("SECRET_SHOULD_NOT_EXPORT"))
+    }
+}

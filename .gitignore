@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Gradle & Android Studio build outputs
+.gradle/
+build/
+app/build/
+.cxx/
+.idea/
+*.iml
+local.properties
+captures/
+
+# Compiled native / Hexagon DSP blobs (staged via scripts/fetch_engine.{sh,ps1})
+app/src/main/jniLibs/
+app/src/main/assets/hexagon/
+*.so
+
+# Packaged Android binaries & release signing keys
+*.apk
+*.aab
+*.apks
+*.jks
+*.keystore
+*.p12
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

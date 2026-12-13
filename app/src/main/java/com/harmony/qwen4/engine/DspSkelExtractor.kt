@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.engine
+
+import android.content.Context
+import android.os.Build
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+
+/**
+ * Detects Qualcomm Hexagon DSP architecture once at startup (zero per-token cost) and
+ * atomically extracts the matching skeleton ELF into `context.filesDir/hexagon-dsp/libq4_dsp_skel.so`
+ * (mode 0644) with an arch+SHA-256 stamp:
+ *  - `assets/hexagon/v81/libq4_dsp_skel.so` -> SM8850 (Hexagon v81, Live-Silicon Verified)
+ *  - `assets/hexagon/v79/libq4_dsp_skel.so` -> SM8750 (Hexagon v79, Beta / Community-Tested)
+ *  - Non-Snapdragon / unsupported SoC -> never extracts a mismatched ELF; fails closed to ARM64 CPU.
+ *
+ * Keeping EM_QDSP6 ELFs strictly under `assets/hexagon/` avoids Google Play's 16 KB ARM64
+ * `jniLibs/arm64-v8a/` ELF verifier while remaining 100% compliant with Android 10–16 W^X.
+ */
+object DspSkelExtractor {
+    const val ASSET_PATH_V81 = "hexagon/v81/libq4_dsp_skel.so"
+    const val ASSET_PATH_V79 = "hexagon/v79/libq4_dsp_skel.so"
+    const val ASSET_PATH_LEGACY = "hexagon/libq4_dsp_skel.so"
+
+    const val OUTPUT_DIR_NAME = "hexagon-dsp"
+    const val SKEL_FILE_NAME = "libq4_dsp_skel.so"
+    private const val STAMP_FILE_NAME = "skel.sha256"
+
+    enum class SupportTier(val wire: String) {
+        VERIFIED_SM8850("VERIFIED_SM8850"),
+        BETA_SM8750("BETA_SM8750"),
+        UNSUPPORTED("UNSUPPORTED"),
+    }
+
+    data class SocProfile(
+        val tier: SupportTier,
+        val targetArch: String?,
+        val detectedSoc: String,
+        val badgeLabel: String,
+        val betaNote: String = "",
+    )
+
+    data class ExtractResult(
+        val dspDirPath: String,
+        val skelFilePath: String,
+        val skelPresent: Boolean,
+        val extractedFresh: Boolean,
+        val sha256: String,
+        val socProfile: SocProfile,
+        val selectedArch: String? = null,
+        val error: String? = null,
+    )
+
+    /**
+     * Pure deterministic SoC-to-Hexagon architecture mapper (unit-tested on JVM).
+     *
+     * Checks v81 (`SM8850` / `Kaanapali` / `sun_v2` / `v81`) strictly BEFORE v79
+     * (`SM8750` / `Pakala` / `sun` / `v79`) so `sun_v2` never misclassifies as `sun`.
+     */
+    fun resolveSocProfile(
+        socModel: String,
+        roSocModel: String = "",
+        boardPlatform: String = "",
+    ): SocProfile {
+        val rawCombined = listOf(socModel, roSocModel, boardPlatform)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
+        val displaySoc = rawCombined.firstOrNull() ?: "Unknown"
+        val lowerTokens = rawCombined.map { it.lowercase() }
+        val joined = lowerTokens.joinToString(" ")
+
+        val isV81 = lowerTokens.any { tok ->
+            tok.contains("sm8850") ||
+                tok.contains("kaanapali") ||
+                tok.contains("sun_v2") ||
+                tok == "v81" ||
+                tok.endsWith("_v81")
+        }
+        if (isV81) {
+            return SocProfile(
+                tier = SupportTier.VERIFIED_SM8850,
+                targetArch = "v81",
+                detectedSoc = displaySoc,
+                badgeLabel = "SM8850 Hexagon v81 • Verified",
+            )
+        }
+
+        val isV79 = lowerTokens.any { tok ->
+            tok.contains("sm8750") ||
+                tok.contains("pakala") ||
+                tok == "sun" ||
+                tok == "v79" ||
+                tok.endsWith("_v79")
+        } && !joined.contains("sun_v2")
+        if (isV79) {
+            return SocProfile(
+                tier = SupportTier.BETA_SM8750,
+                targetArch = "v79",
+                detectedSoc = displaySoc,
+                badgeLabel = "SM8750 Hexagon v79 • Beta (Community-Tested)",
+                betaNote = "SM8750 (Hexagon v79) is simulator-verified and community-tested (Beta).",
+            )
+        }
+
+        return SocProfile(
+            tier = SupportTier.UNSUPPORTED,
+            targetArch = null,
+            detectedSoc = displaySoc,
+            badgeLabel = "ARM64 CPU Mode (Unsupported NPU SoC: $displaySoc)",
+        )
+    }
+
+    fun detectDeviceSocProfile(): SocProfile {
+        val buildSoc = runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
+        val roSoc = readSystemProp("ro.soc.model")
+        val boardPlat = readSystemProp("ro.board.platform")
+            .ifBlank { runCatching { Build.BOARD.orEmpty() }.getOrDefault("") }
+        return resolveSocProfile(
+            socModel = buildSoc,
+            roSocModel = roSoc,
+            boardPlatform = boardPlat,
+        )
+    }
+
+    fun extractIfNeeded(context: Context, socOverride: SocProfile? = null): ExtractResult {
+        val soc = socOverride ?: detectDeviceSocProfile()
+        val outDir = File(context.filesDir, OUTPUT_DIR_NAME)
+        val outFile = File(outDir, SKEL_FILE_NAME)
+        val stampFile = File(outDir, STAMP_FILE_NAME)
+        val tmpFile = File(outDir, "$SKEL_FILE_NAME.tmp")
+
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            return ExtractResult(
+                dspDirPath = outDir.absolutePath,
+                skelFilePath = outFile.absolutePath,
+                skelPresent = false,
+                extractedFresh = false,
+                sha256 = "",
+                socProfile = soc,
+                error = "Failed to create ${outDir.absolutePath}",
+            )
+        }
+
+        val targetArch = soc.targetArch
+        if (targetArch == null) {
+            // Never leave a stale mismatched Hexagon ELF on an unsupported SoC
+            clearStaleSkel(outFile, stampFile)
+            return ExtractResult(
+                dspDirPath = outDir.absolutePath,
+                skelFilePath = outFile.absolutePath,
+                skelPresent = false,
+                extractedFresh = false,
+                sha256 = "",
+                socProfile = soc,
+                selectedArch = null,
+                error = "Unsupported NPU SoC (${soc.detectedSoc}); using ARM64 CPU fallback",
+            )
+        }
+
+        val assetCandidates = when (targetArch) {
+            "v81" -> listOf(ASSET_PATH_V81, ASSET_PATH_LEGACY)
+            // Strict safety rule: NEVER fall back to v81 or legacy v81 ELF on SM8750 (v79)!
+            "v79" -> listOf(ASSET_PATH_V79)
+            else -> emptyList()
+        }
+
+        var assetBytes: ByteArray? = null
+        for (assetPath in assetCandidates) {
+            assetBytes = try {
+                context.assets.open(assetPath).use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+            if (assetBytes != null && assetBytes.isNotEmpty()) break
+        }
+
+        if (assetBytes == null || assetBytes.isEmpty()) {
+            // Remove any stale extracted skel so libcdsprpc never loads a wrong-arch binary
+            clearStaleSkel(outFile, stampFile)
+            return ExtractResult(
+                dspDirPath = outDir.absolutePath,
+                skelFilePath = outFile.absolutePath,
+                skelPresent = false,
+                extractedFresh = false,
+                sha256 = "",
+                socProfile = soc,
+                selectedArch = null,
+                error = "Hexagon $targetArch skeleton not bundled in this build; CPU fallback active",
+            )
+        }
+
+        val expectedSha = sha256Hex(assetBytes)
+        val expectedStamp = "$targetArch:$expectedSha"
+        val cachedStamp = if (stampFile.isFile) stampFile.readText().trim() else ""
+        if (outFile.isFile && outFile.length() == assetBytes.size.toLong() && cachedStamp == expectedStamp) {
+            ensureWorldReadable0644(outFile)
+            return ExtractResult(
+                dspDirPath = outDir.absolutePath,
+                skelFilePath = outFile.absolutePath,
+                skelPresent = true,
+                extractedFresh = false,
+                sha256 = expectedSha,
+                socProfile = soc,
+                selectedArch = targetArch,
+            )
+        }
+
+        return try {
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(assetBytes)
+                fos.fd.sync()
+            }
+            ensureWorldReadable0644(tmpFile)
+            if (outFile.exists() && !outFile.delete()) {
+                // Overwrite fallback
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            ensureWorldReadable0644(outFile)
+            stampFile.writeText(expectedStamp)
+            ExtractResult(
+                dspDirPath = outDir.absolutePath,
+                skelFilePath = outFile.absolutePath,
+                skelPresent = true,
+                extractedFresh = true,
+                sha256 = expectedSha,
+                socProfile = soc,
+                selectedArch = targetArch,
+            )
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            ExtractResult(
+                dspDirPath = outDir.absolutePath,
+                skelFilePath = outFile.absolutePath,
+                skelPresent = false,
+                extractedFresh = false,
+                sha256 = "",
+                socProfile = soc,
+                selectedArch = null,
+                error = "Extraction failed: ${t.message}",
+            )
+        }
+    }
+
+    private fun clearStaleSkel(outFile: File, stampFile: File) {
+        runCatching { if (outFile.exists()) outFile.delete() }
+        runCatching { if (stampFile.exists()) stampFile.delete() }
+    }
+
+    private fun readSystemProp(key: String): String {
+        // 1. Fast reflection read if permitted
+        runCatching {
+            val cls = Class.forName("android.os.SystemProperties")
+            val get = cls.getMethod("get", String::class.java, String::class.java)
+            val v = get.invoke(null, key, "") as? String
+            if (!v.isNullOrBlank()) return v.trim()
+        }
+        // 2. Fallback read-only getprop invocation
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/getprop", key)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
+            proc.waitFor()
+            out
+        }.getOrDefault("")
+    }
+
+    private fun ensureWorldReadable0644(file: File) {
+        file.setReadable(true, false)
+        file.setWritable(true, true)
+        file.setExecutable(false, false)
+    }
+
+    internal fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format("%02x", b.toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+}
