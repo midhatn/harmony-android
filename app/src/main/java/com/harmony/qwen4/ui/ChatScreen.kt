@@ -9,6 +9,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,13 +34,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
@@ -47,8 +53,10 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
@@ -66,6 +74,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -94,8 +104,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -103,6 +118,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -357,8 +373,10 @@ fun ChatScreen(
                 }
             }
 
-            // 4-stage cold-start progress or engine status banner (static step bars — ZERO 120 Hz spinner!)
-            if (state.engineStatusBanner.isNotBlank()) {
+            // 4-stage cold-start progress or engine status banner (auto-hidden once 4/4 Ready is live)
+            if (state.engineStatusBanner.isNotBlank() &&
+                !(state.telemetry.running && state.engineStatusBanner.startsWith("4/4"))
+            ) {
                 ColdStartStatusBanner(banner = state.engineStatusBanner)
             }
 
@@ -462,154 +480,34 @@ fun ChatScreen(
                 }
             }
 
-            // 1-tap Reasoning Budget chip (Fast / Think / Deep) + Vision Preset + Vision Unloaded badge
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp)
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ThinkingMode.entries.forEach { mode ->
-                    val desc = "${mode.label} reasoning (${mode.budgetTokens} token budget)"
-                    FilterChip(
-                        selected = state.thinkingMode == mode,
-                        onClick = { vm.setThinkingMode(mode) },
-                        modifier = Modifier.semantics { contentDescription = desc },
-                        label = {
-                            Text(
-                                text = mode.label,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        },
-                        leadingIcon = if (mode != ThinkingMode.FAST) {
-                            { Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                        } else {
-                            null
-                        },
-                    )
-                }
-                FilterChip(
-                    selected = state.pendingAttachments.isNotEmpty(),
-                    onClick = {
-                        vm.cycleVisionPreset()
-                        onToast("Vision preset: ${state.visionPreset.next().label}")
-                    },
-                    label = {
-                        Text(
-                            text = "Vision ${state.visionPreset.shortLabel}",
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
-                    },
-                )
-                if (state.visionFreedNotice && !state.telemetry.visionLoaded) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(8.dp),
-                    ) {
-                        Text(
-                            text = "Vision unloaded · RAM freed",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-            }
-
-            // 4-frame Visual Thumbnail Preview Strip for attached photos & videos
-            if (state.pendingAttachments.isNotEmpty()) {
-                AttachmentThumbnailStrip(
-                    attachments = state.pendingAttachments,
-                    onRemove = { idx -> vm.removeAttachment(idx) },
-                )
-            }
-
-            // Composer row with Photo Picker, Camera, 4-frame Video, Voice Mic (0 perms) & Send/Stop
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                IconButton(
-                    onClick = {
-                        imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    modifier = Modifier.size(38.dp),
-                ) {
-                    Icon(Icons.Default.Image, contentDescription = "Attach photo", modifier = Modifier.size(20.dp))
-                }
-                IconButton(
-                    onClick = { cameraLauncher.launch(null) },
-                    modifier = Modifier.size(38.dp),
-                ) {
-                    Icon(Icons.Default.CameraAlt, contentDescription = "Camera capture", modifier = Modifier.size(20.dp))
-                }
-                IconButton(
-                    onClick = {
-                        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                    },
-                    modifier = Modifier.size(38.dp),
-                ) {
-                    Icon(Icons.Default.Videocam, contentDescription = "Attach 4-frame video", modifier = Modifier.size(20.dp))
-                }
-                OutlinedTextField(
-                    value = state.composerText,
-                    onValueChange = { vm.updateComposerText(it) },
-                    placeholder = { Text("Ask Qwen4 offline…", fontSize = 14.sp) },
-                    maxLines = 4,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(18.dp),
-                )
-                if (voiceAvailable && !state.isGenerating && state.composerText.isBlank()) {
-                    IconButton(
-                        onClick = {
-                            runCatching { voiceLauncher.launch(voiceIntent) }
-                                .onFailure { onToast("Voice input unavailable on this device") }
-                        },
-                        modifier = Modifier.size(40.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Mic,
-                            contentDescription = "Voice input",
-                            tint = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
-                }
-                Spacer(Modifier.width(4.dp))
-                if (state.isGenerating) {
-                    IconButton(onClick = { vm.abortGeneration() }) {
-                        Icon(
-                            Icons.Default.Stop,
-                            contentDescription = "Stop generating",
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                } else {
-                    IconButton(
-                        onClick = {
-                            stickToBottom = true
-                            vm.sendMessage()
-                        },
-                        enabled = state.composerText.isNotBlank() || state.pendingAttachments.isNotEmpty(),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Send",
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
+            // Unified sleek 2-row dark rounded composer bar (Antigravity / ChatGPT-grade UX)
+            UnifiedComposerBar(
+                state = state,
+                voiceAvailable = voiceAvailable,
+                onTextChange = { vm.updateComposerText(it) },
+                onPickGallery = {
+                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                onTakePhoto = { cameraLauncher.launch(null) },
+                onPickVideo = {
+                    videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                },
+                onRemoveAttachment = { idx -> vm.removeAttachment(idx) },
+                onSelectThinkingMode = { mode -> vm.setThinkingMode(mode) },
+                onCycleVisionPreset = {
+                    vm.cycleVisionPreset()
+                    onToast("Vision preset: ${state.visionPreset.next().label}")
+                },
+                onVoiceInput = {
+                    runCatching { voiceLauncher.launch(voiceIntent) }
+                        .onFailure { onToast("Voice input unavailable on this device") }
+                },
+                onSend = {
+                    stickToBottom = true
+                    vm.sendMessage()
+                },
+                onAbort = { vm.abortGeneration() },
+            )
         }
     }
 
@@ -634,6 +532,418 @@ fun ChatScreen(
                 vm.editAndResend(target.id, newText)
             },
         )
+    }
+}
+
+@Composable
+private fun UnifiedComposerBar(
+    state: HarmonyUiState,
+    voiceAvailable: Boolean,
+    onTextChange: (String) -> Unit,
+    onPickGallery: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onPickVideo: () -> Unit,
+    onRemoveAttachment: (Int) -> Unit,
+    onSelectThinkingMode: (ThinkingMode) -> Unit,
+    onCycleVisionPreset: () -> Unit,
+    onVoiceInput: () -> Unit,
+    onSend: () -> Unit,
+    onAbort: () -> Unit,
+) {
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var showThinkMenu by remember { mutableStateOf(false) }
+    var showModeMenu by remember { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+
+    val hasInput = state.composerText.isNotBlank() || state.pendingAttachments.isNotEmpty()
+    val contextFillFraction = (
+        state.contextUsedTokens.toFloat() / state.contextMaxTokens.coerceAtLeast(1).toFloat()
+    ).coerceIn(0f, 1f)
+    val ringArcColor = when {
+        contextFillFraction >= 0.90f -> Color(0xFFF87171)
+        contextFillFraction >= 0.75f -> Color(0xFFF59E0B)
+        else -> Color(0xFFCBD5E1)
+    }
+
+    val isNpuLive = state.telemetry.backend.contains("dsp", ignoreCase = true) ||
+        state.telemetry.backend.contains("hexagon", ignoreCase = true)
+    val shortModeLabel = when {
+        state.endpointMode == EndpointMode.DEMO_REPLAY -> "Demo"
+        state.endpointMode == EndpointMode.CUSTOM_URL -> "HTTPS"
+        isNpuLive || (!state.telemetry.running && state.socProfile.targetArch != null) -> "NPU"
+        else -> "CPU"
+    }
+    val runtimeDetailLabel = when {
+        state.endpointMode == EndpointMode.DEMO_REPLAY -> "Preview Demo (Offline)"
+        state.endpointMode == EndpointMode.CUSTOM_URL -> "Custom HTTPS Endpoint"
+        isNpuLive -> "Hexagon ${state.socProfile.targetArch ?: "v81"} NPU"
+        state.socProfile.targetArch != null -> "Hexagon ${state.socProfile.targetArch} NPU (Standby)"
+        else -> "ARM64 CPU Fallback"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+    ) {
+        if (state.visionFreedNotice && !state.telemetry.visionLoaded) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.padding(bottom = 6.dp),
+            ) {
+                Text(
+                    text = "Vision unloaded · RAM freed",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        Surface(
+            color = Color(0xFF121418),
+            shape = RoundedCornerShape(22.dp),
+            border = BorderStroke(1.dp, Color(0xFF2A2E38)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                // Attached photo / 4-frame video thumbnails neatly inside top of card
+                if (state.pendingAttachments.isNotEmpty()) {
+                    AttachmentThumbnailStrip(
+                        attachments = state.pendingAttachments,
+                        onRemove = onRemoveAttachment,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                // Top Row: Full-width borderless input
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (state.composerText.isEmpty()) {
+                        Text(
+                            text = "Ask Qwen4 anything…",
+                            color = Color(0xFF8B92A0),
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                        )
+                    }
+                    BasicTextField(
+                        value = state.composerText,
+                        onValueChange = onTextChange,
+                        textStyle = TextStyle(
+                            color = Color(0xFFF3F4F6),
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                        ),
+                        cursorBrush = SolidColor(Color(0xFFF3F4F6)),
+                        maxLines = 5,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
+                    )
+                }
+
+                // Bottom Action Row inside the same rounded card
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // Left: '+' attachment & vision menu
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable { showAttachMenu = true },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Attach media or configure vision",
+                                tint = Color(0xFFC9D1D9),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showAttachMenu,
+                            onDismissRequest = { showAttachMenu = false },
+                            containerColor = Color(0xFF1A1D24),
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Photo from Gallery", color = Color(0xFFF3F4F6), fontSize = 14.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Image, contentDescription = null, tint = Color(0xFFC9D1D9), modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickGallery()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Take Photo", color = Color(0xFFF3F4F6), fontSize = 14.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.CameraAlt, contentDescription = null, tint = Color(0xFFC9D1D9), modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onTakePhoto()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Attach Video (4 frames)", color = Color(0xFFF3F4F6), fontSize = 14.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Videocam, contentDescription = null, tint = Color(0xFFC9D1D9), modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickVideo()
+                                },
+                            )
+                            HorizontalDivider(color = Color(0xFF2A2E38))
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Vision Budget: ${state.visionPreset.shortLabel}",
+                                        color = Color(0xFF38BDF8),
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Visibility, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onCycleVisionPreset()
+                                },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.width(2.dp))
+
+                    // Left: Two-tone 'Qwen4' + Thinking Mode dropdown
+                    Box {
+                        val thinkDesc = "Qwen4 ${state.thinkingMode.label} (${state.thinkingMode.budgetTokens} token budget)"
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showThinkMenu = true }
+                                .semantics { contentDescription = thinkDesc }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Qwen4",
+                                color = Color(0xFFE5E7EB),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = state.thinkingMode.label,
+                                color = Color(0xFF8B92A0),
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = Color(0xFF8B92A0),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showThinkMenu,
+                            onDismissRequest = { showThinkMenu = false },
+                            containerColor = Color(0xFF1A1D24),
+                        ) {
+                            ThinkingMode.entries.forEach { mode ->
+                                val itemLabel = when (mode) {
+                                    ThinkingMode.FAST -> "Fast · Instant"
+                                    ThinkingMode.THINK -> "Think · 1536 tok"
+                                    ThinkingMode.DEEP -> "Deep · 4096 tok"
+                                }
+                                DropdownMenuItem(
+                                    text = { Text(itemLabel, color = Color(0xFFF3F4F6), fontSize = 14.sp) },
+                                    trailingIcon = if (state.thinkingMode == mode) {
+                                        {
+                                            Icon(
+                                                Icons.Default.Check,
+                                                contentDescription = "Selected",
+                                                tint = Color(0xFF38BDF8),
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        showThinkMenu = false
+                                        onSelectThinkingMode(mode)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    // Right side: Compact mode pill, static context ring, voice mic, white circular action button
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        // Compact Mode Pill ("NPU" / "CPU" / "Demo" / "HTTPS")
+                        Box {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showModeMenu = true }
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = Color(0xFFC9D1D9),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(2.dp))
+                                Text(
+                                    text = shortModeLabel,
+                                    color = Color(0xFFC9D1D9),
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = Color(0xFF8B92A0),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showModeMenu,
+                                onDismissRequest = { showModeMenu = false },
+                                containerColor = Color(0xFF1A1D24),
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(runtimeDetailLabel, color = Color(0xFF34D399), fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                                    onClick = { showModeMenu = false },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Vision: ${state.visionPreset.label} (tap to cycle)", color = Color(0xFFF3F4F6), fontSize = 13.sp) },
+                                    onClick = {
+                                        showModeMenu = false
+                                        onCycleVisionPreset()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Loop Guard: O(1) Active", color = Color(0xFF8B92A0), fontSize = 12.sp) },
+                                    onClick = { showModeMenu = false },
+                                )
+                            }
+                        }
+
+                        // Static 18.dp Context Usage Ring (ZERO animation / 0% decode overhead)
+                        val ctxRingDesc = "Context ${ContextMeter.formatCompact(state.contextUsedTokens)} of ${ContextMeter.formatCompact(state.contextMaxTokens)} tokens"
+                        Canvas(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .semantics { contentDescription = ctxRingDesc },
+                        ) {
+                            val strokePx = 2.dp.toPx()
+                            val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round)
+                            drawCircle(
+                                color = Color(0xFF2F3542),
+                                style = strokeStyle,
+                            )
+                            val sweep = (contextFillFraction * 360f).coerceAtLeast(if (state.contextUsedTokens > 0) 12f else 0f)
+                            if (sweep > 0f) {
+                                drawArc(
+                                    color = ringArcColor,
+                                    startAngle = -90f,
+                                    sweepAngle = sweep,
+                                    useCenter = false,
+                                    style = strokeStyle,
+                                )
+                            }
+                        }
+
+                        // Voice Mic Icon (zero RECORD_AUDIO permission via RecognizerIntent)
+                        if (voiceAvailable && !state.isGenerating) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onVoiceInput() },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = "Voice input",
+                                    tint = Color(0xFFC9D1D9),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+
+                        // High-Contrast 34.dp White Circular Action Button (Stop / Send / GraphicEq)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFF3F4F6))
+                                .clickable {
+                                    when {
+                                        state.isGenerating -> onAbort()
+                                        hasInput -> onSend()
+                                        voiceAvailable -> onVoiceInput()
+                                        else -> runCatching { focusRequester.requestFocus() }
+                                    }
+                                },
+                        ) {
+                            when {
+                                state.isGenerating -> Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = "Stop generating",
+                                    tint = Color(0xFF0B0D11),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                hasInput -> Icon(
+                                    imageVector = Icons.Default.ArrowUpward,
+                                    contentDescription = "Send",
+                                    tint = Color(0xFF0B0D11),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = "Voice chat",
+                                    tint = Color(0xFF0B0D11),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
