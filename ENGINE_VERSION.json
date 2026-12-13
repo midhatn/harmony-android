@@ -1,5 +1,5 @@
 {
-  "engine_release_tag": "v0.4.0-arm24a",
+  "engine_release_tag": "v0.5.0-arm27b",
   "engine_repo": "https://github.com/midhatn/harmony-hexagon-v81",
   "android_repo": "https://github.com/midhatn/harmony-android",
   "model_hub": "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81",
@@ -8,26 +8,26 @@
       "filename": "libharmony_engine.so",
       "local_relpath": "src/build/libharmony_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_engine.so",
-      "size_bytes": 751568,
-      "sha256": "1461aee7a74008940aef990ecc0601c58725fffdf151849a832974e782edbc2b",
+      "size_bytes": 1127496,
+      "sha256": "df9ddb4f0e89743037e998d8533bc3e9e062f01cf135c7341850d4aacffbc9d5",
       "required": true
     },
     "dsp_v81": {
-      "filename": "arm24a_fitq4code_v81.so",
-      "local_relpath": "dsp/build/arm24a_fitq4code_v81.so",
+      "filename": "arm27b_pad3to4_v81.so",
+      "local_relpath": "dsp/build/arm27b_pad3to4_v81.so",
       "fallback_local_relpath": "dsp/build/libq4_dsp_skel.so",
       "stage_relpath": "app/src/main/assets/hexagon/v81/libq4_dsp_skel.so",
-      "size_bytes": 894496,
-      "sha256": "a74b864f695cd678a176bdf8d9feb2b290eeb3663bbc36ed0dc0ab149874df2e",
+      "size_bytes": 975264,
+      "sha256": "9bb86d54804f07befd59543d7b38542235b54c184f9f8585a357270f8f03a1ff",
       "required": true
     },
     "dsp_v79": {
-      "filename": "arm24a_fitq4code_v79.so",
-      "local_relpath": "dsp/build/arm24a_fitq4code_v79.so",
+      "filename": "arm27b_pad3to4_v79.so",
+      "local_relpath": "dsp/build/arm27b_pad3to4_v79.so",
       "fallback_local_relpath": "dsp/build/libq4_dsp_skel_v79.so",
       "stage_relpath": "app/src/main/assets/hexagon/v79/libq4_dsp_skel.so",
-      "size_bytes": 894656,
-      "sha256": "39ca05a3982b85f4d33760477592782672abbd9abe2d4fe368239dad36f77737",
+      "size_bytes": 967104,
+      "sha256": "cd71b666cc37505be1decf1fe64490f139408512b774d3eefecb008e5184752c",
       "required": false
     }
   }
