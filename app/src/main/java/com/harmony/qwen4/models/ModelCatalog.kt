@@ -29,10 +29,26 @@ enum class ModelRole(val wire: String, val label: String) {
     }
 }
 
-enum class EngramChoice(val label: String) {
-    Q4_FAST("10.57 GB Q4 Engram (Recommended)"),
-    I8_MAX("21.14 GB INT8 Max-Fidelity Engram"),
-    NONE("Skip Engram (Smallest Download)"),
+enum class EngramChoice(
+    val label: String,
+    val subtitle: String,
+    val chipLabel: String,
+) {
+    Q4_FAST(
+        label = "Compact / Fast Download (Default · ~21 GB)",
+        subtitle = "10.57 GB Q4 Lloyd-4 — 95.5% Top-1, 0.015 KL, 1.87× RAM cache",
+        chipLabel = "Compact (~21 GB)",
+    ),
+    I8_MAX(
+        label = "Max Intelligence (INT8 · ~32 GB)",
+        subtitle = "21.14 GB INT8 — 96.0% Top-1, 0.010 KL (43.9 dB SQNR)",
+        chipLabel = "Max Intel (~32 GB)",
+    ),
+    NONE(
+        label = "Skip Engram (Smallest Download)",
+        subtitle = "Trunk + Tokenizer only (~11 GB total)",
+        chipLabel = "No Engram",
+    ),
 }
 
 data class ModelArtifact(
@@ -117,12 +133,12 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "engram_q4",
-            name = "Engram Page-4K Q4 Lloyd (10.57 GB • Recommended)",
+            name = "Engram Q4 Lloyd-4 — Compact / Fast Download (10.57 GB • Default)",
             filename = "engram_page4k_q4.q4e2",
             role = ModelRole.ENGRAM,
             sizeBytes = 10_570_530_816L,
             sha256 = "",
-            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (10.57 GB, 62 rows/4K page, 1.87x denser RAM cache).",
+            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~21 GB bundle): 95.5% Top-1, 0.015 Macro KL, 1.87× denser 906K-row RAM cache.",
             required = false,
             recommended = true,
         ),
@@ -150,12 +166,12 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "engram_q4e2",
-            name = "Engram Page-4K INT8 Max-Fidelity (21.14 GB)",
+            name = "Engram INT8 — Max Intelligence (21.14 GB)",
             filename = "engram_page4k_i8.q4e2",
             role = ModelRole.ENGRAM,
             sizeBytes = 21_141_061_632L,
             sha256 = "",
-            description = "Maximum-fidelity 8-bit 0-RAM UFS 4.1 O_DIRECT n-gram table (~21.14 GB).",
+            description = "Max-Intelligence 0-RAM UFS 4.1 O_DIRECT Engram (~32 GB bundle): 96.0% Top-1, 0.010 Macro KL (43.9 dB SQNR).",
             required = false,
             recommended = false,
         ),

@@ -1414,6 +1414,36 @@ private fun WelcomeOnboardingCard(
                     )
                 }
 
+                // 1-tap Engram Quality vs Download Size selector (Compact ~21 GB default vs Max Intelligence ~32 GB)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(EngramChoice.Q4_FAST, EngramChoice.I8_MAX).forEach { choice ->
+                            FilterChip(
+                                selected = state.onboardingEngram == choice,
+                                onClick = { vm.setOnboardingOptions(engram = choice) },
+                                label = {
+                                    Text(
+                                        text = choice.chipLabel,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    Text(
+                        text = state.onboardingEngram.subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
                 // Expandable Customize Bundle section (Q4 10.57 GB vs INT8 21.14 GB Engram + Vision/DFlash2)
                 Row(
                     modifier = Modifier
@@ -1447,7 +1477,14 @@ private fun WelcomeOnboardingCard(
                                     selected = state.onboardingEngram == choice,
                                     onClick = { vm.setOnboardingOptions(engram = choice) },
                                 )
-                                Text(choice.label, style = MaterialTheme.typography.bodySmall)
+                                Column {
+                                    Text(choice.label, style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        choice.subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                         Row(

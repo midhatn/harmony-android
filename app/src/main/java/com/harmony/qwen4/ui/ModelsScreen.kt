@@ -136,6 +136,11 @@ fun ModelsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        text = "Engram Choice: Compact Q4 (10.57 GB · 95.5% Top-1, 0.015 KL, 1.87× RAM cache) or Max Intelligence INT8 (21.14 GB · 96.0% Top-1, 0.010 KL).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
