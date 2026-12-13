@@ -297,6 +297,21 @@ object ToolCallFormatter {
 }
 
 /**
+ * Native Harmony context window presets (16K hot RAM ~138 MiB + lazy 4K UFS KV spill above 16K).
+ */
+enum class ContextPreset(
+    val tokens: Int,
+    val shortLabel: String,
+    val menuLabel: String,
+) {
+    K8(8_192, "8K", "8K"),
+    K32(32_768, "32K", "32K (Default)"),
+    K128(131_072, "128K", "128K"),
+    K256(262_144, "256K", "256K"),
+    M1(1_048_576, "1M", "1M (Native)");
+}
+
+/**
  * Lightweight context-window estimator used for the top-bar `2.4K / 32K` meter & 85% soft warning.
  */
 object ContextMeter {
@@ -308,6 +323,9 @@ object ContextMeter {
     }
 
     fun formatCompact(tokens: Int): String = when {
+        tokens >= 1_048_576 && tokens % 1_048_576 == 0 -> "${tokens / 1_048_576}M"
+        tokens >= 1_000_000 -> String.format("%.1fM", tokens / 1_048_576.0)
+        tokens >= 1_024 && tokens % 1_024 == 0 -> "${tokens / 1_024}K"
         tokens >= 10_000 -> String.format("%.0fK", tokens / 1000.0)
         tokens >= 1_000 -> String.format("%.1fK", tokens / 1000.0)
         else -> tokens.toString()

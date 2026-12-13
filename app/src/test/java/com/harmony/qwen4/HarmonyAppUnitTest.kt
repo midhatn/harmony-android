@@ -5,6 +5,7 @@ import android.app.ApplicationExitInfo
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ChatStreamEvent
 import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
@@ -1011,5 +1012,28 @@ class HarmonyAppUnitTest {
         assertTrue(md.contains("// tool_call: calc"))
         assertTrue(md.contains("391"))
         assertFalse("Redacted output must NOT leak into Markdown export", md.contains("SECRET_SHOULD_NOT_EXPORT"))
+    }
+
+    @Test
+    fun contextWindowSupportsOneMillionClampAndPowerOfTwoLabels() {
+        assertEquals(32_768, HarmonyPreferences.DEFAULT_MAX_CONTEXT)
+        assertEquals(1_048_576, HarmonyPreferences.MAX_CONTEXT_LIMIT)
+        assertEquals(1_024, HarmonyPreferences.clampMaxContext(256))
+        assertEquals(32_768, HarmonyPreferences.clampMaxContext(32_768))
+        assertEquals(1_048_576, HarmonyPreferences.clampMaxContext(1_048_576))
+        assertEquals(1_048_576, HarmonyPreferences.clampMaxContext(2_097_152))
+
+        // Exact power-of-two context labels (no awkward 8.2K or 33K!)
+        assertEquals("8K", ContextMeter.formatCompact(8_192))
+        assertEquals("32K", ContextMeter.formatCompact(32_768))
+        assertEquals("128K", ContextMeter.formatCompact(131_072))
+        assertEquals("256K", ContextMeter.formatCompact(262_144))
+        assertEquals("1M", ContextMeter.formatCompact(1_048_576))
+
+        // Verify all 5 UI presets align 1:1 with formatter
+        assertEquals(listOf("8K", "32K", "128K", "256K", "1M"), ContextPreset.entries.map { it.shortLabel })
+        for (preset in ContextPreset.entries) {
+            assertEquals(preset.shortLabel, ContextMeter.formatCompact(preset.tokens))
+        }
     }
 }

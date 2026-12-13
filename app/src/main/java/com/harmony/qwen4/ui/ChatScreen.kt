@@ -126,6 +126,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.MediaAttachment
@@ -494,6 +495,20 @@ fun ChatScreen(
                 },
                 onRemoveAttachment = { idx -> vm.removeAttachment(idx) },
                 onSelectThinkingMode = { mode -> vm.setThinkingMode(mode) },
+                onSelectMaxContext = { tokens ->
+                    val label = ContextMeter.formatCompact(tokens)
+                    vm.setMaxContext(tokens)
+                    if (state.telemetry.running) {
+                        onToast("Context set to $label — tap Apply & Restart Engine to activate")
+                    } else {
+                        onToast("Context window set to $label")
+                    }
+                },
+                onApplyMaxContextRestart = {
+                    onRequestNotifications()
+                    vm.applyMaxContextAndRestart(state.contextMaxTokens)
+                    onToast("Restarting engine with ${ContextMeter.formatCompact(state.contextMaxTokens)} context…")
+                },
                 onCycleVisionPreset = {
                     vm.cycleVisionPreset()
                     onToast("Vision preset: ${state.visionPreset.next().label}")
@@ -545,6 +560,8 @@ private fun UnifiedComposerBar(
     onPickVideo: () -> Unit,
     onRemoveAttachment: (Int) -> Unit,
     onSelectThinkingMode: (ThinkingMode) -> Unit,
+    onSelectMaxContext: (Int) -> Unit,
+    onApplyMaxContextRestart: () -> Unit,
     onCycleVisionPreset: () -> Unit,
     onVoiceInput: () -> Unit,
     onSend: () -> Unit,
@@ -553,6 +570,7 @@ private fun UnifiedComposerBar(
     var showAttachMenu by remember { mutableStateOf(false) }
     var showThinkMenu by remember { mutableStateOf(false) }
     var showModeMenu by remember { mutableStateOf(false) }
+    var showContextMenu by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
 
     val hasInput = state.composerText.isNotBlank() || state.pendingAttachments.isNotEmpty()
@@ -860,28 +878,117 @@ private fun UnifiedComposerBar(
                             }
                         }
 
-                        // Static 18.dp Context Usage Ring (ZERO animation / 0% decode overhead)
-                        val ctxRingDesc = "Context ${ContextMeter.formatCompact(state.contextUsedTokens)} of ${ContextMeter.formatCompact(state.contextMaxTokens)} tokens"
-                        Canvas(
-                            modifier = Modifier
-                                .size(18.dp)
-                                .semantics { contentDescription = ctxRingDesc },
-                        ) {
-                            val strokePx = 2.dp.toPx()
-                            val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round)
-                            drawCircle(
-                                color = Color(0xFF2F3542),
-                                style = strokeStyle,
-                            )
-                            val sweep = (contextFillFraction * 360f).coerceAtLeast(if (state.contextUsedTokens > 0) 12f else 0f)
-                            if (sweep > 0f) {
-                                drawArc(
-                                    color = ringArcColor,
-                                    startAngle = -90f,
-                                    sweepAngle = sweep,
-                                    useCenter = false,
-                                    style = strokeStyle,
+                        // Interactive Static 18.dp Context Usage Ring -> opens 8K / 32K / 128K / 256K / 1M menu (ZERO animation)
+                        Box {
+                            val ctxUsedStr = ContextMeter.formatCompact(state.contextUsedTokens)
+                            val ctxMaxStr = ContextMeter.formatCompact(state.contextMaxTokens)
+                            val ctxRingDesc = "Context $ctxUsedStr of $ctxMaxStr tokens — tap to change window"
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showContextMenu = true }
+                                    .semantics { contentDescription = ctxRingDesc },
+                            ) {
+                                Canvas(modifier = Modifier.size(18.dp)) {
+                                    val strokePx = 2.dp.toPx()
+                                    val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                    drawCircle(
+                                        color = Color(0xFF2F3542),
+                                        style = strokeStyle,
+                                    )
+                                    val sweep = (contextFillFraction * 360f).coerceAtLeast(if (state.contextUsedTokens > 0) 12f else 0f)
+                                    if (sweep > 0f) {
+                                        drawArc(
+                                            color = ringArcColor,
+                                            startAngle = -90f,
+                                            sweepAngle = sweep,
+                                            useCenter = false,
+                                            style = strokeStyle,
+                                        )
+                                    }
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showContextMenu,
+                                onDismissRequest = { showContextMenu = false },
+                                containerColor = Color(0xFF1A1D24),
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Ctx $ctxUsedStr / $ctxMaxStr",
+                                                color = Color(0xFFF3F4F6),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = "16K hot RAM (~138 MiB) + lazy 4K UFS spill above 16K",
+                                                color = Color(0xFF8B92A0),
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    },
+                                    onClick = { showContextMenu = false },
                                 )
+                                HorizontalDivider(color = Color(0xFF2A2E38))
+                                ContextPreset.entries.forEach { preset ->
+                                    val selected = state.contextMaxTokens == preset.tokens
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = preset.menuLabel,
+                                                color = Color(0xFFF3F4F6),
+                                                fontSize = 14.sp,
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    Icons.Default.Check,
+                                                    contentDescription = "Active context window",
+                                                    tint = Color(0xFF34D399),
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            onSelectMaxContext(preset.tokens)
+                                            if (!state.telemetry.running) {
+                                                showContextMenu = false
+                                            }
+                                        },
+                                    )
+                                }
+                                if (state.telemetry.running) {
+                                    HorizontalDivider(color = Color(0xFF2A2E38))
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Apply & Restart Engine",
+                                                color = Color(0xFF38BDF8),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.Refresh,
+                                                contentDescription = null,
+                                                tint = Color(0xFF38BDF8),
+                                                modifier = Modifier.size(17.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showContextMenu = false
+                                            onApplyMaxContextRestart()
+                                        },
+                                    )
+                                }
                             }
                         }
 

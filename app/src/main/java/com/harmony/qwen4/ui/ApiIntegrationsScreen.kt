@@ -58,6 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.models.ModelCatalog
@@ -195,6 +197,58 @@ fun ApiIntegrationsScreen(
                             checked = state.keepEngineLoaded,
                             onCheckedChange = { vm.setKeepEngineLoaded(it) },
                         )
+                    }
+
+                    // Context Window Preset Selector (8K / 32K / 128K / 256K / 1M Native Lazy UFS Spill)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Context Window (${ContextMeter.formatCompact(state.contextMaxTokens)})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "16K hot RAM (~138 MiB) + lazy 4K UFS spill above 16K (0 B disk until >16K).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ContextPreset.entries.forEach { preset ->
+                                FilterChip(
+                                    selected = state.contextMaxTokens == preset.tokens,
+                                    onClick = {
+                                        vm.setMaxContext(preset.tokens)
+                                        if (state.telemetry.running) {
+                                            onToast("Context set to ${preset.shortLabel} — tap Apply & Restart Engine")
+                                        } else {
+                                            onToast("Context window set to ${preset.shortLabel}")
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = preset.shortLabel,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                        if (state.telemetry.running) {
+                            OutlinedButton(
+                                onClick = {
+                                    onRequestNotifications()
+                                    vm.applyMaxContextAndRestart(state.contextMaxTokens)
+                                    onToast("Restarting engine with ${ContextMeter.formatCompact(state.contextMaxTokens)} context…")
+                                },
+                            ) {
+                                Text("Apply & Restart Engine (${ContextMeter.formatCompact(state.contextMaxTokens)})")
+                            }
+                        }
                     }
                 }
             }

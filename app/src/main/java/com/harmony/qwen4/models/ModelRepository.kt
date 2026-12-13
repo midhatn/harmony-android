@@ -97,7 +97,12 @@ class ModelRepository(private val context: Context) {
             val entries = dir.listFiles() ?: continue
             for (f in entries) {
                 if (!f.isFile) continue
-                if (f.name.endsWith(".part.meta") || f.name.endsWith(".import.tmp") || f.name.endsWith(".tmp")) {
+                if (f.name.endsWith(".part.meta") ||
+                    f.name.endsWith(".import.tmp") ||
+                    f.name.endsWith(".tmp") ||
+                    f.name.endsWith(".q4kv", ignoreCase = true) ||
+                    f.name.startsWith(".harmony_kv_spill")
+                ) {
                     continue
                 }
                 val isPart = f.name.endsWith(".part")

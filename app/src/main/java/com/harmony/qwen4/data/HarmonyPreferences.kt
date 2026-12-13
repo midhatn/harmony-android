@@ -40,8 +40,8 @@ class HarmonyPreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_EFFORT, value).apply()
 
     var maxContext: Int
-        get() = prefs.getInt(KEY_MAX_CONTEXT, 8192).coerceIn(1024, 131072)
-        set(value) = prefs.edit().putInt(KEY_MAX_CONTEXT, value.coerceIn(1024, 131072)).apply()
+        get() = clampMaxContext(prefs.getInt(KEY_MAX_CONTEXT, DEFAULT_MAX_CONTEXT))
+        set(value) = prefs.edit().putInt(KEY_MAX_CONTEXT, clampMaxContext(value)).apply()
 
     var ramBudgetMb: Int
         get() = prefs.getInt(KEY_RAM_BUDGET_MB, 0)
@@ -111,6 +111,11 @@ class HarmonyPreferences(context: Context) {
         const val PREFS_NAME = "harmony_qwen4_prefs"
         const val DEFAULT_PORT = 8080
         const val MIN_LAN_KEY_LENGTH = 24
+        const val MIN_CONTEXT = 1024
+        const val DEFAULT_MAX_CONTEXT = 32_768
+        const val MAX_CONTEXT_LIMIT = 1_048_576
+
+        fun clampMaxContext(tokens: Int): Int = tokens.coerceIn(MIN_CONTEXT, MAX_CONTEXT_LIMIT)
 
         private const val KEY_PORT = "port"
         private const val KEY_LAN_ENABLED = "lan_enabled"

@@ -127,7 +127,7 @@ data class HarmonyUiState(
     val activeConversationTitle: String = "New Chat",
     val historySearchQuery: String = "",
     val contextUsedTokens: Int = 0,
-    val contextMaxTokens: Int = 8192,
+    val contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
     val showContextWarning: Boolean = false,
     val composerText: String = "",
     val pendingAttachments: List<MediaAttachment> = emptyList(),
@@ -579,6 +579,28 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setKeepEngineLoaded(enabled: Boolean) {
         prefs.keepEngineLoaded = enabled
         _ui.update { it.copy(keepEngineLoaded = enabled) }
+    }
+
+    fun setMaxContext(tokens: Int) {
+        val clamped = HarmonyPreferences.clampMaxContext(tokens)
+        prefs.maxContext = clamped
+        _ui.update { cur ->
+            cur.copy(
+                contextMaxTokens = clamped,
+                showContextWarning = cur.contextUsedTokens >= (clamped * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+            )
+        }
+    }
+
+    fun applyMaxContextAndRestart(tokens: Int) {
+        setMaxContext(tokens)
+        if (_ui.value.telemetry.running) {
+            viewModelScope.launch {
+                stopEngine()
+                delay(600L)
+                startEngine()
+            }
+        }
     }
 
     fun handleIncomingShareText(text: String) {
