@@ -6,6 +6,7 @@ import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * Detects Qualcomm Hexagon DSP architecture once at startup (zero per-token cost) and
@@ -278,21 +279,17 @@ object DspSkelExtractor {
     }
 
     private fun readSystemProp(key: String): String {
-        // 1. Fast reflection read if permitted
-        runCatching {
-            val cls = Class.forName("android.os.SystemProperties")
-            val get = cls.getMethod("get", String::class.java, String::class.java)
-            val v = get.invoke(null, key, "") as? String
-            if (!v.isNullOrBlank()) return v.trim()
-        }
-        // 2. Fallback read-only getprop invocation
+        // Use official bounded read-only getprop (zero hidden non-SDK reflection)
         return runCatching {
             val proc = ProcessBuilder("/system/bin/getprop", key)
                 .redirectErrorStream(true)
                 .start()
-            val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
-            proc.waitFor()
-            out
+            val finished = proc.waitFor(2, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return ""
+            }
+            proc.inputStream.bufferedReader().use { it.readText().trim() }
         }.getOrDefault("")
     }
 

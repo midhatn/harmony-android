@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,10 +51,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,19 +65,26 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.R
+import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.FeatureConsent
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
+import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
@@ -90,12 +100,15 @@ fun ApiIntegrationsScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val strings = LocalAppStrings.current
     var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
     var customInstrInput by remember(state.customInstructions) { mutableStateOf(state.customInstructions) }
     var customSearchInput by remember(state.customSearchEndpoint) { mutableStateOf(state.customSearchEndpoint) }
-    var showDevTools by remember { mutableStateOf(false) }
+    var tavilyKeyInput by remember { mutableStateOf("") }
+    var showDevTools by rememberSaveable { mutableStateOf(false) }
+    var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
         clipboard.setText(AnnotatedString(text))
@@ -134,7 +147,7 @@ fun ApiIntegrationsScreen(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to chat")
             }
             Text(
-                text = "Settings",
+                text = strings.settingsTitle,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
@@ -162,22 +175,84 @@ fun ApiIntegrationsScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Text(
-                            text = "General",
+                            text = strings.generalSectionTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                         )
 
+                        // Appearance (System / Dark / Light)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.appearanceTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ThemeMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = state.themeMode == mode,
+                                        onClick = { vm.setThemeMode(mode) },
+                                        label = {
+                                            Text(
+                                                strings.localizeThemeMode(mode),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Language (System / English / العربية — instant reactive RTL flip!)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.languageTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                AppLanguage.entries.forEach { lang ->
+                                    FilterChip(
+                                        selected = state.appLanguage == lang,
+                                        onClick = { vm.setAppLanguage(lang) },
+                                        label = {
+                                            Text(
+                                                strings.localizeAppLanguage(lang),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                         // Answer Style pills (Instant / Balanced / Deep Think)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "Answer Style",
+                                text = strings.answerStyleTitle,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
                             val styleOptions = listOf(
-                                ThinkingMode.FAST to "Instant",
-                                ThinkingMode.THINK to "Balanced",
-                                ThinkingMode.DEEP to "Deep Think",
+                                ThinkingMode.FAST to strings.styleInstantTitle,
+                                ThinkingMode.THINK to strings.styleBalancedTitle,
+                                ThinkingMode.DEEP to strings.styleDeepTitle,
                             )
                             Row(
                                 modifier = Modifier
@@ -207,13 +282,13 @@ fun ApiIntegrationsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Swift Mode",
+                                    text = strings.swiftModeTitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
                                     text = when {
-                                        overlayReady -> "Faster, sharper replies"
+                                        overlayReady -> strings.swiftModeSubtitle
                                         overlayDownload != null && (overlayDownload.state == "RUNNING" || overlayDownload.state == "ENQUEUED") ->
                                             "Downloading Swift Mode… ${overlayDownload.percent}%"
                                         else -> "Optional 1 GB add-on for quicker answers"
@@ -261,12 +336,12 @@ fun ApiIntegrationsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Keep Ready in Background",
+                                    text = strings.keepReadyBgTitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
-                                    text = "Faster replies, uses more memory",
+                                    text = strings.keepReadyBgSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -291,10 +366,30 @@ fun ApiIntegrationsScreen(
                                         onToast("No messages in current chat yet")
                                     } else {
                                         runCatching {
-                                            val send = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/markdown"
-                                                putExtra(Intent.EXTRA_SUBJECT, "${state.activeConversationTitle}.md")
-                                                putExtra(Intent.EXTRA_TEXT, md)
+                                            val send = if (md.length > MediaCache.INLINE_SHARE_CHAR_LIMIT) {
+                                                val outFile = MediaCache.writeShareableExportFile(
+                                                    context = context,
+                                                    prefix = state.activeConversationTitle,
+                                                    extension = "md",
+                                                    content = md,
+                                                )
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    outFile,
+                                                )
+                                                Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/markdown"
+                                                    putExtra(Intent.EXTRA_SUBJECT, "${state.activeConversationTitle}.md")
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                            } else {
+                                                Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/markdown"
+                                                    putExtra(Intent.EXTRA_SUBJECT, "${state.activeConversationTitle}.md")
+                                                    putExtra(Intent.EXTRA_TEXT, md)
+                                                }
                                             }
                                             context.startActivity(Intent.createChooser(send, "Export Current Chat"))
                                         }
@@ -303,7 +398,7 @@ fun ApiIntegrationsScreen(
                             ) {
                                 Icon(Icons.Default.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Export Current Chat")
+                                Text(strings.exportCurrentChat)
                             }
                             if (totalSessionFiles > 0) {
                                 OutlinedButton(
@@ -334,12 +429,12 @@ fun ApiIntegrationsScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "Personalize Harmony",
+                                text = strings.personalizeSectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "Shape tone, instructions, and offline voice speed — stored locally only",
+                                text = strings.personalizeSectionSubtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -348,7 +443,7 @@ fun ApiIntegrationsScreen(
                         // 5 Claude-style Response Style chips
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "Response Style",
+                                text = strings.responseStyleLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
@@ -363,14 +458,20 @@ fun ApiIntegrationsScreen(
                                         selected = state.responseStyle == style,
                                         onClick = {
                                             vm.setResponseStyle(style)
-                                            onToast("Style: ${style.label}")
+                                            onToast(strings.localizeResponseStyleLabel(style))
                                         },
-                                        label = { Text(style.label, maxLines = 1, softWrap = false) },
+                                        label = {
+                                            Text(
+                                                strings.localizeResponseStyleLabel(style),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
                                     )
                                 }
                             }
                             Text(
-                                text = state.responseStyle.subtitle,
+                                text = strings.localizeResponseStyleSubtitle(state.responseStyle),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -385,7 +486,7 @@ fun ApiIntegrationsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "About You & Instructions",
+                                    text = strings.customInstructionsTitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     modifier = Modifier.weight(1f),
@@ -405,7 +506,7 @@ fun ApiIntegrationsScreen(
                                 },
                                 placeholder = {
                                     Text(
-                                        "e.g., Reply in Arabic when I write in Arabic; keep answers practical",
+                                        strings.customInstructionsPlaceholder,
                                         fontSize = 13.sp,
                                     )
                                 },
@@ -421,7 +522,7 @@ fun ApiIntegrationsScreen(
                         // Voice Speed chips (0.85x / 1.0x / 1.25x / 1.5x)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "Voice Speed",
+                                text = strings.voiceSpeedLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
@@ -454,6 +555,272 @@ fun ApiIntegrationsScreen(
                 }
             }
 
+            // 1B-2. Web Research & Serial Agents (Dual-Engine Tavily + DuckDuckGo + Hardware Keystore BYOK)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = strings.webResearchSectionTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = strings.webResearchSectionSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        // 3-way provider pill selector: Auto (Recommended) / Tavily / DuckDuckGo
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.searchProviderLabel,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                WebSearchProvider.entries.forEach { prov ->
+                                    FilterChip(
+                                        selected = state.webSearchProvider == prov,
+                                        onClick = {
+                                            vm.setWebSearchProvider(prov)
+                                            onToast(strings.localizeSearchProvider(prov))
+                                        },
+                                        label = {
+                                            Text(
+                                                strings.localizeSearchProvider(prov),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Optional hardware-encrypted Tavily BYOK API key
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = strings.tavilyApiKeyTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (state.hasTavilyKey && state.tavilyKeyMasked.isNotBlank()) {
+                                    Text(
+                                        text = "${strings.tavilyKeySavedPrefix} ${state.tavilyKeyMasked}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = strings.tavilyApiKeyHelper,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = tavilyKeyInput,
+                                onValueChange = { tavilyKeyInput = it },
+                                placeholder = {
+                                    Text(
+                                        if (state.hasTavilyKey) state.tavilyKeyMasked else "tvly-...",
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val trimmed = tavilyKeyInput.trim()
+                                        if (trimmed.isNotEmpty()) {
+                                            vm.saveTavilyApiKey(trimmed) { ok ->
+                                                if (ok) {
+                                                    tavilyKeyInput = ""
+                                                    onToast("Tavily key saved securely")
+                                                } else {
+                                                    onToast("Could not store key securely")
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = tavilyKeyInput.trim().isNotEmpty(),
+                                ) {
+                                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(strings.saveLabel)
+                                }
+                                if (state.hasTavilyKey) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            tavilyKeyInput = ""
+                                            vm.clearTavilyApiKey()
+                                            onToast("Tavily key cleared")
+                                        },
+                                    ) {
+                                        Text(strings.clearLabel)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.hasTavilyKey) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = strings.tavilyDepthTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = state.tavilySearchDepth == "basic",
+                                        onClick = { vm.setTavilySearchDepth("basic") },
+                                        label = { Text(strings.tavilyDepthBasic, maxLines = 1, softWrap = false) },
+                                    )
+                                    FilterChip(
+                                        selected = state.tavilySearchDepth == "advanced",
+                                        onClick = { vm.setTavilySearchDepth("advanced") },
+                                        label = { Text(strings.tavilyDepthAdvanced, maxLines = 1, softWrap = false) },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Compact toggle: Allow Serial Agents (/team) to search web (strictly gated on Web Research consent)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.serialTeamWebTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (state.webResearchConsentAccepted) {
+                                        strings.serialTeamWebSubtitle
+                                    } else {
+                                        strings.serialTeamWebNeedsConsent
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.webResearchConsentAccepted && state.serialTeamWebEnabled,
+                                enabled = state.webResearchConsentAccepted,
+                                onCheckedChange = { vm.setSerialTeamWebEnabled(it) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 1C. Privacy, Permissions & Legal (Play Store Transparency & User Data Controls)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = strings.privacyLegalTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = strings.privacyLegalSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(FeatureConsent.PRIVACY_POLICY_URL)),
+                                        )
+                                    }.onFailure {
+                                        onToast("Unable to open Privacy Policy")
+                                    }
+                                },
+                            ) {
+                                Text(strings.openPrivacyPolicyBtn)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    vm.resetFeatureConsents()
+                                    onToast(strings.resetConsentsBtn)
+                                },
+                            ) {
+                                Text(strings.resetConsentsBtn)
+                            }
+                            OutlinedButton(
+                                onClick = { showConfirmDeleteAllDialog = true },
+                            ) {
+                                Text(strings.clearAllDataBtn)
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        Text(
+                            text = strings.disclosureNonAffiliation,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             // 2. Collapsible Developer & Engine Tools Toggle Card (collapsed by default!)
             item {
                 Card(
@@ -471,12 +838,12 @@ fun ApiIntegrationsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Developer & Engine Tools",
+                                text = strings.devEngineToolsTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "Live telemetry HUD, photo detail, Wave 12–15 accelerators, local OpenAI API & diagnostics",
+                                text = strings.devEngineToolsSubtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1378,5 +1745,29 @@ fun ApiIntegrationsScreen(
                 }
             }
         }
+    }
+
+    if (showConfirmDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmDeleteAllDialog = false },
+            title = { Text(strings.clearAllDialogTitle) },
+            text = { Text(strings.clearAllDialogBody) },
+            dismissButton = {
+                TextButton(onClick = { showConfirmDeleteAllDialog = false }) {
+                    Text(strings.cancelLabel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmDeleteAllDialog = false
+                        vm.clearAllLocalChatsAndMedia()
+                        onToast(strings.clearAllDataBtn)
+                    },
+                ) {
+                    Text(strings.deleteAllConfirm, color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
     }
 }

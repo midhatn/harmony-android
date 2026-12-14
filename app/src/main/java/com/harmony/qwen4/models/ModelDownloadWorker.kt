@@ -23,13 +23,16 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * WorkManager CoroutineWorker for API 31–33 (and fallback when UIDT is unavailable).
@@ -337,7 +340,7 @@ class ModelDownloadWorker(
  */
 class ModelTransferJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val jobs = mutableMapOf<Int, Job>()
+    private val jobs = ConcurrentHashMap<Int, Job>()
 
     override fun onStartJob(params: JobParameters): Boolean {
         val extras = params.extras
@@ -377,7 +380,7 @@ class ModelTransferJobService : JobService() {
         val destDir = ModelDownloadWorker.resolveConfinedDestDir(this, customDestRel)
         val destFile = File(destDir, filename)
 
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             val wifiLock = ModelDownloadWorker.acquireDownloadWifiLock(this@ModelTransferJobService)
             var lastNotifMs = 0L
             val res = try {
@@ -387,7 +390,7 @@ class ModelTransferJobService : JobService() {
                     expectedSizeBytes = expectedSize,
                     expectedSha256 = expectedSha,
                     mirrors = mirrors,
-                    isCancelled = { jobs[params.jobId]?.isActive != true },
+                    isCancelled = { !coroutineContext.isActive },
                     onProgress = { prog ->
                         val pct = if (prog.totalBytes > 0L) {
                             ((prog.bytesDownloaded * 100L) / prog.totalBytes).toInt().coerceIn(0, 100)
@@ -476,7 +479,7 @@ class ModelTransferJobService : JobService() {
                     )
                 }
             } else {
-                val cancelled = jobs[params.jobId]?.isActive != true
+                val cancelled = !coroutineContext.isActive
                 DownloadProgressBus.update(
                     DownloadTransferStatus(
                         filename = filename,
@@ -490,6 +493,7 @@ class ModelTransferJobService : JobService() {
             jobFinished(params, false)
         }
         jobs[params.jobId] = job
+        job.start()
         return true
     }
 

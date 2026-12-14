@@ -2,11 +2,14 @@
 package com.harmony.qwen4.data
 
 import com.harmony.qwen4.engine.EngineTelemetry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -314,8 +317,14 @@ class HarmonyApiClient {
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
+            val call = streamClient.newCall(req)
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
             try {
-                streamClient.newCall(req).execute().use { resp ->
+                call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val errBody = resp.body?.string()?.take(300).orEmpty()
                         emit(ChatStreamEvent.Error("HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}"))
@@ -338,7 +347,10 @@ class HarmonyApiClient {
                     emit(ChatStreamEvent.Done)
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 emit(ChatStreamEvent.Error(t.message ?: t::class.java.simpleName))
+            } finally {
+                cancelHandle.dispose()
             }
         }.flowOn(Dispatchers.IO)
     }
@@ -390,8 +402,25 @@ class HarmonyApiClient {
             } else if (prompt.isNotBlank()) {
                 append("Received prompt: *\"${prompt.take(120)}\"*\n\n")
             }
+            val wantsWebDemo = prompt.contains("html", ignoreCase = true) ||
+                prompt.contains("website", ignoreCase = true) ||
+                prompt.contains("webpage", ignoreCase = true) ||
+                prompt.contains("preview", ignoreCase = true)
+            if (wantsWebDemo) {
+                append(
+                    "Here is an interactive offline preview card — tap **Live Web Preview** below to run it inside Harmony's zero-network sandbox:\n\n" +
+                        "```html\n" +
+                        "<!DOCTYPE html><html><head><title>Harmony Offline Demo</title>" +
+                        "<style>body{font-family:system-ui;background:#0e1015;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:90vh;margin:0}" +
+                        ".card{background:#171a22;border:1px solid #242834;border-radius:18px;padding:22px;text-align:center;max-width:320px}" +
+                        "button{background:#38bdf8;color:#020617;border:0;border-radius:999px;padding:10px 18px;font-weight:700;cursor:pointer;margin-top:12px}</style></head>" +
+                        "<body><div class='card'><h2>Harmony Offline Sandbox</h2><p>Zero network access · Strict CSP</p>" +
+                        "<p id='c'>Taps: 0</p><button onclick=\"var e=document.getElementById('c');var n=(+e.dataset.n||0)+1;e.dataset.n=n;e.textContent='Taps: '+n;\">Tap Me</button></div></body></html>\n" +
+                        "```\n\n",
+                )
+            }
             append(
-                "To run live **Qwen4-35B-A3B** locally, switch Endpoint Mode to **Local NPU** (on 12–16 GB Snapdragon flagships) or connect any **Custom HTTPS** OpenAI-compatible endpoint in **API & Tools**.\n\n" +
+                "To run live on-device AI locally, switch Endpoint Mode to **Local NPU** (on 12–16 GB Snapdragon flagships) or connect any **Custom HTTPS** OpenAI-compatible endpoint in **Settings → Developer & Engine Tools**.\n\n" +
                     "```python\n" +
                     "# Local OpenAI API exposed by Harmony :engine\n" +
                     "base_url = \"http://127.0.0.1:8080/v1\"\n" +

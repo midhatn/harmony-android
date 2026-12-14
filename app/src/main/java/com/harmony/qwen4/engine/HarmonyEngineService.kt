@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.system.Os
 import androidx.core.app.NotificationCompat
@@ -58,6 +59,7 @@ class HarmonyEngineService : Service() {
     private var probeJob: Job? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastWakeLockAcquireElapsedMs: Long = 0L
     private var wifiLock: WifiManager.WifiLock? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
 
@@ -149,9 +151,7 @@ class HarmonyEngineService : Service() {
             // 1. Validate LAN security invariant
             val bindErr = HarmonyPreferences.validateBindConfig(cfg.bindHost, cfg.apiKey)
             if (bindErr != null) {
-                lastError = bindErr
-                updateNotificationIfChanged("Harmony Engine Blocked", bindErr)
-                broadcastState(running = false, error = bindErr)
+                failAndStop("Harmony Engine Blocked", bindErr)
                 return@launch
             }
 
@@ -181,16 +181,12 @@ class HarmonyEngineService : Service() {
             val tokFile = File(cfg.tokenizerPath)
             if (!modelFile.isFile || modelFile.length() <= 0L) {
                 val msg = "Model file missing. Download Qwen4 in Welcome or Models tab first."
-                lastError = msg
-                updateNotificationIfChanged("Harmony Engine Idle", msg)
-                broadcastState(running = false, error = msg)
+                failAndStop("Harmony Engine Idle", msg)
                 return@launch
             }
             if (!tokFile.isFile || tokFile.length() <= 0L) {
                 val msg = "Tokenizer (tokenizer.q4t) missing. Download it in the Models tab."
-                lastError = msg
-                updateNotificationIfChanged("Harmony Engine Idle", msg)
-                broadcastState(running = false, error = msg)
+                failAndStop("Harmony Engine Idle", msg)
                 return@launch
             }
 
@@ -206,9 +202,7 @@ class HarmonyEngineService : Service() {
                 swapTotalMb = memInfo.swapTotalMb,
             )
             if (!preflight.allowed) {
-                lastError = preflight.reason
-                updateNotificationIfChanged("Harmony RAM Guard", preflight.reason)
-                broadcastState(running = false, error = preflight.reason)
+                failAndStop("Harmony RAM Guard", preflight.reason)
                 return@launch
             }
 
@@ -250,9 +244,7 @@ class HarmonyEngineService : Service() {
                 } else {
                     "Engine failed to start (rc=$rc)"
                 }
-                lastError = msg
-                updateNotificationIfChanged("Harmony Engine Error", msg)
-                broadcastState(running = false, error = msg)
+                failAndStop("Harmony Engine Error", msg)
                 return@launch
             }
 
@@ -268,10 +260,21 @@ class HarmonyEngineService : Service() {
         }
     }
 
+    private fun failAndStop(title: String, message: String) {
+        lastError = message
+        recordProcessBreadcrumb("phase=ERROR;title=${title.take(32)}")
+        releaseWakeLock()
+        releaseWifiLock()
+        broadcastState(running = false, error = message)
+        requestTileRefresh()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     private fun startMonitorLoop() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
-            var lastActivityMs = System.currentTimeMillis()
+            var lastActivityElapsedMs = SystemClock.elapsedRealtime()
             var lastTotalReqs = -1L
 
             while (isActive) {
@@ -284,7 +287,7 @@ class HarmonyEngineService : Service() {
                     }
                     busy = h.busy
                     if (busy || (h.totalRequests > lastTotalReqs && lastTotalReqs >= 0L)) {
-                        lastActivityMs = System.currentTimeMillis()
+                        lastActivityElapsedMs = SystemClock.elapsedRealtime()
                     }
                     lastTotalReqs = h.totalRequests
                     syncPowerLocks(busy = busy, lanMode = activeBindHost != "127.0.0.1")
@@ -308,12 +311,12 @@ class HarmonyEngineService : Service() {
                         fallbackHost = activeBindHost,
                     )
                     if (busy || (tel.totalRequests > lastTotalReqs && lastTotalReqs >= 0L)) {
-                        lastActivityMs = System.currentTimeMillis()
+                        lastActivityElapsedMs = SystemClock.elapsedRealtime()
                     }
                     lastTotalReqs = tel.totalRequests
 
-                    // 15-minute Idle Auto-Unload (unless user explicitly enabled "Keep Loaded for Hermes/Termux")
-                    val idleElapsedMs = System.currentTimeMillis() - lastActivityMs
+                    // 15-minute Idle Auto-Unload (monotonic clock, immune to NTP/timezone jumps)
+                    val idleElapsedMs = SystemClock.elapsedRealtime() - lastActivityElapsedMs
                     if (!keepLoaded && !busy && idleElapsedMs >= IDLE_AUTO_UNLOAD_MS) {
                         lastError = "Idle 15 min: unloaded model to free RAM (auto-reloads on next prompt)."
                         stopEngineAndSelf()
@@ -358,8 +361,12 @@ class HarmonyEngineService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(10 * 60 * 1000L)
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val needsRenew = wakeLock?.isHeld != true ||
+                (nowElapsed - lastWakeLockAcquireElapsedMs) >= WAKELOCK_RENEW_INTERVAL_MS
+            if (needsRenew) {
+                wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
+                lastWakeLockAcquireElapsedMs = nowElapsed
             }
 
             if (lanMode) {
@@ -388,6 +395,8 @@ class HarmonyEngineService : Service() {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {
             // Safe cleanup
+        } finally {
+            lastWakeLockAcquireElapsedMs = 0L
         }
     }
 
@@ -659,6 +668,8 @@ class HarmonyEngineService : Service() {
         const val BUSY_POLL_INTERVAL_MS = 1_000L
         const val IDLE_POLL_INTERVAL_MS = 30_000L
         const val IDLE_AUTO_UNLOAD_MS = 15L * 60L * 1000L
+        private const val WAKELOCK_TIMEOUT_MS = 10L * 60L * 1000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 5L * 60L * 1000L
 
         const val ACTION_START = "com.harmony.qwen4.action.START_ENGINE"
         const val ACTION_STOP = "com.harmony.qwen4.action.STOP_ENGINE"

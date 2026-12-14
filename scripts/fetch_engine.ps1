@@ -70,7 +70,7 @@ if (-not [string]::IsNullOrWhiteSpace($EngineDir)) {
             $url = "$baseUrl/$($art.filename)"
             $dlPath = Join-Path $tmpDir $art.filename
             try {
-                Invoke-WebRequest -Uri $url -OutFile $dlPath -UseBasicParsing
+                Invoke-WebRequest -Uri $url -OutFile $dlPath -TimeoutSec 60 -UseBasicParsing
             } catch {
                 if ([bool]$art.required) {
                     throw "Failed downloading required artifact $url : $($_.Exception.Message)"

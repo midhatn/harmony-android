@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Standalone builder for "Harmony: Chat with Qwen4" (midhatn/harmony-android).
+# Standalone builder for "Harmony: Offline Private AI" (midhatn/harmony-android).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -57,11 +57,11 @@ elif [[ ! -f "$REPO_ROOT/app/src/main/jniLibs/arm64-v8a/libharmony_engine.so" ]]
 fi
 
 TASKS=()
-if [[ "$SKIP_TESTS" == "0" ]]; then TASKS+=(":app:testPlayDebugUnitTest"); fi
+if [[ "$SKIP_TESTS" == "0" ]]; then TASKS+=(":app:testPlayDebugUnitTest" ":app:testSideloadDebugUnitTest"); fi
 if [[ "$CPU_UI_ONLY" == "1" || "$DEBUG_ONLY" == "1" ]]; then
   TASKS+=(":app:assemblePlayDebug")
 else
-  TASKS+=(":app:assemblePlayDebug" ":app:assemblePlayDebugAndroidTest" ":app:assembleSideloadDebug" ":app:assemblePlayRelease" ":app:bundlePlayRelease" ":app:assembleSideloadRelease")
+  TASKS+=(":app:lintVitalPlayRelease" ":app:assemblePlayDebug" ":app:assemblePlayDebugAndroidTest" ":app:assembleSideloadDebug" ":app:assemblePlayRelease" ":app:bundlePlayRelease" ":app:assembleSideloadRelease")
 fi
 
 chmod +x "$REPO_ROOT/gradlew"

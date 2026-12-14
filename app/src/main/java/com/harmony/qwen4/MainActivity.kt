@@ -12,9 +12,19 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.ui.HarmonyApp
 import com.harmony.qwen4.ui.HarmonyTheme
 import com.harmony.qwen4.ui.HarmonyViewModel
+import com.harmony.qwen4.ui.LocalHarmonyAdaptiveSpec
+import com.harmony.qwen4.ui.rememberHarmonyAdaptiveSpec
+import com.harmony.qwen4.ui.resolveIsArabic
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
@@ -23,14 +33,33 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         handleIncomingIntent(intent)
 
         setContent {
-            HarmonyTheme {
-                HarmonyApp(vm = vm)
+            val state by vm.ui.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val effectiveDark = when (state.themeMode) {
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+                ThemeMode.SYSTEM -> systemDark
+            }
+            val isArabic = resolveIsArabic(state.appLanguage, Locale.getDefault())
+            val adaptiveSpec = rememberHarmonyAdaptiveSpec()
+
+            LaunchedEffect(effectiveDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { effectiveDark },
+                    navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { effectiveDark },
+                )
+            }
+
+            HarmonyTheme(darkTheme = effectiveDark, isArabic = isArabic) {
+                CompositionLocalProvider(LocalHarmonyAdaptiveSpec provides adaptiveSpec) {
+                    HarmonyApp(vm = vm, isArabic = isArabic)
+                }
             }
         }
     }

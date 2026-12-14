@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <resources>
-    <!-- Android 15/16 edge-to-edge: transparent bars configured via enableEdgeToEdge() in MainActivity -->
-    <style name="Theme.HarmonyQwen4" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
-        <item name="android:windowSplashScreenBackground">#000000</item>
+    <!-- Light default theme (values-night/themes.xml provides #000000 AMOLED dark -> zero launch flash) -->
+    <style name="Theme.HarmonyQwen4" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F8FAFC</item>
+        <item name="android:windowSplashScreenBackground">#F8FAFC</item>
     </style>
 </resources>

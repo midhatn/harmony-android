@@ -10,36 +10,65 @@ import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Lightweight transparent Activity launched via `TileService.startActivityAndCollapse()`
  * so starting `HarmonyEngineService` from the Quick Settings shade executes inside a
  * legitimate foreground Activity context (preventing Android 14–16
- * `ForegroundServiceStartNotAllowedException`), then finishes immediately (~30 ms).
+ * `ForegroundServiceStartNotAllowedException`), performing disk/config work off the main thread.
  */
 class TileStartProxyActivity : Activity() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val cmd = intent?.getStringExtra(EXTRA_COMMAND) ?: CMD_START
-        val prefs = HarmonyPreferences(this)
         if (cmd == CMD_STOP) {
-            startService(HarmonyEngineService.buildStopIntent(this))
-        } else {
-            val repo = ModelRepository(this)
-            val cfg = repo.buildStartConfig(prefs)
-            ContextCompat.startForegroundService(
-                this,
-                HarmonyEngineService.buildStartIntent(this, cfg),
-            )
+            runCatching { stopService(Intent(this, HarmonyEngineService::class.java)) }
+            requestTileRefresh()
+            finish()
+            return
         }
+
+        val appCtx = applicationContext
+        scope.launch {
+            val cfg = withContext(Dispatchers.IO) {
+                val prefs = HarmonyPreferences(appCtx)
+                val repo = ModelRepository(appCtx)
+                repo.buildStartConfig(prefs)
+            }
+            if (!isFinishing && !isDestroyed) {
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        this@TileStartProxyActivity,
+                        HarmonyEngineService.buildStartIntent(this@TileStartProxyActivity, cfg),
+                    )
+                }
+                requestTileRefresh()
+                finish()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun requestTileRefresh() {
         runCatching {
             TileService.requestListeningState(
                 this,
                 ComponentName(this, HarmonyApiTileService::class.java),
             )
         }
-        finish()
     }
 
     companion object {

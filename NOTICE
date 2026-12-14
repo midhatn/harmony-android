@@ -1,4 +1,4 @@
-Harmony: Chat with Qwen4 (midhatn/harmony-android)
+Harmony: Offline Private AI (midhatn/harmony-android)
 Copyright 2026 MidhatN / Harmony Project Contributors
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,3 +43,15 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
    - AndroidX Core / Lifecycle / Activity / WorkManager / Jetpack Compose M3 (Apache-2.0)
    - Kotlin Standard Library & Coroutines (Apache-2.0)
    - Square OkHttp 4 (Apache-2.0)
+
+5. Typography
+   - Fasila Sans (variable Arabic + Latin font with native Saudi Riyal U+20C1)
+   - License:  SIL Open Font License, Version 1.1 (OFL-1.1)
+   - Source:   https://github.com/MohAlkurdi/fasila
+   - File:     app/src/main/res/font/fasila_sans_variable.ttf
+   - Upstream notices:
+     * Copyright 2026 The Fasila Project Authors
+     * Copyright 2026 The Katagami Project Authors
+     * Copyright 2016 The Inter Project Authors
+     * Copyright 2022 The Noto Project Authors
+     * Copyright 2025 Emran Alhaddad / Saudi-Riyal-Font

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Harmony ART Baseline Profile for cold start, Compose UI rendering, SQLite WAL, Markdown & MediaCache
+Lcom/harmony/qwen4/MainActivity;
+HSPLcom/harmony/qwen4/MainActivity;->**(**)**
+Lcom/harmony/qwen4/ui/HarmonyAppKt;
+HSPLcom/harmony/qwen4/ui/HarmonyAppKt;->**(**)**
+Lcom/harmony/qwen4/ui/HarmonyThemeKt;
+HSPLcom/harmony/qwen4/ui/HarmonyThemeKt;->**(**)**
+Lcom/harmony/qwen4/ui/AdaptiveLayoutKt;
+HSPLcom/harmony/qwen4/ui/AdaptiveLayoutKt;->**(**)**
+Lcom/harmony/qwen4/ui/ChatScreenKt;
+HSPLcom/harmony/qwen4/ui/ChatScreenKt;->**(**)**
+Lcom/harmony/qwen4/ui/HarmonyViewModel;
+HSPLcom/harmony/qwen4/ui/HarmonyViewModel;->**(**)**
+Lcom/harmony/qwen4/ui/HarmonyUiState;
+Lcom/harmony/qwen4/data/ChatHistoryStore;
+HSPLcom/harmony/qwen4/data/ChatHistoryStore;->**(**)**
+Lcom/harmony/qwen4/data/HarmonyPreferences;
+HSPLcom/harmony/qwen4/data/HarmonyPreferences;->**(**)**
+Lcom/harmony/qwen4/ui/MarkdownParser;
+HSPLcom/harmony/qwen4/ui/MarkdownParser;->**(**)**
+Lcom/harmony/qwen4/data/MediaCache;
+HSPLcom/harmony/qwen4/data/MediaCache;->**(**)**

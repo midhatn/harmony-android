@@ -60,14 +60,14 @@ class SentenceSpeechQueue(
             if (ch == '\n') {
                 return i + 1
             }
-            if ((ch == '.' || ch == '!' || ch == '?') && i + 1 < len && sb[i + 1].isWhitespace()) {
+            if ((ch == '.' || ch == '!' || ch == '?' || ch == '\u061F') && i + 1 < len && sb[i + 1].isWhitespace()) {
                 return i + 2
             }
         }
         if (len >= clauseSplitThreshold) {
             for (i in (len - 1) downTo 40) {
                 val ch = sb[i]
-                if ((ch == ',' || ch == ';') && i + 1 < len && sb[i + 1].isWhitespace()) {
+                if ((ch == ',' || ch == ';' || ch == '\u060C' || ch == '\u061B') && i + 1 < len && sb[i + 1].isWhitespace()) {
                     return i + 2
                 }
             }
@@ -101,7 +101,10 @@ class OfflineTtsController(
     }.getOrNull()
     @Volatile
     private var hasAudioFocus = false
+    private val ttsLock = Any()
+    @Volatile
     private var tts: TextToSpeech? = null
+    @Volatile
     private var initialized = false
     private val pendingQueue = ConcurrentLinkedQueue<Pair<String, String>>()
     private val pendingUtterances = AtomicInteger(0)
@@ -182,12 +185,16 @@ class OfflineTtsController(
 
     fun shutdown() {
         stopInternal(notify = false)
-        runCatching {
-            tts?.stop()
-            tts?.shutdown()
+        val toClose = synchronized(ttsLock) {
+            val prev = tts
+            tts = null
+            initialized = false
+            prev
         }
-        tts = null
-        initialized = false
+        runCatching {
+            toClose?.stop()
+            toClose?.shutdown()
+        }
     }
 
     private fun stopInternal(notify: Boolean) {
@@ -221,50 +228,61 @@ class OfflineTtsController(
     }
 
     private fun enqueueInternal(messageId: String, spoken: String, flushFirst: Boolean) {
-        val engine = tts
-        if (engine != null && initialized) {
-            speakOnEngine(engine, messageId, spoken, flushFirst)
-            return
-        }
-        pendingQueue.add(messageId to spoken)
-        if (engine == null) {
-            tts = TextToSpeech(appContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    initialized = true
-                    tts?.let { readyEngine ->
-                        runCatching {
-                            readyEngine.language = Locale.getDefault()
-                            readyEngine.setSpeechRate(speechRate)
-                        }
-                        readyEngine.setOnUtteranceProgressListener(
-                            object : UtteranceProgressListener() {
-                                override fun onStart(utteranceId: String?) {}
-                                override fun onDone(utteranceId: String?) {
-                                    handleUtteranceFinished()
+        val ready = synchronized(ttsLock) {
+            val engine = tts
+            if (engine != null && initialized) {
+                engine
+            } else {
+                pendingQueue.add(messageId to spoken)
+                if (engine == null) {
+                    tts = TextToSpeech(appContext) { status ->
+                        if (status == TextToSpeech.SUCCESS) {
+                            val readyEngine = synchronized(ttsLock) {
+                                initialized = true
+                                tts
+                            }
+                            readyEngine?.let { eng ->
+                                runCatching {
+                                    eng.language = Locale.getDefault()
+                                    eng.setSpeechRate(speechRate)
                                 }
+                                eng.setOnUtteranceProgressListener(
+                                    object : UtteranceProgressListener() {
+                                        override fun onStart(utteranceId: String?) {}
+                                        override fun onDone(utteranceId: String?) {
+                                            handleUtteranceFinished()
+                                        }
 
-                                @Deprecated("Deprecated in Android API")
-                                override fun onError(utteranceId: String?) {
-                                    handleUtteranceFinished()
-                                }
+                                        @Deprecated("Deprecated in Android API")
+                                        override fun onError(utteranceId: String?) {
+                                            handleUtteranceFinished()
+                                        }
 
-                                override fun onError(utteranceId: String?, errorCode: Int) {
-                                    handleUtteranceFinished()
+                                        override fun onError(utteranceId: String?, errorCode: Int) {
+                                            handleUtteranceFinished()
+                                        }
+                                    },
+                                )
+                                var first = flushFirst
+                                while (true) {
+                                    val next = pendingQueue.poll() ?: break
+                                    speakOnEngine(eng, next.first, next.second, first)
+                                    first = false
                                 }
-                            },
-                        )
-                        var first = flushFirst
-                        while (true) {
-                            val next = pendingQueue.poll() ?: break
-                            speakOnEngine(readyEngine, next.first, next.second, first)
-                            first = false
+                            }
+                        } else {
+                            synchronized(ttsLock) {
+                                initialized = false
+                            }
+                            stopInternal(notify = true)
                         }
                     }
-                } else {
-                    initialized = false
-                    stopInternal(notify = true)
                 }
+                null
             }
+        }
+        if (ready != null) {
+            speakOnEngine(ready, messageId, spoken, flushFirst)
         }
     }
 
@@ -276,6 +294,15 @@ class OfflineTtsController(
         pendingUtterances.incrementAndGet()
         requestAudioFocus()
         runCatching {
+            val targetLocale = if (containsArabicScript(bounded)) {
+                Locale.forLanguageTag("ar")
+            } else {
+                Locale.getDefault()
+            }
+            val langRc = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (langRc == TextToSpeech.LANG_MISSING_DATA || langRc == TextToSpeech.LANG_NOT_SUPPORTED) {
+                runCatching { engine.language = Locale.getDefault() }
+            }
             engine.setSpeechRate(speechRate)
             val rc = engine.speak(bounded, queueMode, null, uttId)
             if (rc != TextToSpeech.SUCCESS) {
@@ -304,6 +331,20 @@ class OfflineTtsController(
 
     companion object {
         const val LIVE_VOICE_MESSAGE_ID = "__harmony_live_voice__"
+
+        /**
+         * Returns `true` when `text` contains Arabic script characters (Basic Arabic,
+         * Arabic Supplement, or Arabic Extended-A) so TTS switches automatically to Arabic.
+         */
+        fun containsArabicScript(text: String): Boolean {
+            for (ch in text) {
+                val code = ch.code
+                if (code in 0x0600..0x06FF || code in 0x0750..0x077F || code in 0x08A0..0x08FF) {
+                    return true
+                }
+            }
+            return false
+        }
 
         private val FENCED_CODE_RE = Regex("```[\\s\\S]*?```")
         private val INLINE_CODE_RE = Regex("`([^`]+)`")

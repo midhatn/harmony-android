@@ -80,10 +80,12 @@ class HarmonyApiTileService : TileService() {
         val port = HarmonyPreferences(this).port
         scope.launch {
             val alive = isServerAlive(port)
-            updateTileUi(
-                active = alive,
-                subtitle = if (alive) "127.0.0.1:$port" else "Stopped",
-            )
+            withContext(Dispatchers.Main) {
+                updateTileUi(
+                    active = alive,
+                    subtitle = if (alive) "127.0.0.1:$port" else "Stopped",
+                )
+            }
         }
     }
 

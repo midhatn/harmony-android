@@ -26,6 +26,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,12 +39,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -344,8 +348,14 @@ fun MarkdownMessageBody(
     val blocks = remember(text, isStreaming) {
         if (isStreaming) MarkdownParser.parse(text) else MarkdownParser.parseCached(text)
     }
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
     val inlineBg = MaterialTheme.colorScheme.surfaceVariant
     val inlineFg = MaterialTheme.colorScheme.primary
+    val codeBg = if (isDark) Color(0xFF060608) else Color(0xFFF1F5F9)
+    val codeFg = if (isDark) Color(0xFFE2E8F0) else Color(0xFF0F172A)
+    val codeLangFg = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+    val tableBg = if (isDark) Color(0xFF08080A) else Color(0xFFF8FAFC)
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -363,83 +373,86 @@ fun MarkdownMessageBody(
                         }
                         Text(
                             text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                            style = style,
+                            style = style.copy(textDirection = TextDirection.Content),
                             fontWeight = FontWeight.Bold,
                         )
                     }
 
                     is MdBlock.CodeBlock -> {
-                        Surface(
-                            color = Color(0xFF060608),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = block.lang.ifBlank { "code" },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF94A3B8),
-                                        fontFamily = FontFamily.Monospace,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                                            shape = RoundedCornerShape(12.dp),
-                                            onClick = {
-                                                ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
-                                                    ?.let(onPreviewArtifact)
-                                            },
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        // Code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Surface(
+                                color = codeBg,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = block.lang.ifBlank { "code" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = codeLangFg,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                                shape = RoundedCornerShape(12.dp),
+                                                onClick = {
+                                                    ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
+                                                        ?.let(onPreviewArtifact)
+                                                },
                                             ) {
-                                                Icon(
-                                                    Icons.Default.PlayArrow,
-                                                    contentDescription = "Preview",
-                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.size(13.dp),
-                                                )
-                                                Text(
-                                                    "Preview",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                )
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.PlayArrow,
+                                                        contentDescription = strings.previewPillLabel,
+                                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                    Text(
+                                                        strings.previewPillLabel,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    )
+                                                }
                                             }
                                         }
+                                        TextButton(onClick = { onCopyCode(block.code) }) {
+                                            Icon(
+                                                Icons.Default.ContentCopy,
+                                                contentDescription = strings.copyLabel,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(strings.copyLabel, fontSize = 11.sp)
+                                        }
                                     }
-                                    TextButton(onClick = { onCopyCode(block.code) }) {
-                                        Icon(
-                                            Icons.Default.ContentCopy,
-                                            contentDescription = "Copy code",
-                                            modifier = Modifier.size(14.dp),
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                    ) {
+                                        Text(
+                                            text = block.code,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                            softWrap = false,
+                                            color = codeFg,
                                         )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Copy", fontSize = 11.sp)
                                     }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                ) {
-                                    Text(
-                                        text = block.code,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
-                                        lineHeight = 17.sp,
-                                        softWrap = false,
-                                        color = Color(0xFFE2E8F0),
-                                    )
                                 }
                             }
                         }
@@ -462,7 +475,7 @@ fun MarkdownMessageBody(
                                             inlineFg,
                                             isTail && itemIdx == block.items.lastIndex,
                                         ),
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -488,7 +501,7 @@ fun MarkdownMessageBody(
                                             inlineFg,
                                             isTail && itemIdx == block.items.lastIndex,
                                         ),
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -498,7 +511,7 @@ fun MarkdownMessageBody(
 
                     is MdBlock.Table -> {
                         Surface(
-                            color = Color(0xFF08080A),
+                            color = tableBg,
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -559,7 +572,7 @@ fun MarkdownMessageBody(
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f),
                             )
@@ -569,7 +582,7 @@ fun MarkdownMessageBody(
                     is MdBlock.Paragraph -> {
                         Text(
                             text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
                         )
                     }
                 }

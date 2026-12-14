@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * Zero-jank 144 Hz image pipeline + content-addressed persistent disk cache.
@@ -26,7 +27,11 @@ object MediaCache {
 
     private const val MEDIA_DIR = "media"
     private const val THUMBS_SUBDIR = "thumbs"
+    private const val SHARED_MEDIA_DIR = "shared_media"
+    private const val EXPORTS_DIR = "exports"
+    private const val STALE_SHARE_AGE_MS = 30L * 60L * 1000L
     private const val MAX_CACHE_BYTES = 24 * 1024 * 1024
+    const val INLINE_SHARE_CHAR_LIMIT = 96_000
 
     private val thumbCache: LruCache<String, Bitmap> by lazy {
         val budget = ((Runtime.getRuntime().maxMemory() / 8L)
@@ -224,8 +229,8 @@ object MediaCache {
     }
 
     /**
-     * Materializes a shareable temporary JPEG file inside `<cacheDir>/camera_captures/` so
-     * existing `FileProvider` grants work cleanly with zero new manifest paths or permissions.
+     * Materializes a shareable temporary JPEG file inside `<cacheDir>/shared_media/` with a
+     * collision-free UUID filename (isolated from camera temp capture pruning).
      */
     suspend fun copyToShareableTempFile(context: Context, refOrDataUri: String): File? =
         withContext(Dispatchers.IO) {
@@ -239,13 +244,43 @@ object MediaCache {
                 } else {
                     return@withContext null
                 }
-                val out = MediaEncoder.createTempCameraFile(context)
+                val dir = File(context.cacheDir, SHARED_MEDIA_DIR).apply { mkdirs() }
+                pruneOlderThan(dir, STALE_SHARE_AGE_MS)
+                val out = File(dir, "share_${UUID.randomUUID()}.jpg")
                 out.writeBytes(bytes)
                 out
             } catch (_: Throwable) {
                 null
             }
         }
+
+    /**
+     * Writes a large HTML or Markdown export into `<cacheDir>/exports/` so Android's 1 MiB
+     * Binder transaction limit (`TransactionTooLargeException`) is never exceeded on Share.
+     */
+    fun writeShareableExportFile(
+        context: Context,
+        prefix: String,
+        extension: String,
+        content: String,
+    ): File {
+        val dir = File(context.cacheDir, EXPORTS_DIR).apply { mkdirs() }
+        pruneOlderThan(dir, STALE_SHARE_AGE_MS)
+        val safePrefix = prefix.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "harmony_export" }
+        val safeExt = extension.replace(Regex("[^a-zA-Z0-9]"), "").ifBlank { "txt" }
+        val out = File(dir, "${safePrefix}_${UUID.randomUUID()}.$safeExt")
+        out.writeText(content, Charsets.UTF_8)
+        return out
+    }
+
+    private fun pruneOlderThan(dir: File, maxAgeMs: Long) {
+        val now = System.currentTimeMillis()
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && (now - f.lastModified()) > maxAgeMs) {
+                runCatching { f.delete() }
+            }
+        }
+    }
 
     fun clearMemoryCache() {
         thumbCache.evictAll()

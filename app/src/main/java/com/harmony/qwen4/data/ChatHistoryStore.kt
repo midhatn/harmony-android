@@ -443,6 +443,25 @@ class ChatHistoryStore(context: Context) :
     }
 
     /**
+     * Permanently deletes all local conversations, messages, and FTS search entries
+     * (in-app user data deletion control for Play Data Safety compliance).
+     */
+    fun clearAllConversations() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (ftsReady) {
+                runCatching { db.delete("messages_fts", null, null) }
+            }
+            db.delete("messages", null, null)
+            db.delete("conversations", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
      * Restores a deleted conversation + all its messages atomically (powers Drawer Undo Delete).
      */
     fun restoreConversationSnapshot(summary: ConversationSummary, messages: List<StoredMessage>) {
@@ -751,6 +770,7 @@ class ChatHistoryStore(context: Context) :
                         put("domain", s.domain)
                         put("snippet", s.snippet)
                         put("extracted_text", s.extractedText.take(1200))
+                        if (s.provider.isNotBlank()) put("provider", s.provider)
                     },
                 )
             }
@@ -769,6 +789,7 @@ class ChatHistoryStore(context: Context) :
                         domain = o.optString("domain", ""),
                         snippet = o.optString("snippet", ""),
                         extractedText = o.optString("extracted_text", ""),
+                        provider = o.optString("provider", ""),
                     )
                 }.filter { it.url.isNotBlank() }
             } catch (_: Throwable) {

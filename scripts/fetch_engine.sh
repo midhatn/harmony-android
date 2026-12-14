@@ -77,7 +77,9 @@ else:
             url = f"{base_url}/{art['filename']}"
             dl = Path(td) / art["filename"]
             try:
-                urllib.request.urlretrieve(url, dl)
+                req = urllib.request.Request(url, headers={"User-Agent": "Harmony-Android-Build/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as resp, dl.open("wb") as out:
+                    shutil.copyfileobj(resp, out, length=1 << 20)
             except Exception as exc:
                 if art["required"]:
                     raise SystemExit(f"Failed downloading required artifact {url}: {exc}")

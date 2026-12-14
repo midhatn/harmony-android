@@ -12,13 +12,15 @@ import java.util.TimeZone
 
 /**
  * Strictly serial single-NPU multi-agent orchestrator (`1` active local NPU specialist at a time,
- * parent awaits, shared immutable L0 system prefix for `Q4PC` prefix-cache reuse, `+0 B` extra RAM).
+ * parent awaits, shared byte-identical L0 system prefix for `Q4PC` prefix-cache reuse, `+0 B` extra RAM).
  *
  * Supports:
- * - [AgentMode.WEB_SEARCH]: fast live search + parallel page fetch + cited synthesis
- * - [AgentMode.DEEP_RESEARCH]: Planner sub-queries -> parallel multi-query search -> page reader -> executive brief
- * - [AgentMode.SERIAL_TEAM]: 100% offline `Planner -> Builder -> Independent Critic` serial specialists
- * - Single pasted-URL grounding via [prepareSingleUrlRead]
+ * - [AgentMode.WEB_SEARCH]: dual-engine hybrid search (Tavily primary -> DuckDuckGo fallback) + cited synthesis
+ * - [AgentMode.DEEP_RESEARCH]: Planner sub-queries -> parallel hybrid search -> page/extract reader -> brief
+ * - [AgentMode.SERIAL_TEAM]: `Planner -> Builder -> Independent Critic` (strictly offline by default;
+ *   optionally web-grounded when user has explicitly enabled Web Research consent, preserving exact
+ *   sticky L0 system prefix + shared post-L0 `[Web Evidence]` KV prefix across all 3 passes!)
+ * - Single pasted-URL grounding via [prepareSingleUrlRead] (with automatic Tavily Extract SPA fallback)
  */
 object SerialAgentRunner {
 
@@ -36,12 +38,17 @@ object SerialAgentRunner {
         val sources: List<WebSource>,
         val finalSteps: List<AgentStep>,
         val summaryLabel: String,
+        val activeProvider: String = "",
+        val providerNotice: String = "",
     )
 
     data class SerialTeamPrompts(
+        val stickySystemPrompt: String,
+        val sharedContextPrefix: String,
         val plannerMessages: List<WireChatMessage>,
         val builderMessages: (plan: String) -> List<WireChatMessage>,
         val criticMessages: (plan: String, draft: String) -> List<WireChatMessage>,
+        val criticMessagesWithVerification: (plan: String, draft: String, verifySources: List<WebSource>) -> List<WireChatMessage>,
     )
 
     fun formatDateIso(nowMs: Long = System.currentTimeMillis()): String {
@@ -79,6 +86,30 @@ object SerialAgentRunner {
     }
 
     /**
+     * Formats a compact, deterministic `[Web Evidence]` block anchored immediately AFTER the
+     * immutable L0 system prefix in Serial Team passes so Builder & Critic inherit a 100% KV hit.
+     */
+    fun formatWebEvidenceBlock(
+        sources: List<WebSource>,
+        header: String = "[Web Evidence]",
+        maxBodyCharsPerSource: Int = 900,
+    ): String {
+        if (sources.isEmpty()) return ""
+        return buildString {
+            appendLine(header)
+            for (src in sources) {
+                val provSuffix = if (src.provider.isNotBlank()) " · ${src.provider}" else ""
+                appendLine("[${src.index}] ${src.title} (${src.domain}$provSuffix)")
+                appendLine("URL: ${src.url}")
+                val body = src.extractedText.ifBlank { src.snippet }.take(maxBodyCharsPerSource).trim()
+                if (body.isNotBlank()) {
+                    appendLine("Evidence: $body")
+                }
+            }
+        }.trim()
+    }
+
+    /**
      * Builds the grounded synthesis wire messages for [AgentMode.WEB_SEARCH],
      * [AgentMode.DEEP_RESEARCH], or single-URL reading with inline `[1]..[N]` citation rules.
      */
@@ -88,6 +119,7 @@ object SerialAgentRunner {
         dateIso: String = formatDateIso(),
         baseDirective: String = "",
         isDeepResearch: Boolean = false,
+        providerError: String = "",
     ): List<WireChatMessage> {
         val sys = buildString {
             appendLine(SHARED_AGENT_PREFIX)
@@ -109,11 +141,17 @@ object SerialAgentRunner {
             appendLine(userPrompt.trim())
             appendLine()
             if (sources.isEmpty()) {
+                if (providerError.isNotBlank()) {
+                    appendLine("Web search notice: $providerError")
+                }
                 appendLine("No external web pages could be fetched (offline or unreachable). Answer transparently from your offline knowledge and note that live sources were unavailable.")
             } else {
                 appendLine("Retrieved Web Sources:")
                 for (src in sources) {
                     appendLine("[${src.index}] ${src.title} (${src.domain})")
+                    if (src.provider.isNotBlank()) {
+                        appendLine("Provider: ${src.provider}")
+                    }
                     appendLine("URL: ${src.url}")
                     val body = src.extractedText.ifBlank { src.snippet }.take(2200)
                     if (body.isNotBlank()) {
@@ -131,41 +169,83 @@ object SerialAgentRunner {
     }
 
     /**
-     * Builds fresh isolated specialist prompt builders for 100% offline sequential
-     * `Planner -> Builder -> Independent Critic` execution, sharing [SHARED_AGENT_PREFIX].
+     * Builds sequential `Planner -> Builder -> Independent Critic` prompts with:
+     * 1. **Byte-identical sticky L0 system prompt** across all 3 passes (ZERO L0 mutation -> hot `Q4PC` cache!)
+     * 2. **Post-L0 shared context prefix** (`Request` + optional `[Web Evidence]`) anchored identically
+     *    at the start of every specialist's user message so Builder & Critic reuse Planner's KV prefix!
+     * 3. **Tail-appended Critic verification evidence** (never mutates `L0 + [Web Evidence] + Plan + Draft`).
      */
     fun buildSerialTeamPrompts(
         userPrompt: String,
         baseDirective: String = "",
+        groundingSources: List<WebSource> = emptyList(),
     ): SerialTeamPrompts {
-        val extra = if (baseDirective.isNotBlank()) "\n\n${baseDirective.trim()}" else ""
-        val plannerSys = "$SHARED_AGENT_PREFIX\nRole: Planner. Break the user's request into a crisp 3–5 bullet execution plan and list critical edge cases or traps to avoid.$extra"
-        val builderSys = "$SHARED_AGENT_PREFIX\nRole: Builder & Analyst. Execute the plan thoroughly, accurately, and cleanly.$extra"
-        val criticSys = "$SHARED_AGENT_PREFIX\nRole: Independent Critic & Final Editor. Audit the Builder's draft objectively for bugs, logical gaps, contradictions, or missing edge cases, then output ONLY the polished, verified final answer for the user.$extra"
+        val stickySystem = buildString {
+            append(SHARED_AGENT_PREFIX)
+            append("\nYou operate sequentially as Planner, Builder, and Independent Critic in strict single-pass turns. Follow only the active role instruction at the end of the prompt.")
+            if (baseDirective.isNotBlank()) {
+                append("\n\n")
+                append(baseDirective.trim())
+            }
+        }
+
+        val evidenceBlock = formatWebEvidenceBlock(groundingSources, header = "[Web Evidence]")
+        val sharedContextPrefix = buildString {
+            append("Original Request:\n")
+            append(userPrompt.trim())
+            if (evidenceBlock.isNotBlank()) {
+                append("\n\n")
+                append(evidenceBlock)
+            }
+        }
+        val citeRule = if (groundingSources.isNotEmpty()) {
+            " Cite retrieved [Web Evidence] inline with [1], [2], etc."
+        } else {
+            ""
+        }
+
+        val plannerMsgs = listOf(
+            WireChatMessage(role = "system", content = stickySystem),
+            WireChatMessage(
+                role = "user",
+                content = "$sharedContextPrefix\n\nActive Role: Planner.\nCreate a concise 3–5 bullet execution plan and list critical edge cases or traps to avoid.$citeRule",
+            ),
+        )
+
+        val builderFn: (String) -> List<WireChatMessage> = { plan ->
+            listOf(
+                WireChatMessage(role = "system", content = stickySystem),
+                WireChatMessage(
+                    role = "user",
+                    content = "$sharedContextPrefix\n\nExecution Plan:\n${plan.trim()}\n\nActive Role: Builder & Analyst.\nProduce a thorough, accurate draft solution following the plan.$citeRule",
+                ),
+            )
+        }
+
+        val criticWithVerifyFn: (String, String, List<WebSource>) -> List<WireChatMessage> = { plan, draft, verifySources ->
+            val verifyBlock = formatWebEvidenceBlock(verifySources, header = "[Critic Verification Evidence]", maxBodyCharsPerSource = 700)
+            val tailVerify = if (verifyBlock.isNotBlank()) "\n\n$verifyBlock" else ""
+            val criticCiteRule = if (groundingSources.isNotEmpty() || verifySources.isNotEmpty()) {
+                " Keep inline numeric citations [1], [2] accurate against the evidence."
+            } else {
+                ""
+            }
+            listOf(
+                WireChatMessage(role = "system", content = stickySystem),
+                WireChatMessage(
+                    role = "user",
+                    content = "$sharedContextPrefix\n\nExecution Plan:\n${plan.trim()}\n\nBuilder Draft:\n${draft.trim()}$tailVerify\n\nActive Role: Independent Critic & Final Editor.\nAudit the Builder Draft objectively for bugs, logical gaps, contradictions, or unsupported claims, then output ONLY the polished, verified final answer directly to the user.$criticCiteRule",
+                ),
+            )
+        }
 
         return SerialTeamPrompts(
-            plannerMessages = listOf(
-                WireChatMessage(role = "system", content = plannerSys),
-                WireChatMessage(role = "user", content = "Create a concise 3–5 bullet plan & key edge cases for:\n\n${userPrompt.trim()}"),
-            ),
-            builderMessages = { plan ->
-                listOf(
-                    WireChatMessage(role = "system", content = builderSys),
-                    WireChatMessage(
-                        role = "user",
-                        content = "Request:\n${userPrompt.trim()}\n\nExecution Plan:\n${plan.trim()}\n\nProduce a thorough draft solution.",
-                    ),
-                )
-            },
-            criticMessages = { plan, draft ->
-                listOf(
-                    WireChatMessage(role = "system", content = criticSys),
-                    WireChatMessage(
-                        role = "user",
-                        content = "Original Request:\n${userPrompt.trim()}\n\nPlan:\n${plan.trim()}\n\nBuilder Draft:\n${draft.trim()}\n\nVerify accuracy, fix any issues, and write the final response directly to the user.",
-                    ),
-                )
-            },
+            stickySystemPrompt = stickySystem,
+            sharedContextPrefix = sharedContextPrefix,
+            plannerMessages = plannerMsgs,
+            builderMessages = builderFn,
+            criticMessages = { plan, draft -> criticWithVerifyFn(plan, draft, emptyList()) },
+            criticMessagesWithVerification = criticWithVerifyFn,
         )
     }
 
@@ -200,6 +280,9 @@ object SerialAgentRunner {
         userPrompt: String,
         customSearchEndpoint: String,
         baseDirective: String,
+        searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
+        tavilyApiKey: String = "",
+        tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -212,26 +295,44 @@ object SerialAgentRunner {
         onStepsUpdate(steps.toList(), emptyList())
 
         val query = userPrompt.replace(Regex("\\s+"), " ").trim().take(160)
-        val rawSources = WebResearchEngine.searchWeb(
+        val outcome = WebResearchEngine.searchHybrid(
             query = query,
-            maxResults = 4,
+            provider = searchProvider,
+            tavilyApiKey = tavilyApiKey,
+            tavilySearchDepth = "basic",
+            maxResults = 5,
+            chunksPerSource = 2,
             customSearchEndpoint = customSearchEndpoint,
         )
+        val rawSources = outcome.sources
+        val provLabel = outcome.activeProvider.ifBlank { WebResearchEngine.PROVIDER_DUCKDUCKGO }
         steps[0] = steps[0].copy(
-            title = if (rawSources.isNotEmpty()) "Found ${rawSources.size} sources" else "No live web results",
-            detail = rawSources.joinToString(" · ") { it.domain }.take(80),
+            title = if (rawSources.isNotEmpty()) {
+                "Found ${rawSources.size} sources ($provLabel)"
+            } else {
+                outcome.errorMessage.ifBlank { "No live web results" }
+            },
+            detail = outcome.notice.ifBlank { rawSources.joinToString(" · ") { it.domain }.take(80) },
             status = if (rawSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
-        steps[1] = steps[1].copy(status = AgentStepStatus.RUNNING, detail = "Reading ${minOf(3, rawSources.size)} pages…")
+        steps[1] = steps[1].copy(status = AgentStepStatus.RUNNING, detail = "Reading ${minOf(4, rawSources.size)} pages…")
         onStepsUpdate(steps.toList(), rawSources)
 
+        val allowExtract = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank()
         val fetched = if (rawSources.isNotEmpty()) {
-            WebResearchEngine.fetchPagesParallel(rawSources, maxPages = 3, maxCharsPerPage = 2200)
+            WebResearchEngine.fetchPagesParallel(
+                sources = rawSources,
+                maxPages = 4,
+                maxCharsPerPage = 2200,
+                tavilyApiKey = tavilyApiKey,
+                query = query,
+                allowTavilyExtractFallback = allowExtract,
+            )
         } else {
             emptyList()
         }
         steps[1] = steps[1].copy(
-            title = "Read ${fetched.size} pages",
+            title = "Read ${fetched.size} pages ($provLabel)",
             detail = fetched.joinToString(", ") { it.domain }.take(80),
             status = if (fetched.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
@@ -244,14 +345,17 @@ object SerialAgentRunner {
             dateIso = dateIso,
             baseDirective = baseDirective,
             isDeepResearch = false,
+            providerError = outcome.errorMessage,
         )
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
-        val summary = String.format("Searched %d sources · %.1fs", fetched.size, elapsedSec)
+        val summary = String.format("Searched %d sources (%s) · %.1fs", fetched.size, provLabel, elapsedSec)
         return PreparedAgentTurn(
             wireMessages = wire,
             sources = fetched,
             finalSteps = steps.map { if (it.id == "synth") it.copy(status = AgentStepStatus.DONE) else it },
             summaryLabel = summary,
+            activeProvider = provLabel,
+            providerNotice = outcome.notice.ifBlank { outcome.errorMessage },
         )
     }
 
@@ -262,6 +366,9 @@ object SerialAgentRunner {
         model: String,
         customSearchEndpoint: String,
         baseDirective: String,
+        searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
+        tavilyApiKey: String = "",
+        tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -298,35 +405,57 @@ object SerialAgentRunner {
         steps[1] = steps[1].copy(status = AgentStepStatus.RUNNING)
         onStepsUpdate(steps.toList(), emptyList())
 
-        // Step 2: Parallel multi-query web search (pure I/O while NPU rests)
-        val allCandidates = coroutineScope {
+        // Step 2: Parallel multi-query hybrid web search (pure I/O while NPU rests)
+        val outcomes = coroutineScope {
             subQueries.map { q ->
                 async {
-                    WebResearchEngine.searchWeb(
+                    WebResearchEngine.searchHybrid(
                         query = q,
-                        maxResults = 4,
+                        provider = searchProvider,
+                        tavilyApiKey = tavilyApiKey,
+                        tavilySearchDepth = tavilySearchDepth,
+                        maxResults = 5,
+                        chunksPerSource = 3,
                         customSearchEndpoint = customSearchEndpoint,
                     )
                 }
-            }.awaitAll().flatten()
+            }.awaitAll()
         }
-        val uniqueSources = WebResearchEngine.deduplicateSources(allCandidates, maxResults = 6)
+        val uniqueSources = WebResearchEngine.deduplicateSources(outcomes.flatMap { it.sources }, maxResults = 6)
+        val provLabel = outcomes.firstOrNull { it.sources.isNotEmpty() }?.activeProvider
+            ?: outcomes.firstOrNull()?.activeProvider
+            ?: WebResearchEngine.PROVIDER_DUCKDUCKGO
+        val notice = outcomes.firstNotNullOfOrNull { it.notice.takeIf(String::isNotBlank) }.orEmpty()
+        val errMsg = outcomes.firstNotNullOfOrNull { it.errorMessage.takeIf(String::isNotBlank) }.orEmpty()
+
         steps[1] = steps[1].copy(
-            title = "Found ${uniqueSources.size} unique sources",
-            detail = uniqueSources.joinToString(" · ") { it.domain }.take(90),
+            title = if (uniqueSources.isNotEmpty()) {
+                "Found ${uniqueSources.size} unique sources ($provLabel)"
+            } else {
+                errMsg.ifBlank { "No live web results" }
+            },
+            detail = notice.ifBlank { uniqueSources.joinToString(" · ") { it.domain }.take(90) },
             status = if (uniqueSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
         steps[2] = steps[2].copy(status = AgentStepStatus.RUNNING, detail = "Reading ${minOf(5, uniqueSources.size)} pages…")
         onStepsUpdate(steps.toList(), uniqueSources)
 
-        // Step 3: Parallel page reader (top 5 pages, ~10-12 KB cleaned context)
+        // Step 3: Parallel page reader + automatic Tavily Extract fallback for JS-heavy pages
+        val allowExtract = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank()
         val readSources = if (uniqueSources.isNotEmpty()) {
-            WebResearchEngine.fetchPagesParallel(uniqueSources, maxPages = 5, maxCharsPerPage = 2200)
+            WebResearchEngine.fetchPagesParallel(
+                sources = uniqueSources,
+                maxPages = 5,
+                maxCharsPerPage = 2200,
+                tavilyApiKey = tavilyApiKey,
+                query = userPrompt,
+                allowTavilyExtractFallback = allowExtract,
+            )
         } else {
             emptyList()
         }
         steps[2] = steps[2].copy(
-            title = "Read ${readSources.size}/${uniqueSources.size} pages",
+            title = "Read ${readSources.size}/${uniqueSources.size} pages ($provLabel)",
             detail = readSources.joinToString(", ") { it.domain }.take(90),
             status = if (readSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
@@ -339,67 +468,171 @@ object SerialAgentRunner {
             dateIso = dateIso,
             baseDirective = baseDirective,
             isDeepResearch = true,
+            providerError = errMsg,
         )
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
-        val summary = String.format("Researched %d sources · %.1fs", readSources.size, elapsedSec)
+        val summary = String.format("Researched %d sources (%s) · %.1fs", readSources.size, provLabel, elapsedSec)
         return PreparedAgentTurn(
             wireMessages = wire,
             sources = readSources,
             finalSteps = steps.map { if (it.id == "synth") it.copy(status = AgentStepStatus.DONE) else it },
             summaryLabel = summary,
+            activeProvider = provLabel,
+            providerNotice = notice.ifBlank { errMsg },
         )
     }
 
+    /**
+     * Runs `Planner -> Builder -> Independent Critic` serially on the single local NPU.
+     *
+     * - **Strict privacy gate:** Stays 100% offline whenever `webSearchAllowed == false`
+     *   (i.e. whenever Web Research consent is OFF or the user disabled `/team` web access).
+     * - **Sticky `Q4PC` L0 prefix preservation:** When `webSearchAllowed == true`, runs 1 targeted
+     *   hybrid search before Pass 1 and anchors `[Web Evidence]` immediately after the immutable
+     *   L0 system prompt so Builder (0 network calls) and Critic inherit a 100% KV cache hit.
+     */
     suspend fun prepareSerialTeam(
         userPrompt: String,
         api: HarmonyApiClient,
         endpoint: EndpointConfig,
         model: String,
         baseDirective: String,
-        onStepsUpdate: (List<AgentStep>) -> Unit,
+        webSearchAllowed: Boolean = false,
+        searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
+        tavilyApiKey: String = "",
+        tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
+        customSearchEndpoint: String = "",
+        searchExecutor: suspend (String, Int, Int) -> HybridSearchOutcome = { q, maxRes, chunks ->
+            WebResearchEngine.searchHybrid(
+                query = q,
+                provider = searchProvider,
+                tavilyApiKey = tavilyApiKey,
+                tavilySearchDepth = "basic",
+                maxResults = maxRes,
+                chunksPerSource = chunks,
+                customSearchEndpoint = customSearchEndpoint,
+            )
+        },
+        onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
-        val prompts = buildSerialTeamPrompts(userPrompt, baseDirective = baseDirective)
-        val steps = mutableListOf(
-            AgentStep("planner", "Planner · Outlining approach", "", AgentStepStatus.RUNNING),
-            AgentStep("builder", "Builder · Drafting solution", "", AgentStepStatus.PENDING),
-            AgentStep("critic", "Critic · Verifying & polishing", "", AgentStepStatus.PENDING),
+        val steps = mutableListOf<AgentStep>()
+        if (webSearchAllowed) {
+            steps += AgentStep("ground", "Web-Grounded · Searching evidence", userPrompt.take(64), AgentStepStatus.RUNNING)
+        }
+        steps += AgentStep(
+            id = "planner",
+            title = if (webSearchAllowed) "Planner · Grounded outline" else "Planner (Offline) · Outlining approach",
+            detail = "",
+            status = if (webSearchAllowed) AgentStepStatus.PENDING else AgentStepStatus.RUNNING,
         )
-        onStepsUpdate(steps.toList())
+        steps += AgentStep("builder", "Builder · Drafting solution", "", AgentStepStatus.PENDING)
+        steps += AgentStep("critic", "Critic · Verifying & polishing", "", AgentStepStatus.PENDING)
+        onStepsUpdate(steps.toList(), emptyList())
 
-        // Step 1: Planner specialist (1 active NPU worker)
+        var groundingSources: List<WebSource> = emptyList()
+        var activeProvider = ""
+        var providerNotice = ""
+
+        if (webSearchAllowed) {
+            val query = userPrompt.replace(Regex("\\s+"), " ").trim().take(160)
+            val outcome = runCatching { searchExecutor(query, 5, 2) }
+                .getOrElse { HybridSearchOutcome(emptyList(), WebResearchEngine.PROVIDER_DUCKDUCKGO) }
+            groundingSources = outcome.sources
+            activeProvider = outcome.activeProvider.ifBlank { WebResearchEngine.PROVIDER_DUCKDUCKGO }
+            providerNotice = outcome.notice.ifBlank { outcome.errorMessage }
+
+            val idx = steps.indexOfFirst { it.id == "ground" }
+            if (idx >= 0) {
+                steps[idx] = steps[idx].copy(
+                    title = if (groundingSources.isNotEmpty()) {
+                        "Web-Grounded ($activeProvider) · ${groundingSources.size} sources"
+                    } else {
+                        "Web-Grounded ($activeProvider) · Offline fallback"
+                    },
+                    detail = providerNotice.ifBlank { groundingSources.joinToString(" · ") { it.domain }.take(80) },
+                    status = if (groundingSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
+                )
+            }
+            val pIdx = steps.indexOfFirst { it.id == "planner" }
+            if (pIdx >= 0) steps[pIdx] = steps[pIdx].copy(status = AgentStepStatus.RUNNING)
+            onStepsUpdate(steps.toList(), groundingSources)
+        }
+
+        val prompts = buildSerialTeamPrompts(
+            userPrompt = userPrompt,
+            baseDirective = baseDirective,
+            groundingSources = groundingSources,
+        )
+
+        // Step 1: Planner specialist (1 active NPU worker, sticky L0 + post-L0 [Web Evidence])
         val plan = runCatching {
             collectCompletionText(api, endpoint, model, prompts.plannerMessages, maxTokens = 320)
         }.getOrDefault("").ifBlank { "- Understand requirements\n- Implement clean solution\n- Verify edge cases" }
-        steps[0] = steps[0].copy(
-            title = "Planner · Outline ready",
-            detail = plan.lines().firstOrNull { it.isNotBlank() }?.take(80).orEmpty(),
-            status = AgentStepStatus.DONE,
-        )
-        steps[1] = steps[1].copy(status = AgentStepStatus.RUNNING)
-        onStepsUpdate(steps.toList())
+        val pIdx = steps.indexOfFirst { it.id == "planner" }
+        if (pIdx >= 0) {
+            steps[pIdx] = steps[pIdx].copy(
+                title = "Planner · Outline ready",
+                detail = plan.lines().firstOrNull { it.isNotBlank() }?.take(80).orEmpty(),
+                status = AgentStepStatus.DONE,
+            )
+        }
+        val bIdx = steps.indexOfFirst { it.id == "builder" }
+        if (bIdx >= 0) steps[bIdx] = steps[bIdx].copy(status = AgentStepStatus.RUNNING)
+        onStepsUpdate(steps.toList(), groundingSources)
 
-        // Step 2: Builder specialist (fresh isolated context, shared L0 prefix)
+        // Step 2: Builder specialist (100% offline NPU pass reusing cached L0 + [Web Evidence] + Plan)
         val draft = runCatching {
             collectCompletionText(api, endpoint, model, prompts.builderMessages(plan), maxTokens = 900)
         }.getOrDefault("").ifBlank { userPrompt }
-        steps[1] = steps[1].copy(
-            title = "Builder · Draft complete",
-            detail = "${draft.length} chars drafted",
-            status = AgentStepStatus.DONE,
-        )
-        steps[2] = steps[2].copy(status = AgentStepStatus.RUNNING)
-        onStepsUpdate(steps.toList())
+        if (bIdx >= 0) {
+            steps[bIdx] = steps[bIdx].copy(
+                title = "Builder · Draft complete",
+                detail = "${draft.length} chars drafted",
+                status = AgentStepStatus.DONE,
+            )
+        }
+        val cIdx = steps.indexOfFirst { it.id == "critic" }
+        if (cIdx >= 0) steps[cIdx] = steps[cIdx].copy(status = AgentStepStatus.RUNNING)
+        onStepsUpdate(steps.toList(), groundingSources)
 
-        // Step 3: Independent Critic streams final verified answer directly to the user
-        val criticWire = prompts.criticMessages(plan, draft)
+        // Step 3: Critic — optional single tail verification query ONLY when webSearchAllowed & initial evidence sparse
+        var allSources = groundingSources
+        var verifySources: List<WebSource> = emptyList()
+        if (webSearchAllowed && groundingSources.size < 2 && tavilySearchDepth.equals("advanced", ignoreCase = true)) {
+            val verifyQuery = parseSubQueriesFromPlan(plan, fallbackPrompt = userPrompt, maxQueries = 1).firstOrNull().orEmpty()
+            if (verifyQuery.isNotBlank()) {
+                val verifyOutcome = runCatching { searchExecutor(verifyQuery, 3, 2) }.getOrNull()
+                if (verifyOutcome != null && verifyOutcome.sources.isNotEmpty()) {
+                    val combined = WebResearchEngine.deduplicateSources(groundingSources + verifyOutcome.sources, maxResults = 6)
+                    val existingUrls = groundingSources.map { it.url.lowercase() }.toSet()
+                    verifySources = combined.filter { it.url.lowercase() !in existingUrls }
+                    allSources = combined
+                    if (activeProvider.isBlank()) activeProvider = verifyOutcome.activeProvider
+                    onStepsUpdate(steps.toList(), allSources)
+                }
+            }
+        }
+
+        val criticWire = prompts.criticMessagesWithVerification(plan, draft, verifySources)
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
-        val summary = String.format("Agent Team · 3 steps · %.1fs", elapsedSec)
+        val summary = if (webSearchAllowed && allSources.isNotEmpty()) {
+            String.format(
+                "Agent Team · Web-Grounded (%s) · %d sources · %.1fs",
+                activeProvider.ifBlank { WebResearchEngine.PROVIDER_DUCKDUCKGO },
+                allSources.size,
+                elapsedSec,
+            )
+        } else {
+            String.format("Agent Team (Offline) · 3 steps · %.1fs", elapsedSec)
+        }
         return PreparedAgentTurn(
             wireMessages = criticWire,
-            sources = emptyList(),
+            sources = allSources,
             finalSteps = steps.map { if (it.id == "critic") it.copy(status = AgentStepStatus.DONE) else it },
             summaryLabel = summary,
+            activeProvider = activeProvider,
+            providerNotice = providerNotice,
         )
     }
 
@@ -407,6 +640,8 @@ object SerialAgentRunner {
         userPrompt: String,
         url: String,
         baseDirective: String,
+        searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
+        tavilyApiKey: String = "",
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -417,10 +652,17 @@ object SerialAgentRunner {
         )
         onStepsUpdate(steps.toList(), emptyList())
 
-        val source = WebResearchEngine.fetchSingleUrlSource(url)
+        val allowExtract = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank()
+        val source = WebResearchEngine.fetchSingleUrlSource(
+            rawUrl = url,
+            tavilyApiKey = tavilyApiKey,
+            query = userPrompt,
+            allowTavilyExtractFallback = allowExtract,
+        )
         val sources = listOfNotNull(source)
+        val provSuffix = source?.provider?.takeIf(String::isNotBlank)?.let { " ($it)" }.orEmpty()
         steps[0] = steps[0].copy(
-            title = if (source != null) "Read ${source.domain}" else "Could not fetch $domain",
+            title = if (source != null) "Read ${source.domain}$provSuffix" else "Could not fetch $domain",
             detail = source?.title?.take(80).orEmpty(),
             status = if (source != null) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
@@ -436,7 +678,7 @@ object SerialAgentRunner {
         )
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
         val summary = if (source != null) {
-            String.format("Read %s · %.1fs", source.domain, elapsedSec)
+            String.format("Read %s%s · %.1fs", source.domain, provSuffix, elapsedSec)
         } else {
             "Link unreachable"
         }
@@ -445,6 +687,7 @@ object SerialAgentRunner {
             sources = sources,
             finalSteps = steps.map { if (it.id == "synth") it.copy(status = AgentStepStatus.DONE) else it },
             summaryLabel = summary,
+            activeProvider = source?.provider.orEmpty(),
         )
     }
 }

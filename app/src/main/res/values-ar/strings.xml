@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <string name="app_name">هارموني: ذكاء خاص بدون إنترنت</string>
+    <string name="app_short_name">هارموني</string>
+    <string name="tile_api_label">خادم هارموني</string>
+    <string name="process_text_label">اسأل هارموني</string>
+    <string name="shortcut_new_chat_short">محادثة جديدة</string>
+    <string name="shortcut_new_chat_long">بدء محادثة جديدة مع هارموني</string>
+    <string name="shortcut_photo_qa_short">صوّر واسأل</string>
+    <string name="shortcut_photo_qa_long">التقاط صورة وسؤال هارموني</string>
+    <string name="shortcut_toggle_api_short">تبديل الخادم المحلي</string>
+    <string name="shortcut_toggle_api_long">تشغيل أو إيقاف واجهة API المحلية</string>
+    <string name="notif_channel_engine_name">محرك هارموني المحلي</string>
+    <string name="notif_channel_engine_desc">عرض الحالة وزر الإيقاف السريع أثناء عمل محرك الذكاء الاصطناعي المحلي.</string>
+    <string name="notif_channel_download_name">تنزيل النماذج</string>
+    <string name="notif_channel_download_desc">إشعارات التقدم لتنزيل أوزان النماذج القابل للاستئناف.</string>
+</resources>

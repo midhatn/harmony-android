@@ -1,43 +1,49 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Privacy Policy — Harmony: Chat with Qwen4
+# Privacy Policy — Harmony: Offline Private AI
 
-**Effective Date:** December 13, 2026  
-**Developer / Maintainer:** Harmony Open-Source Project (`https://github.com/midhatn/harmony-android` & `https://github.com/midhatn/harmony-hexagon-v81`)
+**Effective Date:** December 14, 2026  
+**Package ID:** `com.harmony.qwen4`  
+**Source Repository:** https://github.com/midhatn/harmony-android
 
-## 1. Zero Personal Data Collection
+Harmony: Offline Private AI ("Harmony", "we", "our") is an independent, open-source Android application designed for private on-device AI inference. **We do not operate cloud chat servers, require user accounts, collect analytics, serve ads, or sell personal data.**
 
-**Harmony: Chat with Qwen4** is designed from the ground up for **100% on-device AI inference**:
+---
 
-- **No accounts, logins, or sign-ups.**
-- **No analytics, telemetry SDKs, crash-reporting trackers, or advertising identifiers.**
-- **No cloud inference servers.** All text prompts, reasoning traces, images, video frames, and generated responses are processed exclusively on your device's local processor (Qualcomm Hexagon NPU or ARM64 CPU).
-- **No automatic transmission of chat history or flagged outputs.** When you tap **Report / Flag Output** on an AI response, the flag metadata (category, optional note, and a truncated SHA-256 hash — not your raw prompt) is saved locally inside app-private storage on your device. Nothing is uploaded automatically.
+## 1. Data Stored Locally on Your Device (Offline by Default)
+All of the following remain strictly inside Harmony's private Android app storage (`filesDir` / `noBackupFilesDir` / `SharedPreferences`) with `android:allowBackup="false"`:
+- **Conversations & Full-Text Search Index:** Stored locally in an on-device SQLite database (`harmony_chat_history.db`). Never uploaded to any server operated by Harmony.
+- **Photos & Cached Thumbnails:** Content-addressed JPEGs stored privately in `<filesDir>/media/` so attached images survive app restarts. Temporary full-resolution camera captures written via `FileProvider` into `<cacheDir>/camera_captures/` are deleted immediately after encoding (`0 B` residual capture leak).
+- **Personalization, Preferences & Optional BYOK Keys:** Your selected Response Style, optional Custom Instructions, voice speed, and feature consent flags are stored only on your device. If you optionally provide a personal Bring-Your-Own-Key (BYOK) Tavily API key (`tvly-...`), it is encrypted locally using Android Keystore (`AES/GCM/NoPadding`, 256-bit) inside `harmony_secrets.xml` and explicitly excluded from cloud backups and device transfers via `backup_rules.xml` and `data_extraction_rules.xml`.
+- **Flagged Output Reports:** When you flag an AI reply in-app, Harmony stores only a local SHA-256 hash prefix, category, and optional note inside `<filesDir>/ai_flag_reports.json` — never transmitted off-device.
 
-## 2. Network Activity
+## 2. Optional Network Activity (Explicitly User-Initiated Only)
+Harmony stays **100% offline during normal local chat**. Network connections occur **only** when you explicitly initiate one of the following actions:
 
-The app only initiates outbound HTTPS network connections when **explicitly triggered by you**:
+1. **One-Time Open-Weight Model Downloads:** When you tap **Download** in Onboarding or Models & Storage, Harmony downloads read-only quantized model weight files (`.q4rm`, `.q4e2`, `.q4t`, `.q4d`, `.q4v`, `.q4sc`) directly over HTTPS from Hugging Face (`huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81`) or GitHub Releases (`github.com/midhatn/harmony-hexagon-v81` / `harmony-android`). No executable code (`.so`, `.dex`, `.jar`) is ever downloaded.
+2. **Strictly Opt-In Web Search, Deep Research, Web-Grounded Serial Agents & Read Link:** Disabled by default and gated behind a prominent first-time consent prompt. When enabled by you:
+   - Only your search query (or the specific public `https://` link you choose to read) is sent over HTTPS to your selected public search provider — **DuckDuckGo HTML Lite** & **Wikipedia OpenSearch** (zero-key default), optional BYOK **Tavily (`https://api.tavily.com/search` & `/extract`)** when you supply your own key, or an optional **Custom SearXNG HTTPS endpoint** configured by you — plus any fetched public webpages.
+   - **Your chat history, system prompt, photos, and local AI model are never sent.** Serial Agents (`/team`) remain 100% offline unless Web Research consent is explicitly enabled.
+   - Strict SSRF protections enforce HTTPS-only public destinations, validate DNS resolution (`isBlockedInetAddress`) and every redirect hop against private/loopback/link-local targets, strip `Authorization` headers on redirects, store zero cookies, and cap direct page downloads at `256 KiB`.
+3. **Optional Custom HTTPS OpenAI Endpoint:** If you manually configure your own HTTPS OpenAI-compatible server in **Settings → Developer & Engine Tools**, prompts sent while Custom HTTPS mode is active go directly to the URL you configured under that provider's privacy policy.
+4. **Optional Local OpenAI API Server:** Disabled until you start the local engine. Binds strictly to loopback `127.0.0.1` by default. LAN binding (`0.0.0.0`) is opt-in and enforces a locally generated 192-bit Bearer API key.
 
-1. **Model Catalog & Weight Downloads:** Downloading `manifest.json` and model weight artifacts exclusively from the official public Hugging Face repository:  
-   `https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81`  
-   These HTTPS requests are standard static file downloads and subject to Hugging Face's server access logs / privacy policy.
-2. **Local Loopback API (`127.0.0.1:8080/v1`):** Communication between the Harmony UI, its isolated `:engine` process, and optional local apps on your device (such as Termux or Hermes) stays strictly on the device loopback interface (`127.0.0.1`) and never leaves your device unless you explicitly enable optional LAN binding (`0.0.0.0`), which requires a locally generated Bearer API key.
+## 3. Camera, Voice & Minimum-Permissions Architecture
+Harmony requests **ZERO `CAMERA`** and **ZERO `RECORD_AUDIO`** Android permissions:
+- **Camera ("Snap & Ask" & Live Camera):** Displays a prominent first-time disclosure before delegating to your phone's built-in Camera app via `ActivityResultContracts.TakePicture()` and a scoped `FileProvider`. Photos stay on-device and temporary capture files are deleted immediately after encoding.
+- **Voice & Harmony Live:** Displays a prominent first-time disclosure before delegating voice-to-text to Android's system speech recognizer (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`) and reading replies via on-device Android `TextToSpeech` (with polite audio ducking). Depending on your device's Android speech provider settings, voice transcription may be processed on-device or by your system speech provider under Android's settings. All AI replies run locally.
 
-## 3. Storage & Permissions
+## 4. Sandboxed Offline Live Web Preview
+Generated HTML, CSS, JavaScript, and SVG previews execute inside a hardened offline Android `WebView` with `blockNetworkLoads = true`, `allowFileAccess = false`, `domStorageEnabled = false`, zero `@JavascriptInterface`, blocked external navigation, and a strict Content Security Policy (`default-src 'none'; connect-src 'none';`).
 
-- **Play Store Version (`com.harmony.qwen4`):** Requests **zero broad file storage permissions** (no `MANAGE_EXTERNAL_STORAGE`, no `READ_EXTERNAL_STORAGE`). Downloaded or imported models are stored privately inside Android's app-internal `no_backup/models/` directory and are automatically removed when you uninstall the app or clear app storage.
-- **Image / Video Attachments & File Import:** Uses Android's system Photo Picker and Storage Access Framework (`ACTION_OPEN_DOCUMENT`), granting access solely to the specific files you explicitly choose.
-- **Notifications & Foreground Service:** Used solely to display persistent status and a 1-tap **Stop & Unload** control while the local AI engine is running or while a user-initiated model download is in progress.
+## 5. Your Data Deletion & Control Rights
+You have full control over all local data directly inside **Settings → Privacy, Permissions & Legal**:
+- **Reset Feature Consents:** Reset Camera, Voice, and Web Research disclosures anytime.
+- **Clear All Local Chats & Media:** Permanently delete all saved chats, FTS indexes, and cached photos in one tap.
+- **Uninstall:** Uninstalling Harmony removes all app-scoped storage and downloaded model files automatically.
 
-## 4. Data Deletion & User Control
+## 6. Children's Privacy
+Harmony is intended for users aged **13 and older** and is not directed to children under 13. We do not knowingly collect personal information from anyone, including children.
 
-Because all data remains solely on your device, you have complete control at all times:
-- Clear chat history instantly via the **Clear** button in the Chat header.
-- Delete any downloaded model file from the **Models** tab.
-- Delete all app data, local flag records, and weights via Android **Settings -> Apps -> Harmony -> Storage -> Clear Storage** or by uninstalling the app.
-
-## 5. Contact & Source Code
-
-The complete source code for this Android application and its native inference engine is publicly auditable under the Apache-2.0 license at:  
-- Android App: `https://github.com/midhatn/harmony-android`  
-- Bare-Metal Hexagon Engine: `https://github.com/midhatn/harmony-hexagon-v81`  
-- Model Weights Hub: `https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81`
+## 7. Independent Open-Source Notice & Contact
+Harmony is an independent open-source app licensed under Apache-2.0 and is not affiliated with or endorsed by Alibaba Cloud, Qwen, Qualcomm, or Hugging Face.  
+For privacy questions or security reports, please open an issue at: https://github.com/midhatn/harmony-android/issues

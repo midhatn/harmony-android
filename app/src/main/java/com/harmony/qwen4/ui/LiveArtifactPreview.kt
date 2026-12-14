@@ -3,7 +3,9 @@ package com.harmony.qwen4.ui
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -15,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,10 +25,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,12 +36,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,25 +52,32 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
+import com.harmony.qwen4.data.MediaCache
 import java.io.ByteArrayInputStream
 
 @Immutable
@@ -311,58 +323,129 @@ object ArtifactExtractor {
  * - `shouldOverrideUrlLoading` blocks ALL external navigation
  * - Mandatory strict offline CSP injected into every rendered document
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun LiveArtifactDialog(
     artifact: WebArtifact,
     onDismiss: () -> Unit,
     onAskQwenToFix: (WebArtifact, String) -> Unit,
 ) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        LiveArtifactPaneContent(
+            artifact = artifact,
+            onDismiss = onDismiss,
+            onAskQwenToFix = onAskQwenToFix,
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+        )
+    }
+}
+
+private fun destroyWebViewSafely(view: WebView?) {
+    if (view == null) return
+    runCatching {
+        view.stopLoading()
+        view.loadUrl("about:blank")
+        view.clearHistory()
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.removeAllViews()
+        view.destroy()
+    }
+}
+
+/**
+ * Reusable hardened offline HTML/SVG sandbox pane used both full-screen in [LiveArtifactDialog]
+ * (phones) and side-by-side 50/50 split-pane alongside Chat on Expanded (`>= 840dp`) tablets.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun LiveArtifactPaneContent(
+    artifact: WebArtifact,
+    onDismiss: () -> Unit,
+    onAskQwenToFix: (WebArtifact, String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
-    var showCode by remember(artifact) { mutableStateOf(false) }
-    var desktopMode by remember(artifact) { mutableStateOf(false) }
-    var reloadNonce by remember(artifact) { mutableIntStateOf(0) }
-    var runtimeError by remember(artifact) { mutableStateOf<String?>(null) }
+    val density = LocalDensity.current
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
+    val shellBg = if (isDark) Color(0xFF0A0C10) else Color(0xFFF8FAFC)
+    val barBg = if (isDark) Color(0xFF0E1015) else Color(0xFFFFFFFF)
+    val pillBg = if (isDark) Color(0xFF171A22) else Color(0xFFF1F5F9)
+    val pillBorder = if (isDark) Color(0xFF242834) else Color(0xFFE2E8F0)
+    val titleFg = if (isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val subFg = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+    val iconFg = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
+    val codeBg = if (isDark) Color(0xFF06080C) else Color(0xFFF1F5F9)
+    val codeFg = if (isDark) Color(0xFFE2E8F0) else Color(0xFF0F172A)
+
+    val artifactKey = remember(artifact) { "${artifact.title}:${artifact.displaySource.hashCode()}" }
+    var showCode by rememberSaveable(artifactKey) { mutableStateOf(false) }
+    var desktopMode by rememberSaveable(artifactKey) { mutableStateOf(false) }
+    var reloadNonce by remember(artifactKey) { mutableIntStateOf(0) }
+    var runtimeError by remember(artifactKey) { mutableStateOf<String?>(null) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     val sandboxedHtml = remember(artifact, desktopMode) {
         ArtifactExtractor.buildSandboxedHtml(artifact, desktopViewport = desktopMode)
     }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    DisposableEffect(Unit) {
+    DisposableEffect(showCode) {
         onDispose {
-            runCatching {
-                webViewRef?.apply {
-                    stopLoading()
-                    loadUrl("about:blank")
-                    clearHistory()
-                    removeAllViews()
-                    destroy()
-                }
-                webViewRef = null
-            }
+            destroyWebViewSafely(webViewRef)
+            webViewRef = null
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    val shareArtifactHtml: () -> Unit = {
+        runCatching {
+            val shareIntent = if (sandboxedHtml.length > MediaCache.INLINE_SHARE_CHAR_LIMIT) {
+                val outFile = MediaCache.writeShareableExportFile(
+                    context = context,
+                    prefix = artifact.title,
+                    extension = "html",
+                    content = sandboxedHtml,
+                )
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/html"
+                    putExtra(Intent.EXTRA_SUBJECT, "${artifact.title}.html")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "${artifact.title}.html")
+                    putExtra(Intent.EXTRA_TEXT, sandboxedHtml)
+                }
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Share HTML Artifact"))
+        }
+    }
+
+    Surface(
+        color = shellBg,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Surface(
-            color = Color(0xFF0A0C10),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            Column(
+        Column(modifier = modifier.fillMaxSize()) {
+            // Top control bar (collapses secondary actions into overflow menu on narrow/200% font screens)
+            BoxWithConstraints(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
+                    .fillMaxWidth()
+                    .background(barBg),
             ) {
-                // Top control bar
+                val compactBar = maxWidth < 420.dp || density.fontScale > 1.3f
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFF0E1015))
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -370,8 +453,8 @@ fun LiveArtifactDialog(
                     IconButton(onClick = onDismiss) {
                         Icon(
                             Icons.Default.Close,
-                            contentDescription = "Close preview",
-                            tint = Color(0xFFF1F5F9),
+                            contentDescription = strings.closeLabel,
+                            tint = titleFg,
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -379,23 +462,24 @@ fun LiveArtifactDialog(
                             text = artifact.title,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFF1F5F9),
+                            color = titleFg,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = if (desktopMode) "Offline Sandbox · Desktop 1024px" else "Offline Sandbox · Mobile",
+                            text = if (desktopMode) strings.sandboxDesktopLabel else strings.sandboxMobileLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF94A3B8),
+                            color = subFg,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
 
                     // Preview <-> Code toggle
                     Surface(
-                        color = Color(0xFF171A22),
+                        color = pillBg,
                         shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, Color(0xFF242834)),
+                        border = BorderStroke(1.dp, pillBorder),
                     ) {
                         Row(modifier = Modifier.padding(2.dp)) {
                             Surface(
@@ -410,15 +494,16 @@ fun LiveArtifactDialog(
                                 ) {
                                     Icon(
                                         Icons.Default.PlayArrow,
-                                        contentDescription = "Preview",
-                                        tint = if (!showCode) MaterialTheme.colorScheme.onPrimary else Color(0xFF94A3B8),
+                                        contentDescription = strings.previewTabLabel,
+                                        tint = if (!showCode) MaterialTheme.colorScheme.onPrimary else subFg,
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Text(
-                                        "Preview",
+                                        strings.previewTabLabel,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
-                                        color = if (!showCode) MaterialTheme.colorScheme.onPrimary else Color(0xFF94A3B8),
+                                        color = if (!showCode) MaterialTheme.colorScheme.onPrimary else subFg,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -434,75 +519,117 @@ fun LiveArtifactDialog(
                                 ) {
                                     Icon(
                                         Icons.Default.Code,
-                                        contentDescription = "Code",
-                                        tint = if (showCode) MaterialTheme.colorScheme.onPrimary else Color(0xFF94A3B8),
+                                        contentDescription = strings.codeTabLabel,
+                                        tint = if (showCode) MaterialTheme.colorScheme.onPrimary else subFg,
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Text(
-                                        "Code",
+                                        strings.codeTabLabel,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
-                                        color = if (showCode) MaterialTheme.colorScheme.onPrimary else Color(0xFF94A3B8),
+                                        color = if (showCode) MaterialTheme.colorScheme.onPrimary else subFg,
+                                        maxLines = 1,
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Mobile <-> Desktop viewport toggle
-                    IconButton(onClick = { desktopMode = !desktopMode }) {
-                        Icon(
-                            imageVector = if (desktopMode) Icons.Default.DesktopWindows else Icons.Default.Smartphone,
-                            contentDescription = if (desktopMode) "Switch to mobile viewport" else "Switch to desktop 1024px viewport",
-                            tint = Color(0xFFCBD5E1),
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-
-                    // Reload
-                    IconButton(onClick = {
-                        runtimeError = null
-                        reloadNonce++
-                    }) {
-                        Icon(
-                            Icons.Default.Refresh,
-                            contentDescription = "Reload preview",
-                            tint = Color(0xFFCBD5E1),
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-
-                    // Share HTML
-                    IconButton(onClick = {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "${artifact.title}.html")
-                            putExtra(Intent.EXTRA_TEXT, sandboxedHtml)
+                    if (compactBar) {
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(
+                                    Icons.Default.MoreVert,
+                                    contentDescription = "Preview options",
+                                    tint = iconFg,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(if (desktopMode) "Mobile viewport" else "Desktop viewport") },
+                                    leadingIcon = {
+                                        Icon(
+                                            if (desktopMode) Icons.Default.Smartphone else Icons.Default.DesktopWindows,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        desktopMode = !desktopMode
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Reload preview") },
+                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        runtimeError = null
+                                        reloadNonce++
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share HTML") },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        shareArtifactHtml()
+                                    },
+                                )
+                            }
                         }
-                        runCatching {
-                            context.startActivity(Intent.createChooser(shareIntent, "Share HTML Artifact"))
+                    } else {
+                        // Mobile <-> Desktop viewport toggle
+                        IconButton(onClick = { desktopMode = !desktopMode }) {
+                            Icon(
+                                imageVector = if (desktopMode) Icons.Default.DesktopWindows else Icons.Default.Smartphone,
+                                contentDescription = if (desktopMode) "Switch to mobile viewport" else "Switch to desktop 1024px viewport",
+                                tint = iconFg,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-                    }) {
-                        Icon(
-                            Icons.Default.Share,
-                            contentDescription = "Share HTML",
-                            tint = Color(0xFFCBD5E1),
-                            modifier = Modifier.size(20.dp),
-                        )
+
+                        // Reload
+                        IconButton(onClick = {
+                            runtimeError = null
+                            reloadNonce++
+                        }) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "Reload preview",
+                                tint = iconFg,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+
+                        // Share HTML
+                        IconButton(onClick = shareArtifactHtml) {
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = "Share HTML",
+                                tint = iconFg,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 }
+            }
 
-                // Body: Hardened Offline WebView or Code Inspector
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    if (showCode) {
+            // Body: Hardened Offline WebView or LTR Code Inspector
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                if (showCode) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(Color(0xFF06080C))
+                                .background(codeBg)
                                 .verticalScroll(rememberScrollState())
                                 .horizontalScroll(rememberScrollState())
                                 .padding(14.dp),
@@ -512,133 +639,151 @@ fun LiveArtifactDialog(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp,
-                                color = Color(0xFFE2E8F0),
+                                color = codeFg,
                                 softWrap = false,
                             )
                         }
-                    } else {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                WebView(ctx).apply {
-                                    setBackgroundColor(android.graphics.Color.parseColor("#0E1015"))
-                                    settings.apply {
-                                        javaScriptEnabled = true
-                                        domStorageEnabled = false
-                                        @Suppress("DEPRECATION")
-                                        databaseEnabled = false
-                                        allowFileAccess = false
-                                        allowContentAccess = false
-                                        @Suppress("DEPRECATION")
-                                        allowFileAccessFromFileURLs = false
-                                        @Suppress("DEPRECATION")
-                                        allowUniversalAccessFromFileURLs = false
-                                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                        blockNetworkLoads = true
-                                        cacheMode = WebSettings.LOAD_NO_CACHE
-                                        useWideViewPort = true
-                                        loadWithOverviewMode = true
-                                        builtInZoomControls = true
-                                        displayZoomControls = false
-                                    }
-                                    webViewClient = object : WebViewClient() {
-                                        override fun shouldOverrideUrlLoading(
-                                            view: WebView?,
-                                            request: WebResourceRequest?,
-                                        ): Boolean = true
-
-                                        @Deprecated("Deprecated in Android API")
-                                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
-
-                                        override fun shouldInterceptRequest(
-                                            view: WebView?,
-                                            request: WebResourceRequest?,
-                                        ): WebResourceResponse? {
-                                            val url = request?.url?.toString().orEmpty()
-                                            if (url.startsWith(ArtifactExtractor.HARMONY_BASE_URL) || url.startsWith("data:")) {
-                                                return super.shouldInterceptRequest(view, request)
-                                            }
-                                            return WebResourceResponse(
-                                                "text/plain",
-                                                "UTF-8",
-                                                ByteArrayInputStream(ByteArray(0)),
-                                            )
-                                        }
-                                    }
-                                    webChromeClient = object : WebChromeClient() {
-                                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                                            val msg = consoleMessage?.message().orEmpty()
-                                            if (msg.startsWith(ArtifactExtractor.ERROR_CONSOLE_PREFIX)) {
-                                                runtimeError = msg.removePrefix(ArtifactExtractor.ERROR_CONSOLE_PREFIX).trim()
-                                            }
-                                            return true
-                                        }
-                                    }
-                                    webViewRef = this
-                                    tag = ""
-                                }
-                            },
-                            update = { view ->
-                                val loadSig = "${sandboxedHtml.hashCode()}:$desktopMode:$reloadNonce"
-                                if (view.tag != loadSig) {
-                                    view.tag = loadSig
-                                    runtimeError = null
-                                    view.loadDataWithBaseURL(
-                                        ArtifactExtractor.HARMONY_BASE_URL,
-                                        sandboxedHtml,
-                                        "text/html",
-                                        "UTF-8",
-                                        null,
-                                    )
-                                }
-                            },
-                        )
                     }
-                }
+                } else {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                setBackgroundColor(android.graphics.Color.parseColor("#0E1015"))
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = false
+                                    @Suppress("DEPRECATION")
+                                    databaseEnabled = false
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    @Suppress("DEPRECATION")
+                                    allowFileAccessFromFileURLs = false
+                                    @Suppress("DEPRECATION")
+                                    allowUniversalAccessFromFileURLs = false
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    blockNetworkLoads = true
+                                    cacheMode = WebSettings.LOAD_NO_CACHE
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = true
+                                    builtInZoomControls = true
+                                    displayZoomControls = false
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean = true
 
-                // Bottom JS runtime error bar with 1-tap "Ask Qwen4 to fix"
-                val errText = runtimeError
-                if (errText != null) {
-                    Surface(
-                        color = Color(0xFF2B1216),
-                        border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "JS Error: $errText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFFCA5A5),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            FilledTonalButton(
-                                onClick = {
-                                    onDismiss()
-                                    onAskQwenToFix(artifact, errText)
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = Color(0xFF7F1D1D),
-                                    contentColor = Color.White,
-                                ),
-                            ) {
-                                Icon(
-                                    Icons.Outlined.AutoFixHigh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Ask Qwen4 to fix", fontSize = 11.sp)
+                                    @Deprecated("Deprecated in Android API")
+                                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): WebResourceResponse? {
+                                        val url = request?.url?.toString().orEmpty()
+                                        if (url.startsWith(ArtifactExtractor.HARMONY_BASE_URL) || url.startsWith("data:")) {
+                                            return super.shouldInterceptRequest(view, request)
+                                        }
+                                        return WebResourceResponse(
+                                            "text/plain",
+                                            "UTF-8",
+                                            ByteArrayInputStream(ByteArray(0)),
+                                        )
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?,
+                                    ): Boolean {
+                                        destroyWebViewSafely(view)
+                                        if (webViewRef === view) {
+                                            webViewRef = null
+                                        }
+                                        runtimeError = "Preview renderer reclaimed by OS — tap Reload"
+                                        return true
+                                    }
+                                }
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                                        val msg = consoleMessage?.message().orEmpty()
+                                        if (msg.startsWith(ArtifactExtractor.ERROR_CONSOLE_PREFIX)) {
+                                            runtimeError = msg.removePrefix(ArtifactExtractor.ERROR_CONSOLE_PREFIX).trim()
+                                        }
+                                        return true
+                                    }
+                                }
+                                webViewRef = this
+                                tag = ""
                             }
+                        },
+                        update = { view ->
+                            val loadSig = "${sandboxedHtml.hashCode()}:$desktopMode:$reloadNonce"
+                            if (view.tag != loadSig) {
+                                view.tag = loadSig
+                                runtimeError = null
+                                view.loadDataWithBaseURL(
+                                    ArtifactExtractor.HARMONY_BASE_URL,
+                                    sandboxedHtml,
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
+                                )
+                            }
+                        },
+                        onRelease = { view ->
+                            destroyWebViewSafely(view)
+                            if (webViewRef === view) {
+                                webViewRef = null
+                            }
+                        },
+                    )
+                }
+            }
+
+            // Bottom JS runtime error bar with 1-tap "Ask Qwen4 to fix"
+            val errText = runtimeError
+            if (errText != null) {
+                Surface(
+                    color = Color(0xFF2B1216),
+                    border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "JS Error: $errText",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFCA5A5),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                onDismiss()
+                                onAskQwenToFix(artifact, errText)
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF7F1D1D),
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                Icons.Outlined.AutoFixHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.askQwenToFixLabel, fontSize = 11.sp)
                         }
                     }
                 }

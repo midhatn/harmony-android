@@ -5,6 +5,44 @@ import android.content.Context
 import android.content.SharedPreferences
 import java.security.SecureRandom
 
+enum class ThemeMode {
+    SYSTEM,
+    DARK,
+    LIGHT;
+
+    companion object {
+        fun fromName(raw: String): ThemeMode =
+            entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: SYSTEM
+    }
+}
+
+enum class AppLanguage {
+    SYSTEM,
+    ENGLISH,
+    ARABIC;
+
+    companion object {
+        fun fromName(raw: String): AppLanguage =
+            entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: SYSTEM
+
+        fun isArabicLocaleTag(localeTag: String): Boolean {
+            val norm = localeTag.trim().lowercase().replace('_', '-')
+            return norm == "ar" || norm.startsWith("ar-")
+        }
+    }
+}
+
+enum class WebSearchProvider {
+    AUTO,
+    TAVILY,
+    DUCKDUCKGO;
+
+    companion object {
+        fun fromName(raw: String): WebSearchProvider =
+            entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
 /**
  * Lightweight SharedPreferences configuration shared across UI and :engine startup intents.
  */
@@ -175,6 +213,53 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getString(KEY_CUSTOM_SEARCH_ENDPOINT, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CUSTOM_SEARCH_ENDPOINT, value.trim()).apply()
 
+    // Hybrid Web Search Provider (Auto: Tavily primary -> DuckDuckGo fallback; or Tavily / DuckDuckGo)
+    var webSearchProvider: WebSearchProvider
+        get() = WebSearchProvider.fromName(
+            prefs.getString(KEY_WEB_SEARCH_PROVIDER, DEFAULT_WEB_SEARCH_PROVIDER.name)
+                ?: DEFAULT_WEB_SEARCH_PROVIDER.name,
+        )
+        set(value) = prefs.edit().putString(KEY_WEB_SEARCH_PROVIDER, value.name).apply()
+
+    var tavilySearchDepth: String
+        get() = clampTavilySearchDepth(prefs.getString(KEY_TAVILY_SEARCH_DEPTH, DEFAULT_TAVILY_SEARCH_DEPTH) ?: DEFAULT_TAVILY_SEARCH_DEPTH)
+        set(value) = prefs.edit().putString(KEY_TAVILY_SEARCH_DEPTH, clampTavilySearchDepth(value)).apply()
+
+    // Allow Serial Agents (/team) to run pre-plan grounding when Web Research consent is accepted
+    var serialTeamWebEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SERIAL_TEAM_WEB_ENABLED, DEFAULT_SERIAL_TEAM_WEB_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_SERIAL_TEAM_WEB_ENABLED, value).apply()
+
+    // First-time prominent disclosure consents (Play Store transparency — all default false)
+    var cameraConsentAccepted: Boolean
+        get() = prefs.getBoolean(KEY_CAMERA_CONSENT, DEFAULT_CAMERA_CONSENT)
+        set(value) = prefs.edit().putBoolean(KEY_CAMERA_CONSENT, value).apply()
+
+    var voiceConsentAccepted: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
+        set(value) = prefs.edit().putBoolean(KEY_VOICE_CONSENT, value).apply()
+
+    var webResearchConsentAccepted: Boolean
+        get() = prefs.getBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
+        set(value) = prefs.edit().putBoolean(KEY_WEB_RESEARCH_CONSENT, value).apply()
+
+    // Appearance & Per-App Language (both default to SYSTEM!)
+    var themeMode: ThemeMode
+        get() = ThemeMode.fromName(prefs.getString(KEY_THEME_MODE, DEFAULT_THEME_MODE.name) ?: DEFAULT_THEME_MODE.name)
+        set(value) = prefs.edit().putString(KEY_THEME_MODE, value.name).apply()
+
+    var appLanguage: AppLanguage
+        get() = AppLanguage.fromName(prefs.getString(KEY_APP_LANGUAGE, DEFAULT_APP_LANGUAGE.name) ?: DEFAULT_APP_LANGUAGE.name)
+        set(value) = prefs.edit().putString(KEY_APP_LANGUAGE, value.name).apply()
+
+    fun resetFeatureConsents() {
+        prefs.edit()
+            .putBoolean(KEY_CAMERA_CONSENT, DEFAULT_CAMERA_CONSENT)
+            .putBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
+            .putBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
+            .apply()
+    }
+
     fun ensureApiKeyForLan(): String {
         val current = apiKey
         if (current.length >= MIN_LAN_KEY_LENGTH) return current
@@ -206,6 +291,19 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_TWO_PASS_PREFILL = false
         const val DEFAULT_TWO_PASS_K_SUPER = 512
         const val DEFAULT_SHOW_PERFORMANCE_STATS = false
+        const val DEFAULT_CAMERA_CONSENT = false
+        const val DEFAULT_VOICE_CONSENT = false
+        const val DEFAULT_WEB_RESEARCH_CONSENT = false
+        val DEFAULT_THEME_MODE: ThemeMode = ThemeMode.SYSTEM
+        val DEFAULT_APP_LANGUAGE: AppLanguage = AppLanguage.SYSTEM
+        val DEFAULT_WEB_SEARCH_PROVIDER: WebSearchProvider = WebSearchProvider.AUTO
+        const val DEFAULT_TAVILY_SEARCH_DEPTH = "basic"
+        const val DEFAULT_SERIAL_TEAM_WEB_ENABLED = true
+
+        fun clampTavilySearchDepth(raw: String): String =
+            if (raw.trim().equals("advanced", ignoreCase = true)) "advanced" else DEFAULT_TAVILY_SEARCH_DEPTH
+
+        fun maskApiKey(rawKey: String): String = SecureKeyVault.maskApiKey(rawKey)
         const val DEFAULT_TTS_SPEECH_RATE = 1.0f
         const val MIN_TTS_SPEECH_RATE = 0.85f
         const val MAX_TTS_SPEECH_RATE = 1.5f
@@ -302,6 +400,14 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_CUSTOM_SEARCH_ENDPOINT = "custom_search_endpoint"
+        private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"
+        private const val KEY_TAVILY_SEARCH_DEPTH = "tavily_search_depth"
+        private const val KEY_SERIAL_TEAM_WEB_ENABLED = "serial_team_web_enabled"
+        private const val KEY_CAMERA_CONSENT = "camera_consent_accepted"
+        private const val KEY_VOICE_CONSENT = "voice_consent_accepted"
+        private const val KEY_WEB_RESEARCH_CONSENT = "web_research_consent_accepted"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_APP_LANGUAGE = "app_language"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

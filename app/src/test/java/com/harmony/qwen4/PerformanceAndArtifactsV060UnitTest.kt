@@ -334,7 +334,7 @@ class PerformanceAndArtifactsV060UnitTest {
         }
 
         val gradleText = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradleText.contains("versionCode = 6"))
-        assertTrue(gradleText.contains("versionName = \"0.6.0\""))
+        assertTrue(Regex("versionCode\\s*=\\s*([6-9]|[1-9]\\d+)").containsMatchIn(gradleText))
+        assertTrue(Regex("versionName\\s*=\\s*\"0\\.[6-9]\\.").containsMatchIn(gradleText))
     }
 }

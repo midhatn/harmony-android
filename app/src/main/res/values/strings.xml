@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <resources>
-    <string name="app_name">Harmony: Chat with Qwen4</string>
+    <string name="app_name">Harmony: Offline Private AI</string>
     <string name="app_short_name">Harmony</string>
     <string name="tile_api_label">Harmony API</string>
     <string name="process_text_label">Ask Harmony</string>
     <string name="shortcut_new_chat_short">New Chat</string>
-    <string name="shortcut_new_chat_long">Start a new Qwen4 chat</string>
+    <string name="shortcut_new_chat_long">Start a new Harmony AI chat</string>
     <string name="shortcut_photo_qa_short">Photo Q&amp;A</string>
     <string name="shortcut_photo_qa_long">Ask Harmony about a photo</string>
     <string name="shortcut_toggle_api_short">Toggle Local API</string>

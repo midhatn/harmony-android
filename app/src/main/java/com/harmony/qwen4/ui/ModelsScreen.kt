@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,9 +81,10 @@ fun ModelsScreen(
     onToast: (String) -> Unit,
     onBack: () -> Unit = {},
 ) {
-    var showCellularConfirm by remember { mutableStateOf(false) }
-    var showCustomModelDialog by remember { mutableStateOf(false) }
-    var showAdvanced by remember { mutableStateOf(false) }
+    var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
+    var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    val strings = LocalAppStrings.current
     val clipboard = LocalClipboardManager.current
     val safPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -120,7 +122,7 @@ fun ModelsScreen(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to chat")
             }
             Text(
-                text = "Models & Storage",
+                text = strings.modelsAndStorageTitle,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
@@ -165,7 +167,7 @@ fun ModelsScreen(
                                 modifier = Modifier.size(22.dp),
                             )
                             Text(
-                                text = if (hasTrunk) "Qwen4 is ready offline" else "Download Qwen4 to get started",
+                                text = if (hasTrunk) strings.modelsReadyHeadline else strings.modelsSetupHeadline,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
@@ -180,7 +182,7 @@ fun ModelsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Download on Wi-Fi only", style = MaterialTheme.typography.bodyMedium)
+                                Text(strings.wifiOnlyLabel, style = MaterialTheme.typography.bodyMedium)
                                 Text(
                                     text = "Saves mobile data on large packs",
                                     style = MaterialTheme.typography.labelSmall,
@@ -288,7 +290,7 @@ fun ModelsScreen(
             // 2. Core Components Header
             item {
                 Text(
-                    text = "Core Components",
+                    text = strings.coreComponentsTitle,
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = FontWeight.SemiBold,
@@ -366,12 +368,12 @@ fun ModelsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Advanced & Custom Models (BYOM)",
+                                    text = strings.advancedByomTitle,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "Import files, load custom .q4rm / .q4e weights, verify & clean caches",
+                                    text = strings.advancedByomSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

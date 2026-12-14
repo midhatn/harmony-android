@@ -2,6 +2,7 @@
 package com.harmony.qwen4.ui
 
 import android.app.Application
+import android.app.LocaleManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -13,6 +14,7 @@ import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
+import android.os.LocaleList
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.compose.runtime.Immutable
@@ -27,13 +29,16 @@ import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
+import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ChatStreamEvent
+import com.harmony.qwen4.data.ContentSafetyFilter
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ConversationCompactor
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
@@ -45,16 +50,20 @@ import com.harmony.qwen4.data.Personalization
 import com.harmony.qwen4.data.RepetitionLoopBreaker
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
+import com.harmony.qwen4.data.SecureKeyVault
 import com.harmony.qwen4.data.SentenceSpeechQueue
 import com.harmony.qwen4.data.SerialAgentRunner
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
+import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallRecord
 import com.harmony.qwen4.data.TypingPrewarmController
 import com.harmony.qwen4.data.TypingPrewarmPolicy
 import com.harmony.qwen4.data.TypingPrewarmSnapshot
 import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.WebResearchEngine
+import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.DeviceProbe
@@ -165,6 +174,16 @@ data class HarmonyUiState(
     val agentMode: AgentMode = AgentMode.OFF,
     val singleLinkUrlToRead: String? = null,
     val customSearchEndpoint: String = "",
+    val webSearchProvider: WebSearchProvider = HarmonyPreferences.DEFAULT_WEB_SEARCH_PROVIDER,
+    val tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
+    val tavilyKeyMasked: String = "",
+    val hasTavilyKey: Boolean = false,
+    val serialTeamWebEnabled: Boolean = HarmonyPreferences.DEFAULT_SERIAL_TEAM_WEB_ENABLED,
+    val cameraConsentAccepted: Boolean = HarmonyPreferences.DEFAULT_CAMERA_CONSENT,
+    val voiceConsentAccepted: Boolean = HarmonyPreferences.DEFAULT_VOICE_CONSENT,
+    val webResearchConsentAccepted: Boolean = HarmonyPreferences.DEFAULT_WEB_RESEARCH_CONSENT,
+    val themeMode: ThemeMode = HarmonyPreferences.DEFAULT_THEME_MODE,
+    val appLanguage: AppLanguage = HarmonyPreferences.DEFAULT_APP_LANGUAGE,
     val pendingUndoDeleteTitle: String? = null,
     val conversations: List<ConversationSummary> = emptyList(),
     val activeConversationId: String = "",
@@ -237,16 +256,21 @@ data class HarmonyUiState(
     val ignoringBatteryOpt: Boolean = false,
     val oemGuide: OemBackgroundGuidance.Guide = OemBackgroundGuidance.forManufacturer(),
     val flagCount: Int = 0,
+    val activeArtifact: WebArtifact? = null,
+    val showLiveVoice: Boolean = false,
 )
 
 class HarmonyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val prefs = HarmonyPreferences(appContext)
+    private val keyVault = SecureKeyVault(appContext)
     private val repo = ModelRepository(appContext)
     private val api = HarmonyApiClient()
     private val historyStore = ChatHistoryStore(appContext)
     private val flagStoreFile = File(appContext.filesDir, "ai_flag_reports.json")
+    @Volatile
+    private var cachedTavilyApiKey: String = ""
     private val ttsController = OfflineTtsController(
         context = appContext,
         onStateChanged = { speakingId ->
@@ -269,7 +293,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private val _ui = MutableStateFlow(
         run {
-            val mem = MemoryGuard.readPhysicalMemInfo(appContext)
             val initMode = ThinkingMode.fromWire(prefs.reasoningEffort)
             HarmonyUiState(
                 reasoningEffort = initMode.wireEffort,
@@ -290,7 +313,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 activeCustomProfileId = prefs.activeCustomProfileId,
                 swiftOverlayEnabled = prefs.swiftOverlayEnabled,
                 prefixCacheRamSlots = prefs.prefixCacheRamSlots,
-                moeTopK = HarmonyPreferences.resolveEffectiveMoeTopK(prefs.moeTopK, mem.memTotalMb),
+                moeTopK = prefs.moeTopK,
                 prefillGpuShare = prefs.prefillGpuShare,
                 draftAdaptiveEnabled = prefs.draftAdaptiveEnabled,
                 draftTreeEnabled = prefs.draftTreeEnabled,
@@ -302,14 +325,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 customInstructions = prefs.customInstructions,
                 ttsSpeechRate = prefs.ttsSpeechRate,
                 customSearchEndpoint = prefs.customSearchEndpoint,
+                webSearchProvider = prefs.webSearchProvider,
+                tavilySearchDepth = prefs.tavilySearchDepth,
+                serialTeamWebEnabled = prefs.serialTeamWebEnabled,
+                cameraConsentAccepted = prefs.cameraConsentAccepted,
+                voiceConsentAccepted = prefs.voiceConsentAccepted,
+                webResearchConsentAccepted = prefs.webResearchConsentAccepted,
+                themeMode = prefs.themeMode,
+                appLanguage = prefs.appLanguage,
                 disclaimerAccepted = prefs.disclaimerAccepted,
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
-                memTotalMb = mem.memTotalMb,
-                memAvailMb = mem.memAvailMb,
-                swapTotalMb = mem.swapTotalMb,
                 ignoringBatteryOpt = readBatteryOptIgnored(),
                 oemGuide = OemBackgroundGuidance.forManufacturer(),
-                flagCount = FlagReportStore.listReports(flagStoreFile).size,
             )
         },
     )
@@ -429,6 +456,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val skel = DspSkelExtractor.extractIfNeeded(appContext)
             val probe = DeviceProbe.fromJson(HarmonyNative.safeProbeDeviceJson(skel.dspDirPath))
             val mem = MemoryGuard.readPhysicalMemInfo(appContext)
+            val flags = FlagReportStore.listReports(flagStoreFile).size
+            val effectiveMoeTopK = HarmonyPreferences.resolveEffectiveMoeTopK(prefs.moeTopK, mem.memTotalMb)
+            val storedTavilyKey = keyVault.getSecret(SecureKeyVault.KEY_TAVILY_API_KEY)
+            cachedTavilyApiKey = storedTavilyKey
             _ui.update { cur ->
                 withDerivedEngineState(
                     cur.copy(
@@ -437,6 +468,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         memTotalMb = mem.memTotalMb,
                         memAvailMb = mem.memAvailMb,
                         swapTotalMb = mem.swapTotalMb,
+                        moeTopK = effectiveMoeTopK,
+                        flagCount = flags,
+                        tavilyKeyMasked = SecureKeyVault.maskApiKey(storedTavilyKey),
+                        hasTavilyKey = storedTavilyKey.isNotBlank(),
                         ignoringBatteryOpt = readBatteryOptIgnored(),
                     ),
                 )
@@ -480,8 +515,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun openArtifact(artifact: WebArtifact) {
+        _ui.update { it.copy(activeArtifact = artifact) }
+    }
+
+    fun closeArtifact() {
+        _ui.update { it.copy(activeArtifact = null) }
+    }
+
+    fun openLiveVoice() {
+        _ui.update { it.copy(showLiveVoice = true) }
+    }
+
+    fun closeLiveVoice() {
+        _ui.update { it.copy(showLiveVoice = false) }
+    }
+
     fun onUiMemoryTrim() {
-        // Release transient non-essential UI banners while leaving :engine untouched
+        // Reclaim UI bitmap & parsed Markdown AST caches under Android 14-16 TRIM_MEMORY_UI_HIDDEN/BACKGROUND
+        MediaCache.clearMemoryCache()
+        MarkdownParser.clearParsedCache()
         _ui.update { it.copy(verifyBanner = null, importBanner = null) }
     }
 
@@ -612,13 +665,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (cur.onboardingAutoStartPending && cur.onboardingBundleFiles.isNotEmpty()) {
             val installedNames = files.filter { !it.isPartial }.map { it.file.name }.toSet()
             if (cur.onboardingBundleFiles.all { it in installedNames }) {
-                _ui.update {
-                    it.copy(
-                        onboardingAutoStartPending = false,
-                        engineStatusBanner = "Download verified! Starting local Qwen4 engine…",
-                    )
+                if (uiForeground.value) {
+                    _ui.update {
+                        it.copy(
+                            onboardingAutoStartPending = false,
+                            engineStatusBanner = "Download verified! Starting local Qwen4 engine…",
+                        )
+                    }
+                    startEngine()
+                } else {
+                    _ui.update {
+                        it.copy(
+                            onboardingAutoStartPending = false,
+                            engineStatusBanner = "Download verified! Open Harmony to start the local Qwen4 engine.",
+                        )
+                    }
                 }
-                startEngine()
             }
         }
     }
@@ -945,6 +1007,142 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val clean = url.trim()
         prefs.customSearchEndpoint = clean
         _ui.update { it.copy(customSearchEndpoint = clean) }
+    }
+
+    fun setWebSearchProvider(provider: WebSearchProvider) {
+        prefs.webSearchProvider = provider
+        _ui.update { it.copy(webSearchProvider = provider) }
+    }
+
+    fun setTavilySearchDepth(depth: String) {
+        val clamped = HarmonyPreferences.clampTavilySearchDepth(depth)
+        prefs.tavilySearchDepth = clamped
+        _ui.update { it.copy(tavilySearchDepth = clamped) }
+    }
+
+    fun setSerialTeamWebEnabled(enabled: Boolean) {
+        prefs.serialTeamWebEnabled = enabled
+        _ui.update { it.copy(serialTeamWebEnabled = enabled) }
+    }
+
+    fun saveTavilyApiKey(rawKey: String, onDone: (Boolean) -> Unit = {}) {
+        val clean = rawKey.trim()
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = keyVault.putSecret(SecureKeyVault.KEY_TAVILY_API_KEY, clean)
+            if (saved) {
+                cachedTavilyApiKey = clean
+                WebResearchEngine.resetTavilyCooldown()
+                _ui.update {
+                    it.copy(
+                        tavilyKeyMasked = SecureKeyVault.maskApiKey(clean),
+                        hasTavilyKey = clean.isNotBlank(),
+                    )
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onDone(saved)
+            }
+        }
+    }
+
+    fun clearTavilyApiKey() {
+        viewModelScope.launch(Dispatchers.IO) {
+            keyVault.clearSecret(SecureKeyVault.KEY_TAVILY_API_KEY)
+            cachedTavilyApiKey = ""
+            WebResearchEngine.resetTavilyCooldown()
+            _ui.update {
+                it.copy(
+                    tavilyKeyMasked = "",
+                    hasTavilyKey = false,
+                )
+            }
+        }
+    }
+
+    fun acceptFeatureConsent(type: FeatureConsentType) {
+        when (type) {
+            FeatureConsentType.CAMERA -> {
+                prefs.cameraConsentAccepted = true
+                _ui.update { it.copy(cameraConsentAccepted = true) }
+            }
+            FeatureConsentType.VOICE -> {
+                prefs.voiceConsentAccepted = true
+                _ui.update { it.copy(voiceConsentAccepted = true) }
+            }
+            FeatureConsentType.WEB_RESEARCH -> {
+                prefs.webResearchConsentAccepted = true
+                _ui.update { it.copy(webResearchConsentAccepted = true) }
+            }
+        }
+    }
+
+    fun resetFeatureConsents() {
+        prefs.resetFeatureConsents()
+        _ui.update {
+            it.copy(
+                cameraConsentAccepted = HarmonyPreferences.DEFAULT_CAMERA_CONSENT,
+                voiceConsentAccepted = HarmonyPreferences.DEFAULT_VOICE_CONSENT,
+                webResearchConsentAccepted = HarmonyPreferences.DEFAULT_WEB_RESEARCH_CONSENT,
+                agentMode = if (it.agentMode == AgentMode.WEB_SEARCH || it.agentMode == AgentMode.DEEP_RESEARCH) {
+                    AgentMode.OFF
+                } else {
+                    it.agentMode
+                },
+                singleLinkUrlToRead = null,
+            )
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.themeMode = mode
+        _ui.update { it.copy(themeMode = mode) }
+    }
+
+    fun setAppLanguage(language: AppLanguage) {
+        prefs.appLanguage = language
+        _ui.update { it.copy(appLanguage = language) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val lm = appContext.getSystemService(LocaleManager::class.java)
+                lm?.applicationLocales = when (language) {
+                    AppLanguage.SYSTEM -> LocaleList.getEmptyLocaleList()
+                    AppLanguage.ENGLISH -> LocaleList.forLanguageTags("en")
+                    AppLanguage.ARABIC -> LocaleList.forLanguageTags("ar")
+                }
+            }
+        }
+    }
+
+    fun clearAllLocalChatsAndMedia() {
+        cancelTypingPrewarm(resetFingerprint = true)
+        draftDebounceJob?.cancel()
+        ttsController.stop()
+        if (_ui.value.isGenerating) abortGeneration()
+        lastDeletedSnapshot = null
+        prefs.activeConversationId = ""
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { historyStore.clearAllConversations() }
+            runCatching { MediaCache.pruneUnusedMedia(appContext, emptySet()) }
+            runCatching { MediaCache.clearMemoryCache() }
+            _ui.update {
+                it.copy(
+                    conversations = emptyList(),
+                    activeConversationId = "",
+                    activeConversationTitle = "New Chat",
+                    messages = emptyList(),
+                    hasEarlierMessages = false,
+                    totalMessagesCount = 0,
+                    compactedSummary = "",
+                    compactedUpToSeq = -1,
+                    composerText = "",
+                    pendingAttachments = emptyList(),
+                    pendingUndoDeleteTitle = null,
+                    lastTtftMs = null,
+                    contextUsedTokens = 0,
+                    showContextWarning = false,
+                )
+            }
+        }
     }
 
     /**
@@ -1768,6 +1966,45 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             attachments = atts,
             attachmentLabels = atts.map { it.label },
         )
+
+        // Google Play AI-Generated Content policy: deterministic on-device pre-inference guard for severe harms
+        val safety = ContentSafetyFilter.evaluate(prompt)
+        if (!safety.allowed) {
+            val safeRefusal = ChatMessage(
+                seq = nextSeq + 1,
+                role = "assistant",
+                content = safety.refusalMessage,
+                hasAnswerStarted = true,
+            )
+            val updatedHistory = state.messages + userMsg + safeRefusal
+            _ui.update {
+                it.copy(
+                    activeConversationId = convId,
+                    activeConversationTitle = convTitle,
+                    messages = updatedHistory,
+                    totalMessagesCount = maxOf(it.totalMessagesCount + 2, updatedHistory.size),
+                    composerText = if (clearComposer) "" else it.composerText,
+                    pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
+                    singleLinkUrlToRead = null,
+                    isGenerating = false,
+                    liveVoiceCaptionAssistant = if (voiceMode) safety.refusalMessage else it.liveVoiceCaptionAssistant,
+                )
+            }
+            persistIncrementalTurn(
+                convId = convId,
+                title = convTitle,
+                touchedMessages = listOf(userMsg, safeRefusal),
+                allLoadedMessages = updatedHistory,
+                clearDraft = clearComposer,
+            )
+            if (voiceMode && _ui.value.isLiveVoiceActive) {
+                ttsController.beginStreamingTurn(safeRefusal.id)
+                ttsController.enqueueSentence(safety.refusalMessage, safeRefusal.id)
+                ttsController.markStreamingTurnComplete()
+            }
+            return
+        }
+
         val assistantMsg = ChatMessage(seq = nextSeq + 1, role = "assistant")
         val updatedHistory = state.messages + userMsg + assistantMsg
 
@@ -2048,11 +2285,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
+                val tavilyKey = cachedTavilyApiKey
                 if (!voiceMode && singleLinkUrl != null) {
                     val prepared = SerialAgentRunner.prepareSingleUrlRead(
                         userPrompt = latestUserPrompt,
                         url = singleLinkUrl,
                         baseDirective = composedDirective,
+                        searchProvider = state.webSearchProvider,
+                        tavilyApiKey = tavilyKey,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -2062,6 +2302,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         userPrompt = latestUserPrompt,
                         customSearchEndpoint = state.customSearchEndpoint,
                         baseDirective = composedDirective,
+                        searchProvider = state.webSearchProvider,
+                        tavilyApiKey = tavilyKey,
+                        tavilySearchDepth = state.tavilySearchDepth,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -2074,18 +2317,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         model = modelId,
                         customSearchEndpoint = state.customSearchEndpoint,
                         baseDirective = composedDirective,
+                        searchProvider = state.webSearchProvider,
+                        tavilyApiKey = tavilyKey,
+                        tavilySearchDepth = state.tavilySearchDepth,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
                     finalWireMsgs = prepared.wireMessages
                 } else if (!voiceMode && agentMode == AgentMode.SERIAL_TEAM) {
+                    val allowTeamWeb = state.webResearchConsentAccepted && state.serialTeamWebEnabled
                     val prepared = SerialAgentRunner.prepareSerialTeam(
                         userPrompt = latestUserPrompt,
                         api = api,
                         endpoint = endpoint,
                         model = modelId,
                         baseDirective = composedDirective,
-                        onStepsUpdate = { steps -> publishAgentProgress(steps) },
+                        webSearchAllowed = allowTeamWeb,
+                        searchProvider = state.webSearchProvider,
+                        tavilyApiKey = tavilyKey,
+                        tavilySearchDepth = state.tavilySearchDepth,
+                        customSearchEndpoint = state.customSearchEndpoint,
+                        onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
                     finalWireMsgs = prepared.wireMessages
@@ -2469,17 +2721,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(engineStatusBanner = err) }
             return
         }
-        val cfg = repo.buildStartConfig(prefs)
-        ContextCompat.startForegroundService(
-            appContext,
-            HarmonyEngineService.buildStartIntent(appContext, cfg),
-        )
         _ui.update { it.copy(engineStatusBanner = "1/4 Starting isolated :engine service…") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = repo.buildStartConfig(prefs)
+            val startIntent = HarmonyEngineService.buildStartIntent(appContext, cfg)
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    ContextCompat.startForegroundService(appContext, startIntent)
+                }.onFailure { launchErr ->
+                    _ui.update {
+                        it.copy(
+                            engineStatusBanner = launchErr.message
+                                ?: "Unable to launch engine in background — return to Harmony and tap Start.",
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun stopEngine() {
         cancelTypingPrewarm(resetFingerprint = true)
-        appContext.startService(HarmonyEngineService.buildStopIntent(appContext))
+        runCatching {
+            appContext.stopService(Intent(appContext, HarmonyEngineService::class.java))
+        }
         _ui.update {
             it.copy(
                 telemetry = it.telemetry.copy(running = false, busy = false),
@@ -2940,6 +3205,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         ttsController.shutdown()
         pollJob?.cancel()
         streamJob?.cancel()
+        runCatching { historyStore.close() }
         super.onCleared()
     }
 

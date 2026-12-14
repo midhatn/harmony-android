@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 <#
 .SYNOPSIS
-    Standalone builder for "Harmony: Chat with Qwen4" (midhatn/harmony-android).
+    Standalone builder for "Harmony: Offline Private AI" (midhatn/harmony-android).
     Supports:
       -EngineDir <path>    Stage & verify .so binaries from local harmony-hexagon-v81 repo
       -FetchEngine         Download & SHA-256 verify pinned engine release from GitHub Releases
@@ -68,10 +68,12 @@ if ($CpuUiOnly) {
 $tasks = New-Object System.Collections.Generic.List[string]
 if (-not $SkipTests) {
     $tasks.Add(":app:testPlayDebugUnitTest")
+    $tasks.Add(":app:testSideloadDebugUnitTest")
 }
 if ($CpuUiOnly -or $DebugOnly) {
     $tasks.Add(":app:assemblePlayDebug")
 } else {
+    $tasks.Add(":app:lintVitalPlayRelease")
     $tasks.Add(":app:assemblePlayDebug")
     $tasks.Add(":app:assemblePlayDebugAndroidTest")
     $tasks.Add(":app:assembleSideloadDebug")

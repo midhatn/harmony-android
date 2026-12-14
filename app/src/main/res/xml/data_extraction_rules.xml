@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="harmony_secrets.xml" />
+        <exclude domain="sharedpref" path="harmony_qwen4_prefs.xml" />
+        <exclude domain="database" path="harmony_chat_history.db" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="harmony_secrets.xml" />
+        <exclude domain="sharedpref" path="harmony_qwen4_prefs.xml" />
+        <exclude domain="database" path="harmony_chat_history.db" />
+    </device-transfer>
+</data-extraction-rules>

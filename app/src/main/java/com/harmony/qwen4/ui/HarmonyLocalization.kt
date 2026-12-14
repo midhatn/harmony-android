@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.ui
+
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import com.harmony.qwen4.data.AgentMode
+import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.FeatureConsentType
+import com.harmony.qwen4.data.ResponseStyle
+import com.harmony.qwen4.data.SlashCommand
+import com.harmony.qwen4.data.ThemeMode
+import com.harmony.qwen4.data.WebSearchProvider
+import java.util.Locale
+
+/**
+ * Complete reactive bilingual English + Arabic (`العربية`) string catalog for Harmony.
+ * Switching `AppLanguage` flips every visible string and `LocalLayoutDirection` (RTL/LTR)
+ * instantaneously without restarting the engine or losing active chat state.
+ */
+@Immutable
+data class AppStrings(
+    val isArabic: Boolean,
+    val brandName: String,
+    // Top bar & Answer Style sheet
+    val menuDesc: String,
+    val newChatDesc: String,
+    val previewTag: String,
+    val remoteTag: String,
+    val answerStyleTitle: String,
+    val styleInstantTitle: String,
+    val styleInstantSubtitle: String,
+    val styleBalancedTitle: String,
+    val styleBalancedSubtitle: String,
+    val styleDeepTitle: String,
+    val styleDeepSubtitle: String,
+    val swiftModeTitle: String,
+    val swiftModeSubtitle: String,
+    val swiftModeAdd: String,
+    val privateOfflineFooter: String,
+    val engineDevSettingsLink: String,
+    val compactMemoryTitle: String,
+    val compactMemorySubtitle: String,
+    val compactingLabel: String,
+    // Empty State & 2x2 Starter Grid
+    val emptyHeroTitle: String,
+    val emptyHeroSubtitleOffline: String,
+    val emptyHeroSubtitlePreview: String,
+    val emptyHeroSubtitleRemote: String,
+    val starterSnapTitle: String,
+    val starterSnapSubtitle: String,
+    val starterPhotoTitle: String,
+    val starterPhotoSubtitle: String,
+    val starterWriteTitle: String,
+    val starterWriteSubtitle: String,
+    val starterWritePrefix: String,
+    val starterExplainTitle: String,
+    val starterExplainSubtitle: String,
+    val starterExplainPrefix: String,
+    // Composer, Quick Chips & Attach Sheet
+    val composerPlaceholder: String,
+    val composerPhotoPlaceholder: String,
+    val quickChipWhatIsThis: String,
+    val quickChipReadTranslate: String,
+    val quickChipExplain: String,
+    val addToMessageTitle: String,
+    val attachCameraTitle: String,
+    val attachCameraSubtitle: String,
+    val attachLibraryTitle: String,
+    val attachLibrarySubtitle: String,
+    val attachVideoTitle: String,
+    val attachVideoSubtitle: String,
+    val researchModesHeader: String,
+    val modeWebSearchTitle: String,
+    val modeWebSearchSubtitle: String,
+    val modeDeepResearchTitle: String,
+    val modeDeepResearchSubtitle: String,
+    val modeAgentTeamTitle: String,
+    val modeAgentTeamSubtitle: String,
+    val readLinkLabel: String,
+    val readingLinkLabel: String,
+    // Context Warning, Pagination & Compaction
+    val longChatWarning: String,
+    val compactMemoryAction: String,
+    val newChatShort: String,
+    val loadEarlierMessages: String,
+    val earlierCompactedDivider: String,
+    val compactedMemoryDialogTitle: String,
+    val closeLabel: String,
+    val cancelLabel: String,
+    val saveLabel: String,
+    val sendLabel: String,
+    // Drawer
+    val drawerTitle: String,
+    val drawerNewChat: String,
+    val searchChatsPlaceholder: String,
+    val noSavedChats: String,
+    val bucketPinned: String,
+    val bucketToday: String,
+    val bucketYesterday: String,
+    val bucketLast7Days: String,
+    val bucketOlder: String,
+    val pinLabel: String,
+    val unpinLabel: String,
+    val renameLabel: String,
+    val renameDialogTitle: String,
+    val deleteLabel: String,
+    val deletedPrefix: String,
+    val undoLabel: String,
+    val modelsAndStorageTitle: String,
+    val modelsReadySubtitle: String,
+    val modelsNeededSubtitle: String,
+    val settingsTitle: String,
+    val settingsSubtitle: String,
+    // Onboarding & First-Launch Disclosure
+    val welcomeTitle: String,
+    val disclosureOffline: String,
+    val disclosureConsents: String,
+    val disclosureAccuracy: String,
+    val disclosureNonAffiliation: String,
+    val privacyPolicyLabel: String,
+    val continueLabel: String,
+    val onboardingTitle: String,
+    val onboardingSubtitle: String,
+    val qualityRecommendedTitle: String,
+    val qualityRecommendedSubtitle: String,
+    val qualityStudioTitle: String,
+    val qualityStudioSubtitle: String,
+    val wifiOnlyLabel: String,
+    val downloadAndStartCta: String,
+    val tryPreviewFirstCta: String,
+    val advancedSetupLabel: String,
+    // First-Time Feature Consent Dialogs
+    val consentCameraTitle: String,
+    val consentCameraBody: String,
+    val consentCameraConfirm: String,
+    val consentVoiceTitle: String,
+    val consentVoiceBody: String,
+    val consentVoiceConfirm: String,
+    val consentWebTitle: String,
+    val consentWebBody: String,
+    val consentWebConfirm: String,
+    val consentNotNow: String,
+    val consentStayOffline: String,
+    // Harmony Live Voice
+    val liveVoiceTitle: String,
+    val offlineBadge: String,
+    val liveStatusTapToTalk: String,
+    val liveStatusPaused: String,
+    val liveStatusListening: String,
+    val liveStatusThinking: String,
+    val liveStatusSpeaking: String,
+    val liveEmptyHint: String,
+    val liveCaptionsDesc: String,
+    // Live Web Preview & Assistant Cards
+    val livePreviewCardSubtitle: String,
+    val previewTabLabel: String,
+    val codeTabLabel: String,
+    val sandboxMobileLabel: String,
+    val sandboxDesktopLabel: String,
+    val askQwenToFixLabel: String,
+    val openInBrowserLabel: String,
+    val copyLabel: String,
+    val previewPillLabel: String,
+    // Everyday Settings
+    val appearanceTitle: String,
+    val themeSystem: String,
+    val themeDark: String,
+    val themeLight: String,
+    val languageTitle: String,
+    val languageSystem: String,
+    val languageEnglish: String,
+    val languageArabic: String,
+    val generalSectionTitle: String,
+    val keepReadyBgTitle: String,
+    val keepReadyBgSubtitle: String,
+    val exportCurrentChat: String,
+    val personalizeSectionTitle: String,
+    val personalizeSectionSubtitle: String,
+    val responseStyleLabel: String,
+    val customInstructionsTitle: String,
+    val customInstructionsPlaceholder: String,
+    val voiceSpeedLabel: String,
+    // Web Research & Serial Agents Settings
+    val webResearchSectionTitle: String,
+    val webResearchSectionSubtitle: String,
+    val searchProviderLabel: String,
+    val providerAutoLabel: String,
+    val providerTavilyLabel: String,
+    val providerDuckDuckGoLabel: String,
+    val tavilyApiKeyTitle: String,
+    val tavilyApiKeyHelper: String,
+    val tavilyKeySavedPrefix: String,
+    val clearLabel: String,
+    val tavilyDepthTitle: String,
+    val tavilyDepthBasic: String,
+    val tavilyDepthAdvanced: String,
+    val serialTeamWebTitle: String,
+    val serialTeamWebSubtitle: String,
+    val serialTeamWebNeedsConsent: String,
+    val privacyLegalTitle: String,
+    val privacyLegalSubtitle: String,
+    val openPrivacyPolicyBtn: String,
+    val resetConsentsBtn: String,
+    val clearAllDataBtn: String,
+    val clearAllDialogTitle: String,
+    val clearAllDialogBody: String,
+    val deleteAllConfirm: String,
+    val devEngineToolsTitle: String,
+    val devEngineToolsSubtitle: String,
+    // Models Screen
+    val modelsReadyHeadline: String,
+    val modelsSetupHeadline: String,
+    val coreComponentsTitle: String,
+    val advancedByomTitle: String,
+    val advancedByomSubtitle: String,
+) {
+    fun localizeBucket(rawBucket: String): String = when (rawBucket) {
+        "Pinned" -> bucketPinned
+        "Today" -> bucketToday
+        "Yesterday" -> bucketYesterday
+        "Previous 7 Days" -> bucketLast7Days
+        "Older" -> bucketOlder
+        else -> rawBucket
+    }
+
+    fun localizeThemeMode(mode: ThemeMode): String = when (mode) {
+        ThemeMode.SYSTEM -> themeSystem
+        ThemeMode.DARK -> themeDark
+        ThemeMode.LIGHT -> themeLight
+    }
+
+    fun localizeAppLanguage(lang: AppLanguage): String = when (lang) {
+        AppLanguage.SYSTEM -> languageSystem
+        AppLanguage.ENGLISH -> languageEnglish
+        AppLanguage.ARABIC -> languageArabic
+    }
+
+    fun localizeSearchProvider(provider: WebSearchProvider): String = when (provider) {
+        WebSearchProvider.AUTO -> providerAutoLabel
+        WebSearchProvider.TAVILY -> providerTavilyLabel
+        WebSearchProvider.DUCKDUCKGO -> providerDuckDuckGoLabel
+    }
+
+    fun localizeResponseStyleLabel(style: ResponseStyle): String = if (!isArabic) {
+        style.label
+    } else {
+        when (style) {
+            ResponseStyle.NATURAL -> "طبيعي"
+            ResponseStyle.CONCISE -> "مختصر"
+            ResponseStyle.DETAILED -> "مفصّل"
+            ResponseStyle.TEACHER -> "معلم"
+            ResponseStyle.CODER -> "مبرمج"
+        }
+    }
+
+    fun localizeResponseStyleSubtitle(style: ResponseStyle): String = if (!isArabic) {
+        style.subtitle
+    } else {
+        when (style) {
+            ResponseStyle.NATURAL -> "أسلوب متوازن وطبيعي للاستخدام اليومي"
+            ResponseStyle.CONCISE -> "إجابات قصيرة ومباشرة وسريعة القراءة"
+            ResponseStyle.DETAILED -> "شروحات متعمقة مع أمثلة واضحة"
+            ResponseStyle.TEACHER -> "شرح خطوة بخطوة بلغة بسيطة ومشجعة"
+            ResponseStyle.CODER -> "كود برمجي نظيف وجاهز للإنتاج"
+        }
+    }
+
+    fun localizeAgentMode(mode: AgentMode): String = if (!isArabic) {
+        mode.shortLabel
+    } else {
+        when (mode) {
+            AgentMode.OFF -> ""
+            AgentMode.WEB_SEARCH -> modeWebSearchTitle
+            AgentMode.DEEP_RESEARCH -> modeDeepResearchTitle
+            AgentMode.SERIAL_TEAM -> modeAgentTeamTitle
+        }
+    }
+
+    fun localizeSlashCommand(cmd: SlashCommand): Pair<String, String> = if (!isArabic) {
+        cmd.title to cmd.subtitle
+    } else {
+        when (cmd) {
+            SlashCommand.LIVE -> liveVoiceTitle to "محادثة صوتية مباشرة بدون إنترنت"
+            SlashCommand.SNAP -> starterSnapTitle to "التقط صورة واسأل هارموني فوراً"
+            SlashCommand.SEARCH -> modeWebSearchTitle to modeWebSearchSubtitle
+            SlashCommand.RESEARCH -> modeDeepResearchTitle to modeDeepResearchSubtitle
+            SlashCommand.TEAM -> modeAgentTeamTitle to modeAgentTeamSubtitle
+            SlashCommand.COMPACT -> compactMemoryTitle to compactMemorySubtitle
+            SlashCommand.WEBSITE -> "بناء صفحة ويب" to "إنشاء ومعاينة صفحة HTML تفاعلية"
+            SlashCommand.TRANSLATE -> "ترجمة" to "ترجمة نص أو صورة بوضوح"
+            SlashCommand.NEW -> drawerNewChat to "بدء محادثة جديدة"
+        }
+    }
+
+    fun localizeFollowUp(raw: String): String = if (!isArabic) {
+        raw
+    } else {
+        when (raw) {
+            "Translate any text" -> "ترجم النص"
+            "Tell me more" -> "أخبرني المزيد"
+            "Improve the design" -> "حسّن التصميم"
+            "Add dark mode" -> "أضف الوضع الداكن"
+            "Explain this code" -> "اشرح هذا الكود"
+            "Add error handling" -> "أضف معالجة الأخطاء"
+            "Make it shorter" -> "اختصر الإجابة"
+            "Explain simpler" -> "اشرح ببساطة"
+            else -> raw
+        }
+    }
+
+    fun consentCopy(type: FeatureConsentType): Quadruple<String, String, String, String> = when (type) {
+        FeatureConsentType.CAMERA -> Quadruple(consentCameraTitle, consentCameraBody, consentCameraConfirm, consentNotNow)
+        FeatureConsentType.VOICE -> Quadruple(consentVoiceTitle, consentVoiceBody, consentVoiceConfirm, consentNotNow)
+        FeatureConsentType.WEB_RESEARCH -> Quadruple(consentWebTitle, consentWebBody, consentWebConfirm, consentStayOffline)
+    }
+}
+
+data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+val EnglishStrings = AppStrings(
+    isArabic = false,
+    brandName = "Harmony",
+    menuDesc = "Open chats",
+    newChatDesc = "New chat",
+    previewTag = "Preview",
+    remoteTag = "Remote",
+    answerStyleTitle = "Answer Style",
+    styleInstantTitle = "Instant",
+    styleInstantSubtitle = "Quick, direct answers",
+    styleBalancedTitle = "Balanced",
+    styleBalancedSubtitle = "Thinks through your question",
+    styleDeepTitle = "Deep Think",
+    styleDeepSubtitle = "Best for complex math, code & reasoning",
+    swiftModeTitle = "Swift Mode",
+    swiftModeSubtitle = "Faster, sharper replies",
+    swiftModeAdd = "Add (1 GB)",
+    privateOfflineFooter = "100% private · Runs offline on your device",
+    engineDevSettingsLink = "Engine & Developer Settings",
+    compactMemoryTitle = "Compact Conversation Memory",
+    compactMemorySubtitle = "Summarize earlier turns in place without erasing chat",
+    compactingLabel = "Compacting…",
+    emptyHeroTitle = "How can I help?",
+    emptyHeroSubtitleOffline = "Private AI · Running offline on your device",
+    emptyHeroSubtitlePreview = "Interactive offline preview · Zero download",
+    emptyHeroSubtitleRemote = "Connected to your custom HTTPS endpoint",
+    starterSnapTitle = "Snap & Ask",
+    starterSnapSubtitle = "Point at a sign, menu, or object",
+    starterPhotoTitle = "Ask about a photo",
+    starterPhotoSubtitle = "Pick an image from your gallery",
+    starterWriteTitle = "Help me write",
+    starterWriteSubtitle = "Draft a message, email, or plan",
+    starterWritePrefix = "Help me write ",
+    starterExplainTitle = "Explain simply",
+    starterExplainSubtitle = "Break down any complex topic",
+    starterExplainPrefix = "Explain simply: ",
+    composerPlaceholder = "Ask anything…",
+    composerPhotoPlaceholder = "Ask about this photo…",
+    quickChipWhatIsThis = "What is this?",
+    quickChipReadTranslate = "Read & translate",
+    quickChipExplain = "Explain",
+    addToMessageTitle = "Add to message",
+    attachCameraTitle = "Take Photo",
+    attachCameraSubtitle = "Snap a sign, menu, or object",
+    attachLibraryTitle = "Photo Library",
+    attachLibrarySubtitle = "Pick an image",
+    attachVideoTitle = "Video",
+    attachVideoSubtitle = "Analyze a short clip",
+    researchModesHeader = "Research & Agent Modes",
+    modeWebSearchTitle = "Web Search",
+    modeWebSearchSubtitle = "Search the live web with citations",
+    modeDeepResearchTitle = "Deep Research",
+    modeDeepResearchSubtitle = "Multi-step research report with sources",
+    modeAgentTeamTitle = "Agent Team (Offline)",
+    modeAgentTeamSubtitle = "Planner → Builder → Critic serial review",
+    readLinkLabel = "Read link",
+    readingLinkLabel = "Reading",
+    longChatWarning = "This chat is getting long",
+    compactMemoryAction = "Compact Memory",
+    newChatShort = "New chat",
+    loadEarlierMessages = "Load earlier messages",
+    earlierCompactedDivider = "Earlier messages compacted · Tap to view summary",
+    compactedMemoryDialogTitle = "Compacted Memory",
+    closeLabel = "Close",
+    cancelLabel = "Cancel",
+    saveLabel = "Save",
+    sendLabel = "Send",
+    drawerTitle = "Harmony",
+    drawerNewChat = "New Chat",
+    searchChatsPlaceholder = "Search chats…",
+    noSavedChats = "No saved conversations yet.\nAll chats stay private on your phone.",
+    bucketPinned = "Pinned",
+    bucketToday = "Today",
+    bucketYesterday = "Yesterday",
+    bucketLast7Days = "Previous 7 Days",
+    bucketOlder = "Older",
+    pinLabel = "Pin",
+    unpinLabel = "Unpin",
+    renameLabel = "Rename",
+    renameDialogTitle = "Rename chat",
+    deleteLabel = "Delete",
+    deletedPrefix = "Deleted",
+    undoLabel = "Undo",
+    modelsAndStorageTitle = "Models & Storage",
+    modelsReadySubtitle = "Ready · Offline",
+    modelsNeededSubtitle = "Download needed",
+    settingsTitle = "Settings",
+    settingsSubtitle = "Appearance, language, style & tools",
+    welcomeTitle = "Welcome to Harmony",
+    disclosureOffline = "Harmony runs open-weight AI privately on your phone — offline by default with zero cloud chat uploads or tracking.",
+    disclosureConsents = "Optional features like Camera, Voice, and Web Research always ask for your permission first before use.",
+    disclosureAccuracy = "AI answers can occasionally be inaccurate. Tap the Flag icon on any reply to report or hide it locally.",
+    disclosureNonAffiliation = "Harmony is an independent open-source app and is not affiliated with or endorsed by Alibaba Cloud, Qwen, Qualcomm, or Hugging Face.",
+    privacyPolicyLabel = "Privacy Policy",
+    continueLabel = "Continue",
+    onboardingTitle = "Welcome to Harmony",
+    onboardingSubtitle = "Private AI that runs completely offline on your phone. Choose a quality pack to get started.",
+    qualityRecommendedTitle = "Recommended (~21 GB)",
+    qualityRecommendedSubtitle = "Fast download · Great everyday answers & photos",
+    qualityStudioTitle = "Studio Quality (~32 GB)",
+    qualityStudioSubtitle = "Extra knowledge · Best for deep research",
+    wifiOnlyLabel = "Download over Wi-Fi only",
+    downloadAndStartCta = "Download & Get Started",
+    tryPreviewFirstCta = "Try Preview First",
+    advancedSetupLabel = "Advanced setup",
+    consentCameraTitle = FeatureConsentType.CAMERA.title,
+    consentCameraBody = FeatureConsentType.CAMERA.disclosure,
+    consentCameraConfirm = FeatureConsentType.CAMERA.positiveLabel,
+    consentVoiceTitle = FeatureConsentType.VOICE.title,
+    consentVoiceBody = FeatureConsentType.VOICE.disclosure,
+    consentVoiceConfirm = FeatureConsentType.VOICE.positiveLabel,
+    consentWebTitle = FeatureConsentType.WEB_RESEARCH.title,
+    consentWebBody = FeatureConsentType.WEB_RESEARCH.disclosure,
+    consentWebConfirm = FeatureConsentType.WEB_RESEARCH.positiveLabel,
+    consentNotNow = "Not now",
+    consentStayOffline = "Stay Offline",
+    liveVoiceTitle = "Harmony Live",
+    offlineBadge = "Offline",
+    liveStatusTapToTalk = "Tap orb to talk",
+    liveStatusPaused = "Paused · Tap orb to talk",
+    liveStatusListening = "Listening…",
+    liveStatusThinking = "Thinking…",
+    liveStatusSpeaking = "Speaking… · Tap to interrupt",
+    liveEmptyHint = "Ask anything hands-free, or tap the camera to ask about what you see.",
+    liveCaptionsDesc = "Live captions",
+    livePreviewCardSubtitle = "Live Web Preview · Tap to run offline",
+    previewTabLabel = "Preview",
+    codeTabLabel = "Code",
+    sandboxMobileLabel = "Offline Sandbox · Mobile",
+    sandboxDesktopLabel = "Offline Sandbox · Desktop 1024px",
+    askQwenToFixLabel = "Ask Qwen4 to fix",
+    openInBrowserLabel = "Open in Browser",
+    copyLabel = "Copy",
+    previewPillLabel = "Preview",
+    appearanceTitle = "Appearance",
+    themeSystem = "System",
+    themeDark = "Dark",
+    themeLight = "Light",
+    languageTitle = "Language",
+    languageSystem = "System",
+    languageEnglish = "English",
+    languageArabic = "العربية",
+    generalSectionTitle = "General",
+    keepReadyBgTitle = "Keep Ready in Background",
+    keepReadyBgSubtitle = "Faster replies, uses more memory",
+    exportCurrentChat = "Export Current Chat",
+    personalizeSectionTitle = "Personalize Harmony",
+    personalizeSectionSubtitle = "Shape tone, instructions, and offline voice speed — stored locally only",
+    responseStyleLabel = "Response Style",
+    customInstructionsTitle = "About You & Instructions",
+    customInstructionsPlaceholder = "e.g., Reply in Arabic when I write in Arabic; keep answers practical",
+    voiceSpeedLabel = "Voice Speed",
+    webResearchSectionTitle = "Web Research & Serial Agents",
+    webResearchSectionSubtitle = "Strictly opt-in hybrid search — Tavily primary with automatic DuckDuckGo fallback",
+    searchProviderLabel = "Search Provider",
+    providerAutoLabel = "Auto (Recommended)",
+    providerTavilyLabel = "Tavily",
+    providerDuckDuckGoLabel = "DuckDuckGo",
+    tavilyApiKeyTitle = "Tavily API Key (Optional)",
+    tavilyApiKeyHelper = "Optional free key from tavily.com for agentic AI search & Serial Agents — stored hardware-encrypted on device, auto-falls back to DuckDuckGo.",
+    tavilyKeySavedPrefix = "Saved securely:",
+    clearLabel = "Clear",
+    tavilyDepthTitle = "Deep Research Depth",
+    tavilyDepthBasic = "Basic (1 credit)",
+    tavilyDepthAdvanced = "Advanced (2 credits)",
+    serialTeamWebTitle = "Allow Serial Agents (/team) to search web",
+    serialTeamWebSubtitle = "Grounds Planner & Critic with live citations while preserving offline NPU prefix cache",
+    serialTeamWebNeedsConsent = "Stays 100% offline until Web Research consent is enabled",
+    privacyLegalTitle = "Privacy, Permissions & Legal",
+    privacyLegalSubtitle = "Zero accounts, zero analytics, zero background camera or microphone access.",
+    openPrivacyPolicyBtn = "Open Privacy Policy",
+    resetConsentsBtn = "Reset Feature Consents",
+    clearAllDataBtn = "Clear All Local Chats & Media",
+    clearAllDialogTitle = "Clear all local chats & media?",
+    clearAllDialogBody = "This permanently deletes all saved chat history, full-text search indexes, and cached photos stored locally on your phone. Downloaded AI model weights are kept untouched.",
+    deleteAllConfirm = "Delete All",
+    devEngineToolsTitle = "Developer & Engine Tools",
+    devEngineToolsSubtitle = "Live telemetry HUD, photo detail, Wave 12–15 accelerators, local OpenAI API & diagnostics",
+    modelsReadyHeadline = "Qwen4 is ready offline",
+    modelsSetupHeadline = "Download models to chat offline",
+    coreComponentsTitle = "Core Components",
+    advancedByomTitle = "Advanced & Custom Models (BYOM)",
+    advancedByomSubtitle = "Import local files, load custom packs, verify integrity & clear caches",
+)
+
+val ArabicStrings = AppStrings(
+    isArabic = true,
+    brandName = "هارموني",
+    menuDesc = "فتح المحادثات",
+    newChatDesc = "محادثة جديدة",
+    previewTag = "معاينة",
+    remoteTag = "خارجي",
+    answerStyleTitle = "أسلوب الإجابة",
+    styleInstantTitle = "فوري",
+    styleInstantSubtitle = "إجابات سريعة ومباشرة",
+    styleBalancedTitle = "متوازن",
+    styleBalancedSubtitle = "يفكر بعمق قبل الإجابة",
+    styleDeepTitle = "تفكير عميق",
+    styleDeepSubtitle = "الأفضل للرياضيات والبرمجة والتحليل المعقد",
+    swiftModeTitle = "وضع Swift",
+    swiftModeSubtitle = "ردود أسرع وأكثر دقة",
+    swiftModeAdd = "إضافة (1 GB)",
+    privateOfflineFooter = "خصوصية 100% · يعمل بالكامل بدون إنترنت على جهازك",
+    engineDevSettingsLink = "إعدادات المحرك والمطورين",
+    compactMemoryTitle = "ضغط ذاكرة المحادثة",
+    compactMemorySubtitle = "تلخيص الرسائل السابقة في مكانها دون مسح المحادثة",
+    compactingLabel = "جاري الضغط…",
+    emptyHeroTitle = "كيف يمكنني مساعدتك؟",
+    emptyHeroSubtitleOffline = "ذكاء خاص · يعمل بالكامل بدون إنترنت",
+    emptyHeroSubtitlePreview = "معاينة تفاعلية بدون إنترنت · دون تحميل",
+    emptyHeroSubtitleRemote = "متصل بخادم HTTPS المخصص لديك",
+    starterSnapTitle = "صوّر واسأل",
+    starterSnapSubtitle = "وجّه الكاميرا نحو لافتة أو قائمة أو عنصر",
+    starterPhotoTitle = "اسأل عن صورة",
+    starterPhotoSubtitle = "اختر صورة من معرض هاتفك",
+    starterWriteTitle = "ساعدني في الكتابة",
+    starterWriteSubtitle = "صياغة رسالة أو بريد أو خطة عمل",
+    starterWritePrefix = "ساعدني في كتابة ",
+    starterExplainTitle = "اشرح ببساطة",
+    starterExplainSubtitle = "تبسيط أي موضوع معقد بوضوح",
+    starterExplainPrefix = "اشرح ببساطة: ",
+    composerPlaceholder = "اسأل عن أي شيء…",
+    composerPhotoPlaceholder = "اسأل عن هذه الصورة…",
+    quickChipWhatIsThis = "ما هذا؟",
+    quickChipReadTranslate = "اقرأ وترجم",
+    quickChipExplain = "اشرح",
+    addToMessageTitle = "إضافة إلى الرسالة",
+    attachCameraTitle = "التقاط صورة",
+    attachCameraSubtitle = "صوّر لافتة أو قائمة طعام أو مستند",
+    attachLibraryTitle = "مكتبة الصور",
+    attachLibrarySubtitle = "اختر صورة من جهازك",
+    attachVideoTitle = "فيديو",
+    attachVideoSubtitle = "تحليل مقطع فيديو قصير",
+    researchModesHeader = "أوضاع البحث والوكلاء",
+    modeWebSearchTitle = "بحث الويب",
+    modeWebSearchSubtitle = "ابحث في الويب مع مصادر موثّقة",
+    modeDeepResearchTitle = "بحث عميق",
+    modeDeepResearchSubtitle = "تقرير بحثي متعدد الخطوات مع مراجع",
+    modeAgentTeamTitle = "فريق الوكلاء (بدون إنترنت)",
+    modeAgentTeamSubtitle = "مخطط ← منفّذ ← مراجع مستقل بالتسلسل",
+    readLinkLabel = "قراءة الرابط",
+    readingLinkLabel = "سيتم قراءة",
+    longChatWarning = "أصبحت هذه المحادثة طويلة",
+    compactMemoryAction = "ضغط الذاكرة",
+    newChatShort = "محادثة جديدة",
+    loadEarlierMessages = "تحميل الرسائل السابقة",
+    earlierCompactedDivider = "تم ضغط الرسائل السابقة · اضغط لعرض الملخص",
+    compactedMemoryDialogTitle = "الذاكرة المضغوطة",
+    closeLabel = "إغلاق",
+    cancelLabel = "إلغاء",
+    saveLabel = "حفظ",
+    sendLabel = "إرسال",
+    drawerTitle = "المحادثات",
+    drawerNewChat = "محادثة جديدة",
+    searchChatsPlaceholder = "بحث في المحادثات…",
+    noSavedChats = "لا توجد محادثات محفوظة بعد.\nجميع محادثاتك تبقى خاصة على هاتفك.",
+    bucketPinned = "مثبتة",
+    bucketToday = "اليوم",
+    bucketYesterday = "أمس",
+    bucketLast7Days = "آخر 7 أيام",
+    bucketOlder = "أقدم",
+    pinLabel = "تثبيت",
+    unpinLabel = "إلغاء التثبيت",
+    renameLabel = "إعادة تسمية",
+    renameDialogTitle = "إعادة تسمية المحادثة",
+    deleteLabel = "حذف",
+    deletedPrefix = "تم حذف",
+    undoLabel = "تراجع",
+    modelsAndStorageTitle = "النماذج والتخزين",
+    modelsReadySubtitle = "جاهز · بدون إنترنت",
+    modelsNeededSubtitle = "يتطلب التنزيل",
+    settingsTitle = "الإعدادات",
+    settingsSubtitle = "المظهر، اللغة، الأسلوب والأدوات",
+    welcomeTitle = "مرحباً بك في هارموني",
+    disclosureOffline = "يشغّل هارموني نماذج الذكاء الاصطناعي بخصوصية تامة على هاتفك — يعمل بدون إنترنت افتراضياً دون رفع محادثاتك أو تتبعك.",
+    disclosureConsents = "الميزات الاختيارية مثل الكاميرا والصوت وبحث الويب تطلب موافقتك الواضحة أولاً قبل الاستخدام.",
+    disclosureAccuracy = "قد تكون إجابات الذكاء الاصطناعي غير دقيقة أحياناً. اضغط على أيقونة الإبلاغ في أي رد لإخفائه محلياً.",
+    disclosureNonAffiliation = "هارموني تطبيق مستقل مفتوح المصدر وليس تابعاً أو معتمداً من Alibaba Cloud أو Qwen أو Qualcomm أو Hugging Face.",
+    privacyPolicyLabel = "سياسة الخصوصية",
+    continueLabel = "متابعة",
+    onboardingTitle = "مرحباً بك في هارموني",
+    onboardingSubtitle = "ذكاء اصطناعي خاص يعمل بالكامل بدون إنترنت على هاتفك. اختر حزمة الجودة للبدء.",
+    qualityRecommendedTitle = "موصى به (~21 GB)",
+    qualityRecommendedSubtitle = "تحميل أسرع · ممتاز للأسئلة اليومية والصور",
+    qualityStudioTitle = "أعلى جودة (~32 GB)",
+    qualityStudioSubtitle = "معرفة أوسع · مثالي للبحث المتعمق",
+    wifiOnlyLabel = "التحميل عبر Wi-Fi فقط",
+    downloadAndStartCta = "تحميل والبدء",
+    tryPreviewFirstCta = "تجربة المعاينة أولاً",
+    advancedSetupLabel = "إعدادات متقدمة",
+    consentCameraTitle = "استخدام الكاميرا مع هارموني",
+    consentCameraBody = "يفتح هارموني تطبيق الكاميرا في هاتفك لالتقاط صورة. تتم معالجة الصور بخصوصية تامة على جهازك ولا تُرفع لأي خادم، ولا يطلب التطبيق صلاحية الكاميرا في الخلفية.",
+    consentCameraConfirm = "متابعة إلى الكاميرا",
+    consentVoiceTitle = "استخدام الصوت مع هارموني",
+    consentVoiceBody = "يستخدم هارموني خدمة التعرف على الكلام المدمجة في هاتفك لتحويل صوتك إلى نص وتحويل النص إلى كلام محلياً لقراءة الردود. جميع إجابات الذكاء الاصطناعي تعمل على جهازك.",
+    consentVoiceConfirm = "متابعة إلى الصوت",
+    consentWebTitle = "تفعيل بحث الويب الاختياري؟",
+    consentWebBody = "هارموني يعمل بدون إنترنت افتراضياً. عند تفعيل بحث الويب أو البحث العميق أو قراءة رابط، يُرسل استعلام البحث أو الرابط فقط عبر HTTPS إلى مزودي البحث العامين (DuckDuckGo أو Wikipedia أو خادمك المخصص) دون إرسال سجل محادثاتك.",
+    consentWebConfirm = "السماح ببحث الويب",
+    consentNotNow = "ليس الآن",
+    consentStayOffline = "البقاء بدون إنترنت",
+    liveVoiceTitle = "هارموني مباشر",
+    offlineBadge = "بدون إنترنت",
+    liveStatusTapToTalk = "اضغط على الدائرة للتحدث",
+    liveStatusPaused = "متوقف مؤقتاً · اضغط على الدائرة للتحدث",
+    liveStatusListening = "جاري الاستماع…",
+    liveStatusThinking = "جاري التفكير…",
+    liveStatusSpeaking = "جاري التحدث… · اضغط للمقاطعة",
+    liveEmptyHint = "تحدث بحرية دون لمس، أو اضغط على الكاميرا لتسأل عما تراه أمامك.",
+    liveCaptionsDesc = "الترجمة الفورية",
+    livePreviewCardSubtitle = "معاينة مباشرة · اضغط للتشغيل بدون إنترنت",
+    previewTabLabel = "معاينة",
+    codeTabLabel = "الكود",
+    sandboxMobileLabel = "بيئة معزولة بدون إنترنت · جوال",
+    sandboxDesktopLabel = "بيئة معزولة بدون إنترنت · سطح المكتب",
+    askQwenToFixLabel = "اطلب من Qwen4 الإصلاح",
+    openInBrowserLabel = "فتح في المتصفح",
+    copyLabel = "نسخ",
+    previewPillLabel = "معاينة",
+    appearanceTitle = "المظهر",
+    themeSystem = "النظام",
+    themeDark = "داكن",
+    themeLight = "فاتح",
+    languageTitle = "اللغة",
+    languageSystem = "النظام",
+    languageEnglish = "English",
+    languageArabic = "العربية",
+    generalSectionTitle = "عام",
+    keepReadyBgTitle = "إبقاء المحرك جاهزاً في الخلفية",
+    keepReadyBgSubtitle = "ردود أسرع مع استهلاك أكبر للذاكرة",
+    exportCurrentChat = "تصدير المحادثة الحالية",
+    personalizeSectionTitle = "تخصيص هارموني",
+    personalizeSectionSubtitle = "خصّص الأسلوب والتعليمات وسرعة الصوت — تُحفظ محلياً فقط",
+    responseStyleLabel = "أسلوب الرد",
+    customInstructionsTitle = "نبذة عنك وتعليمات مخصصة",
+    customInstructionsPlaceholder = "مثال: أجب بالعربية عندما أكتب بالعربية؛ اجعل الإجابات عملية ومختصرة",
+    voiceSpeedLabel = "سرعة الصوت",
+    webResearchSectionTitle = "بحث الويب والوكلاء المتسلسلون",
+    webResearchSectionSubtitle = "بحث هجين اختياري — Tavily أولاً مع التبديل التلقائي إلى DuckDuckGo",
+    searchProviderLabel = "مزوّد البحث",
+    providerAutoLabel = "تلقائي (موصى به)",
+    providerTavilyLabel = "Tavily",
+    providerDuckDuckGoLabel = "DuckDuckGo",
+    tavilyApiKeyTitle = "مفتاح Tavily API (اختياري)",
+    tavilyApiKeyHelper = "مفتاح مجاني اختياري من tavily.com لبحث الذكاء الاصطناعي والوكلاء — يُحفظ مشفراً بالعتاد على جهازك مع التبديل التلقائي إلى DuckDuckGo.",
+    tavilyKeySavedPrefix = "محفوظ بأمان:",
+    clearLabel = "مسح",
+    tavilyDepthTitle = "عمق البحث المتعمق",
+    tavilyDepthBasic = "أساسي (رصيد 1)",
+    tavilyDepthAdvanced = "متقدم (رصيد 2)",
+    serialTeamWebTitle = "السماح لفريق الوكلاء (/team) بالبحث في الويب",
+    serialTeamWebSubtitle = "يدعم المخطط والمدقق بمصادر حية مع الحفاظ على ذاكرة البادئة المحلية",
+    serialTeamWebNeedsConsent = "يبقى بدون إنترنت بالكامل حتى تفعيل موافقة بحث الويب",
+    privacyLegalTitle = "الخصوصية والأذونات والقانونية",
+    privacyLegalSubtitle = "دون حسابات، دون تتبع، ودون وصول للكاميرا أو الميكروفون في الخلفية.",
+    openPrivacyPolicyBtn = "فتح سياسة الخصوصية",
+    resetConsentsBtn = "إعادة ضبط موافقات الميزات",
+    clearAllDataBtn = "مسح جميع المحادثات والصور المحلية",
+    clearAllDialogTitle = "مسح جميع المحادثات والصور المحلية؟",
+    clearAllDialogBody = "سيؤدي هذا إلى حذف سجل المحادثات وفهرس البحث والصور المخزنة محلياً على هاتفك نهائياً. تبقى أوزان النماذج المحمّلة دون تغيير.",
+    deleteAllConfirm = "حذف الكل",
+    devEngineToolsTitle = "أدوات المطور والمحرك",
+    devEngineToolsSubtitle = "مؤشرات الأداء، دقة الصور، مسرّعات المحرك، خادم OpenAI المحلي والتشخيص",
+    modelsReadyHeadline = "Qwen4 جاهز للعمل بدون إنترنت",
+    modelsSetupHeadline = "حمّل النماذج للعمل بدون إنترنت",
+    coreComponentsTitle = "المكونات الأساسية",
+    advancedByomTitle = "إعدادات متقدمة ونماذج مخصصة (BYOM)",
+    advancedByomSubtitle = "استيراد ملفات محلية، تحميل حزم مخصصة، التحقق من السلامة وتنظيف الكاش",
+)
+
+fun resolveIsArabic(appLanguage: AppLanguage, systemLocale: Locale = Locale.getDefault()): Boolean = when (appLanguage) {
+    AppLanguage.ARABIC -> true
+    AppLanguage.ENGLISH -> false
+    AppLanguage.SYSTEM -> AppLanguage.isArabicLocaleTag(systemLocale.toLanguageTag())
+}
+
+fun stringsForLanguage(isArabic: Boolean): AppStrings = if (isArabic) ArabicStrings else EnglishStrings
+
+val LocalAppStrings = staticCompositionLocalOf { EnglishStrings }
+val LocalIsArabic = staticCompositionLocalOf { false }

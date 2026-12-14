@@ -11,7 +11,6 @@ import android.net.Uri
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -51,19 +50,38 @@ object MediaEncoder {
         withContext(Dispatchers.IO) {
             try {
                 val cr = context.contentResolver
-                val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() }
-                    ?: return@withContext Result.failure(IllegalStateException("Unable to read image"))
-                val orientation = readExifOrientation(rawBytes)
-                encodeDecodedBytes(rawBytes, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 86)
+                val orientation = runCatching {
+                    cr.openInputStream(uri)?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL,
+                        )
+                    }
+                }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                cr.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                } ?: return@withContext Result.failure(IllegalStateException("Unable to read image"))
+
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = computeSubsampleFactor(bounds.outWidth, bounds.outHeight, maxDim)
+                }
+                val decoded = cr.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOpts)
+                } ?: return@withContext Result.failure(IllegalStateException("Unsupported image format"))
+
+                encodeDecodedBitmap(decoded, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 86)
             } catch (t: Throwable) {
                 Result.failure(t)
             }
         }
 
     /**
-     * Encodes a full-resolution camera capture written by `TakePicture()`, applying EXIF
-     * orientation auto-rotation and crisp scaling up to `maxDim` (default `1024px`), then
-     * immediately deletes the temporary file from cache (`0 B` storage leak).
+     * Encodes a full-resolution camera capture written by `TakePicture()`, streaming directly
+     * from disk via `BitmapFactory.decodeFile` with `inSampleSize` (zero full-file `readBytes()`
+     * peak), applying EXIF auto-rotation and crisp scaling up to `maxDim`, then deleting the
+     * temporary file from cache (`0 B` storage leak).
      */
     suspend fun encodeCameraFile(
         context: Context,
@@ -80,8 +98,16 @@ object MediaEncoder {
                     ExifInterface.ORIENTATION_NORMAL,
                 )
             }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-            val rawBytes = file.readBytes()
-            encodeDecodedBytes(rawBytes, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 88)
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = computeSubsampleFactor(bounds.outWidth, bounds.outHeight, maxDim)
+            }
+            val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+                ?: return@withContext Result.failure(IllegalStateException("Unsupported camera image format"))
+
+            encodeDecodedBitmap(decoded, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 88)
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
@@ -167,32 +193,20 @@ object MediaEncoder {
         }
     }
 
-    private fun readExifOrientation(rawBytes: ByteArray): Int {
-        return runCatching {
-            ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL,
-            )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    private fun computeSubsampleFactor(outWidth: Int, outHeight: Int, maxDim: Int): Int {
+        val longest = maxOf(outWidth, outHeight).coerceAtLeast(1)
+        var sample = 1
+        while (longest / (sample * 2) >= maxDim * 2) sample *= 2
+        return sample
     }
 
-    private fun encodeDecodedBytes(
-        rawBytes: ByteArray,
+    private fun encodeDecodedBitmap(
+        decoded: Bitmap,
         orientation: Int,
         label: String,
         maxDim: Int,
         quality: Int,
     ): Result<MediaAttachment> {
-        // Subsample huge 12-50 MP camera captures safely before decoding full bitmap
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-        var sample = 1
-        while (longest / (sample * 2) >= maxDim * 2) sample *= 2
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: return Result.failure(IllegalStateException("Unsupported image format"))
-
         val oriented = applyExifOrientation(decoded, orientation)
         val scaled = scaleBitmap(oriented, maxDim)
         val uriStr = bitmapToJpegDataUri(scaled, quality = quality)

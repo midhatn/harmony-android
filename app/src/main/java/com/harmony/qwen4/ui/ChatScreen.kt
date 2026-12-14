@@ -6,7 +6,6 @@ import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,21 +17,21 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,16 +45,15 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
@@ -96,7 +94,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -107,16 +104,16 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -127,6 +124,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -140,6 +138,14 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -150,6 +156,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -163,6 +170,7 @@ import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.FollowUpSuggester
 import com.harmony.qwen4.data.MediaAttachment
@@ -188,28 +196,30 @@ fun ChatScreen(
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
+    onOpenHistory: () -> Unit = {},
     onOpenModels: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val view = LocalView.current
+    val strings = LocalAppStrings.current
+    val isArabic = LocalIsArabic.current
+    val isDark = LocalHarmonyDarkTheme.current
+    val adaptive = LocalHarmonyAdaptiveSpec.current
     val scope = rememberCoroutineScope()
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
     val listState = rememberLazyListState()
     val composerFocusRequester = remember { FocusRequester() }
 
     var flaggingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
-    var renamingConversation by remember { mutableStateOf<ConversationSummary?>(null) }
-    var lightboxMediaRef by remember { mutableStateOf<String?>(null) }
-    var activeArtifact by remember { mutableStateOf<WebArtifact?>(null) }
+    var lightboxMediaRef by rememberSaveable { mutableStateOf<String?>(null) }
     var previewSource by remember { mutableStateOf<WebSource?>(null) }
-    var showCompactedSummaryDialog by remember { mutableStateOf(false) }
-    var showLiveVoice by remember { mutableStateOf(false) }
-    var showAnswerStyleSheet by remember { mutableStateOf(false) }
-    var showAttachSheet by remember { mutableStateOf(false) }
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var showCompactedSummaryDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingConsentRequest by remember { mutableStateOf<Pair<FeatureConsentType, () -> Unit>?>(null) }
+    var showAnswerStyleSheet by rememberSaveable { mutableStateOf(false) }
+    var showAttachSheet by rememberSaveable { mutableStateOf(false) }
+    var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var stickToBottom by remember { mutableStateOf(true) }
     var prevGenerating by remember { mutableStateOf(false) }
 
@@ -229,11 +239,6 @@ fun ChatScreen(
         }
     }
 
-    // Predictive-back support for history drawer
-    BackHandler(enabled = drawerState.isOpen) {
-        scope.launch { drawerState.close() }
-    }
-
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
@@ -250,8 +255,9 @@ fun ChatScreen(
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { captured ->
-        val file = pendingCameraFile
-        pendingCameraFile = null
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        val file = path?.let { File(it) }
         if (captured && file != null) {
             vm.attachCameraFile(file)
         } else if (file != null) {
@@ -259,25 +265,53 @@ fun ChatScreen(
         }
     }
 
-    val launchFullResCamera: () -> Unit = {
+    val launchFullResCameraNow: () -> Unit = {
         runCatching {
             val tmpFile = MediaEncoder.createTempCameraFile(context)
             val authority = "${context.packageName}.fileprovider"
             val uri = FileProvider.getUriForFile(context, authority, tmpFile)
-            pendingCameraFile = tmpFile
+            pendingCameraPath = tmpFile.absolutePath
             cameraLauncher.launch(uri)
         }.onFailure {
-            pendingCameraFile?.let { f -> runCatching { f.delete() } }
-            pendingCameraFile = null
+            pendingCameraPath?.let { p -> runCatching { File(p).delete() } }
+            pendingCameraPath = null
             onToast("Camera unavailable on this device")
         }
     }
 
+    val launchFullResCamera: () -> Unit = {
+        if (state.cameraConsentAccepted) {
+            launchFullResCameraNow()
+        } else {
+            pendingConsentRequest = FeatureConsentType.CAMERA to launchFullResCameraNow
+        }
+    }
+
+    val requireVoiceConsent: (() -> Unit) -> Unit = { action ->
+        if (state.voiceConsentAccepted) {
+            action()
+        } else {
+            pendingConsentRequest = FeatureConsentType.VOICE to action
+        }
+    }
+
+    val requireWebResearchConsent: (() -> Unit) -> Unit = { action ->
+        if (state.webResearchConsentAccepted) {
+            action()
+        } else {
+            pendingConsentRequest = FeatureConsentType.WEB_RESEARCH to action
+        }
+    }
+
     // Native on-device speech-to-text via RecognizerIntent (ZERO RECORD_AUDIO manifest permission!)
-    val voiceIntent = remember {
+    val voiceIntent = remember(isArabic) {
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Harmony")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, strings.liveStatusListening)
+            if (isArabic) {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar")
+            }
         }
     }
     val voiceAvailable = remember(context) {
@@ -322,10 +356,26 @@ fun ChatScreen(
 
     val sharePlainText: (String, String) -> Unit = { title, body ->
         runCatching {
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, title)
-                putExtra(Intent.EXTRA_TEXT, body)
+            val send = if (body.length > MediaCache.INLINE_SHARE_CHAR_LIMIT) {
+                val outFile = MediaCache.writeShareableExportFile(
+                    context = context,
+                    prefix = title,
+                    extension = "txt",
+                    content = body,
+                )
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_TEXT, body)
+                }
             }
             context.startActivity(Intent.createChooser(send, title))
         }
@@ -343,48 +393,21 @@ fun ChatScreen(
         pairedLocal.overlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        drawerContent = {
-            ChatHistoryDrawerSheet(
-                state = state,
-                modelsReady = hasTrunk,
-                onNewChat = {
-                    vm.newChat()
-                    scope.launch { drawerState.close() }
-                },
-                onSelectConversation = { id ->
-                    vm.selectConversation(id)
-                    scope.launch { drawerState.close() }
-                },
-                onTogglePin = { id -> vm.togglePinConversation(id) },
-                onRenameConversation = { conv -> renamingConversation = conv },
-                onDeleteConversation = { id -> vm.deleteConversation(id) },
-                onUndoDelete = { vm.undoDeleteConversation() },
-                onDismissUndoDelete = { vm.dismissUndoDelete() },
-                onSearchChange = { vm.setHistorySearchQuery(it) },
-                onOpenModels = {
-                    scope.launch { drawerState.close() }
-                    onOpenModels()
-                },
-                onOpenSettings = {
-                    scope.launch { drawerState.close() }
-                    onOpenSettings()
-                },
-            )
-        },
-    ) {
+    val verticalPad = if (adaptive.isCompactHeight) 2.dp else 6.dp
+
+    Row(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
+                .fillMaxHeight()
                 .imePadding()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .padding(horizontal = 14.dp, vertical = verticalPad),
         ) {
             // Minimal 3-element top bar (Menu | Calm Model Pill | New Chat)
             MinimalChatTopBar(
                 state = state,
                 swiftActive = state.swiftOverlayEnabled && overlayReady,
-                onOpenHistory = { scope.launch { drawerState.open() } },
+                onOpenHistory = onOpenHistory,
                 onOpenStyleSheet = { showAnswerStyleSheet = true },
                 onNewChat = { vm.newChat() },
             )
@@ -394,12 +417,15 @@ fun ChatScreen(
                 OptInPerformanceHudPill(state = state)
             }
 
-            // Friendly context window reminder (>= 85%)
+            // Friendly context window reminder (>= 85%) — Light & Dark contrast verified
             if (state.showContextWarning) {
+                val warnBg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
+                val warnFg = if (isDark) Color(0xFFFDE68A) else Color(0xFF78350F)
+                val warnBorder = if (isDark) Color(0xFFF59E0B).copy(alpha = 0.35f) else Color(0xFFD97706).copy(alpha = 0.45f)
                 Surface(
-                    color = Color(0xFF231A09),
+                    color = warnBg,
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.35f)),
+                    border = BorderStroke(1.dp, warnBorder),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp),
@@ -409,9 +435,9 @@ fun ChatScreen(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text(
-                            text = "This chat is getting long",
+                            text = strings.longChatWarning,
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color(0xFFFDE68A),
+                            color = warnFg,
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(
@@ -419,13 +445,13 @@ fun ChatScreen(
                             enabled = !state.isCompacting && !state.isGenerating,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
-                            Text(if (state.isCompacting) "Compacting…" else "Compact Memory", fontSize = 12.sp)
+                            Text(if (state.isCompacting) strings.compactingLabel else strings.compactMemoryAction, fontSize = 12.sp)
                         }
                         TextButton(
                             onClick = { vm.newChat() },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
-                            Text("New chat", fontSize = 12.sp)
+                            Text(strings.newChatShort, fontSize = 12.sp)
                         }
                     }
                 }
@@ -515,7 +541,7 @@ fun ChatScreen(
                                         onClick = { vm.loadEarlierMessages() },
                                     ) {
                                         Text(
-                                            text = "Load earlier messages",
+                                            text = strings.loadEarlierMessages,
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
@@ -562,7 +588,7 @@ fun ChatScreen(
                                     onFlag = { flaggingMessage = msg },
                                     onToggleSpeak = { vm.toggleSpeakMessage(msg.id, msg.content) },
                                     onOpenPhoto = { ref -> lightboxMediaRef = ref },
-                                    onPreviewArtifact = { art -> activeArtifact = art },
+                                    onPreviewArtifact = { art -> vm.openArtifact(art) },
                                     onOpenSource = { src -> previewSource = src },
                                     onFollowUpClick = { prompt ->
                                         stickToBottom = true
@@ -617,17 +643,27 @@ fun ChatScreen(
                     vm.sendMessageWithPrompt(prompt)
                 },
                 onVoiceInput = {
-                    runCatching { voiceLauncher.launch(voiceIntent) }
-                        .onFailure { onToast("Voice input unavailable on this device") }
+                    requireVoiceConsent {
+                        runCatching { voiceLauncher.launch(voiceIntent) }
+                            .onFailure { onToast("Voice input unavailable on this device") }
+                    }
                 },
-                onOpenLiveVoice = { showLiveVoice = true },
+                onOpenLiveVoice = {
+                    requireVoiceConsent { vm.openLiveVoice() }
+                },
                 onClearAgentMode = { vm.setAgentMode(AgentMode.OFF) },
-                onToggleReadLink = { url -> vm.toggleReadLinkUrl(url) },
+                onToggleReadLink = { url ->
+                    if (state.singleLinkUrlToRead == url) {
+                        vm.toggleReadLinkUrl(url)
+                    } else {
+                        requireWebResearchConsent { vm.toggleReadLinkUrl(url) }
+                    }
+                },
                 onSlashCommand = { cmd ->
                     when (cmd) {
                         SlashCommand.LIVE -> {
                             vm.updateComposerText("")
-                            showLiveVoice = true
+                            requireVoiceConsent { vm.openLiveVoice() }
                         }
                         SlashCommand.SNAP -> {
                             vm.updateComposerText("")
@@ -635,13 +671,17 @@ fun ChatScreen(
                         }
                         SlashCommand.SEARCH -> {
                             vm.updateComposerText("")
-                            vm.setAgentMode(AgentMode.WEB_SEARCH)
-                            runCatching { composerFocusRequester.requestFocus() }
+                            requireWebResearchConsent {
+                                vm.setAgentMode(AgentMode.WEB_SEARCH)
+                                runCatching { composerFocusRequester.requestFocus() }
+                            }
                         }
                         SlashCommand.RESEARCH -> {
                             vm.updateComposerText("")
-                            vm.setAgentMode(AgentMode.DEEP_RESEARCH)
-                            runCatching { composerFocusRequester.requestFocus() }
+                            requireWebResearchConsent {
+                                vm.setAgentMode(AgentMode.DEEP_RESEARCH)
+                                runCatching { composerFocusRequester.requestFocus() }
+                            }
                         }
                         SlashCommand.TEAM -> {
                             vm.updateComposerText("")
@@ -672,11 +712,32 @@ fun ChatScreen(
                         }
                     }
                 },
+                onNewChat = { vm.newChat() },
                 onSend = {
                     stickToBottom = true
                     vm.sendMessage()
                 },
                 onAbort = { vm.abortGeneration() },
+            )
+        }
+
+        // Expanded (>= 840dp) 50/50 split-pane Live HTML Preview alongside Chat
+        val splitArtifact = state.activeArtifact
+        if (adaptive.useSplitPreview && splitArtifact != null) {
+            VerticalDivider(
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
+            LiveArtifactPaneContent(
+                artifact = splitArtifact,
+                onDismiss = { vm.closeArtifact() },
+                onAskQwenToFix = { art, err ->
+                    stickToBottom = true
+                    vm.askQwenToFixArtifact(art, err)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
             )
         }
     }
@@ -750,8 +811,15 @@ fun ChatScreen(
                 },
                 onSelectAgentMode = { mode ->
                     showAttachSheet = false
-                    vm.setAgentMode(mode)
-                    runCatching { composerFocusRequester.requestFocus() }
+                    if (mode == AgentMode.WEB_SEARCH || mode == AgentMode.DEEP_RESEARCH) {
+                        requireWebResearchConsent {
+                            vm.setAgentMode(mode)
+                            runCatching { composerFocusRequester.requestFocus() }
+                        }
+                    } else {
+                        vm.setAgentMode(mode)
+                        runCatching { composerFocusRequester.requestFocus() }
+                    }
                 },
             )
         }
@@ -780,33 +848,22 @@ fun ChatScreen(
         )
     }
 
-    renamingConversation?.let { target ->
-        RenameConversationDialog(
-            initialTitle = target.title,
-            onDismiss = { renamingConversation = null },
-            onConfirm = { newTitle ->
-                renamingConversation = null
-                vm.renameConversation(target.id, newTitle)
-            },
-        )
-    }
-
     if (showCompactedSummaryDialog && state.compactedSummary.isNotBlank()) {
         AlertDialog(
             onDismissRequest = { showCompactedSummaryDialog = false },
-            title = { Text("Compacted Memory") },
+            title = { Text(strings.compactedMemoryDialogTitle) },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         text = state.compactedSummary,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showCompactedSummaryDialog = false }) {
-                    Text("Close")
+                    Text(strings.closeLabel)
                 }
             },
         )
@@ -820,23 +877,25 @@ fun ChatScreen(
         )
     }
 
-    activeArtifact?.let { artifact ->
-        LiveArtifactDialog(
-            artifact = artifact,
-            onDismiss = { activeArtifact = null },
-            onAskQwenToFix = { art, err ->
-                stickToBottom = true
-                vm.askQwenToFixArtifact(art, err)
-            },
-        )
+    if (!adaptive.useSplitPreview) {
+        state.activeArtifact?.let { artifact ->
+            LiveArtifactDialog(
+                artifact = artifact,
+                onDismiss = { vm.closeArtifact() },
+                onAskQwenToFix = { art, err ->
+                    stickToBottom = true
+                    vm.askQwenToFixArtifact(art, err)
+                },
+            )
+        }
     }
 
-    if (showLiveVoice) {
+    if (state.showLiveVoice) {
         LiveVoiceDialog(
             state = state,
             vm = vm,
             onToast = onToast,
-            onDismiss = { showLiveVoice = false },
+            onDismiss = { vm.closeLiveVoice() },
         )
     }
 
@@ -862,6 +921,31 @@ fun ChatScreen(
             )
         }
     }
+
+    pendingConsentRequest?.let { (consentType, onAccepted) ->
+        val (title, body, confirm, cancel) = strings.consentCopy(consentType)
+        AlertDialog(
+            onDismissRequest = { pendingConsentRequest = null },
+            title = { Text(title) },
+            text = { Text(body) },
+            dismissButton = {
+                TextButton(onClick = { pendingConsentRequest = null }) {
+                    Text(cancel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingConsentRequest = null
+                        vm.acceptFeatureConsent(consentType)
+                        onAccepted()
+                    },
+                ) {
+                    Text(confirm)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -872,26 +956,22 @@ private fun MinimalChatTopBar(
     onOpenStyleSheet: () -> Unit,
     onNewChat: () -> Unit,
 ) {
-    val isDark = isSystemInDarkTheme()
-    val tel = state.telemetry
-    val isStarting = !tel.running && (
-        state.engineStatusBanner.startsWith("1/4") ||
-            state.engineStatusBanner.startsWith("2/4") ||
-            state.engineStatusBanner.startsWith("3/4")
-        )
-    val dotColor = when {
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
+    val isByom = state.activeCustomProfileId.isNotBlank()
+    val emblemColor = when {
         state.endpointMode == EndpointMode.DEMO_REPLAY -> MaterialTheme.colorScheme.tertiary
-        tel.running -> Color(0xFF34D399)
-        isStarting -> Color(0xFFFBBF24)
-        else -> Color(0xFF64748B)
+        isByom -> MaterialTheme.colorScheme.tertiary
+        swiftActive -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.primary
     }
     val modelLabel = when {
-        state.endpointMode == EndpointMode.DEMO_REPLAY -> "Preview"
-        state.endpointMode == EndpointMode.CUSTOM_URL -> "Remote"
+        state.endpointMode == EndpointMode.DEMO_REPLAY -> strings.previewTag
+        state.endpointMode == EndpointMode.CUSTOM_URL -> strings.remoteTag
         swiftActive -> "Qwen4 · Swift"
         else -> "Qwen4"
     }
-    val pillBg = if (isDark) Color(0xFF121419) else MaterialTheme.colorScheme.surfaceVariant
+    val pillBg = if (isDark) Color(0xFF121419) else MaterialTheme.colorScheme.surface
 
     Row(
         modifier = Modifier
@@ -905,7 +985,7 @@ private fun MinimalChatTopBar(
         ) {
             Icon(
                 imageVector = Icons.Default.Menu,
-                contentDescription = "Open menu",
+                contentDescription = strings.menuDesc,
                 tint = MaterialTheme.colorScheme.onBackground,
             )
         }
@@ -927,11 +1007,9 @@ private fun MinimalChatTopBar(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
+                    HarmonyEmblem(
+                        modifier = Modifier.size(16.dp),
+                        accentColor = emblemColor,
                     )
                     Text(
                         text = modelLabel,
@@ -942,7 +1020,7 @@ private fun MinimalChatTopBar(
                     )
                     Icon(
                         imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "Answer style",
+                        contentDescription = strings.answerStyleTitle,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
@@ -956,7 +1034,7 @@ private fun MinimalChatTopBar(
         ) {
             Icon(
                 imageVector = Icons.Outlined.EditNote,
-                contentDescription = "New chat",
+                contentDescription = strings.newChatDesc,
                 tint = MaterialTheme.colorScheme.onBackground,
             )
         }
@@ -1052,41 +1130,62 @@ private fun EmptyChatStarterView(
     onPickPhoto: () -> Unit,
     onPrefillPrompt: (String) -> Unit,
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
+    val adaptive = LocalHarmonyAdaptiveSpec.current
     val cardBg = if (isDark) Color(0xFF111318) else MaterialTheme.colorScheme.surface
     val cardBorder = if (isDark) Color(0xFF222630) else MaterialTheme.colorScheme.outlineVariant
     val subtitle = when (endpointMode) {
-        EndpointMode.DEMO_REPLAY -> "Preview mode · Try a sample question"
-        EndpointMode.CUSTOM_URL -> "Connected to remote assistant"
-        EndpointMode.LOCAL_NPU -> "Private AI · Runs completely offline"
+        EndpointMode.DEMO_REPLAY -> strings.emptyHeroSubtitlePreview
+        EndpointMode.CUSTOM_URL -> strings.emptyHeroSubtitleRemote
+        EndpointMode.LOCAL_NPU -> strings.emptyHeroSubtitleOffline
     }
+
+    data class StarterItem(
+        val icon: ImageVector,
+        val title: String,
+        val subtitle: String,
+        val onClick: () -> Unit,
+    )
+
+    val tiles = listOf(
+        StarterItem(Icons.Outlined.PhotoCamera, strings.starterSnapTitle, strings.starterSnapSubtitle, onSnapAndAsk),
+        StarterItem(Icons.Outlined.Image, strings.starterPhotoTitle, strings.starterPhotoSubtitle, onPickPhoto),
+        StarterItem(Icons.Outlined.Edit, strings.starterWriteTitle, strings.starterWriteSubtitle) {
+            onPrefillPrompt(strings.starterWritePrefix)
+        },
+        StarterItem(Icons.Outlined.Lightbulb, strings.starterExplainTitle, strings.starterExplainSubtitle) {
+            onPrefillPrompt(strings.starterExplainPrefix)
+        },
+    )
+    val cols = adaptive.starterColumns.coerceIn(1, 4)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 24.dp),
+            .padding(vertical = if (adaptive.isCompactHeight) 10.dp else 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Surface(
-            color = cardBg,
-            shape = CircleShape,
-            border = BorderStroke(1.dp, cardBorder),
-            modifier = Modifier.size(48.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(22.dp),
-                )
+        if (!adaptive.isCompactHeight) {
+            Surface(
+                color = cardBg,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, cardBorder),
+                modifier = Modifier.size(54.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    HarmonyEmblem(
+                        modifier = Modifier.size(26.dp),
+                        accentColor = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
+            Spacer(Modifier.height(16.dp))
         }
-        Spacer(Modifier.height(16.dp))
         Text(
-            text = "What can I help with?",
+            text = strings.emptyHeroTitle,
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onBackground,
@@ -1099,58 +1198,30 @@ private fun EmptyChatStarterView(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(if (adaptive.isCompactHeight) 14.dp else 28.dp))
 
-        // Clean 2x2 M3 Expressive Starter Grid
+        // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) starter grid
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                StarterActionTile(
-                    icon = Icons.Outlined.PhotoCamera,
-                    title = "Snap & Ask",
-                    subtitle = "Read a sign, menu, or label",
-                    containerColor = cardBg,
-                    borderColor = cardBorder,
-                    onClick = onSnapAndAsk,
-                    modifier = Modifier.weight(1f),
-                )
-                StarterActionTile(
-                    icon = Icons.Outlined.Image,
-                    title = "Ask about a photo",
-                    subtitle = "Pick an image from gallery",
-                    containerColor = cardBg,
-                    borderColor = cardBorder,
-                    onClick = onPickPhoto,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                StarterActionTile(
-                    icon = Icons.Outlined.Edit,
-                    title = "Help me write",
-                    subtitle = "Draft an email or message",
-                    containerColor = cardBg,
-                    borderColor = cardBorder,
-                    onClick = { onPrefillPrompt("Help me write a short, polite message about ") },
-                    modifier = Modifier.weight(1f),
-                )
-                StarterActionTile(
-                    icon = Icons.Outlined.Lightbulb,
-                    title = "Explain simply",
-                    subtitle = "Break down any topic",
-                    containerColor = cardBg,
-                    borderColor = cardBorder,
-                    onClick = { onPrefillPrompt("Explain this simply: ") },
-                    modifier = Modifier.weight(1f),
-                )
+            tiles.chunked(cols).forEach { rowItems ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    rowItems.forEach { item ->
+                        StarterActionTile(
+                            icon = item.icon,
+                            title = item.title,
+                            subtitle = item.subtitle,
+                            containerColor = cardBg,
+                            borderColor = cardBorder,
+                            onClick = item.onClick,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1190,7 +1261,7 @@ private fun StarterActionTile(
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
@@ -1217,10 +1288,11 @@ private fun AnswerStyleSheetContent(
     onCompactMemory: () -> Unit,
     onOpenEngineSettings: () -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     val options = listOf(
-        Triple(ThinkingMode.FAST, "Instant", "Quick, direct answers"),
-        Triple(ThinkingMode.THINK, "Balanced", "Thinks through your question"),
-        Triple(ThinkingMode.DEEP, "Deep Think", "Best for complex math, code & reasoning"),
+        Triple(ThinkingMode.FAST, strings.styleInstantTitle, strings.styleInstantSubtitle),
+        Triple(ThinkingMode.THINK, strings.styleBalancedTitle, strings.styleBalancedSubtitle),
+        Triple(ThinkingMode.DEEP, strings.styleDeepTitle, strings.styleDeepSubtitle),
     )
 
     Column(
@@ -1231,7 +1303,7 @@ private fun AnswerStyleSheetContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Answer Style",
+            text = strings.answerStyleTitle,
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
@@ -1303,13 +1375,13 @@ private fun AnswerStyleSheetContent(
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Swift Mode",
+                        text = strings.swiftModeTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "Faster, sharper replies",
+                        text = strings.swiftModeSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1321,7 +1393,7 @@ private fun AnswerStyleSheetContent(
                     )
                 } else {
                     TextButton(onClick = onDownloadSwift) {
-                        Text("Add (1 GB)")
+                        Text(strings.swiftModeAdd)
                     }
                 }
             }
@@ -1349,19 +1421,19 @@ private fun AnswerStyleSheetContent(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isCompacting) "Compacting memory…" else "Compact Conversation Memory",
+                            text = if (isCompacting) strings.compactingLabel else strings.compactMemoryTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Summarize earlier turns in place without erasing chat",
+                            text = strings.compactMemorySubtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Icon(
-                        imageVector = Icons.Default.ChevronRight,
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1375,7 +1447,7 @@ private fun AnswerStyleSheetContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "100% private · Runs offline on your device",
+                text = strings.privateOfflineFooter,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
@@ -1384,7 +1456,7 @@ private fun AnswerStyleSheetContent(
                 onClick = onOpenEngineSettings,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             ) {
-                Text("Engine & Developer Settings ›", fontSize = 12.sp)
+                Text(strings.engineDevSettingsLink, fontSize = 12.sp)
             }
         }
     }
@@ -1397,6 +1469,7 @@ private fun AttachMediaSheetContent(
     onPickVideo: () -> Unit,
     onSelectAgentMode: (AgentMode) -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1406,27 +1479,27 @@ private fun AttachMediaSheetContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Add to message",
+            text = strings.addToMessageTitle,
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
         )
         AttachOptionTile(
             icon = Icons.Outlined.PhotoCamera,
-            title = "Take Photo",
-            subtitle = "Snap a sign, menu, or object",
+            title = strings.attachCameraTitle,
+            subtitle = strings.attachCameraSubtitle,
             onClick = onTakePhoto,
         )
         AttachOptionTile(
             icon = Icons.Outlined.Image,
-            title = "Photo Library",
-            subtitle = "Pick an image",
+            title = strings.attachLibraryTitle,
+            subtitle = strings.attachLibrarySubtitle,
             onClick = onPickPhoto,
         )
         AttachOptionTile(
             icon = Icons.Default.Videocam,
-            title = "Video",
-            subtitle = "Analyze a short clip",
+            title = strings.attachVideoTitle,
+            subtitle = strings.attachVideoSubtitle,
             onClick = onPickVideo,
         )
 
@@ -1436,27 +1509,27 @@ private fun AttachMediaSheetContent(
         )
 
         Text(
-            text = "Research & Agent Modes",
+            text = strings.researchModesHeader,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         AttachOptionTile(
             icon = Icons.Default.Language,
-            title = "Web Search",
-            subtitle = "Search the live web with citations",
+            title = strings.modeWebSearchTitle,
+            subtitle = strings.modeWebSearchSubtitle,
             onClick = { onSelectAgentMode(AgentMode.WEB_SEARCH) },
         )
         AttachOptionTile(
             icon = Icons.Default.Science,
-            title = "Deep Research",
-            subtitle = "Multi-step research report with sources",
+            title = strings.modeDeepResearchTitle,
+            subtitle = strings.modeDeepResearchSubtitle,
             onClick = { onSelectAgentMode(AgentMode.DEEP_RESEARCH) },
         )
         AttachOptionTile(
             icon = Icons.Default.Psychology,
-            title = "Agent Team (Offline)",
-            subtitle = "Planner → Builder → Critic serial review",
+            title = strings.modeAgentTeamTitle,
+            subtitle = strings.modeAgentTeamSubtitle,
             onClick = { onSelectAgentMode(AgentMode.SERIAL_TEAM) },
         )
     }
@@ -1510,7 +1583,7 @@ private fun AttachOptionTile(
                 )
             }
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1534,12 +1607,15 @@ private fun UnifiedComposerBar(
     onClearAgentMode: () -> Unit,
     onToggleReadLink: (String) -> Unit,
     onSlashCommand: (SlashCommand) -> Unit,
+    onNewChat: () -> Unit,
     onSend: () -> Unit,
     onAbort: () -> Unit,
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
+    val adaptive = LocalHarmonyAdaptiveSpec.current
     val composerBg = if (isDark) Color(0xFF14171E) else MaterialTheme.colorScheme.surface
-    val composerBorder = if (isDark) Color(0xFF252A36) else MaterialTheme.colorScheme.outline
+    val composerBorder = if (isDark) Color(0xFF252A36) else MaterialTheme.colorScheme.outlineVariant
     val mutedCircleBg = if (isDark) Color(0xFF232732) else MaterialTheme.colorScheme.surfaceVariant
     val hasAttachments = state.pendingAttachments.isNotEmpty()
     val hasInput = state.composerText.isNotBlank() || hasAttachments
@@ -1588,7 +1664,7 @@ private fun UnifiedComposerBar(
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
-                            text = if (activeLink) "Reading $domain ✓" else "Read link ($domain)",
+                            text = if (activeLink) "${strings.readingLinkLabel} $domain ✓" else "${strings.readLinkLabel} ($domain)",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium,
                             color = if (activeLink) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
@@ -1609,6 +1685,7 @@ private fun UnifiedComposerBar(
             ) {
                 Column(modifier = Modifier.padding(vertical = 4.dp)) {
                     matchingSlash.forEach { cmd ->
+                        val (cmdTitle, cmdSub) = strings.localizeSlashCommand(cmd)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1626,13 +1703,13 @@ private fun UnifiedComposerBar(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = cmd.title,
+                                    text = cmdTitle,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = cmd.subtitle,
+                                    text = cmdSub,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -1689,7 +1766,7 @@ private fun UnifiedComposerBar(
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
-                                text = state.agentMode.shortLabel,
+                                text = strings.localizeAgentMode(state.agentMode),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -1774,22 +1851,22 @@ private fun UnifiedComposerBar(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         QuickPhotoChip(
-                            label = "What is this?",
+                            label = strings.quickChipWhatIsThis,
                             onClick = { onQuickPhotoPrompt(HarmonyViewModel.DEFAULT_PHOTO_PROMPT) },
                         )
                         QuickPhotoChip(
-                            label = "Read & translate",
+                            label = strings.quickChipReadTranslate,
                             onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_PHOTO_TRANSLATE_PROMPT) },
                         )
                         QuickPhotoChip(
-                            label = "Explain",
+                            label = strings.quickChipExplain,
                             onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_PHOTO_EXPLAIN_PROMPT) },
                         )
                     }
                 }
             }
 
-            // Borderless full-width input
+            // Borderless full-width input (BiDi content-aligned for mixed Arabic & English)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1797,10 +1874,8 @@ private fun UnifiedComposerBar(
             ) {
                 if (state.composerText.isEmpty()) {
                     Text(
-                        text = if (hasAttachments) "Ask about this photo…" else "Ask anything…",
-                        style = TextStyle(
-                            fontSize = 16.sp,
-                            lineHeight = 22.sp,
+                        text = if (hasAttachments) strings.composerPhotoPlaceholder else strings.composerPlaceholder,
+                        style = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         ),
                     )
@@ -1808,71 +1883,106 @@ private fun UnifiedComposerBar(
                 BasicTextField(
                     value = state.composerText,
                     onValueChange = onTextChange,
-                    textStyle = TextStyle(
-                        fontSize = 16.sp,
-                        lineHeight = 22.sp,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
                         color = MaterialTheme.colorScheme.onSurface,
+                        textDirection = TextDirection.Content,
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    maxLines = 6,
+                    maxLines = if (adaptive.isCompactHeight) 3 else 6,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(focusRequester),
+                        .focusRequester(focusRequester)
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type != KeyEventType.KeyDown) {
+                                false
+                            } else if (
+                                (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) &&
+                                !keyEvent.isShiftPressed &&
+                                !keyEvent.isCtrlPressed &&
+                                !keyEvent.isAltPressed
+                            ) {
+                                if (hasInput && !state.isGenerating) {
+                                    onSend()
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if (keyEvent.key == Key.N && keyEvent.isCtrlPressed) {
+                                onNewChat()
+                                true
+                            } else {
+                                false
+                            }
+                        },
                 )
             }
 
-            // Single uncluttered 4-icon action row: (+, Camera) ... (Mic, Send/Stop)
+            // Single uncluttered 4-icon action row with WCAG 48dp minimum touch targets
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(CircleShape)
-                            .background(mutedCircleBg)
                             .clickable(onClick = onOpenAttachSheet),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Add attachment",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(mutedCircleBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Add attachment",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
 
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(CircleShape)
-                            .background(mutedCircleBg)
                             .clickable(onClick = onTakePhoto),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.PhotoCamera,
-                            contentDescription = "Take photo",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(19.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(mutedCircleBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.PhotoCamera,
+                                contentDescription = "Take photo",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
                     }
                 }
 
                 Spacer(Modifier.weight(1f))
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (voiceAvailable && !state.isGenerating) {
                         Box(
                             modifier = Modifier
-                                .size(36.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onVoiceInput),
                             contentAlignment = Alignment.Center,
@@ -1888,20 +1998,29 @@ private fun UnifiedComposerBar(
 
                     when {
                         state.isGenerating -> {
+                            val stopBg = if (isDark) Color(0xFFF4F4F6) else Color(0xFF0F172A)
+                            val stopIcon = if (isDark) Color(0xFF0A0C10) else Color.White
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFFF4F4F6))
                                     .clickable(onClick = onAbort),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Stop,
-                                    contentDescription = "Stop generating",
-                                    tint = Color(0xFF0A0C10),
-                                    modifier = Modifier.size(19.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(stopBg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Stop,
+                                        contentDescription = "Stop generating",
+                                        tint = stopIcon,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
                             }
                         }
                         hasInput -> {
@@ -1909,18 +2028,25 @@ private fun UnifiedComposerBar(
                             val activeIcon = if (isDark) Color(0xFF0A0C10) else Color.White
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(CircleShape)
-                                    .background(activeBg)
                                     .clickable(onClick = onSend),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowUpward,
-                                    contentDescription = "Send",
-                                    tint = activeIcon,
-                                    modifier = Modifier.size(20.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(activeBg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowUpward,
+                                        contentDescription = "Send",
+                                        tint = activeIcon,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                         else -> {
@@ -1929,18 +2055,25 @@ private fun UnifiedComposerBar(
                             val liveIcon = if (isDark) Color(0xFF0A0C10) else Color.White
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(CircleShape)
-                                    .background(liveBg)
                                     .clickable(onClick = onOpenLiveVoice),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.GraphicEq,
-                                    contentDescription = "Start Harmony Live voice",
-                                    tint = liveIcon,
-                                    modifier = Modifier.size(20.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(liveBg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.GraphicEq,
+                                        contentDescription = "Start Harmony Live voice",
+                                        tint = liveIcon,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1975,9 +2108,10 @@ private fun QuickPhotoChip(
 }
 
 @Composable
-private fun ChatHistoryDrawerSheet(
+internal fun ChatHistoryDrawerSheet(
     state: HarmonyUiState,
     modelsReady: Boolean,
+    permanent: Boolean = false,
     onNewChat: () -> Unit,
     onSelectConversation: (String) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -1989,12 +2123,13 @@ private fun ChatHistoryDrawerSheet(
     onOpenModels: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     val grouped = remember(state.conversations) {
         ChatHistoryStore.groupByDateBucket(state.conversations)
     }
-    ModalDrawerSheet(
-        drawerContainerColor = MaterialTheme.colorScheme.surface,
-    ) {
+
+    @Composable
+    fun DrawerSheetBody() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -2006,7 +2141,7 @@ private fun ChatHistoryDrawerSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "Harmony",
+                    text = strings.drawerTitle,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
@@ -2029,7 +2164,7 @@ private fun ChatHistoryDrawerSheet(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = "New Chat",
+                            text = strings.drawerNewChat,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -2040,7 +2175,8 @@ private fun ChatHistoryDrawerSheet(
             OutlinedTextField(
                 value = state.historySearchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search chats…", fontSize = 13.sp) },
+                placeholder = { Text(strings.searchChatsPlaceholder, fontSize = 13.sp) },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
                 leadingIcon = {
                     Icon(
                         Icons.Default.Search,
@@ -2061,7 +2197,7 @@ private fun ChatHistoryDrawerSheet(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "No saved conversations yet.\nAll chats stay private on your phone.",
+                        text = strings.noSavedChats,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -2075,7 +2211,7 @@ private fun ChatHistoryDrawerSheet(
                     grouped.forEach { (bucket, convs) ->
                         item(key = "hdr_$bucket") {
                             Text(
-                                text = bucket,
+                                text = strings.localizeBucket(bucket),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = FontWeight.SemiBold,
@@ -2137,7 +2273,7 @@ private fun ChatHistoryDrawerSheet(
                                             onDismissRequest = { menuExpanded = false },
                                         ) {
                                             DropdownMenuItem(
-                                                text = { Text(if (conv.pinned) "Unpin" else "Pin") },
+                                                text = { Text(if (conv.pinned) strings.unpinLabel else strings.pinLabel) },
                                                 leadingIcon = {
                                                     Icon(
                                                         Icons.Default.PushPin,
@@ -2151,7 +2287,7 @@ private fun ChatHistoryDrawerSheet(
                                                 },
                                             )
                                             DropdownMenuItem(
-                                                text = { Text("Rename") },
+                                                text = { Text(strings.renameLabel) },
                                                 leadingIcon = {
                                                     Icon(
                                                         Icons.Default.Edit,
@@ -2167,7 +2303,7 @@ private fun ChatHistoryDrawerSheet(
                                             DropdownMenuItem(
                                                 text = {
                                                     Text(
-                                                        "Delete",
+                                                        strings.deleteLabel,
                                                         color = MaterialTheme.colorScheme.error,
                                                     )
                                                 },
@@ -2204,7 +2340,7 @@ private fun ChatHistoryDrawerSheet(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text(
-                            text = "Deleted \"${state.pendingUndoDeleteTitle}\"",
+                            text = "${strings.deletedPrefix} \"${state.pendingUndoDeleteTitle}\"",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.inverseOnSurface,
                             maxLines = 1,
@@ -2216,7 +2352,7 @@ private fun ChatHistoryDrawerSheet(
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                text = "Undo",
+                                text = strings.undoLabel,
                                 color = MaterialTheme.colorScheme.inversePrimary,
                                 fontWeight = FontWeight.Bold,
                             )
@@ -2227,7 +2363,7 @@ private fun ChatHistoryDrawerSheet(
                         ) {
                             Icon(
                                 Icons.Default.Close,
-                                contentDescription = "Dismiss",
+                                contentDescription = strings.closeLabel,
                                 tint = MaterialTheme.colorScheme.inverseOnSurface,
                                 modifier = Modifier.size(15.dp),
                             )
@@ -2241,16 +2377,31 @@ private fun ChatHistoryDrawerSheet(
             // Clean bottom navigation footer (replaces permanent bottom tab bar)
             DrawerFooterNavRow(
                 icon = Icons.Default.Storage,
-                title = "Models & Storage",
-                subtitle = if (modelsReady) "Ready · Offline" else "Download needed",
+                title = strings.modelsAndStorageTitle,
+                subtitle = if (modelsReady) strings.modelsReadySubtitle else strings.modelsNeededSubtitle,
                 onClick = onOpenModels,
             )
             DrawerFooterNavRow(
                 icon = Icons.Default.Settings,
-                title = "Settings",
-                subtitle = "Answer style, advanced & local API",
+                title = strings.settingsTitle,
+                subtitle = strings.settingsSubtitle,
                 onClick = onOpenSettings,
             )
+        }
+    }
+
+    if (permanent) {
+        PermanentDrawerSheet(
+            modifier = Modifier.width(280.dp),
+            drawerContainerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            DrawerSheetBody()
+        }
+    } else {
+        ModalDrawerSheet(
+            drawerContainerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            DrawerSheetBody()
         }
     }
 }
@@ -2295,7 +2446,7 @@ private fun DrawerFooterNavRow(
                 )
             }
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
@@ -2325,16 +2476,18 @@ private fun ChatMessageCard(
     onOpenSource: (WebSource) -> Unit,
     onFollowUpClick: (String) -> Unit,
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
     val isUser = msg.role == "user"
     var userPinnedReasoning by remember(msg.id) { mutableStateOf<Boolean?>(null) }
     val showReasoning = userPinnedReasoning ?: (isStreaming && !msg.hasAnswerStarted && msg.reasoning.isNotBlank())
     var showTools by remember(msg.id) { mutableStateOf(true) }
 
     if (isUser) {
-        // Right-aligned sleek rounded user bubble with real rendered photo thumbnails
-        val bubbleBg = if (isDark) Color(0xFF1A2230) else MaterialTheme.colorScheme.primaryContainer
-        val bubbleBorder = if (isDark) Color(0xFF283347) else MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+        // Right-aligned sleek rounded user bubble with real rendered photo thumbnails (Light & Dark contrast verified)
+        val bubbleBg = if (isDark) Color(0xFF1A2230) else Color(0xFFE0F2FE)
+        val bubbleFg = if (isDark) Color(0xFFF4F4F6) else Color(0xFF0C4A6E)
+        val bubbleBorder = if (isDark) Color(0xFF283347) else Color(0xFFBAE6FD)
         val bubbleShape = RoundedCornerShape(
             topStart = 22.dp,
             topEnd = 22.dp,
@@ -2408,10 +2561,9 @@ private fun ChatMessageCard(
                     if (msg.content.isNotBlank()) {
                         Text(
                             text = msg.content,
-                            style = TextStyle(
-                                fontSize = 15.5.sp,
-                                lineHeight = 22.sp,
-                                color = if (isDark) Color(0xFFF4F4F6) else MaterialTheme.colorScheme.onPrimaryContainer,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                color = bubbleFg,
+                                textDirection = TextDirection.Content,
                             ),
                         )
                     }
@@ -2646,13 +2798,13 @@ private fun ChatMessageCard(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "Live Web Preview · Tap to run offline",
+                                    text = strings.livePreviewCardSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             Icon(
-                                Icons.Default.ChevronRight,
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp),
@@ -2754,9 +2906,10 @@ private fun ChatMessageCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         followUps.forEach { label ->
+                            val localizedLabel = strings.localizeFollowUp(label)
                             QuickPhotoChip(
-                                label = label,
-                                onClick = { onFollowUpClick(label) },
+                                label = localizedLabel,
+                                onClick = { onFollowUpClick(localizedLabel) },
                             )
                         }
                     }
@@ -3001,6 +3154,20 @@ private fun SourceCardsRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
+                        if (src.provider.isNotBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = src.provider,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = src.title.ifBlank { src.domain },
@@ -3062,7 +3229,21 @@ private fun SourcePreviewSheetContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (source.provider.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(
+                        text = source.provider,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
         Text(
             text = source.title.ifBlank { source.domain },
@@ -3101,7 +3282,7 @@ private fun SourcePreviewSheetContent(
         ) {
             Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Open in Browser")
+            Text(LocalAppStrings.current.openInBrowserLabel)
         }
     }
 }
@@ -3110,6 +3291,7 @@ private fun SourcePreviewSheetContent(
 private fun CompactedMemoryDividerPill(
     onClick: () -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3128,7 +3310,7 @@ private fun CompactedMemoryDividerPill(
             onClick = onClick,
         ) {
             Text(
-                text = "Earlier messages compacted · Tap to view summary",
+                text = strings.earlierCompactedDivider,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
@@ -3142,21 +3324,22 @@ private fun CompactedMemoryDividerPill(
 }
 
 @Composable
-private fun RenameConversationDialog(
+internal fun RenameConversationDialog(
     initialTitle: String,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     var draft by remember(initialTitle) { mutableStateOf(initialTitle) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Rename chat") },
+        title = { Text(strings.renameDialogTitle) },
         text = {
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
                 singleLine = true,
-                placeholder = { Text("Chat title") },
+                placeholder = { Text(strings.renameDialogTitle) },
                 modifier = Modifier.fillMaxWidth(),
             )
         },
@@ -3165,11 +3348,11 @@ private fun RenameConversationDialog(
                 onClick = { onConfirm(draft) },
                 enabled = draft.trim().isNotEmpty(),
             ) {
-                Text("Save")
+                Text(strings.saveLabel)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(strings.cancelLabel) }
         },
     )
 }
@@ -3190,14 +3373,16 @@ private fun PhotoLightboxDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xF5000000))
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                .safeDrawingPadding(),
         ) {
             val bmp = fullImage
             if (bmp != null) {
@@ -3368,9 +3553,9 @@ private fun WelcomeOnboardingCard(
     onRequestNotifications: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showAdvanced by remember { mutableStateOf(false) }
-    var showCellularConfirm by remember { mutableStateOf(false) }
-    var pendingDownloadAfterCellular by remember { mutableStateOf(false) }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
+    var pendingDownloadAfterCellular by rememberSaveable { mutableStateOf(false) }
 
     val bundle = remember(
         state.catalog,
@@ -3414,6 +3599,7 @@ private fun WelcomeOnboardingCard(
 
     val freeGb = freeBytes / (1024.0 * 1024.0 * 1024.0)
     val reqGb = requiredBytes / (1024.0 * 1024.0 * 1024.0)
+    val strings = LocalAppStrings.current
 
     Column(
         modifier = modifier.padding(vertical = 12.dp),
@@ -3421,27 +3607,27 @@ private fun WelcomeOnboardingCard(
     ) {
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Welcome to Harmony",
+            text = strings.onboardingTitle,
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Private AI powered by Qwen4 — works completely offline on your phone with zero tracking.",
+            text = strings.onboardingSubtitle,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
         // 2 clean selectable quality cards (zero technical jargon!)
         OnboardingQualityCard(
-            title = "Recommended (~21 GB)",
-            subtitle = "Fast download · Great everyday answers & photos",
+            title = strings.qualityRecommendedTitle,
+            subtitle = strings.qualityRecommendedSubtitle,
             selected = state.onboardingEngram == EngramChoice.Q4_FAST,
             onClick = { vm.setOnboardingOptions(engram = EngramChoice.Q4_FAST) },
         )
         OnboardingQualityCard(
-            title = "Studio Quality (~32 GB)",
-            subtitle = "Extra knowledge · Best for deep research",
+            title = strings.qualityStudioTitle,
+            subtitle = strings.qualityStudioSubtitle,
             selected = state.onboardingEngram == EngramChoice.I8_MAX,
             onClick = { vm.setOnboardingOptions(engram = EngramChoice.I8_MAX) },
         )
@@ -3484,7 +3670,7 @@ private fun WelcomeOnboardingCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Download on Wi-Fi only",
+                        text = strings.wifiOnlyLabel,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                     )
@@ -3569,7 +3755,7 @@ private fun WelcomeOnboardingCard(
                 Icon(Icons.Default.CloudDownload, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Download & Get Started",
+                    text = strings.downloadAndStartCta,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -3582,7 +3768,7 @@ private fun WelcomeOnboardingCard(
                     .fillMaxWidth()
                     .height(48.dp),
             ) {
-                Text("Try Preview First")
+                Text(strings.tryPreviewFirstCta)
             }
         }
 
@@ -3601,7 +3787,7 @@ private fun WelcomeOnboardingCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Advanced setup",
+                        text = strings.advancedSetupLabel,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),

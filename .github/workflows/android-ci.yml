@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Harmony Android CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -24,16 +27,46 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Run JVM unit tests and process Play Release manifest
-        run: ./gradlew :app:testPlayDebugUnitTest :app:processPlayReleaseMainManifest --no-daemon
+      - name: Run dual-flavor JVM unit tests, Play lintVital, and debug APKs
+        run: |
+          ./gradlew \
+            :app:testPlayDebugUnitTest \
+            :app:testSideloadDebugUnitTest \
+            :app:lintVitalPlayRelease \
+            :app:assemblePlayDebug \
+            :app:assembleSideloadDebug \
+            :app:processPlayReleaseMainManifest \
+            --no-daemon
 
-      - name: Audit Play Release manifest, SPDX headers, binary hygiene, and PII safety
+      - name: Verify 16 KB APK page alignment via zipalign
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          ZIPALIGN="$(ls -1d "$SDK_DIR"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
+          test -n "$ZIPALIGN"
+          for apk in app/build/outputs/apk/play/debug/app-play-debug.apk app/build/outputs/apk/sideload/debug/app-sideload-debug.apk; do
+            echo "Checking 16 KB alignment: $apk"
+            "$ZIPALIGN" -c -P 16 4 "$apk"
+          done
+
+      - name: Audit Play Release manifest, ENGINE_VERSION.json, SPDX headers, binary hygiene, and PII safety
         run: |
           python3 - <<'PY'
-          import os, re, xml.etree.ElementTree as ET
+          import json, os, re, xml.etree.ElementTree as ET
           from pathlib import Path
 
           root = Path(".")
+
+          # 1. Verify ENGINE_VERSION.json integrity
+          eng = json.loads((root / "ENGINE_VERSION.json").read_text(encoding="utf-8"))
+          assert eng.get("engine_release_tag"), "ENGINE_VERSION.json missing engine_release_tag"
+          for key in ("jni_arm64", "dsp_v81", "dsp_v79"):
+              art = eng.get("artifacts", {}).get(key, {})
+              assert art.get("filename") and art.get("stage_relpath"), f"ENGINE_VERSION.json malformed artifact {key}"
+              if art.get("required"):
+                  sha = art.get("sha256", "")
+                  assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower()), f"Invalid SHA-256 for {key}"
+
+          # 2. Audit Play Release merged manifest
           mpath = root / "app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml"
           mroot = ET.parse(mpath).getroot()
           AN = "{http://schemas.android.com/apk/res/android}"
@@ -52,15 +85,29 @@ jobs:
               assert b not in perms, f"BANNED PERMISSION IN PLAY RELEASE: {b}"
           app_el = mroot.find("application")
           assert app_el.attrib.get(AN + "appCategory", "") != "game", "appCategory=game forbidden"
+          assert app_el.attrib.get(AN + "localeConfig", "") == "@xml/locales_config", "localeConfig missing"
 
-          # Verify zero binary blobs tracked in source tree
-          bad_blobs = [str(p) for p in root.rglob("*") if p.is_file() and ".git" not in p.parts and "build" not in p.parts and p.suffix.lower() in {".so", ".apk", ".aab", ".jks", ".keystore"}]
+          # 3. Verify zero binary blobs tracked in source tree
+          bad_blobs = [
+              str(p)
+              for p in root.rglob("*")
+              if p.is_file()
+              and ".git" not in p.parts
+              and "build" not in p.parts
+              and p.suffix.lower() in {".so", ".apk", ".aab", ".jks", ".keystore"}
+          ]
           assert not bad_blobs, f"Binary blobs found in source tree: {bad_blobs}"
 
-          # Verify Apache-2.0 SPDX headers and zero private paths/IPs
+          # 4. Verify Apache-2.0 SPDX headers and zero private paths/IPs
           skip_dirs = {".git", ".gradle", "build", ".idea", "wrapper"}
           exts = {".kt", ".java", ".xml", ".kts", ".pro", ".ps1", ".sh", ".md", ".yml", ".yaml", ".py"}
-          bad_re = re.compile(r"([A-Za-z]:\\(Users|AI)\\|192\.168\.|10\.0\.0\.|172\.(1[6-9]|2[0-9]|3[01])\.)", re.I)
+          path_re = re.compile(r"[A-Za-z]:\\(Users|AI)\\", re.I)
+          ip_re = re.compile(r"(192\.168\.|10\.0\.0\.|172\.(1[6-9]|2[0-9]|3[01])\.)")
+          ssrf_test_files = {
+              "AgenticResearchAndSerialTeamUnitTest.kt",
+              "AdaptiveAndHardeningV070UnitTest.kt",
+              "android-ci.yml",
+          }
           missing = []
           hits = []
           for dp, dn, fn in os.walk(root):
@@ -75,9 +122,11 @@ jobs:
                   if "SPDX-License-Identifier: Apache-2.0" not in txt[:500]:
                       missing.append(str(fp))
                   for ln, line in enumerate(txt.splitlines(), 1):
-                      if bad_re.search(line):
+                      if path_re.search(line):
+                          hits.append((str(fp), ln, line.strip()[:100]))
+                      elif f not in ssrf_test_files and ip_re.search(line):
                           hits.append((str(fp), ln, line.strip()[:100]))
           assert not missing, f"Missing SPDX headers: {missing}"
           assert not hits, f"Hygiene hits: {hits}"
-          print("CI_AUDIT_ALL_PASS: manifest clean, 0 blobs, 100% SPDX, 0 hygiene hits")
+          print("CI_AUDIT_ALL_PASS: manifest clean, ENGINE_VERSION valid, 0 blobs, 100% SPDX, 0 hygiene hits")
           PY
