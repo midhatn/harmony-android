@@ -15,8 +15,10 @@ Because full local 35B neural weights are ~21 GB and require a 12–16 GB Snapdr
 1. First-Launch Disclosure & Privacy Policy:
    - On launch, review the Welcome disclosure (mentions offline-by-default AI, opt-in consent prompts, AI accuracy disclaimer, independent non-affiliation, and clickable "Privacy Policy" link). Tap "Continue".
 
-2. Instant Zero-Download Preview Mode:
-   - On the welcome screen, tap "Try Preview First" (below "Download & Get Started").
+2. Instant Zero-Download Preview Mode (Automatic Hardware Gate):
+   - On `< 12 GB` RAM test phones/emulators (e.g., 8 GB Pixel Pre-Launch devices), Harmony automatically detects the available memory, displays a friendly "12 GB RAM Required" notice to prevent accidental 21 GB downloads, and places "Try Interactive Demo" directly as the primary button (with a secondary "Load a smaller custom model" link).
+   - On `>= 12 GB` phones without a supported Snapdragon 8 Elite / 8 Gen 5 NPU, Harmony displays a "CPU-Only Mode (Slower Replies)" notice and promotes "Preview demo first" right above the download button.
+   - Tap "Try Interactive Demo" (or "Preview demo first") to enter zero-download Offline Preview Mode immediately.
    - Send the pre-filled prompt ("What is 17 times 23? Show Harmony preview.") to verify:
      • Live streaming response + collapsible "Thought for Xs" section + formatted code block
      • Interactive "Live Web Preview · Tap to run offline" card — tap it to inspect the hardened zero-network HTML5 sandbox (Preview ↔ Code, Mobile ↔ Desktop viewport, strict CSP `connect-src 'none'`).

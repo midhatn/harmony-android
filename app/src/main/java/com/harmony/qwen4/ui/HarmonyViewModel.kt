@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.LocaleList
 import android.os.PowerManager
@@ -45,6 +46,12 @@ import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.MemoryCategory
+import com.harmony.qwen4.data.MemoryExtractor
+import com.harmony.qwen4.data.MemoryItem
+import com.harmony.qwen4.data.MemoryMutationKind
+import com.harmony.qwen4.data.MemoryPromptComposer
+import com.harmony.qwen4.data.MemoryRepository
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.data.Personalization
 import com.harmony.qwen4.data.RepetitionLoopBreaker
@@ -73,6 +80,8 @@ import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcProbeResult
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HarmonyNative
+import com.harmony.qwen4.engine.HardwareCompatibility
+import com.harmony.qwen4.engine.HardwareCompatibilityReport
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.models.CustomModelProfile
@@ -126,6 +135,15 @@ data class ChatMessage(
     val flagged: Boolean = false,
     val redacted: Boolean = false,
     val flagCategory: String = "",
+    val recalledContext: String = "",
+)
+
+@Immutable
+data class MemoryFeedbackEvent(
+    val nonce: Long,
+    val kind: MemoryMutationKind,
+    val summary: String,
+    val canUndo: Boolean = true,
 )
 
 data class DownloadUiState(
@@ -155,6 +173,17 @@ data class HarmonyUiState(
     val memTotalMb: Long = 0L,
     val memAvailMb: Long = 0L,
     val swapTotalMb: Long = 0L,
+    val totalPhysicalRamBytes: Long = 0L,
+    val hardwareProbeReady: Boolean = false,
+    val hardwareCompatibility: HardwareCompatibilityReport = HardwareCompatibility.classify(
+        totalRamBytes = 0L,
+        socProfile = DspSkelExtractor.SocProfile(
+            tier = DspSkelExtractor.SupportTier.VERIFIED_SM8850,
+            targetArch = "v81",
+            detectedSoc = "Detecting…",
+            badgeLabel = "Detecting SoC…",
+        ),
+    ),
     val selfHealBanner: String = "",
     val engineStatusBanner: String = "",
     val messages: List<ChatMessage> = emptyList(),
@@ -195,6 +224,7 @@ data class HarmonyUiState(
     val contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
     val showContextWarning: Boolean = false,
     val composerText: String = "",
+    val composerExternalVersion: Long = 0L,
     val pendingAttachments: List<MediaAttachment> = emptyList(),
     val reasoningEffort: String = "medium",
     val thinkingMode: ThinkingMode = ThinkingMode.THINK,
@@ -263,7 +293,31 @@ data class HarmonyUiState(
     val flagCount: Int = 0,
     val activeArtifact: WebArtifact? = null,
     val showLiveVoice: Boolean = false,
-)
+    // On-device Self-Improving Memory & Rules + Temporary/Incognito Chat
+    val memoryEnabled: Boolean = HarmonyPreferences.DEFAULT_MEMORY_ENABLED,
+    val memoryAutoLearn: Boolean = HarmonyPreferences.DEFAULT_MEMORY_AUTO_LEARN,
+    val isIncognito: Boolean = false,
+    val activeMemorySnapshot: String = "",
+    val memories: List<MemoryItem> = emptyList(),
+    val memoryFeedback: MemoryFeedbackEvent? = null,
+) {
+    /**
+     * Records user typing from `TextFieldState` without bumping [composerExternalVersion], so
+     * Compose never echoes stale text back into `BasicTextField` and never wipes IME composing spans.
+     */
+    fun withImeComposerText(text: String): HarmonyUiState = copy(composerText = text)
+
+    /**
+     * Applies a programmatic/external composer mutation (Send clear, starter chip, slash command,
+     * voice dictation, share intent, draft restore) and bumps [composerExternalVersion] so
+     * `LaunchedEffect(state.composerExternalVersion)` always syncs `TextFieldState` — even across
+     * same-frame `"" -> "hi" -> ""` `StateFlow` conflation.
+     */
+    fun withExternalComposerText(text: String): HarmonyUiState = copy(
+        composerText = text,
+        composerExternalVersion = composerExternalVersion + 1L,
+    )
+}
 
 class HarmonyViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -273,7 +327,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val repo = ModelRepository(appContext)
     private val api = HarmonyApiClient()
     private val historyStore = ChatHistoryStore(appContext)
+    private val memoryRepo = MemoryRepository(historyStore)
     private val flagStoreFile = File(appContext.filesDir, "ai_flag_reports.json")
+    private var memoryReflectionJob: Job? = null
+    @Volatile
+    private var turnsSinceLastReflection: Int = MemoryExtractor.TIER2_MIN_TURN_COOLDOWN
+    private val memoryFeedbackSeq = AtomicLong(0L)
     @Volatile
     private var cachedTavilyApiKey: String = ""
     private val ttsController = OfflineTtsController(
@@ -299,7 +358,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val _ui = MutableStateFlow(
         run {
             val initMode = ThinkingMode.fromWire(prefs.reasoningEffort)
+            val initRamBytes = HardwareCompatibility.readTotalPhysicalRamBytes(appContext)
+            val initSoc = DspSkelExtractor.detectFastBuildSocProfile()
+            val initCompat = HardwareCompatibility.classify(
+                totalRamBytes = initRamBytes,
+                socProfile = initSoc,
+            )
             HarmonyUiState(
+                socProfile = initSoc,
+                memTotalMb = if (initRamBytes > 0L) initRamBytes / (1024L * 1024L) else 0L,
+                totalPhysicalRamBytes = initRamBytes,
+                hardwareCompatibility = initCompat,
                 reasoningEffort = initMode.wireEffort,
                 thinkingMode = initMode,
                 rsiPreset = RsiPreset.fromName(prefs.rsiPresetName),
@@ -349,6 +418,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 appLanguage = prefs.appLanguage,
                 disclaimerAccepted = prefs.disclaimerAccepted,
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
+                memoryEnabled = prefs.memoryEnabled,
+                memoryAutoLearn = prefs.memoryAutoLearn,
                 ignoringBatteryOpt = readBatteryOptIgnored(),
                 oemGuide = OemBackgroundGuidance.forManufacturer(),
             )
@@ -470,6 +541,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val skel = DspSkelExtractor.extractIfNeeded(appContext)
             val probe = DeviceProbe.fromJson(HarmonyNative.safeProbeDeviceJson(skel.dspDirPath))
             val mem = MemoryGuard.readPhysicalMemInfo(appContext)
+            val totalRamBytes = HardwareCompatibility.readTotalPhysicalRamBytes(appContext)
+                .takeIf { it > 0L }
+                ?: if (mem.memTotalMb > 0L) mem.memTotalMb * 1024L * 1024L else 0L
+            val hwCompat = HardwareCompatibility.classify(
+                totalRamBytes = totalRamBytes,
+                socProfile = skel.socProfile,
+            )
             val flags = FlagReportStore.listReports(flagStoreFile).size
             val effectiveMoeTopK = HarmonyPreferences.resolveEffectiveMoeTopK(prefs.moeTopK, mem.memTotalMb)
             val storedTavilyKey = keyVault.getSecret(SecureKeyVault.KEY_TAVILY_API_KEY)
@@ -482,6 +560,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         memTotalMb = mem.memTotalMb,
                         memAvailMb = mem.memAvailMb,
                         swapTotalMb = mem.swapTotalMb,
+                        totalPhysicalRamBytes = totalRamBytes,
+                        hardwareProbeReady = true,
+                        hardwareCompatibility = hwCompat,
                         moeTopK = effectiveMoeTopK,
                         flagCount = flags,
                         tavilyKeyMasked = SecureKeyVault.maskApiKey(storedTavilyKey),
@@ -729,13 +810,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateComposerText(text: String) {
-        _ui.update { it.copy(composerText = text) }
+        if (text.isNotEmpty()) {
+            memoryReflectionJob?.cancel()
+        }
+        _ui.update { it.withExternalComposerText(text) }
+        scheduleTypingPrewarm(text)
+        scheduleDraftSave(text)
+    }
+
+    /**
+     * Called exclusively by `UnifiedComposerBar`'s `TextFieldState` `snapshotFlow` when the user
+     * types via the soft/hardware keyboard. Intentionally does NOT bump `composerExternalVersion`.
+     */
+    fun updateComposerTextFromIme(text: String) {
+        if (text.isNotEmpty()) {
+            memoryReflectionJob?.cancel()
+        }
+        _ui.update { it.withImeComposerText(text) }
         scheduleTypingPrewarm(text)
         scheduleDraftSave(text)
     }
 
     private fun scheduleDraftSave(text: String) {
-        val convId = _ui.value.activeConversationId
+        val s = _ui.value
+        if (s.isIncognito) return
+        val convId = s.activeConversationId
         if (convId.isBlank()) return
         draftDebounceJob?.cancel()
         draftDebounceJob = viewModelScope.launch(Dispatchers.IO) {
@@ -759,6 +858,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             prewarmController.onDraftChanged(eligible = false, snapshot = null)
             return
         }
+        val effectiveMemorySnapshot = when {
+            s.isIncognito || !s.memoryEnabled -> ""
+            s.activeMemorySnapshot.isNotBlank() -> s.activeMemorySnapshot
+            s.messages.isEmpty() -> MemoryPromptComposer.buildSessionCoreSnapshot(s.memories).text
+            else -> ""
+        }
         val compactable = s.messages
             .filter { !it.redacted && it.attachments.isEmpty() && it.content.isNotBlank() }
             .map {
@@ -767,11 +872,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     role = it.role,
                     content = it.content,
                     redacted = it.redacted,
+                    recalledContext = if (s.isIncognito) "" else it.recalledContext,
                 )
             }
         val prewarmDirective = Personalization.composeSystemDirective(
             style = s.responseStyle,
             customInstructions = s.customInstructions,
+            memorySnapshot = effectiveMemorySnapshot,
             rsiDirective = s.rsiPreset.systemDirective,
         )
         val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
@@ -780,13 +887,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             compactedUpToSeq = s.compactedUpToSeq,
             rsiDirective = prewarmDirective,
         )
+        val prewarmDraftText = if (!s.isIncognito && s.memoryEnabled && s.memories.isNotEmpty()) {
+            val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
+                memorySnapshot = effectiveMemorySnapshot,
+                priorRecalledContexts = s.messages.map { it.recalledContext },
+            )
+            val hits = runCatching {
+                memoryRepo.retrieveRelevant(
+                    query = draftText,
+                    excludeNormalizedContents = alreadyInjected,
+                    limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
+                )
+            }.getOrDefault(emptyList())
+            val zoneB = MemoryPromptComposer.buildTurnRecalledContext(hits)
+            if (zoneB.blockText.isNotBlank()) "${zoneB.blockText}\n\n$draftText" else draftText
+        } else {
+            draftText
+        }
         prewarmController.onDraftChanged(
             eligible = true,
             snapshot = TypingPrewarmSnapshot(
                 port = s.port,
                 apiKey = s.apiKey,
                 messages = wireMsgs,
-                draftText = draftText,
+                draftText = prewarmDraftText,
                 reasoningEffort = s.thinkingMode.wireEffort,
             ),
         )
@@ -825,7 +949,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (clean.isEmpty()) return
         _ui.update { cur ->
             val merged = if (cur.composerText.isBlank()) clean else "${cur.composerText.trimEnd()} $clean"
-            cur.copy(composerText = merged)
+            cur.withExternalComposerText(merged)
         }
     }
 
@@ -842,6 +966,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update {
             it.copy(
                 composerText = "What is 17 times 23? Show Harmony preview.",
+                composerExternalVersion = it.composerExternalVersion + 1L,
                 engineStatusBanner = "Preview Demo Mode active (zero download required).",
             )
         }
@@ -1161,6 +1286,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearAllLocalChatsAndMedia() {
         cancelTypingPrewarm(resetFingerprint = true)
+        memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
@@ -1168,6 +1294,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         prefs.activeConversationId = ""
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { historyStore.clearAllConversations() }
+            runCatching { memoryRepo.clearAll() }
             runCatching { MediaCache.pruneUnusedMedia(appContext, emptySet()) }
             runCatching { MediaCache.clearMemoryCache() }
             _ui.update {
@@ -1175,12 +1302,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     conversations = emptyList(),
                     activeConversationId = "",
                     activeConversationTitle = "New Chat",
+                    activeMemorySnapshot = "",
+                    memories = emptyList(),
+                    memoryFeedback = null,
+                    isIncognito = false,
                     messages = emptyList(),
                     hasEarlierMessages = false,
                     totalMessagesCount = 0,
                     compactedSummary = "",
                     compactedUpToSeq = -1,
                     composerText = "",
+                    composerExternalVersion = it.composerExternalVersion + 1L,
                     pendingAttachments = emptyList(),
                     pendingUndoDeleteTitle = null,
                     lastTtftMs = null,
@@ -1188,6 +1320,148 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     showContextWarning = false,
                 )
             }
+        }
+    }
+
+    // ---- On-Device Self-Improving Memory & Rules Controls ----
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        prefs.memoryEnabled = enabled
+        if (!enabled) memoryReflectionJob?.cancel()
+        _ui.update { it.copy(memoryEnabled = enabled) }
+    }
+
+    fun setMemoryAutoLearn(enabled: Boolean) {
+        prefs.memoryAutoLearn = enabled
+        if (!enabled) memoryReflectionJob?.cancel()
+        _ui.update { it.copy(memoryAutoLearn = enabled) }
+    }
+
+    fun toggleIncognitoChat() {
+        val next = !_ui.value.isIncognito
+        cancelTypingPrewarm(resetFingerprint = true)
+        memoryReflectionJob?.cancel()
+        draftDebounceJob?.cancel()
+        ttsController.stop()
+        if (_ui.value.isGenerating) abortGeneration()
+        _ui.update {
+            it.copy(
+                isIncognito = next,
+                activeConversationId = "",
+                activeConversationTitle = if (next) "Temporary Chat" else "New Chat",
+                activeMemorySnapshot = "",
+                messages = emptyList(),
+                hasEarlierMessages = false,
+                totalMessagesCount = 0,
+                compactedSummary = "",
+                compactedUpToSeq = -1,
+                composerText = "",
+                composerExternalVersion = it.composerExternalVersion + 1L,
+                pendingAttachments = emptyList(),
+                lastTtftMs = null,
+                lastPrewarmWarmedTokens = 0,
+                contextUsedTokens = 0,
+                showContextWarning = false,
+                visionFreedNotice = false,
+            )
+        }
+    }
+
+    fun addManualMemory(category: MemoryCategory, content: String, pinned: Boolean = false) {
+        val cleaned = content.trim()
+        if (cleaned.length < 3) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                memoryRepo.addOrUpdateMemory(
+                    category = category,
+                    rawContent = cleaned,
+                    confidence = 1.0,
+                    pinned = pinned,
+                    sourceChatId = _ui.value.activeConversationId.takeIf { !_ui.value.isIncognito }.orEmpty(),
+                    recordUndo = true,
+                )
+            }.getOrNull() ?: return@launch
+            val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+            _ui.update { cur ->
+                cur.copy(
+                    memories = refreshed,
+                    memoryFeedback = if (res.kind != MemoryMutationKind.NOOP) {
+                        MemoryFeedbackEvent(
+                            nonce = memoryFeedbackSeq.incrementAndGet(),
+                            kind = res.kind,
+                            summary = res.summary,
+                            canUndo = true,
+                        )
+                    } else {
+                        cur.memoryFeedback
+                    },
+                )
+            }
+        }
+    }
+
+    fun editManualMemory(id: String, category: MemoryCategory, content: String, pinned: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { memoryRepo.editMemory(id, content, category, pinned) }
+            val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+            _ui.update { it.copy(memories = refreshed) }
+        }
+    }
+
+    fun toggleMemoryPinned(id: String) {
+        val current = _ui.value.memories.firstOrNull { it.id == id } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { memoryRepo.setPinned(id, !current.pinned) }
+            val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+            _ui.update { it.copy(memories = refreshed) }
+        }
+    }
+
+    fun deleteManualMemory(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching { memoryRepo.softDeleteMemory(id, reason = "user_delete", recordUndo = true) }.getOrNull()
+            val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+            _ui.update { cur ->
+                cur.copy(
+                    memories = refreshed,
+                    memoryFeedback = if (res != null && res.kind == MemoryMutationKind.DELETED) {
+                        MemoryFeedbackEvent(
+                            nonce = memoryFeedbackSeq.incrementAndGet(),
+                            kind = MemoryMutationKind.DELETED,
+                            summary = res.summary,
+                            canUndo = true,
+                        )
+                    } else {
+                        cur.memoryFeedback
+                    },
+                )
+            }
+        }
+    }
+
+    fun undoLastMemoryMutation() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val undone = runCatching { memoryRepo.undoLastMemoryMutation() }.getOrDefault(false)
+            if (undone) {
+                val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+                _ui.update { it.copy(memories = refreshed, memoryFeedback = null) }
+            }
+        }
+    }
+
+    fun dismissMemoryFeedback() {
+        _ui.update { it.copy(memoryFeedback = null) }
+    }
+
+    fun exportMemoriesJson(): String = runCatching {
+        memoryRepo.exportActiveMemoriesJson()
+    }.getOrDefault("{\"schema_version\":1,\"count\":0,\"memories\":[]}")
+
+    fun clearAllMemoriesOnly() {
+        memoryReflectionJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { memoryRepo.clearAll() }
+            _ui.update { it.copy(memories = emptyList(), memoryFeedback = null) }
         }
     }
 
@@ -1201,6 +1475,32 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val idx = state.messages.indexOfFirst { it.id == messageId }
         if (idx < 0) return
         val targetSeq = state.messages[idx].seq
+        val keepCompaction = state.compactedSummary.isNotBlank() && state.compactedUpToSeq in 0..targetSeq
+
+        // Incognito / Temporary Chat invariant: fork strictly in RAM (0 SQLite writes, 0 prefs writes!)
+        if (state.isIncognito) {
+            val ramPrefix = state.messages.subList(0, idx + 1).mapIndexed { i, m -> m.copy(seq = i) }
+            val compSummary = if (keepCompaction) state.compactedSummary else ""
+            val compUpTo = if (keepCompaction) state.compactedUpToSeq else -1
+            val used = computeContextTokens(ramPrefix, compSummary, compUpTo)
+            _ui.update { cur ->
+                cur.copy(
+                    activeConversationId = "",
+                    activeConversationTitle = "Temporary Chat",
+                    messages = ramPrefix,
+                    hasEarlierMessages = false,
+                    totalMessagesCount = ramPrefix.size,
+                    compactedSummary = compSummary,
+                    compactedUpToSeq = compUpTo,
+                    composerText = "",
+                    composerExternalVersion = cur.composerExternalVersion + 1L,
+                    contextUsedTokens = used,
+                    showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                )
+            }
+            return
+        }
+
         val sourceConvId = state.activeConversationId
         val branchTitle = "Branch: ${state.activeConversationTitle.removePrefix("Branch: ").take(40)}"
         val newConvId = UUID.randomUUID().toString()
@@ -1224,7 +1524,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     seq = i,
                 )
             }
-            val keepCompaction = state.compactedSummary.isNotBlank() && state.compactedUpToSeq in 0..targetSeq
             val newSummary = ConversationSummary(
                 id = newConvId,
                 title = branchTitle,
@@ -1233,6 +1532,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 modelProfile = state.telemetry.modelProfile,
                 compactedSummary = if (keepCompaction) state.compactedSummary else "",
                 compactedUpToSeq = if (keepCompaction) state.compactedUpToSeq else -1,
+                memorySnapshot = state.activeMemorySnapshot,
             )
             runCatching {
                 historyStore.restoreConversationSnapshot(newSummary, clonedStored)
@@ -1254,6 +1554,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactedSummary = compSummary,
                     compactedUpToSeq = compUpTo,
                     composerText = "",
+                    composerExternalVersion = cur.composerExternalVersion + 1L,
                     contextUsedTokens = used,
                     showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                 )
@@ -1370,7 +1671,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (text.isBlank()) return
         _ui.update { cur ->
             val merged = if (cur.composerText.isBlank()) text else "${cur.composerText}\n$text"
-            cur.copy(composerText = merged)
+            cur.withExternalComposerText(merged)
         }
         autoStartColdEngineIfReady()
     }
@@ -1379,7 +1680,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val clean = text.trim()
         if (clean.isEmpty()) return
         _ui.update { cur ->
-            cur.copy(composerText = "Explain or answer concisely:\n\n$clean")
+            cur.withExternalComposerText("Explain or answer concisely:\n\n$clean")
         }
         autoStartColdEngineIfReady()
     }
@@ -1413,6 +1714,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun cacheAttachmentAsync(att: MediaAttachment) {
+        if (_ui.value.isIncognito) return
         viewModelScope.launch(Dispatchers.IO) {
             for (uri in att.dataUris) {
                 MediaCache.saveDataUriToDisk(appContext, uri)
@@ -1508,12 +1810,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun newChat() {
         cancelTypingPrewarm(resetFingerprint = true)
+        memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
-        if (prevId.isNotBlank()) {
+        val wasIncognito = _ui.value.isIncognito
+        if (!wasIncognito && prevId.isNotBlank()) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { historyStore.saveDraft(prevId, prevDraft) }
             }
@@ -1521,14 +1825,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         prefs.activeConversationId = ""
         _ui.update {
             it.copy(
+                isIncognito = false,
                 activeConversationId = "",
                 activeConversationTitle = "New Chat",
+                activeMemorySnapshot = "",
                 messages = emptyList(),
                 hasEarlierMessages = false,
                 totalMessagesCount = 0,
                 compactedSummary = "",
                 compactedUpToSeq = -1,
                 composerText = "",
+                composerExternalVersion = it.composerExternalVersion + 1L,
                 lastTtftMs = null,
                 lastPrewarmWarmedTokens = 0,
                 contextUsedTokens = 0,
@@ -1542,13 +1849,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectConversation(convId: String) {
         cancelTypingPrewarm(resetFingerprint = true)
+        memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
+        val wasIncognito = _ui.value.isIncognito
         viewModelScope.launch(Dispatchers.IO) {
-            if (prevId.isNotBlank() && prevId != convId) {
+            if (!wasIncognito && prevId.isNotBlank() && prevId != convId) {
                 runCatching { historyStore.saveDraft(prevId, prevDraft) }
             }
             val conv = runCatching { historyStore.getConversation(convId) }.getOrNull()
@@ -1565,14 +1874,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val maxCtx = _ui.value.contextMaxTokens
             _ui.update {
                 it.copy(
+                    isIncognito = false,
                     activeConversationId = convId,
                     activeConversationTitle = conv?.title ?: "Chat",
+                    activeMemorySnapshot = conv?.memorySnapshot.orEmpty(),
                     messages = loaded,
                     hasEarlierMessages = loaded.size < totalCount,
                     totalMessagesCount = totalCount,
                     compactedSummary = compSummary,
                     compactedUpToSeq = compUpTo,
                     composerText = conv?.draftText.orEmpty(),
+                    composerExternalVersion = it.composerExternalVersion + 1L,
                     lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
                     contextUsedTokens = used,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -1654,6 +1966,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactedSummary = if (deletingActive) "" else cur.compactedSummary,
                     compactedUpToSeq = if (deletingActive) -1 else cur.compactedUpToSeq,
                     composerText = if (deletingActive) "" else cur.composerText,
+                    composerExternalVersion = if (deletingActive) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
                     contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
                     showContextWarning = if (deletingActive) false else cur.showContextWarning,
                 )
@@ -1787,16 +2100,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
 
-                if (convId.isNotBlank()) {
-                    runCatching { historyStore.saveCompaction(convId, finalSummary, split.upToSeq) }
+                val refreshedMemorySnap = if (!state.isIncognito && state.memoryEnabled) {
+                    val activeMems = runCatching { memoryRepo.listActive() }.getOrDefault(state.memories)
+                    MemoryPromptComposer.buildSessionCoreSnapshot(activeMems).text
+                } else {
+                    ""
                 }
-                val refreshed = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(state.conversations)
+                if (!state.isIncognito && convId.isNotBlank()) {
+                    runCatching {
+                        historyStore.saveCompaction(convId, finalSummary, split.upToSeq)
+                        historyStore.saveMemorySnapshot(convId, refreshedMemorySnap)
+                    }
+                }
+                val refreshed = if (state.isIncognito) {
+                    state.conversations
+                } else {
+                    runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(state.conversations)
+                }
                 _ui.update { cur ->
                     val used = computeContextTokens(cur.messages, finalSummary, split.upToSeq)
                     cur.copy(
                         isCompacting = false,
                         compactedSummary = finalSummary,
                         compactedUpToSeq = split.upToSeq,
+                        activeMemorySnapshot = if (cur.isIncognito) "" else refreshedMemorySnap,
                         conversations = refreshed,
                         contextUsedTokens = used,
                         showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -1825,7 +2152,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             append("\nPlease confirm you have this context in 2 bullet points and ask what to tackle next.")
         }
         newChat()
-        _ui.update { it.copy(composerText = digest) }
+        _ui.update { it.withExternalComposerText(digest) }
         sendMessage()
     }
 
@@ -1849,6 +2176,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun loadInitialChatHistory() {
         viewModelScope.launch(Dispatchers.IO) {
             val list = runCatching { historyStore.listConversations() }.getOrDefault(emptyList())
+            val activeMemories = runCatching { memoryRepo.listActive() }.getOrDefault(emptyList())
             val activeId = prefs.activeConversationId.takeIf { id -> list.any { it.id == id } }.orEmpty()
             val activeConv = list.firstOrNull { it.id == activeId }
             val totalCount = if (activeId.isNotBlank()) {
@@ -1869,16 +2197,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val used = computeContextTokens(msgs, compSummary, compUpTo)
             val maxCtx = prefs.maxContext
             _ui.update { cur ->
+                val restoredDraft = activeConv?.draftText.orEmpty()
+                val applyDraft = restoredDraft.isNotBlank() && restoredDraft != cur.composerText
                 cur.copy(
                     conversations = list,
+                    memories = activeMemories,
                     activeConversationId = activeId,
                     activeConversationTitle = activeConv?.title ?: "New Chat",
+                    activeMemorySnapshot = activeConv?.memorySnapshot.orEmpty(),
                     messages = msgs,
                     hasEarlierMessages = msgs.size < totalCount,
                     totalMessagesCount = totalCount,
                     compactedSummary = compSummary,
                     compactedUpToSeq = compUpTo,
-                    composerText = activeConv?.draftText.orEmpty().ifBlank { cur.composerText },
+                    composerText = if (applyDraft) restoredDraft else cur.composerText,
+                    composerExternalVersion = if (applyDraft) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
                     contextUsedTokens = used,
                     contextMaxTokens = maxCtx,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -1893,8 +2226,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         touchedMessages: List<ChatMessage>,
         allLoadedMessages: List<ChatMessage>,
         clearDraft: Boolean = false,
+        memorySnapshotToSave: String? = null,
     ) {
-        if (convId.isBlank()) return
+        if (_ui.value.isIncognito || convId.isBlank()) return
         val now = System.currentTimeMillis()
         val modelProfile = _ui.value.telemetry.modelProfile
         val existingCreated = _ui.value.conversations.firstOrNull { it.id == convId }?.createdAtMs ?: now
@@ -1931,6 +2265,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     promptTokens = lastPromptTok,
                     completionTokens = lastCompTok,
                 )
+                if (memorySnapshotToSave != null) {
+                    historyStore.saveMemorySnapshot(convId, memorySnapshotToSave)
+                }
                 if (clearDraft) {
                     historyStore.saveDraft(convId, "")
                 }
@@ -1942,7 +2279,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun persistActiveConversation(convId: String, title: String, messages: List<ChatMessage>) {
-        if (convId.isBlank()) return
+        if (_ui.value.isIncognito || convId.isBlank()) return
         val now = System.currentTimeMillis()
         val modelProfile = _ui.value.telemetry.modelProfile
         val existingCreated = _ui.value.conversations.firstOrNull { it.id == convId }?.createdAtMs ?: now
@@ -1991,18 +2328,58 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         explicitAttachments: List<MediaAttachment>? = null,
     ) {
         cancelTypingPrewarm(resetFingerprint = true)
+        memoryReflectionJob?.cancel()
         val state = _ui.value
         val atts = explicitAttachments ?: state.pendingAttachments
         val prompt = resolveEffectivePrompt(rawPrompt, atts.isNotEmpty())
         if ((prompt.isEmpty() && atts.isEmpty()) || state.isGenerating) return
 
+        val incognito = state.isIncognito
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
-        val convTitle = if (state.messages.isEmpty() || state.activeConversationTitle == "New Chat") {
-            ChatHistoryStore.autoTitleFromPrompt(prompt, atts.map { it.label })
+        val convTitle = if (state.messages.isEmpty() || state.activeConversationTitle == "New Chat" || state.activeConversationTitle == "Temporary Chat") {
+            if (incognito) "Temporary Chat" else ChatHistoryStore.autoTitleFromPrompt(prompt, atts.map { it.label })
         } else {
             state.activeConversationTitle
         }
-        prefs.activeConversationId = convId
+        if (!incognito) {
+            prefs.activeConversationId = convId
+        }
+
+        // Zone A — Frozen Session Core snapshot (computed ONCE at chat creation -> 100% Q4PC L0 hit!)
+        var snapshotToPersist: String? = null
+        val sessionMemorySnapshot = when {
+            incognito || !state.memoryEnabled -> ""
+            state.messages.isEmpty() && state.activeMemorySnapshot.isBlank() -> {
+                val snap = MemoryPromptComposer.buildSessionCoreSnapshot(state.memories).text
+                snapshotToPersist = snap
+                snap
+            }
+            else -> state.activeMemorySnapshot
+        }
+
+        // Zone B — Session-Deduplicated Per-Turn FTS5 Recall (<= 200 tok, max 4 items; 0 for Incognito!)
+        val zoneBRecall = if (!incognito && state.memoryEnabled && prompt.isNotBlank() && state.memories.isNotEmpty()) {
+            val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
+                memorySnapshot = sessionMemorySnapshot,
+                priorRecalledContexts = state.messages.map { it.recalledContext },
+            )
+            val hits = runCatching {
+                memoryRepo.retrieveRelevant(
+                    query = prompt,
+                    excludeNormalizedContents = alreadyInjected,
+                    limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
+                )
+            }.getOrDefault(emptyList())
+            MemoryPromptComposer.buildTurnRecalledContext(hits)
+        } else {
+            MemoryPromptComposer.ZoneBRecall("", emptyList(), 0)
+        }
+        if (zoneBRecall.includedIds.isNotEmpty()) {
+            val usedIds = zoneBRecall.includedIds
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { memoryRepo.markUsed(usedIds) }
+            }
+        }
 
         val nextSeq = (state.messages.lastOrNull()?.seq ?: -1) + 1
         val userMsg = ChatMessage(
@@ -2011,6 +2388,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             content = prompt,
             attachments = atts,
             attachmentLabels = atts.map { it.label },
+            recalledContext = zoneBRecall.blockText,
         )
 
         // Google Play AI-Generated Content policy: deterministic on-device pre-inference guard for severe harms
@@ -2027,9 +2405,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     activeConversationId = convId,
                     activeConversationTitle = convTitle,
+                    activeMemorySnapshot = sessionMemorySnapshot,
                     messages = updatedHistory,
                     totalMessagesCount = maxOf(it.totalMessagesCount + 2, updatedHistory.size),
                     composerText = if (clearComposer) "" else it.composerText,
+                    composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
                     pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
                     singleLinkUrlToRead = null,
                     isGenerating = false,
@@ -2042,6 +2422,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 touchedMessages = listOf(userMsg, safeRefusal),
                 allLoadedMessages = updatedHistory,
                 clearDraft = clearComposer,
+                memorySnapshotToSave = snapshotToPersist,
             )
             if (voiceMode && _ui.value.isLiveVoiceActive) {
                 ttsController.beginStreamingTurn(safeRefusal.id)
@@ -2049,6 +2430,48 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ttsController.markStreamingTurnComplete()
             }
             return
+        }
+
+        // Tier 1 Instant Bilingual EN + Arabic Extractor (< 1 ms, 0 LLM stall, skips Incognito & paused)
+        if (!incognito && state.memoryEnabled && prompt.isNotBlank()) {
+            val hadPriorAssistant = state.messages.any { it.role == "assistant" }
+            val tier1Actions = MemoryExtractor.extractTier1(prompt, previousAssistantExisted = hadPriorAssistant)
+            if (tier1Actions.isNotEmpty()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    var lastMut: com.harmony.qwen4.data.MemoryMutationResult? = null
+                    for (action in tier1Actions) {
+                        lastMut = when (action) {
+                            is MemoryExtractor.Tier1Action.Save -> runCatching {
+                                memoryRepo.addOrUpdateMemory(
+                                    category = action.category,
+                                    rawContent = action.content,
+                                    confidence = action.confidence,
+                                    pinned = action.pinCandidate,
+                                    sourceChatId = convId,
+                                    recordUndo = true,
+                                )
+                            }.getOrNull()
+                            is MemoryExtractor.Tier1Action.Forget -> runCatching {
+                                memoryRepo.forgetMatching(action.query)
+                            }.getOrNull()
+                        }
+                    }
+                    if (lastMut != null && lastMut.kind != MemoryMutationKind.NOOP) {
+                        val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+                        _ui.update { cur ->
+                            cur.copy(
+                                memories = refreshed,
+                                memoryFeedback = MemoryFeedbackEvent(
+                                    nonce = memoryFeedbackSeq.incrementAndGet(),
+                                    kind = lastMut.kind,
+                                    summary = lastMut.summary,
+                                    canUndo = true,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         val assistantMsg = ChatMessage(seq = nextSeq + 1, role = "assistant")
@@ -2061,9 +2484,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 activeConversationId = convId,
                 activeConversationTitle = convTitle,
+                activeMemorySnapshot = sessionMemorySnapshot,
                 messages = updatedHistory,
                 totalMessagesCount = maxOf(it.totalMessagesCount + 2, updatedHistory.size),
                 composerText = if (clearComposer) "" else it.composerText,
+                composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
                 pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
                 singleLinkUrlToRead = null,
                 isGenerating = true,
@@ -2077,6 +2502,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             touchedMessages = listOf(userMsg, assistantMsg),
             allLoadedMessages = updatedHistory,
             clearDraft = clearComposer,
+            memorySnapshotToSave = snapshotToPersist,
         )
         launchAssistantGeneration(
             convId = convId,
@@ -2112,12 +2538,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 engineStatusBanner = "",
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                historyStore.deleteMessagesFromSeq(convId, targetSeq)
-                if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+        if (!state.isIncognito) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    historyStore.deleteMessagesFromSeq(convId, targetSeq)
+                    if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+                }
+                persistIncrementalTurn(convId, convTitle, listOf(freshAssistant), updatedHistory)
             }
-            persistIncrementalTurn(convId, convTitle, listOf(freshAssistant), updatedHistory)
         }
         val hadMedia = prefix.lastOrNull()?.let { it.attachments.isNotEmpty() || it.mediaRefs.isNotEmpty() } == true
         launchAssistantGeneration(convId, convTitle, prefix, freshAssistant.id, hadMedia)
@@ -2152,12 +2580,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 engineStatusBanner = "",
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                historyStore.deleteMessagesFromSeq(convId, editedUser.seq)
-                if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+        if (!state.isIncognito) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    historyStore.deleteMessagesFromSeq(convId, editedUser.seq)
+                    if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+                }
+                persistIncrementalTurn(convId, convTitle, listOf(editedUser, freshAssistant), updatedHistory)
             }
-            persistIncrementalTurn(convId, convTitle, listOf(editedUser, freshAssistant), updatedHistory)
         }
         launchAssistantGeneration(
             convId = convId,
@@ -2181,9 +2611,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         val turnId = activeTurnId.incrementAndGet()
         val state = _ui.value
+        val activeMemSnap = if (state.isIncognito || !state.memoryEnabled) "" else state.activeMemorySnapshot
         val composedDirective = Personalization.composeSystemDirective(
             style = state.responseStyle,
             customInstructions = state.customInstructions,
+            memorySnapshot = activeMemSnap,
             rsiDirective = state.rsiPreset.systemDirective,
             voiceMode = voiceMode,
         )
@@ -2194,6 +2626,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 content = it.content,
                 redacted = it.redacted,
                 attachments = it.attachments,
+                recalledContext = if (state.isIncognito) "" else it.recalledContext,
             )
         }
         val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
@@ -2303,6 +2736,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     content = it.content,
                                     redacted = it.redacted,
                                     attachments = it.attachments,
+                                    recalledContext = if (state.isIncognito) "" else it.recalledContext,
                                 )
                             },
                             compactedSummary = state.compactedSummary,
@@ -2595,6 +3029,153 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (!uiForeground.value && contentBuf.isNotBlank()) {
                     postBackgroundReplyReadyNotification(convTitle, contentBuf.toString())
                 }
+                if (contentBuf.isNotBlank() && !_ui.value.isIncognito) {
+                    turnsSinceLastReflection++
+                    scheduleTier2IdleReflection(
+                        convId = convId,
+                        recentUserTurns = promptHistory.filter { it.role == "user" }.takeLast(2).map { it.content },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun readBatteryInfo(): Pair<Int, Boolean> {
+        return runCatching {
+            val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val pct = if (level >= 0) (level * 100) / scale else 100
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            pct to charging
+        }.getOrDefault(100 to false)
+    }
+
+    private fun readCurrentThermalStatus(): Int {
+        return runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+        }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+    }
+
+    /**
+     * Tier 2 Optional Idle Post-Turn Micro-Reflection (`0 ms` user stall):
+     * Strictly gated by thermal, battery, `:engine` loaded+idle, pre-filter, `>= 3`-turn cooldown,
+     * and `4 s` idle delay; cancelled instantaneously on typing or next prompt.
+     */
+    private fun scheduleTier2IdleReflection(convId: String, recentUserTurns: List<String>) {
+        val latestUser = recentUserTurns.lastOrNull().orEmpty()
+        val s0 = _ui.value
+        val (batPct, charging) = readBatteryInfo()
+        val thermal = readCurrentThermalStatus()
+        val okNow = MemoryExtractor.shouldRunTier2Reflection(
+            memoryEnabled = s0.memoryEnabled,
+            memoryAutoLearn = s0.memoryAutoLearn,
+            isIncognito = s0.isIncognito,
+            engineRunning = s0.endpointMode == EndpointMode.LOCAL_NPU && s0.telemetry.running,
+            modelLoaded = s0.telemetry.modelLoaded,
+            isGenerating = s0.isGenerating,
+            thermalStatus = thermal,
+            batteryPct = batPct,
+            isCharging = charging,
+            turnsSinceLastReflection = turnsSinceLastReflection,
+            latestUserPrompt = latestUser,
+        )
+        if (!okNow) return
+
+        memoryReflectionJob?.cancel()
+        memoryReflectionJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(4_000L)
+            val cur = _ui.value
+            val (curBat, curChg) = readBatteryInfo()
+            val curTherm = readCurrentThermalStatus()
+            val stillOk = MemoryExtractor.shouldRunTier2Reflection(
+                memoryEnabled = cur.memoryEnabled,
+                memoryAutoLearn = cur.memoryAutoLearn,
+                isIncognito = cur.isIncognito,
+                engineRunning = cur.endpointMode == EndpointMode.LOCAL_NPU && cur.telemetry.running,
+                modelLoaded = cur.telemetry.modelLoaded,
+                isGenerating = cur.isGenerating || cur.composerText.isNotBlank(),
+                thermalStatus = curTherm,
+                batteryPct = curBat,
+                isCharging = curChg,
+                turnsSinceLastReflection = turnsSinceLastReflection,
+                latestUserPrompt = latestUser,
+            )
+            if (!stillOk) return@launch
+
+            val similar = runCatching {
+                memoryRepo.retrieveRelevant(query = latestUser, limit = 5).map { it.item }
+            }.getOrDefault(emptyList())
+            val reflectPrompt = MemoryExtractor.buildTier2ReflectionPrompt(recentUserTurns, similar)
+            val endpoint = EndpointConfig(
+                mode = EndpointMode.LOCAL_NPU,
+                localPort = cur.port,
+                apiKey = cur.apiKey,
+            )
+            val outBuf = StringBuilder()
+            runCatching {
+                api.streamChatCompletion(
+                    endpoint = endpoint,
+                    model = cur.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                    messages = listOf(WireChatMessage(role = "user", content = reflectPrompt)),
+                    reasoningEffort = "off",
+                    maxTokens = 160,
+                    temperature = 0.0,
+                    thinkingBudget = 0,
+                ).collect { ev ->
+                    if (ev is ChatStreamEvent.ContentDelta) outBuf.append(ev.text)
+                }
+            }
+            if (!isActive || _ui.value.isIncognito || !_ui.value.memoryEnabled) return@launch
+            turnsSinceLastReflection = 0
+
+            val ops = MemoryExtractor.parseTier2ReflectionOps(outBuf.toString())
+            if (ops.isEmpty()) return@launch
+            var lastMut: com.harmony.qwen4.data.MemoryMutationResult? = null
+            for (op in ops) {
+                lastMut = when (op.op) {
+                    MemoryExtractor.Tier2OpKind.ADD -> runCatching {
+                        memoryRepo.addOrUpdateMemory(
+                            category = op.category,
+                            rawContent = op.content,
+                            confidence = op.confidence,
+                            pinned = op.category == MemoryCategory.RULE || op.category == MemoryCategory.CORRECTION,
+                            sourceChatId = convId,
+                            recordUndo = true,
+                        )
+                    }.getOrNull()
+                    MemoryExtractor.Tier2OpKind.UPDATE -> runCatching {
+                        memoryRepo.addOrUpdateMemory(
+                            category = op.category,
+                            rawContent = op.content,
+                            confidence = op.confidence,
+                            explicitTargetId = op.targetId,
+                            sourceChatId = convId,
+                            recordUndo = true,
+                        )
+                    }.getOrNull()
+                    MemoryExtractor.Tier2OpKind.DELETE -> runCatching {
+                        memoryRepo.softDeleteMemory(op.targetId, reason = "tier2_delete", recordUndo = true)
+                    }.getOrNull()
+                    MemoryExtractor.Tier2OpKind.NOOP -> null
+                }
+            }
+            if (lastMut != null && lastMut.kind != MemoryMutationKind.NOOP) {
+                val refreshed = runCatching { memoryRepo.listActive() }.getOrDefault(_ui.value.memories)
+                _ui.update { u ->
+                    u.copy(
+                        memories = refreshed,
+                        memoryFeedback = MemoryFeedbackEvent(
+                            nonce = memoryFeedbackSeq.incrementAndGet(),
+                            kind = lastMut.kind,
+                            summary = lastMut.summary,
+                            canUndo = true,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -2679,6 +3260,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         flagged = flagged,
         redacted = redacted,
         flagCategory = flagCategory,
+        recalledContext = recalledContext,
     )
 
     private fun StoredMessage.toChatMessage(): ChatMessage = ChatMessage(
@@ -2701,6 +3283,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         flagged = flagged,
         redacted = redacted,
         flagCategory = flagCategory,
+        recalledContext = recalledContext,
     )
 
     fun abortGeneration() {

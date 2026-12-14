@@ -24,8 +24,8 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
    - License:  Apache License, Version 2.0
    - Role:     Produces `libharmony_engine.so` (ARM64 JNI + HTTP server) and
-               Hexagon DSP skeletons (`arm24a_fitq4code_v81.so`,
-               `arm24a_fitq4code_v79.so`) pinned by SHA-256 in ENGINE_VERSION.json.
+               Hexagon DSP skeletons (`libq4_dsp_skel.so` for v81,
+               `libq4_dsp_skel_v79.so` for v79) pinned by SHA-256 in ENGINE_VERSION.json.
 
 2. Harmony Official Model Weights Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
    - Source:   https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81

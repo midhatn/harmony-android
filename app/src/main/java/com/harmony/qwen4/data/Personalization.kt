@@ -82,11 +82,12 @@ object Personalization {
     fun composeSystemDirective(
         style: ResponseStyle = ResponseStyle.NATURAL,
         customInstructions: String = "",
+        memorySnapshot: String = "",
         rsiDirective: String = "",
         compactedSummary: String = "",
         voiceMode: Boolean = false,
     ): String {
-        val parts = ArrayList<String>(5)
+        val parts = ArrayList<String>(6)
         if (voiceMode) {
             parts += VOICE_MODE_DIRECTIVE
         }
@@ -96,6 +97,10 @@ object Personalization {
         val cleanCustom = customInstructions.trim()
         if (cleanCustom.isNotEmpty()) {
             parts += "User instructions:\n$cleanCustom"
+        }
+        val cleanMemory = memorySnapshot.trim()
+        if (cleanMemory.isNotEmpty()) {
+            parts += cleanMemory
         }
         val cleanRsi = rsiDirective.trim()
         if (cleanRsi.isNotEmpty()) {

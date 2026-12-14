@@ -10,10 +10,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -41,6 +47,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -81,12 +90,14 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -122,8 +133,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -403,14 +416,47 @@ fun ChatScreen(
                 .imePadding()
                 .padding(horizontal = 14.dp, vertical = verticalPad),
         ) {
-            // Minimal 3-element top bar (Menu | Calm Model Pill | New Chat)
+            // Minimal top bar (Menu | Calm Model Pill | Temporary Chat + New Chat)
             MinimalChatTopBar(
                 state = state,
                 swiftActive = state.swiftOverlayEnabled && overlayReady,
                 onOpenHistory = onOpenHistory,
                 onOpenStyleSheet = { showAnswerStyleSheet = true },
+                onToggleIncognito = { vm.toggleIncognitoChat() },
                 onNewChat = { vm.newChat() },
             )
+
+            // Subtle Temporary / Incognito Chat pill (pure RAM — reads 0 memories, writes 0 SQLite rows)
+            if (state.isIncognito) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VisibilityOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = strings.tempChatActiveBanner,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
 
             // Opt-in live performance HUD (STRICTLY hidden by default — toggle in Developer & Engine Settings)
             if (state.showPerformanceStats) {
@@ -504,6 +550,7 @@ fun ChatScreen(
                             state = state,
                             vm = vm,
                             onRequestNotifications = onRequestNotifications,
+                            onOpenCustomModels = onOpenModels,
                             onToast = onToast,
                             modifier = Modifier
                                 .fillMaxSize()
@@ -634,7 +681,8 @@ fun ChatScreen(
                 state = state,
                 focusRequester = composerFocusRequester,
                 voiceAvailable = voiceAvailable,
-                onTextChange = { vm.updateComposerText(it) },
+                onTextChange = { vm.updateComposerTextFromIme(it) },
+                onAttachImageUri = { uri -> vm.attachImageUri(uri) },
                 onOpenAttachSheet = { showAttachSheet = true },
                 onTakePhoto = { launchFullResCamera() },
                 onRemoveAttachment = { idx -> vm.removeAttachment(idx) },
@@ -840,6 +888,7 @@ fun ChatScreen(
     editingMessage?.let { target ->
         EditPromptDialog(
             initialText = target.content,
+            isIncognito = state.isIncognito,
             onDismiss = { editingMessage = null },
             onConfirm = { newText ->
                 editingMessage = null
@@ -955,18 +1004,21 @@ private fun MinimalChatTopBar(
     swiftActive: Boolean,
     onOpenHistory: () -> Unit,
     onOpenStyleSheet: () -> Unit,
+    onToggleIncognito: () -> Unit,
     onNewChat: () -> Unit,
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
     val isByom = state.activeCustomProfileId.isNotBlank()
     val emblemColor = when {
+        state.isIncognito -> MaterialTheme.colorScheme.secondary
         state.endpointMode == EndpointMode.DEMO_REPLAY -> MaterialTheme.colorScheme.tertiary
         isByom -> MaterialTheme.colorScheme.tertiary
         swiftActive -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.primary
     }
     val modelLabel = when {
+        state.isIncognito -> strings.tempChatTag
         state.endpointMode == EndpointMode.DEMO_REPLAY -> strings.previewTag
         state.endpointMode == EndpointMode.CUSTOM_URL -> strings.remoteTag
         swiftActive -> "Qwen4 · Swift"
@@ -982,7 +1034,7 @@ private fun MinimalChatTopBar(
     ) {
         IconButton(
             onClick = onOpenHistory,
-            modifier = Modifier.size(44.dp),
+            modifier = Modifier.size(48.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.Menu,
@@ -1030,8 +1082,19 @@ private fun MinimalChatTopBar(
         }
 
         IconButton(
+            onClick = onToggleIncognito,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = if (state.isIncognito) Icons.Filled.VisibilityOff else Icons.Outlined.VisibilityOff,
+                contentDescription = strings.tempChatToggleDesc,
+                tint = if (state.isIncognito) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        IconButton(
             onClick = onNewChat,
-            modifier = Modifier.size(44.dp),
+            modifier = Modifier.size(48.dp),
         ) {
             Icon(
                 imageVector = Icons.Outlined.EditNote,
@@ -1592,12 +1655,14 @@ private fun AttachOptionTile(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UnifiedComposerBar(
     state: HarmonyUiState,
     focusRequester: FocusRequester,
     voiceAvailable: Boolean,
     onTextChange: (String) -> Unit,
+    onAttachImageUri: (Uri) -> Unit,
     onOpenAttachSheet: () -> Unit,
     onTakePhoto: () -> Unit,
     onRemoveAttachment: (Int) -> Unit,
@@ -1614,12 +1679,64 @@ private fun UnifiedComposerBar(
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
+    val isArabic = LocalIsArabic.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
     val composerBg = if (isDark) Color(0xFF14171E) else MaterialTheme.colorScheme.surface
     val composerBorder = if (isDark) Color(0xFF252A36) else MaterialTheme.colorScheme.outlineVariant
     val mutedCircleBg = if (isDark) Color(0xFF232732) else MaterialTheme.colorScheme.surfaceVariant
+
+    // Compose 1.7+ TextFieldState keeps IME composing spans intact across recompositions so
+    // Gboard, Samsung Keyboard, and SwiftKey surface personalized predictions & Arabic cursive
+    // shaping natively, while staying bidirectionally synced with HarmonyViewModel state.
+    val composerFieldState = rememberTextFieldState(initialText = state.composerText)
+    val latestComposerText by rememberUpdatedState(state.composerText)
+    val latestOnTextChange by rememberUpdatedState(onTextChange)
+    val latestOnAttachImageUri by rememberUpdatedState(onAttachImageUri)
+    LaunchedEffect(composerFieldState) {
+        snapshotFlow { composerFieldState.text.toString() }.collect { latest ->
+            if (latest != latestComposerText) {
+                latestOnTextChange(latest)
+            }
+        }
+    }
+    LaunchedEffect(state.composerExternalVersion) {
+        if (state.composerText != composerFieldState.text.toString()) {
+            composerFieldState.setTextAndPlaceCursorAtEnd(state.composerText)
+        }
+    }
+    val receiveImageListener = remember {
+        ReceiveContentListener { transferableContent ->
+            if (!transferableContent.hasMediaType(MediaType.Image)) {
+                transferableContent
+            } else {
+                transferableContent.consume { item ->
+                    val uri = item.uri
+                    if (uri != null) {
+                        latestOnAttachImageUri(uri)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+    val composerKeyboardOptions = remember(state.isIncognito, isArabic) {
+        ChatComposerImePolicy.buildComposerKeyboardOptions(
+            isIncognito = state.isIncognito,
+            isArabicUi = isArabic,
+        )
+    }
+    val sendWithLatestText: () -> Unit = {
+        val latest = composerFieldState.text.toString()
+        if (latest != latestComposerText) {
+            latestOnTextChange(latest)
+        }
+        onSend()
+    }
+
     val hasAttachments = state.pendingAttachments.isNotEmpty()
-    val hasInput = state.composerText.isNotBlank() || hasAttachments
+    val hasInput = composerFieldState.text.isNotBlank() || state.composerText.isNotBlank() || hasAttachments
     val matchingSlash = remember(state.composerText) { SlashCommand.matching(state.composerText) }
     val detectedUrl = remember(state.composerText, state.agentMode) {
         if (state.agentMode == AgentMode.OFF) {
@@ -1867,55 +1984,67 @@ private fun UnifiedComposerBar(
                 }
             }
 
-            // Borderless full-width input (BiDi content-aligned for mixed Arabic & English)
+            // Borderless full-width input (BiDi content-aligned for mixed Arabic & English,
+            // WhatsApp-parity native keyboard suggestions in Normal Chat, private IME in Incognito)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
-                if (state.composerText.isEmpty()) {
-                    Text(
-                        text = if (hasAttachments) strings.composerPhotoPlaceholder else strings.composerPlaceholder,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                IncognitoKeyboardScope(enabled = state.isIncognito) {
+                    BasicTextField(
+                        state = composerFieldState,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textDirection = TextDirection.Content,
                         ),
-                    )
-                }
-                BasicTextField(
-                    value = state.composerText,
-                    onValueChange = onTextChange,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        textDirection = TextDirection.Content,
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    maxLines = if (adaptive.isCompactHeight) 3 else 6,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester)
-                        .onPreviewKeyEvent { keyEvent ->
-                            if (keyEvent.type != KeyEventType.KeyDown) {
-                                false
-                            } else if (
-                                (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) &&
-                                !keyEvent.isShiftPressed &&
-                                !keyEvent.isCtrlPressed &&
-                                !keyEvent.isAltPressed
-                            ) {
-                                if (hasInput && !state.isGenerating) {
-                                    onSend()
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = composerKeyboardOptions,
+                        lineLimits = TextFieldLineLimits.MultiLine(
+                            minHeightInLines = 1,
+                            maxHeightInLines = if (adaptive.isCompactHeight) 3 else 6,
+                        ),
+                        decorator = { innerTextField ->
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                if (composerFieldState.text.isEmpty()) {
+                                    Text(
+                                        text = if (hasAttachments) strings.composerPhotoPlaceholder else strings.composerPlaceholder,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        ),
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
+                            .contentReceiver(receiveImageListener)
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (keyEvent.type != KeyEventType.KeyDown) {
+                                    false
+                                } else if (
+                                    (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) &&
+                                    !keyEvent.isShiftPressed &&
+                                    !keyEvent.isCtrlPressed &&
+                                    !keyEvent.isAltPressed
+                                ) {
+                                    if (hasInput && !state.isGenerating) {
+                                        sendWithLatestText()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if (keyEvent.key == Key.N && keyEvent.isCtrlPressed) {
+                                    onNewChat()
                                     true
                                 } else {
                                     false
                                 }
-                            } else if (keyEvent.key == Key.N && keyEvent.isCtrlPressed) {
-                                onNewChat()
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                )
+                            },
+                    )
+                }
             }
 
             // Single uncluttered 4-icon action row with WCAG 48dp minimum touch targets
@@ -2031,7 +2160,7 @@ private fun UnifiedComposerBar(
                                 modifier = Modifier
                                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(CircleShape)
-                                    .clickable(onClick = onSend),
+                                    .clickable(onClick = sendWithLatestText),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Box(
@@ -2923,20 +3052,31 @@ private fun ChatMessageCard(
 @Composable
 private fun EditPromptDialog(
     initialText: String,
+    isIncognito: Boolean,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
+    val isArabic = LocalIsArabic.current
     var draft by remember(initialText) { mutableStateOf(initialText) }
+    val keyboardOptions = remember(isIncognito, isArabic) {
+        ChatComposerImePolicy.buildComposerKeyboardOptions(
+            isIncognito = isIncognito,
+            isArabicUi = isArabic,
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit message") },
         text = {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            IncognitoKeyboardScope(enabled = isIncognito) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    keyboardOptions = keyboardOptions,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         },
         confirmButton = {
             TextButton(
@@ -3552,6 +3692,7 @@ private fun WelcomeOnboardingCard(
     state: HarmonyUiState,
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
+    onOpenCustomModels: () -> Unit,
     onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -3567,6 +3708,7 @@ private fun WelcomeOnboardingCard(
                 vm.dismissOnboarding()
                 vm.enterPreviewDemoMode()
             },
+            onOpenCustomModels = onOpenCustomModels,
             onToast = onToast,
             showComplianceFooter = false,
             modifier = Modifier

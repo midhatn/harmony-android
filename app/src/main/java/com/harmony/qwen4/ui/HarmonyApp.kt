@@ -36,8 +36,11 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
@@ -54,8 +57,10 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -63,6 +68,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -199,6 +205,26 @@ fun HarmonyApp(
             scope.launch { snackbarHostState.showSnackbar(msg) }
         }
 
+        LaunchedEffect(state.memoryFeedback?.nonce) {
+            val ev = state.memoryFeedback ?: return@LaunchedEffect
+            val msg = strings.memoryFeedbackMessage(ev.kind, ev.summary)
+            if (msg.isNotBlank()) {
+                val res = snackbarHostState.showSnackbar(
+                    message = msg,
+                    actionLabel = if (ev.canUndo) strings.undoLabel else null,
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Short,
+                )
+                if (res == SnackbarResult.ActionPerformed && ev.canUndo) {
+                    vm.undoLastMemoryMutation()
+                } else {
+                    vm.dismissMemoryFeedback()
+                }
+            } else {
+                vm.dismissMemoryFeedback()
+            }
+        }
+
         val toggleHistoryDrawer: () -> Unit = {
             if (adaptive.usePermanentDrawer) {
                 sidebarVisible = !sidebarVisible
@@ -323,6 +349,10 @@ fun HarmonyApp(
                             vm.dismissOnboarding()
                             vm.enterPreviewDemoMode()
                         },
+                        onOpenCustomModels = {
+                            vm.dismissOnboarding()
+                            dest = AppDestination.MODELS
+                        },
                         onOpenPrivacyPolicy = {
                             runCatching {
                                 context.startActivity(
@@ -427,6 +457,7 @@ fun FirstTimeModelSetupContent(
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
     onPreviewDemo: () -> Unit,
+    onOpenCustomModels: () -> Unit = {},
     onOpenPrivacyPolicy: () -> Unit = {},
     onToast: (String) -> Unit = {},
     showComplianceFooter: Boolean = true,
@@ -434,8 +465,12 @@ fun FirstTimeModelSetupContent(
 ) {
     var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
     var pendingDownloadAfterCellular by rememberSaveable { mutableStateOf(false) }
+    var showCpuSlowConfirm by rememberSaveable { mutableStateOf(false) }
     val strings = LocalAppStrings.current
     val networkStatus = rememberLiveNetworkStatus()
+    val hwCompat = state.hardwareCompatibility
+    val isInsufficientRam = hwCompat.blocksOfficial35bDownload
+    val isCpuOnlySlow = hwCompat.requiresSlowCpuConfirmation
 
     val bundle = remember(state.catalog) {
         ModelCatalog.defaultBundleArtifacts(
@@ -472,6 +507,18 @@ fun FirstTimeModelSetupContent(
 
     val freeGb = freeBytes / (1024.0 * 1024.0 * 1024.0)
     val reqGb = requiredBytes / (1024.0 * 1024.0 * 1024.0)
+
+    val triggerRecommendedDownload: () -> Unit = {
+        if (networkStatus == NetworkStatus.OFFLINE) {
+            onToast(strings.offlineDownloadBlockedToast)
+        } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
+            pendingDownloadAfterCellular = true
+            showCellularConfirm = true
+        } else {
+            onRequestNotifications()
+            vm.startRecommendedDownload(preferMaxQuality = false)
+        }
+    }
 
     Column(
         modifier = modifier.padding(vertical = 12.dp),
@@ -527,115 +574,138 @@ fun FirstTimeModelSetupContent(
             }
         }
 
-        // Always-visible live ~21 GB Wi-Fi / Mobile Data / Offline awareness banner
-        val (netBg, netBorder, netIcon, netTint, netText) = when (networkStatus) {
-            NetworkStatus.WIFI_UNMETERED -> Quintuple(
-                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
-                Icons.Default.Wifi,
-                Color(0xFF10B981),
-                strings.networkWifiConnected21Gb,
+        // Pre-download hardware compatibility notice (zero friction on TIER1_READY!)
+        if (isInsufficientRam && !isDownloading) {
+            HardwareCompatibilityNoticeCard(
+                icon = Icons.Default.Memory,
+                iconTint = MaterialTheme.colorScheme.error,
+                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
+                title = strings.hwRamRequiredTitle,
+                body = strings.hwRamRequiredBody(hwCompat.detectedRamGbLabel),
             )
-            NetworkStatus.CELLULAR_OR_METERED -> Quintuple(
-                Color(0xFFF59E0B).copy(alpha = 0.14f),
-                Color(0xFFF59E0B).copy(alpha = 0.55f),
-                Icons.Default.Warning,
-                Color(0xFFD97706),
-                strings.networkCellularWarning21Gb,
-            )
-            NetworkStatus.OFFLINE -> Quintuple(
-                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
-                Icons.Default.WifiOff,
-                MaterialTheme.colorScheme.error,
-                strings.networkOfflineNotice21Gb,
+        } else if (isCpuOnlySlow) {
+            HardwareCompatibilityNoticeCard(
+                icon = Icons.Default.Speed,
+                iconTint = Color(0xFFD97706),
+                containerColor = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                borderColor = Color(0xFFF59E0B).copy(alpha = 0.55f),
+                title = strings.hwCpuSlowNoticeTitle,
+                body = strings.hwCpuSlowNoticeBody,
             )
         }
-        Surface(
-            color = netBg,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, netBorder),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            ) {
-                Icon(
-                    imageVector = netIcon,
-                    contentDescription = null,
-                    tint = netTint,
-                    modifier = Modifier.size(20.dp),
+
+        if (!isInsufficientRam || isDownloading) {
+            // Always-visible live ~21 GB Wi-Fi / Mobile Data / Offline awareness banner
+            val (netBg, netBorder, netIcon, netTint, netText) = when (networkStatus) {
+                NetworkStatus.WIFI_UNMETERED -> Quintuple(
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
+                    Icons.Default.Wifi,
+                    Color(0xFF10B981),
+                    strings.networkWifiConnected21Gb,
                 )
-                Text(
-                    text = netText,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
+                NetworkStatus.CELLULAR_OR_METERED -> Quintuple(
+                    Color(0xFFF59E0B).copy(alpha = 0.14f),
+                    Color(0xFFF59E0B).copy(alpha = 0.55f),
+                    Icons.Default.Warning,
+                    Color(0xFFD97706),
+                    strings.networkCellularWarning21Gb,
+                )
+                NetworkStatus.OFFLINE -> Quintuple(
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
+                    Icons.Default.WifiOff,
+                    MaterialTheme.colorScheme.error,
+                    strings.networkOfflineNotice21Gb,
                 )
             }
-        }
+            Surface(
+                color = netBg,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, netBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = netIcon,
+                        contentDescription = null,
+                        tint = netTint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = netText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
 
-        // Plain storage check + compact Wi-Fi toggle
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 2.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.CheckCircle,
-                contentDescription = null,
-                tint = if (enoughSpace) Color(0xFF34D399) else Color(0xFFF59E0B),
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = if (enoughSpace) {
-                    String.format("%.0f GB available · %.0f GB needed", freeGb, reqGb.coerceAtLeast(1.0))
-                } else {
-                    String.format("Storage is tight: %.1f GB available · %.1f GB needed", freeGb, reqGb)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (enoughSpace) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24),
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+            // Plain storage check + compact Wi-Fi toggle
             Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 2.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = if (enoughSpace) Color(0xFF34D399) else Color(0xFFF59E0B),
+                    modifier = Modifier.size(18.dp),
+                )
                 Text(
-                    text = strings.wifiOnlyLabel,
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = if (enoughSpace) {
+                        String.format("%.0f GB available · %.0f GB needed", freeGb, reqGb.coerceAtLeast(1.0))
+                    } else {
+                        String.format("Storage is tight: %.1f GB available · %.1f GB needed", freeGb, reqGb)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (enoughSpace) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24),
                     modifier = Modifier.weight(1f),
                 )
-                Switch(
-                    checked = state.wifiOnlyDownloads,
-                    onCheckedChange = { checked ->
-                        if (!checked) {
-                            pendingDownloadAfterCellular = false
-                            showCellularConfirm = true
-                        } else {
-                            vm.setWifiOnlyDownloads(true)
-                        }
-                    },
-                )
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = strings.wifiOnlyLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = state.wifiOnlyDownloads,
+                        onCheckedChange = { checked ->
+                            if (!checked) {
+                                pendingDownloadAfterCellular = false
+                                showCellularConfirm = true
+                            } else {
+                                vm.setWifiOnlyDownloads(true)
+                            }
+                        },
+                    )
+                }
             }
         }
 
-        // ONE Primary CTA Button ("Download & Start (~21 GB)") OR Live Multi-Stream Progress Card
+        // ONE Primary CTA Button ("Download & Start (~21 GB)" OR "Try Interactive Demo" on < 12 GB RAM)
         if (isDownloading) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -720,17 +790,56 @@ fun FirstTimeModelSetupContent(
                     }
                 }
             }
+        } else if (isInsufficientRam) {
+            Button(
+                onClick = onPreviewDemo,
+                shape = RoundedCornerShape(26.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = strings.hwTryInteractiveDemoCta,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            TextButton(
+                onClick = onOpenCustomModels,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = strings.hwLoadSmallerCustomModelLink,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         } else {
+            if (isCpuOnlySlow) {
+                OutlinedButton(
+                    onClick = onPreviewDemo,
+                    shape = RoundedCornerShape(26.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = strings.tryPreviewFirstCta,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
             Button(
                 onClick = {
-                    if (networkStatus == NetworkStatus.OFFLINE) {
-                        onToast(strings.offlineDownloadBlockedToast)
-                    } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
-                        pendingDownloadAfterCellular = true
-                        showCellularConfirm = true
+                    if (isCpuOnlySlow) {
+                        showCpuSlowConfirm = true
                     } else {
-                        onRequestNotifications()
-                        vm.startRecommendedDownload(preferMaxQuality = false)
+                        triggerRecommendedDownload()
                     }
                 },
                 enabled = enoughSpace,
@@ -761,14 +870,16 @@ fun FirstTimeModelSetupContent(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(
-                    onClick = onPreviewDemo,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(
-                        text = strings.tryPreviewFirstCta,
-                        style = MaterialTheme.typography.labelLarge,
-                    )
+                if (hwCompat.allowsDirectDownload) {
+                    TextButton(
+                        onClick = onPreviewDemo,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = strings.tryPreviewFirstCta,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
                 if (showComplianceFooter) {
                     TextButton(
@@ -793,6 +904,20 @@ fun FirstTimeModelSetupContent(
                 )
             }
         }
+    }
+
+    if (showCpuSlowConfirm) {
+        CpuSlowDownloadConfirmDialog(
+            onPreviewDemo = {
+                showCpuSlowConfirm = false
+                onPreviewDemo()
+            },
+            onConfirmDownload = {
+                showCpuSlowConfirm = false
+                triggerRecommendedDownload()
+            },
+            onDismiss = { showCpuSlowConfirm = false },
+        )
     }
 
     if (showCellularConfirm) {
@@ -829,6 +954,101 @@ private data class Quintuple<A, B, C, D, E>(
     val fourth: D,
     val fifth: E,
 )
+
+@Composable
+private fun HardwareCompatibilityNoticeCard(
+    icon: ImageVector,
+    iconTint: Color,
+    containerColor: Color,
+    borderColor: Color,
+    title: String,
+    body: String,
+) {
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .size(22.dp),
+            )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CpuSlowDownloadConfirmDialog(
+    onPreviewDemo: () -> Unit,
+    onConfirmDownload: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Speed,
+                contentDescription = null,
+                tint = Color(0xFFD97706),
+            )
+        },
+        title = {
+            Text(
+                text = strings.hwCpuSlowDialogTitle,
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Text(
+                text = strings.hwCpuSlowDialogBody,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onPreviewDemo,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(strings.tryPreviewFirstCta)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onConfirmDownload,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(strings.hwCpuSlowProceedAnywayBtn)
+            }
+        },
+    )
+}
 
 @Composable
 fun MobileDataDownloadDialog(

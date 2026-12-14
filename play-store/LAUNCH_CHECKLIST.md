@@ -38,6 +38,7 @@ Complete every item under **App content** before submitting:
 - [ ] **Foreground Service Permissions (`specialUse`):** Paste justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and upload the 45–60s screen recording showing Drawer → Settings → Developer & Engine Tools → Start Local API → Ongoing Notification → 1-tap Stop.
 - [ ] **Advertising ID:** Select **No** (zero ad/tracking SDKs).
 - [ ] **AI-Generated Content Declaration:** Confirm on-device safety guard (`ContentSafetyFilter`), first-launch disclosure, in-app Flag & local redaction (`FlagOutputDialog`), and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
+- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Reach and devices -> Device catalog**, exclude `< 12 GB` RAM devices (`< 12,288 MB`) following `play-store/DEVICE_CATALOG_TARGETING.md`. Verify in-app pre-download hardware gate (`HardwareCompatibility`) gracefully routes `< 12 GB` test/Pre-Launch devices to **Try Interactive Demo** (zero dead ends) and shows the **CPU-Only Mode** confirmation dialog on `>= 12 GB` non-Tier-1 SoCs.
 
 ---
 

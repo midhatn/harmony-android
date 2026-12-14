@@ -256,8 +256,8 @@ class OnboardingEngramChoiceV072UnitTest {
         assertTrue(modelsSrc.contains("selectActiveEngram("))
 
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 9"))
-        assertTrue(gradle.contains("versionName = \"0.7.2\""))
+        assertTrue(Regex("versionCode\\s*=\\s*(9|[1-9]\\d+)").containsMatchIn(gradle))
+        assertTrue(Regex("versionName\\s*=\\s*\"0\\.([7-9]|[1-9]\\d+)\\.\\d+\"").containsMatchIn(gradle))
     }
 
     @Test

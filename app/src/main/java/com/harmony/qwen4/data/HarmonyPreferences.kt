@@ -276,6 +276,15 @@ class HarmonyPreferences(context: Context) {
         get() = AppLanguage.fromName(prefs.getString(KEY_APP_LANGUAGE, DEFAULT_APP_LANGUAGE.name) ?: DEFAULT_APP_LANGUAGE.name)
         set(value) = prefs.edit().putString(KEY_APP_LANGUAGE, value.name).apply()
 
+    // On-device Memory & Rules toggles (100% local, zero cloud sync)
+    var memoryEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MEMORY_ENABLED, DEFAULT_MEMORY_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
+
+    var memoryAutoLearn: Boolean
+        get() = prefs.getBoolean(KEY_MEMORY_AUTO_LEARN, DEFAULT_MEMORY_AUTO_LEARN)
+        set(value) = prefs.edit().putBoolean(KEY_MEMORY_AUTO_LEARN, value).apply()
+
     fun resetFeatureConsents() {
         prefs.edit()
             .putBoolean(KEY_CAMERA_CONSENT, DEFAULT_CAMERA_CONSENT)
@@ -325,6 +334,8 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_SERIAL_TEAM_WEB_ENABLED = true
         const val DEFAULT_JS_MARKDOWN_READER_ENABLED = true
         const val DEFAULT_ONBOARDING_DISMISSED = false
+        const val DEFAULT_MEMORY_ENABLED = true
+        const val DEFAULT_MEMORY_AUTO_LEARN = true
 
         fun clampTavilySearchDepth(raw: String): String =
             if (raw.trim().equals("advanced", ignoreCase = true)) "advanced" else DEFAULT_TAVILY_SEARCH_DEPTH
@@ -438,6 +449,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_WEB_RESEARCH_CONSENT = "web_research_consent_accepted"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_APP_LANGUAGE = "app_language"
+        private const val KEY_MEMORY_ENABLED = "memory_enabled"
+        private const val KEY_MEMORY_AUTO_LEARN = "memory_auto_learn"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

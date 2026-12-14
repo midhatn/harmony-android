@@ -12,7 +12,7 @@ Use these exact, 100% truthful answers when filling out **App content → Data s
 - **Is all of the user data collected by your app encrypted in transit?**
   - **Yes** (all external network requests — model downloads, opt-in web research, and Custom HTTPS endpoints — enforce `HTTPS` TLS; cleartext `http://` is permitted solely on device loopback `127.0.0.1` / `localhost` for the local `:engine` process via `network_security_config.xml`).
 - **Do you provide a way for users to request that their data is deleted?**
-  - **Yes — In-app deletion available:** Users can delete individual chats (with Undo), clear session/prefix caches, or permanently wipe all local chat history, FTS indexes, and cached photos in one tap via **Settings → Privacy, Permissions & Legal → Clear All Local Chats & Media**.
+  - **Yes — In-app deletion available:** Users can delete individual chats (with Undo), manage/edit/export/clear individual or all saved local **Memory & Rules** (stored strictly inside backup-excluded `harmony_chat_history.db` and never transmitted to web search providers), start RAM-only **Temporary Chats** that store zero data, clear session/prefix caches, or permanently wipe all local chat history, saved memories, FTS indexes, and cached photos in one tap via **Settings → Privacy, Permissions & Legal → Clear All Local Chats & Media**.
 
 ---
 

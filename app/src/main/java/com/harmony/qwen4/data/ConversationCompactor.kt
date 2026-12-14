@@ -17,6 +17,7 @@ object ConversationCompactor {
         val content: String,
         val redacted: Boolean = false,
         val attachments: List<MediaAttachment> = emptyList(),
+        val recalledContext: String = "",
     )
 
     data class CompactionSplit(
@@ -155,9 +156,14 @@ object ConversationCompactor {
             allMessages.filter { !it.redacted }
         }
         for (m in activeMessages) {
+            val wireContent = if (m.role == "user" && m.recalledContext.isNotBlank()) {
+                "${m.recalledContext.trim()}\n\n${m.content}"
+            } else {
+                m.content
+            }
             out += WireChatMessage(
                 role = m.role,
-                content = m.content,
+                content = wireContent,
                 attachments = m.attachments,
             )
         }

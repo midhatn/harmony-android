@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,16 +28,21 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -80,6 +86,8 @@ import com.harmony.qwen4.data.FeatureConsent
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaCache
+import com.harmony.qwen4.data.MemoryCategory
+import com.harmony.qwen4.data.MemoryItem
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.ThemeMode
@@ -113,6 +121,10 @@ fun ApiIntegrationsScreen(
     var showAdvancedSearchProviders by rememberSaveable { mutableStateOf(false) }
     var showWebConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showDevTools by rememberSaveable { mutableStateOf(false) }
+    var selectedMemoryCategoryWire by rememberSaveable { mutableStateOf("ALL") }
+    var showAddMemoryDialog by rememberSaveable { mutableStateOf(false) }
+    var editingMemory by remember { mutableStateOf<MemoryItem?>(null) }
+    var showConfirmClearMemoriesDialog by rememberSaveable { mutableStateOf(false) }
     var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
@@ -560,6 +572,230 @@ fun ApiIntegrationsScreen(
                 }
             }
 
+            // 1B-1.5. On-Device Self-Improving Memory & Rules (consumer-plain, 100% local, zero jargon)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = strings.memorySectionTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = strings.memorySectionSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        // Toggle 1: Remember my preferences
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.memoryEnabledTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.memoryEnabledSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.memoryEnabled,
+                                onCheckedChange = { vm.setMemoryEnabled(it) },
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Toggle 2: Learn from my corrections (idle micro-reflection)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.memoryAutoLearnTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.memoryAutoLearnSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.memoryAutoLearn,
+                                enabled = state.memoryEnabled,
+                                onCheckedChange = { vm.setMemoryAutoLearn(it) },
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Category Filter Chips (All / Rules / Preferences / About Me / Learned)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val tabs = listOf(
+                                "ALL" to strings.memoryTabAll,
+                                MemoryCategory.RULE.wire to strings.memoryTabRules,
+                                MemoryCategory.PREFERENCE.wire to strings.memoryTabPreferences,
+                                MemoryCategory.FACT.wire to strings.memoryTabAboutMe,
+                                MemoryCategory.CORRECTION.wire to strings.memoryTabLearned,
+                            )
+                            tabs.forEach { (wire, label) ->
+                                FilterChip(
+                                    selected = selectedMemoryCategoryWire == wire,
+                                    onClick = { selectedMemoryCategoryWire = wire },
+                                    label = { Text(label, maxLines = 1, softWrap = false) },
+                                )
+                            }
+                        }
+
+                        val visibleMemories = remember(state.memories, selectedMemoryCategoryWire) {
+                            if (selectedMemoryCategoryWire == "ALL") {
+                                state.memories
+                            } else {
+                                state.memories.filter { it.category.wire == selectedMemoryCategoryWire }
+                            }
+                        }
+
+                        if (visibleMemories.isEmpty()) {
+                            Text(
+                                text = strings.memoryEmptyHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                visibleMemories.take(25).forEach { mem ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                        shape = RoundedCornerShape(14.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                        ) {
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Text(
+                                                    text = strings.localizeMemoryCategory(mem.category),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                                Text(
+                                                    text = mem.content,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { vm.toggleMemoryPinned(mem.id) },
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (mem.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                                    contentDescription = if (mem.pinned) strings.unpinLabel else strings.pinLabel,
+                                                    tint = if (mem.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { editingMemory = mem },
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Edit,
+                                                    contentDescription = strings.renameLabel,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { vm.deleteManualMemory(mem.id) },
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.DeleteOutline,
+                                                    contentDescription = strings.deleteLabel,
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Action Row: + Add | Export JSON | Clear All Memories (>= 48dp touch targets)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            OutlinedButton(
+                                onClick = { showAddMemoryDialog = true },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.memoryAddBtn)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(vm.exportMemoriesJson()))
+                                    onToast(strings.memoryExportedToast)
+                                },
+                                enabled = state.memories.isNotEmpty(),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.memoryExportJsonBtn)
+                            }
+                            TextButton(
+                                onClick = { showConfirmClearMemoriesDialog = true },
+                                enabled = state.memories.isNotEmpty(),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(strings.memoryClearAllBtn, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1B-2. Consumer-Simple Free-First Web Research (3 plain toggles; Advanced providers tucked away!)
             item {
                 Card(
@@ -817,20 +1053,23 @@ fun ApiIntegrationsScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                OutlinedTextField(
-                                    value = tavilyKeyInput,
-                                    onValueChange = { tavilyKeyInput = it },
-                                    placeholder = {
-                                        Text(
-                                            if (state.hasTavilyKey) state.tavilyKeyMasked else "tvly-...",
-                                            fontSize = 13.sp,
-                                        )
-                                    },
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(14.dp),
-                                )
+                                IncognitoKeyboardScope(enabled = true) {
+                                    OutlinedTextField(
+                                        value = tavilyKeyInput,
+                                        onValueChange = { tavilyKeyInput = it },
+                                        placeholder = {
+                                            Text(
+                                                if (state.hasTavilyKey) state.tavilyKeyMasked else "tvly-...",
+                                                fontSize = 13.sp,
+                                            )
+                                        },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = ChatComposerImePolicy.buildSecretFieldKeyboardOptions(),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(14.dp),
+                                    )
+                                }
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1577,13 +1816,17 @@ fun ApiIntegrationsScreen(
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                OutlinedTextField(
-                                    value = customKeyInput,
-                                    onValueChange = { customKeyInput = it },
-                                    label = { Text("Optional Bearer API Key") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                IncognitoKeyboardScope(enabled = true) {
+                                    OutlinedTextField(
+                                        value = customKeyInput,
+                                        onValueChange = { customKeyInput = it },
+                                        label = { Text("Optional Bearer API Key") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = ChatComposerImePolicy.buildSecretFieldKeyboardOptions(),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                                 val urlErr = EndpointConfig.validateCustomUrl(customUrlInput)
                                 if (urlErr != null && customUrlInput.isNotBlank()) {
                                     Text(urlErr, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
@@ -1942,4 +2185,129 @@ fun ApiIntegrationsScreen(
             },
         )
     }
+
+    if (showAddMemoryDialog || editingMemory != null) {
+        val target = editingMemory
+        AddEditMemoryDialog(
+            initialCategory = target?.category ?: MemoryCategory.RULE,
+            initialContent = target?.content.orEmpty(),
+            initialPinned = target?.pinned ?: true,
+            isEdit = target != null,
+            onDismiss = {
+                showAddMemoryDialog = false
+                editingMemory = null
+            },
+            onSave = { cat, content, pinned ->
+                if (target != null) {
+                    vm.editManualMemory(target.id, cat, content, pinned)
+                } else {
+                    vm.addManualMemory(cat, content, pinned)
+                }
+                showAddMemoryDialog = false
+                editingMemory = null
+            },
+        )
+    }
+
+    if (showConfirmClearMemoriesDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmClearMemoriesDialog = false },
+            title = { Text(strings.memoryClearAllTitle) },
+            text = { Text(strings.memoryClearAllBody) },
+            dismissButton = {
+                TextButton(
+                    onClick = { showConfirmClearMemoriesDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.cancelLabel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmClearMemoriesDialog = false
+                        vm.clearAllMemoriesOnly()
+                        onToast(strings.memoryClearAllBtn)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.deleteAllConfirm, color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun AddEditMemoryDialog(
+    initialCategory: MemoryCategory,
+    initialContent: String,
+    initialPinned: Boolean,
+    isEdit: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (MemoryCategory, String, Boolean) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    var category by remember { mutableStateOf(initialCategory) }
+    var content by remember { mutableStateOf(initialContent) }
+    var pinned by remember { mutableStateOf(initialPinned) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isEdit) strings.memoryEditDialogTitle else strings.memoryAddDialogTitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MemoryCategory.entries.forEach { cat ->
+                        FilterChip(
+                            selected = category == cat,
+                            onClick = { category = cat },
+                            label = { Text(strings.localizeMemoryCategory(cat), maxLines = 1, softWrap = false) },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = content,
+                    onValueChange = { content = it.take(240) },
+                    placeholder = { Text(strings.memoryContentPlaceholder, fontSize = 13.sp) },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = strings.memoryPinRuleLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(checked = pinned, onCheckedChange = { pinned = it })
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(strings.cancelLabel)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(category, content.trim(), pinned) },
+                enabled = content.trim().length >= 3,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(strings.saveLabel)
+            }
+        },
+    )
 }

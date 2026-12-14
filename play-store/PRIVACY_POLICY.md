@@ -12,6 +12,7 @@ Harmony: Offline Private AI ("Harmony", "we", "our") is an independent, open-sou
 ## 1. Data Stored Locally on Your Device (Offline by Default)
 All of the following remain strictly inside Harmony's private Android app storage (`filesDir` / `noBackupFilesDir` / `SharedPreferences`) with `android:allowBackup="false"`:
 - **Conversations & Full-Text Search Index:** Stored locally in an on-device SQLite database (`harmony_chat_history.db`). Never uploaded to any server operated by Harmony.
+- **On-Device Memory & Rules:** Saved rules, preferences, facts, and corrections are stored strictly locally inside `harmony_chat_history.db` (excluded from Google Cloud Auto Backup and device transfers via `backup_rules.xml` and `data_extraction_rules.xml`). Harmony automatically blocks auto-saving passwords, API keys, card/ID numbers, health, politics, and religion. Memories are **never** sent to optional web search providers, and **Temporary / Incognito Chats** neither read nor write any chats or memories.
 - **Photos & Cached Thumbnails:** Content-addressed JPEGs stored privately in `<filesDir>/media/` so attached images survive app restarts. Temporary full-resolution camera captures written via `FileProvider` into `<cacheDir>/camera_captures/` are deleted immediately after encoding (`0 B` residual capture leak).
 - **Personalization, Preferences & Optional BYOK Keys:** Your selected Response Style, optional Custom Instructions, voice speed, and feature consent flags are stored only on your device. If you optionally provide a personal Bring-Your-Own-Key (BYOK) Tavily API key (`tvly-...`), it is encrypted locally using Android Keystore (`AES/GCM/NoPadding`, 256-bit) inside `harmony_secrets.xml` and explicitly excluded from cloud backups and device transfers via `backup_rules.xml` and `data_extraction_rules.xml`.
 - **Flagged Output Reports:** When you flag an AI reply in-app, Harmony stores only a local SHA-256 hash prefix, category, and optional note inside `<filesDir>/ai_flag_reports.json` — never transmitted off-device.
@@ -39,7 +40,7 @@ Generated HTML, CSS, JavaScript, and SVG previews execute inside a hardened offl
 ## 5. Your Data Deletion & Control Rights
 You have full control over all local data directly inside **Settings → Privacy, Permissions & Legal**:
 - **Reset Feature Consents:** Reset Camera, Voice, and Web Research disclosures anytime.
-- **Clear All Local Chats & Media:** Permanently delete all saved chats, FTS indexes, and cached photos in one tap.
+- **Clear All Local Chats & Media:** Permanently delete all saved chats, saved Memory & Rules, FTS indexes, and cached photos in one tap (or manage, edit, export JSON, and clear individual memories anytime under **Settings → Memory & Rules**).
 - **Uninstall:** Uninstalling Harmony removes all app-scoped storage and downloaded model files automatically.
 
 ## 6. Children's Privacy

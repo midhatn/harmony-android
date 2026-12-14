@@ -139,6 +139,19 @@ object DspSkelExtractor {
         )
     }
 
+    /** Fast zero-I/O SoC lookup from static `android.os.Build` fields (safe on UI thread). */
+    fun detectFastBuildSocProfile(): SocProfile {
+        val buildSoc = runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
+        val boardPlat = runCatching { Build.BOARD.orEmpty() }.getOrDefault("")
+        return resolveSocProfile(
+            socModel = buildSoc,
+            boardPlatform = boardPlat,
+        )
+    }
+
+    /** Alias for [detectDeviceSocProfile] used by pre-download hardware compatibility checks. */
+    fun probeDeviceSupport(): SocProfile = detectDeviceSocProfile()
+
     fun detectDeviceSocProfile(): SocProfile {
         val buildSoc = runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
         val roSoc = readSystemProp("ro.soc.model")

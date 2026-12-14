@@ -6,6 +6,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.FeatureConsentType
+import com.harmony.qwen4.data.MemoryCategory
+import com.harmony.qwen4.data.MemoryMutationKind
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.SlashCommand
 import com.harmony.qwen4.data.ThemeMode
@@ -17,6 +19,38 @@ import java.util.Locale
  * Switching `AppLanguage` flips every visible string and `LocalLayoutDirection` (RTL/LTR)
  * instantaneously without restarting the engine or losing active chat state.
  */
+@Immutable
+data class MemoryStrings(
+    val sectionTitle: String,
+    val sectionSubtitle: String,
+    val enabledTitle: String,
+    val enabledSubtitle: String,
+    val autoLearnTitle: String,
+    val autoLearnSubtitle: String,
+    val tabAll: String,
+    val tabRules: String,
+    val tabPreferences: String,
+    val tabAboutMe: String,
+    val tabLearned: String,
+    val addBtn: String,
+    val exportJsonBtn: String,
+    val clearAllBtn: String,
+    val clearAllTitle: String,
+    val clearAllBody: String,
+    val emptyHint: String,
+    val addDialogTitle: String,
+    val editDialogTitle: String,
+    val contentPlaceholder: String,
+    val pinRuleLabel: String,
+    val savedSnackbar: String,
+    val updatedSnackbar: String,
+    val removedSnackbar: String,
+    val exportedToast: String,
+    val tempChatToggleDesc: String,
+    val tempChatActiveBanner: String,
+    val tempChatTag: String,
+)
+
 @Immutable
 data class AppStrings(
     val isArabic: Boolean,
@@ -149,6 +183,16 @@ data class AppStrings(
     val mobileDataWaitForWifiBtn: String,
     val mobileDataProceedAnywayBtn: String,
     val offlineDownloadBlockedToast: String,
+    // Pre-download hardware compatibility gate (< 12 GB RAM / CPU-only SoC)
+    val hwRamRequiredTitle: String,
+    val hwRamRequiredBodyFallback: String,
+    val hwTryInteractiveDemoCta: String,
+    val hwLoadSmallerCustomModelLink: String,
+    val hwCpuSlowNoticeTitle: String,
+    val hwCpuSlowNoticeBody: String,
+    val hwCpuSlowDialogTitle: String,
+    val hwCpuSlowDialogBody: String,
+    val hwCpuSlowProceedAnywayBtn: String,
     // First-Time Feature Consent Dialogs
     val consentCameraTitle: String,
     val consentCameraBody: String,
@@ -200,6 +244,8 @@ data class AppStrings(
     val customInstructionsTitle: String,
     val customInstructionsPlaceholder: String,
     val voiceSpeedLabel: String,
+    // On-device Self-Improving Memory & Rules + Temporary Chat (nested to stay under JVM 255-slot ctor limit)
+    val memory: MemoryStrings,
     // Web Research & Serial Agents Settings
     val webResearchSectionTitle: String,
     val webResearchSectionSubtitle: String,
@@ -249,6 +295,35 @@ data class AppStrings(
     val advancedByomTitle: String,
     val advancedByomSubtitle: String,
 ) {
+    val memorySectionTitle: String get() = memory.sectionTitle
+    val memorySectionSubtitle: String get() = memory.sectionSubtitle
+    val memoryEnabledTitle: String get() = memory.enabledTitle
+    val memoryEnabledSubtitle: String get() = memory.enabledSubtitle
+    val memoryAutoLearnTitle: String get() = memory.autoLearnTitle
+    val memoryAutoLearnSubtitle: String get() = memory.autoLearnSubtitle
+    val memoryTabAll: String get() = memory.tabAll
+    val memoryTabRules: String get() = memory.tabRules
+    val memoryTabPreferences: String get() = memory.tabPreferences
+    val memoryTabAboutMe: String get() = memory.tabAboutMe
+    val memoryTabLearned: String get() = memory.tabLearned
+    val memoryAddBtn: String get() = memory.addBtn
+    val memoryExportJsonBtn: String get() = memory.exportJsonBtn
+    val memoryClearAllBtn: String get() = memory.clearAllBtn
+    val memoryClearAllTitle: String get() = memory.clearAllTitle
+    val memoryClearAllBody: String get() = memory.clearAllBody
+    val memoryEmptyHint: String get() = memory.emptyHint
+    val memoryAddDialogTitle: String get() = memory.addDialogTitle
+    val memoryEditDialogTitle: String get() = memory.editDialogTitle
+    val memoryContentPlaceholder: String get() = memory.contentPlaceholder
+    val memoryPinRuleLabel: String get() = memory.pinRuleLabel
+    val memorySavedSnackbar: String get() = memory.savedSnackbar
+    val memoryUpdatedSnackbar: String get() = memory.updatedSnackbar
+    val memoryRemovedSnackbar: String get() = memory.removedSnackbar
+    val memoryExportedToast: String get() = memory.exportedToast
+    val tempChatToggleDesc: String get() = memory.tempChatToggleDesc
+    val tempChatActiveBanner: String get() = memory.tempChatActiveBanner
+    val tempChatTag: String get() = memory.tempChatTag
+
     fun localizeBucket(rawBucket: String): String = when (rawBucket) {
         "Pinned" -> bucketPinned
         "Today" -> bucketToday
@@ -354,6 +429,34 @@ data class AppStrings(
         "لست متصلاً بـ Wi-Fi — تحميل $sizeLabel؟"
     } else {
         "Not on Wi-Fi — Download $sizeLabel?"
+    }
+
+    fun hwRamRequiredBody(detectedRamLabel: String): String {
+        val clean = detectedRamLabel.trim()
+        if (clean.isEmpty()) return hwRamRequiredBodyFallback
+        return if (isArabic) {
+            "يحتوي جهازك على ذاكرة $clean. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 12 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر."
+        } else {
+            "Your phone has $clean of memory. Harmony's full offline AI needs at least 12 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model."
+        }
+    }
+
+    fun localizeMemoryCategory(category: MemoryCategory): String = when (category) {
+        MemoryCategory.RULE -> memoryTabRules
+        MemoryCategory.PREFERENCE -> memoryTabPreferences
+        MemoryCategory.FACT -> memoryTabAboutMe
+        MemoryCategory.CORRECTION -> memoryTabLearned
+    }
+
+    fun memoryFeedbackMessage(kind: MemoryMutationKind, summary: String): String {
+        val prefix = when (kind) {
+            MemoryMutationKind.ADDED -> memorySavedSnackbar
+            MemoryMutationKind.UPDATED -> memoryUpdatedSnackbar
+            MemoryMutationKind.DELETED -> memoryRemovedSnackbar
+            MemoryMutationKind.NOOP -> ""
+        }
+        val short = summary.trim().take(48)
+        return if (short.isNotEmpty() && prefix.isNotEmpty()) "$prefix: $short" else prefix
     }
 }
 
@@ -483,6 +586,15 @@ val EnglishStrings = AppStrings(
     mobileDataWaitForWifiBtn = "Wait for Wi-Fi",
     mobileDataProceedAnywayBtn = "Download on Mobile Data",
     offlineDownloadBlockedToast = "No internet connection — connect to Wi-Fi to download Harmony AI.",
+    hwRamRequiredTitle = "12 GB RAM Required",
+    hwRamRequiredBodyFallback = "Harmony's full offline AI needs at least 12 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model.",
+    hwTryInteractiveDemoCta = "Try Interactive Demo",
+    hwLoadSmallerCustomModelLink = "Load a smaller custom model",
+    hwCpuSlowNoticeTitle = "CPU-Only Mode (Slower Replies)",
+    hwCpuSlowNoticeBody = "A supported Snapdragon 8 Elite or 8 Gen 5 AI chip is recommended. On this device, Harmony runs on the main processor and replies will be noticeably slower — try the interactive demo first before downloading ~21 GB.",
+    hwCpuSlowDialogTitle = "Download ~21 GB for CPU Mode?",
+    hwCpuSlowDialogBody = "Without a supported Snapdragon AI accelerator, generating answers on the main processor is significantly slower and uses more battery. Preview the interactive demo first, or continue downloading ~21 GB.",
+    hwCpuSlowProceedAnywayBtn = "Download Anyway (~21 GB)",
     consentCameraTitle = FeatureConsentType.CAMERA.title,
     consentCameraBody = FeatureConsentType.CAMERA.disclosure,
     consentCameraConfirm = FeatureConsentType.CAMERA.positiveLabel,
@@ -530,6 +642,36 @@ val EnglishStrings = AppStrings(
     customInstructionsTitle = "About You & Instructions",
     customInstructionsPlaceholder = "e.g., Reply in Arabic when I write in Arabic; keep answers practical",
     voiceSpeedLabel = "Voice Speed",
+    memory = MemoryStrings(
+        sectionTitle = "Memory & Rules",
+        sectionSubtitle = "Saved privately on your phone — never uploaded or sent to web search",
+        enabledTitle = "Remember my preferences",
+        enabledSubtitle = "Use your saved rules and helpful context across chats",
+        autoLearnTitle = "Learn from my corrections",
+        autoLearnSubtitle = "Automatically save preferences when you correct Harmony (idle only)",
+        tabAll = "All",
+        tabRules = "Rules",
+        tabPreferences = "Preferences",
+        tabAboutMe = "About Me",
+        tabLearned = "Learned",
+        addBtn = "Add",
+        exportJsonBtn = "Export JSON",
+        clearAllBtn = "Clear All Memories",
+        clearAllTitle = "Clear all saved memories?",
+        clearAllBody = "This removes all saved rules, preferences, and learned items from your phone. Your chat history stays untouched.",
+        emptyHint = "No saved rules or preferences yet. Tell Harmony \"remember that…\" in chat or tap Add.",
+        addDialogTitle = "Add Memory or Rule",
+        editDialogTitle = "Edit Memory or Rule",
+        contentPlaceholder = "e.g., Keep answers concise and use SAR (⃁) for prices",
+        pinRuleLabel = "Pin as always-on rule",
+        savedSnackbar = "Saved to Memory",
+        updatedSnackbar = "Updated in Memory",
+        removedSnackbar = "Removed from Memory",
+        exportedToast = "Memories copied as JSON",
+        tempChatToggleDesc = "Temporary chat",
+        tempChatActiveBanner = "Temporary Chat · Nothing saved or recalled",
+        tempChatTag = "Temporary",
+    ),
     webResearchSectionTitle = "Web Research",
     webResearchSectionSubtitle = "100% free, zero-key, instant out of the box — strictly opt-in",
     webResearchToggleTitle = "Web Research (DuckDuckGo + Wikipedia · Free)",
@@ -702,6 +844,15 @@ val ArabicStrings = AppStrings(
     mobileDataWaitForWifiBtn = "الانتظار حتى Wi-Fi",
     mobileDataProceedAnywayBtn = "التحميل عبر بيانات الجوال",
     offlineDownloadBlockedToast = "لا يوجد اتصال بالإنترنت — اتصل بشبكة Wi-Fi لبدء التحميل.",
+    hwRamRequiredTitle = "يتطلب ذاكرة 12 GB RAM",
+    hwRamRequiredBodyFallback = "يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 12 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.",
+    hwTryInteractiveDemoCta = "تجربة المعاينة التفاعلية",
+    hwLoadSmallerCustomModelLink = "تحميل نموذج مخصص أصغر",
+    hwCpuSlowNoticeTitle = "وضع المعالج فقط (ردود أبطأ)",
+    hwCpuSlowNoticeBody = "يُنصح بجهاز مزوّد بشريحة Snapdragon 8 Elite أو 8 Gen 5 للذكاء الاصطناعي. على هذا الجهاز سيعمل هارموني على المعالج الرئيسي وستكون الردود أبطأ بشكل ملحوظ — جرّب المعاينة التفاعلية أولاً قبل تحميل ~21 GB.",
+    hwCpuSlowDialogTitle = "تحميل ~21 GB لوضع المعالج؟",
+    hwCpuSlowDialogBody = "بدون مسرّع الذكاء الاصطناعي المدعوم من Snapdragon، سيكون توليد الإجابات على المعالج الرئيسي أبطأ بشكل ملحوظ ويستهلك طاقة أكبر. يمكنك تجربة المعاينة التفاعلية أولاً أو المتابعة لتحميل ~21 GB.",
+    hwCpuSlowProceedAnywayBtn = "متابعة التحميل (~21 GB)",
     consentCameraTitle = "استخدام الكاميرا مع هارموني",
     consentCameraBody = "يفتح هارموني تطبيق الكاميرا في هاتفك لالتقاط صورة. تتم معالجة الصور بخصوصية تامة على جهازك ولا تُرفع لأي خادم، ولا يطلب التطبيق صلاحية الكاميرا في الخلفية.",
     consentCameraConfirm = "متابعة إلى الكاميرا",
@@ -749,6 +900,36 @@ val ArabicStrings = AppStrings(
     customInstructionsTitle = "نبذة عنك وتعليمات مخصصة",
     customInstructionsPlaceholder = "مثال: أجب بالعربية عندما أكتب بالعربية؛ اجعل الإجابات عملية ومختصرة",
     voiceSpeedLabel = "سرعة الصوت",
+    memory = MemoryStrings(
+        sectionTitle = "الذاكرة والقواعد",
+        sectionSubtitle = "محفوظة بخصوصية على جهازك فقط — لا تُرفع أبداً ولا تُرسل لبحث الويب",
+        enabledTitle = "تذكّر تفضيلاتي",
+        enabledSubtitle = "استخدام قواعدك وسياقك المحفوظ عبر المحادثات",
+        autoLearnTitle = "التعلّم من تصحيحاتي",
+        autoLearnSubtitle = "حفظ تفضيلاتك تلقائياً عند تصحيح هارموني (أثناء الخمول فقط)",
+        tabAll = "الكل",
+        tabRules = "القواعد",
+        tabPreferences = "التفضيلات",
+        tabAboutMe = "عنّي",
+        tabLearned = "مُتعلَّم",
+        addBtn = "إضافة",
+        exportJsonBtn = "تصدير JSON",
+        clearAllBtn = "مسح الذاكرة",
+        clearAllTitle = "مسح جميع الذكريات المحفوظة؟",
+        clearAllBody = "سيؤدي هذا إلى حذف جميع القواعد والتفضيلات والعناصر المتعلَّمة من جهازك، مع إبقاء سجل المحادثات دون تغيير.",
+        emptyHint = "لا توجد قواعد أو تفضيلات محفوظة بعد. قل لهارموني «تذكّر أن…» في المحادثة أو اضغط إضافة.",
+        addDialogTitle = "إضافة ذاكرة أو قاعدة",
+        editDialogTitle = "تعديل الذاكرة أو القاعدة",
+        contentPlaceholder = "مثال: اجعل الردود مختصرة واستخدم الريال السعودي (⃁)",
+        pinRuleLabel = "تثبيت كقاعدة دائمة",
+        savedSnackbar = "تم الحفظ في الذاكرة",
+        updatedSnackbar = "تم تحديث الذاكرة",
+        removedSnackbar = "تم الحذف من الذاكرة",
+        exportedToast = "تم نسخ الذاكرة بصيغة JSON",
+        tempChatToggleDesc = "محادثة مؤقتة",
+        tempChatActiveBanner = "محادثة مؤقتة · لا يُحفظ شيء ولا تُستخدم الذاكرة",
+        tempChatTag = "مؤقتة",
+    ),
     webResearchSectionTitle = "بحث الويب",
     webResearchSectionSubtitle = "مجاني بالكامل بدون مفتاح أو حساب — اختياري بالكامل",
     webResearchToggleTitle = "بحث الويب (DuckDuckGo + Wikipedia · مجاني)",

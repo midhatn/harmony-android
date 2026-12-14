@@ -24,6 +24,7 @@ data class ConversationSummary(
     val draftText: String = "",
     val compactedSummary: String = "",
     val compactedUpToSeq: Int = -1,
+    val memorySnapshot: String = "",
 )
 
 @Immutable
@@ -48,6 +49,7 @@ data class StoredMessage(
     val redacted: Boolean = false,
     val flagCategory: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
+    val recalledContext: String = "",
 )
 
 /**
@@ -59,10 +61,14 @@ data class StoredMessage(
  *   and lossless in-place compaction metadata (`compacted_summary`, `compacted_up_to_seq`).
  */
 class ChatHistoryStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+    SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION),
+    MemoryStoreBackend {
 
     @Volatile
     private var ftsReady: Boolean = true
+
+    @Volatile
+    private var memoryFtsMode: Int = MEM_FTS_5 // 5 = FTS5, 4 = FTS4, 0 = LIKE fallback
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -86,7 +92,8 @@ class ChatHistoryStore(context: Context) :
                 pinned INTEGER NOT NULL DEFAULT 0,
                 draft_text TEXT NOT NULL DEFAULT '',
                 compacted_summary TEXT NOT NULL DEFAULT '',
-                compacted_up_to_seq INTEGER NOT NULL DEFAULT -1
+                compacted_up_to_seq INTEGER NOT NULL DEFAULT -1,
+                memory_snapshot TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
         )
@@ -112,7 +119,8 @@ class ChatHistoryStore(context: Context) :
                 flagged INTEGER NOT NULL DEFAULT 0,
                 redacted INTEGER NOT NULL DEFAULT 0,
                 flag_category TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                recalled_context TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
         )
@@ -120,6 +128,7 @@ class ChatHistoryStore(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_conv_pinned_updated ON conversations(pinned DESC, updated_at DESC)")
         ftsReady = ensureFtsTable(db)
+        ensureMemoriesSchema(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -146,6 +155,11 @@ class ChatHistoryStore(context: Context) :
             addColumnIfMissing(db, "messages", "sources_json", "TEXT NOT NULL DEFAULT '[]'")
             addColumnIfMissing(db, "messages", "agent_summary", "TEXT NOT NULL DEFAULT ''")
         }
+        if (oldVersion < 4) {
+            addColumnIfMissing(db, "conversations", "memory_snapshot", "TEXT NOT NULL DEFAULT ''")
+            addColumnIfMissing(db, "messages", "recalled_context", "TEXT NOT NULL DEFAULT ''")
+            ensureMemoriesSchema(db)
+        }
     }
 
     fun upsertConversation(summary: ConversationSummary) {
@@ -162,6 +176,7 @@ class ChatHistoryStore(context: Context) :
             put("draft_text", summary.draftText)
             put("compacted_summary", summary.compactedSummary)
             put("compacted_up_to_seq", summary.compactedUpToSeq)
+            put("memory_snapshot", summary.memorySnapshot)
         }
         db.insertWithOnConflict("conversations", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -233,6 +248,15 @@ class ChatHistoryStore(context: Context) :
         val cv = ContentValues().apply {
             put("compacted_summary", summary)
             put("compacted_up_to_seq", upToSeq)
+        }
+        db.update("conversations", cv, "id = ?", arrayOf(convId))
+    }
+
+    fun saveMemorySnapshot(convId: String, memorySnapshot: String) {
+        if (convId.isBlank()) return
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("memory_snapshot", memorySnapshot)
         }
         db.update("conversations", cv, "id = ?", arrayOf(convId))
     }
@@ -480,6 +504,7 @@ class ChatHistoryStore(context: Context) :
                 put("draft_text", summary.draftText)
                 put("compacted_summary", summary.compactedSummary)
                 put("compacted_up_to_seq", summary.compactedUpToSeq)
+                put("memory_snapshot", summary.memorySnapshot)
             }
             db.insertWithOnConflict("conversations", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             for (m in messages) {
@@ -529,6 +554,7 @@ class ChatHistoryStore(context: Context) :
             put("redacted", if (m.redacted) 1 else 0)
             put("flag_category", m.flagCategory)
             put("created_at", m.createdAtMs)
+            put("recalled_context", m.recalledContext)
         }
         db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         if (ftsReady) {
@@ -553,7 +579,7 @@ class ChatHistoryStore(context: Context) :
             """
             SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at, c.model_profile,
                             c.prompt_tokens, c.completion_tokens, c.pinned, c.draft_text,
-                            c.compacted_summary, c.compacted_up_to_seq
+                            c.compacted_summary, c.compacted_up_to_seq, c.memory_snapshot
             FROM conversations c
             LEFT JOIN messages m ON m.conv_id = c.id
             WHERE c.title LIKE ? OR m.content LIKE ?
@@ -575,6 +601,7 @@ class ChatHistoryStore(context: Context) :
         draftText = c.getString(8) ?: "",
         compactedSummary = c.getString(9) ?: "",
         compactedUpToSeq = c.getInt(10),
+        memorySnapshot = c.getString(11) ?: "",
     )
 
     private fun readMessageRow(c: Cursor): StoredMessage = StoredMessage(
@@ -598,6 +625,329 @@ class ChatHistoryStore(context: Context) :
         redacted = c.getInt(17) != 0,
         flagCategory = c.getString(18) ?: "",
         createdAtMs = c.getLong(19),
+        recalledContext = c.getString(20) ?: "",
+    )
+
+    // ---- On-Device Memory & Rules SQLite FTS5/FTS4 Store (`MemoryStoreBackend`) ----
+
+    private fun ensureMemoriesSchema(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                normalized_text TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.85,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                source_chat_id TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                superseded_by TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_active_sort ON memories(active, pinned DESC, category, updated_at DESC)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_hash ON memories(content_hash) WHERE active = 1")
+        memoryFtsMode = ensureMemoriesFtsTable(db)
+    }
+
+    private fun ensureMemoriesFtsTable(db: SQLiteDatabase): Int {
+        val fts5Diag = runCatching {
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(" +
+                    "mem_id UNINDEXED, category UNINDEXED, normalized_text, tokenize='unicode61 remove_diacritics 2')",
+            )
+            true
+        }.getOrDefault(false)
+        if (fts5Diag) return MEM_FTS_5
+
+        val fts5Plain = runCatching {
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category UNINDEXED, normalized_text)",
+            )
+            true
+        }.getOrDefault(false)
+        if (fts5Plain) return MEM_FTS_5
+
+        val fts4Ok = runCatching {
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts4(" +
+                    "mem_id, category, normalized_text, notindexed=mem_id, notindexed=category)",
+            )
+            true
+        }.getOrDefault(false)
+        return if (fts4Ok) MEM_FTS_4 else MEM_FTS_NONE
+    }
+
+    override fun upsertMemory(item: MemoryItem) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("id", item.id)
+                put("category", item.category.wire)
+                put("content", item.content)
+                put("normalized_text", item.normalizedText)
+                put("content_hash", item.contentHash)
+                put("confidence", item.confidence)
+                put("pinned", if (item.pinned) 1 else 0)
+                put("source_chat_id", item.sourceChatId)
+                put("created_at", item.createdAtMs)
+                put("updated_at", item.updatedAtMs)
+                put("last_used_at", item.lastUsedAtMs)
+                put("use_count", item.useCount)
+                put("active", if (item.active) 1 else 0)
+                put("superseded_by", item.supersededBy)
+            }
+            db.insertWithOnConflict("memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            syncMemoryFtsInTx(db, item)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun getMemoryById(id: String): MemoryItem? {
+        val db = readableDatabase
+        db.rawQuery("SELECT $MEM_COLUMNS FROM memories WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
+            return if (c.moveToFirst()) readMemoryRow(c) else null
+        }
+    }
+
+    override fun findActiveMemoryByHash(contentHash: String): MemoryItem? {
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT $MEM_COLUMNS FROM memories WHERE active = 1 AND content_hash = ? LIMIT 1",
+            arrayOf(contentHash),
+        ).use { c ->
+            return if (c.moveToFirst()) readMemoryRow(c) else null
+        }
+    }
+
+    override fun listActiveMemories(limit: Int): List<MemoryItem> {
+        val db = readableDatabase
+        val bounded = limit.coerceIn(1, MemoryRepository.MAX_ACTIVE_MEMORIES)
+        val out = ArrayList<MemoryItem>()
+        db.rawQuery(
+            "SELECT $MEM_COLUMNS FROM memories WHERE active = 1 ORDER BY pinned DESC, updated_at DESC, id ASC LIMIT ?",
+            arrayOf(bounded.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out += readMemoryRow(c)
+        }
+        return out
+    }
+
+    override fun searchMemoriesFts(ftsQuery: String, rawQuery: String, limit: Int): List<FtsMemoryHit> {
+        val db = readableDatabase
+        val bounded = limit.coerceIn(1, 50)
+        if (memoryFtsMode == MEM_FTS_5 && ftsQuery.isNotBlank()) {
+            val ftsHits = runCatching {
+                val out = ArrayList<FtsMemoryHit>(bounded)
+                db.rawQuery(
+                    """
+                    SELECT $MEM_COLUMNS_PREFIXED, bm25(memories_fts) AS rank_score
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.mem_id
+                    WHERE m.active = 1 AND memories_fts MATCH ?
+                    ORDER BY rank_score ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(ftsQuery, bounded.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out += FtsMemoryHit(item = readMemoryRow(c), bm25Raw = c.getDouble(14))
+                    }
+                }
+                out
+            }.getOrNull()
+            if (ftsHits != null) return ftsHits
+        }
+
+        if (memoryFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
+            val fts4Hits = runCatching {
+                val out = ArrayList<FtsMemoryHit>(bounded)
+                db.rawQuery(
+                    """
+                    SELECT $MEM_COLUMNS_PREFIXED
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.mem_id
+                    WHERE m.active = 1 AND memories_fts MATCH ?
+                    ORDER BY m.pinned DESC, m.updated_at DESC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(ftsQuery, bounded.toString()),
+                ).use { c ->
+                    var rank = 0
+                    while (c.moveToNext()) {
+                        rank++
+                        out += FtsMemoryHit(item = readMemoryRow(c), bm25Raw = -(1.0 / rank))
+                    }
+                }
+                out
+            }.getOrNull()
+            if (fts4Hits != null) return fts4Hits
+        }
+
+        // Safe LIKE fallback when FTS table is unavailable
+        val tokens = ArabicTextNormalizer.tokenize(rawQuery).take(5)
+        if (tokens.isEmpty()) return emptyList()
+        val whereClause = tokens.joinToString(" OR ") { "normalized_text LIKE ?" }
+        val args = tokens.map { "%$it%" }.toTypedArray() + bounded.toString()
+        val out = ArrayList<FtsMemoryHit>(bounded)
+        db.rawQuery(
+            "SELECT $MEM_COLUMNS FROM memories WHERE active = 1 AND ($whereClause) ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+            args,
+        ).use { c ->
+            var rank = 0
+            while (c.moveToNext()) {
+                rank++
+                out += FtsMemoryHit(item = readMemoryRow(c), bm25Raw = -(1.0 / rank))
+            }
+        }
+        return out
+    }
+
+    override fun softInvalidateMemory(id: String, supersededBy: String, nowMs: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("active", 0)
+                put("superseded_by", supersededBy)
+                put("updated_at", nowMs)
+            }
+            db.update("memories", cv, "id = ?", arrayOf(id))
+            if (memoryFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(id)) }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun reactivateMemory(id: String, nowMs: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val existing = getMemoryById(id)
+            if (existing != null) {
+                val cv = ContentValues().apply {
+                    put("active", 1)
+                    put("superseded_by", "")
+                    put("updated_at", nowMs)
+                }
+                db.update("memories", cv, "id = ?", arrayOf(id))
+                syncMemoryFtsInTx(db, existing.copy(active = true, supersededBy = "", updatedAtMs = nowMs))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun markMemoriesUsed(ids: List<String>, nowMs: Long) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (id in ids) {
+                db.execSQL(
+                    "UPDATE memories SET use_count = use_count + 1, last_used_at = ? WHERE id = ? AND active = 1",
+                    arrayOf(nowMs, id),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun deleteMemoryPermanently(id: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (memoryFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(id)) }
+            }
+            db.delete("memories", "id = ?", arrayOf(id))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun clearAllMemories() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (memoryFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("memories_fts", null, null) }
+            }
+            db.delete("memories", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun pruneActiveMemoriesToCap(maxActive: Int) {
+        val db = writableDatabase
+        val count = db.rawQuery("SELECT COUNT(*) FROM memories WHERE active = 1", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        val overflow = count - maxActive
+        if (overflow <= 0) return
+        val victims = ArrayList<String>(overflow)
+        db.rawQuery(
+            "SELECT id FROM memories WHERE active = 1 AND pinned = 0 ORDER BY last_used_at ASC, use_count ASC, created_at ASC LIMIT ?",
+            arrayOf(overflow.toString()),
+        ).use { c ->
+            while (c.moveToNext()) victims += c.getString(0)
+        }
+        val now = System.currentTimeMillis()
+        for (vid in victims) {
+            softInvalidateMemory(vid, supersededBy = "cap_prune", nowMs = now)
+        }
+    }
+
+    private fun syncMemoryFtsInTx(db: SQLiteDatabase, item: MemoryItem) {
+        if (memoryFtsMode == MEM_FTS_NONE) return
+        runCatching {
+            db.delete("memories_fts", "mem_id = ?", arrayOf(item.id))
+            if (item.active && item.normalizedText.isNotBlank()) {
+                val ftsCv = ContentValues().apply {
+                    put("mem_id", item.id)
+                    put("category", item.category.wire)
+                    put("normalized_text", item.normalizedText)
+                }
+                db.insert("memories_fts", null, ftsCv)
+            }
+        }.onFailure {
+            memoryFtsMode = MEM_FTS_NONE
+        }
+    }
+
+    private fun readMemoryRow(c: Cursor): MemoryItem = MemoryItem(
+        id = c.getString(0),
+        category = MemoryCategory.fromWire(c.getString(1) ?: "FACT"),
+        content = c.getString(2) ?: "",
+        normalizedText = c.getString(3) ?: "",
+        contentHash = c.getString(4) ?: "",
+        confidence = c.getDouble(5),
+        pinned = c.getInt(6) != 0,
+        sourceChatId = c.getString(7) ?: "",
+        createdAtMs = c.getLong(8),
+        updatedAtMs = c.getLong(9),
+        lastUsedAtMs = c.getLong(10),
+        useCount = c.getInt(11),
+        active = c.getInt(12) != 0,
+        supersededBy = c.getString(13) ?: "",
     )
 
     private fun ensureFtsTable(db: SQLiteDatabase): Boolean {
@@ -637,17 +987,30 @@ class ChatHistoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "harmony_chat_history.db"
-        const val DB_VERSION = 3
+        const val DB_VERSION = 4
         const val DEFAULT_PAGE_SIZE = 60
+
+        private const val MEM_FTS_5 = 5
+        private const val MEM_FTS_4 = 4
+        private const val MEM_FTS_NONE = 0
 
         private const val CONV_COLUMNS =
             "id, title, created_at, updated_at, model_profile, prompt_tokens, completion_tokens, " +
-                "pinned, draft_text, compacted_summary, compacted_up_to_seq"
+                "pinned, draft_text, compacted_summary, compacted_up_to_seq, memory_snapshot"
 
         private const val MSG_COLUMNS =
             "id, conv_id, seq, role, content, reasoning, thinking_ms, " +
                 "tool_calls_json, attachment_labels, media_refs_json, sources_json, agent_summary, " +
-                "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, flag_category, created_at"
+                "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, flag_category, " +
+                "created_at, recalled_context"
+
+        private const val MEM_COLUMNS =
+            "id, category, content, normalized_text, content_hash, confidence, pinned, " +
+                "source_chat_id, created_at, updated_at, last_used_at, use_count, active, superseded_by"
+
+        private const val MEM_COLUMNS_PREFIXED =
+            "m.id, m.category, m.content, m.normalized_text, m.content_hash, m.confidence, m.pinned, " +
+                "m.source_chat_id, m.created_at, m.updated_at, m.last_used_at, m.use_count, m.active, m.superseded_by"
 
         private val FTS_TOKEN_RE = Regex("[\\p{L}\\p{N}_]+")
         private val FTS_RESERVED = setOf("AND", "OR", "NOT", "NEAR")

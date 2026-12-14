@@ -15,4 +15,13 @@
     <string name="notif_channel_engine_desc">Persistent status and stop controls while the local on-device AI engine is active.</string>
     <string name="notif_channel_download_name">Model Downloads</string>
     <string name="notif_channel_download_desc">Progress notifications for resumable Hugging Face model downloads.</string>
+    <string name="hw_gate_ram_required_title">12 GB RAM Required</string>
+    <string name="hw_gate_ram_required_body">Your phone has %1$s of memory. Harmony\'s full offline AI needs at least 12 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model.</string>
+    <string name="hw_gate_try_demo_cta">Try Interactive Demo</string>
+    <string name="hw_gate_load_smaller_model_link">Load a smaller custom model</string>
+    <string name="hw_gate_cpu_slow_title">CPU-Only Mode (Slower Replies)</string>
+    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite or 8 Gen 5 AI chip is recommended. On this device, Harmony runs on the main processor and replies will be noticeably slower — try the interactive demo first before downloading ~21 GB.</string>
+    <string name="hw_gate_cpu_slow_dialog_title">Download ~21 GB for CPU Mode?</string>
+    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, generating answers on the main processor is significantly slower and uses more battery. Preview the interactive demo first, or continue downloading ~21 GB.</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~21 GB)</string>
 </resources>
