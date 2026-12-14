@@ -3,6 +3,8 @@ package com.harmony.qwen4.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,11 +21,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
@@ -73,9 +78,11 @@ fun ModelsScreen(
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
+    onBack: () -> Unit = {},
 ) {
     var showCellularConfirm by remember { mutableStateOf(false) }
     var showCustomModelDialog by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val safPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -91,319 +98,402 @@ fun ModelsScreen(
     val partialByName = remember(state.localFiles) {
         state.localFiles.filter { it.isPartial }.associateBy { it.file.name.removeSuffix(".part") }
     }
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
+        val hasCustom = state.activeCustomProfileId.isNotBlank() &&
+            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+        hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+    }
+    val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
+    val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
+    val totalSessionFiles = state.prefixCacheSummary.fileCount + state.stateCacheSummary.fileCount
+    val totalSessionBytes = state.prefixCacheSummary.totalBytes + state.stateCacheSummary.totalBytes
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Clean Top Bar (Back | Models & Storage | Refresh)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to chat")
+            }
+            Text(
+                text = "Models & Storage",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
+            )
+            IconButton(
+                onClick = {
+                    vm.refreshRemoteManifest()
+                    vm.refreshLocalModels()
+                    onToast("Refreshing storage & catalog…")
+                },
+                modifier = Modifier.size(44.dp),
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 1. Storage & Status Hero Card (plain English)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (hasTrunk) Icons.Default.CheckCircle else Icons.Default.CloudDownload,
+                                contentDescription = null,
+                                tint = if (hasTrunk) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
                             Text(
-                                text = "Official Model Repository",
+                                text = if (hasTrunk) "Qwen4 is ready offline" else "Download Qwen4 to get started",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Text(
-                                text = ModelCatalog.HF_REPO_ID,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
                         }
-                        IconButton(onClick = {
-                            vm.refreshRemoteManifest()
-                            vm.refreshLocalModels()
-                            onToast("Refreshing manifest & storage…")
-                        }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh catalog")
-                        }
-                    }
-
-                    Text(
-                        text = state.socProfile.badgeLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = socTierColor(state.socProfile.tier),
-                    )
-                    if (state.socProfile.betaNote.isNotBlank()) {
                         Text(
-                            text = state.socProfile.betaNote,
-                            style = MaterialTheme.typography.labelSmall,
+                            text = String.format("%.1f GB used · %.0f GB free", usedGb, freeGb),
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    }
-                    val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
-                    val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
-                    Text(
-                        text = String.format(
-                            "Native F2FS (no_backup/models): %.2f GiB used • %.1f GiB free",
-                            usedGb,
-                            freeGb,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "Direct F2FS storage delivers full UFS 4.1 O_DIRECT throughput with zero storage permissions.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "Engram Choice: Compact Q4 (10.57 GB · 95.5% Top-1, 0.015 KL, 1.87× RAM cache) or Max Intelligence INT8 (21.14 GB · 96.0% Top-1, 0.010 KL).",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Wi-Fi Only (8-Stream Parallel Range)",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = state.wifiOnlyDownloads,
-                            onCheckedChange = { checked ->
-                                if (!checked) {
-                                    showCellularConfirm = true
-                                } else {
-                                    vm.setWifiOnlyDownloads(true)
-                                }
-                            },
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { safPicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Import (SAF)")
-                        }
-                        if (state.storageSummary.orphanTempCount > 0) {
-                            OutlinedButton(
-                                onClick = {
-                                    vm.cleanOrphanTempFiles()
-                                    onToast("Cleaning orphan temp files…")
-                                },
-                            ) {
-                                Text("Clean ${state.storageSummary.orphanTempCount} Temp")
-                            }
-                        }
-                    }
-                    if (state.prefixCacheSummary.fileCount > 0) {
-                        OutlinedButton(
-                            onClick = {
-                                vm.clearPrefixCache()
-                                onToast("Clearing Q4PC prefix cache…")
-                            },
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                "Clear Prefix Cache (${state.prefixCacheSummary.fileCount} files • ${formatBytes(state.prefixCacheSummary.totalBytes)})",
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Download on Wi-Fi only", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "Saves mobile data on large packs",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.wifiOnlyDownloads,
+                                onCheckedChange = { checked ->
+                                    if (!checked) {
+                                        showCellularConfirm = true
+                                    } else {
+                                        vm.setWifiOnlyDownloads(true)
+                                    }
+                                },
                             )
                         }
-                    }
+                        if (!hasTrunk) {
+                            Button(
+                                onClick = {
+                                    onRequestNotifications()
+                                    vm.startOneTapOnboardingDownload()
+                                    onToast("Downloading Qwen4 offline bundle…")
+                                },
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Download Missing Core Files")
+                            }
+                        }
 
-                    state.manifestNotice?.let { notice ->
-                        Text(notice, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
-                    }
-                    state.importBanner?.let { banner ->
-                        Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
-                    }
-                    state.verifyBanner?.let { banner ->
-                        Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        state.manifestNotice?.let { notice ->
+                            Text(notice, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                        }
+                        state.importBanner?.let { banner ->
+                            Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                        }
+                        state.verifyBanner?.let { banner ->
+                            Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }
-        }
 
-        // Graceful V4 -> V5-A Migration Banner (shown only when user has V4 installed without V5-A)
-        if (state.v4Migration.showBanner) {
+            // Graceful V4 -> V5-A Upgrade Banner (shown only when V4 installed without V5-A)
+            if (state.v4Migration.showBanner) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (state.v4Migration.v5aLiveDownloadable) {
+                                    "New Qwen4 V5-A Upgrade Available"
+                                } else {
+                                    "Qwen4 V4 Active · V5-A Ready"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                text = state.v4Migration.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (state.v4Migration.v5aLiveDownloadable) {
+                                    Button(
+                                        onClick = {
+                                            onRequestNotifications()
+                                            onToast(vm.startV5aUpgrade())
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Upgrade")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            vm.refreshRemoteManifest()
+                                            onToast("Checking for V5-A release…")
+                                        },
+                                    ) {
+                                        Text("Check Updates")
+                                    }
+                                }
+                                TextButton(onClick = { vm.dismissV4MigrationBanner() }) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Core Components Header
+            item {
+                Text(
+                    text = "Core Components",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                )
+            }
+
+            items(state.catalog, key = { it.id }) { artifact ->
+                val installed = installedByName[artifact.filename]
+                val partial = partialByName[artifact.filename]
+                val dl = state.downloads[artifact.filename]
+                val isSelectedTrunk = artifact.role == ModelRole.TRUNK &&
+                    state.activeCustomProfileId.isBlank() &&
+                    state.selectedModelFile == artifact.filename
+                val isOverlayReady = artifact.role == ModelRole.OVERLAY &&
+                    installed?.file?.let { ModelRepository.isOverlayReady(it) } == true
+
+                ModelArtifactCard(
+                    artifact = artifact,
+                    installedFile = installed?.file,
+                    installedBytes = installed?.sizeBytes,
+                    partialBytes = partial?.sizeBytes,
+                    downloadState = dl,
+                    isSelectedTrunk = isSelectedTrunk,
+                    isOverlayReady = isOverlayReady,
+                    swiftOverlayEnabled = state.swiftOverlayEnabled,
+                    showTechnicalDetails = showAdvanced,
+                    onToggleSwiftOverlay = { enabled ->
+                        vm.setSwiftOverlayEnabled(enabled)
+                        onToast(
+                            if (state.telemetry.running) {
+                                "Swift Mode ${if (enabled) "enabled" else "disabled"} — restart engine to apply"
+                            } else {
+                                "Swift Mode ${if (enabled) "enabled" else "disabled"}"
+                            },
+                        )
+                    },
+                    onDownload = {
+                        onRequestNotifications()
+                        vm.startArtifactDownload(artifact)
+                    },
+                    onCancel = { vm.cancelArtifactDownload(artifact.filename) },
+                    onSelectTrunk = {
+                        vm.selectActiveTrunk(artifact.filename)
+                        onToast("Selected ${friendlyArtifactTitle(artifact)}")
+                    },
+                    onVerify = {
+                        installed?.file?.let { vm.verifyLocalArtifact(it, artifact.sha256) }
+                    },
+                    onDelete = {
+                        installed?.file?.let {
+                            vm.deleteLocalArtifact(it)
+                            onToast("Removed ${friendlyArtifactTitle(artifact)}")
+                        }
+                    },
+                )
+            }
+
+            // 3. Collapsible Advanced & Custom Models (BYOM) card at bottom (100% intact!)
             item {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 18.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = if (state.v4Migration.v5aLiveDownloadable) {
-                                "Harmony V5-A Upgrade Available (V4 Still Supported)"
-                            } else {
-                                "Harmony V4 Active · V5-A Ready"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                        Text(
-                            text = state.v4Migration.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (state.v4Migration.v5aLiveDownloadable) {
-                                Button(
-                                    onClick = {
-                                        onRequestNotifications()
-                                        onToast(vm.startV5aUpgrade())
-                                    },
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAdvanced = !showAdvanced },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Advanced & Custom Models (BYOM)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Import files, load custom .q4rm / .q4e weights, verify & clean caches",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (showAdvanced) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            Text(
+                                text = "${state.socProfile.badgeLabel} · ${ModelCatalog.HF_REPO_ID}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = socTierColor(state.socProfile.tier),
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { safPicker.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.weight(1f),
                                 ) {
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Upgrade to V5-A")
+                                    Text("Import File")
                                 }
-                            } else {
+                                if (state.storageSummary.orphanTempCount > 0) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            vm.cleanOrphanTempFiles()
+                                            onToast("Cleaning temporary files…")
+                                        },
+                                    ) {
+                                        Text("Clean ${state.storageSummary.orphanTempCount} Temp")
+                                    }
+                                }
+                            }
+
+                            if (totalSessionFiles > 0) {
                                 OutlinedButton(
                                     onClick = {
-                                        vm.refreshRemoteManifest()
-                                        onToast("Checking HF manifest.json for V5-A release…")
+                                        vm.clearSessionCache()
+                                        onToast("Clearing saved session caches…")
                                     },
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("Check Manifest")
+                                    Text("Clear Session Cache ($totalSessionFiles files · ${formatBytes(totalSessionBytes)})")
                                 }
                             }
-                            TextButton(onClick = { vm.dismissV4MigrationBanner() }) {
-                                Text("Dismiss")
+
+                            CustomModelsSectionCard(
+                                profiles = state.customProfiles,
+                                activeCustomProfileId = state.activeCustomProfileId,
+                                engineRunning = state.telemetry.running,
+                                onOpenLoadDialog = { showCustomModelDialog = true },
+                                onActivateProfile = { profile ->
+                                    vm.activateCustomProfile(profile.id)
+                                    onToast(
+                                        if (state.telemetry.running) {
+                                            "Selected BYOM '${profile.displayName}' — restart engine in Settings to apply"
+                                        } else {
+                                            "Active BYOM: ${profile.displayName} (Locked Harmony Engine)"
+                                        },
+                                    )
+                                },
+                                onSwitchToOfficial = {
+                                    vm.switchToOfficialHarmonyModel()
+                                    onToast(
+                                        if (state.telemetry.running) {
+                                            "Switched to Official Harmony — restart engine to apply"
+                                        } else {
+                                            "Switched to Official Harmony Catalog"
+                                        },
+                                    )
+                                },
+                                onDeleteProfile = { profile ->
+                                    vm.deleteCustomProfile(profile.id)
+                                    onToast("Deleted BYOM profile '${profile.displayName}'")
+                                },
+                            )
+
+                            if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE) {
+                                var extPath by remember(state.customExternalModelDir) {
+                                    mutableStateOf(state.customExternalModelDir)
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "Sideload Flavor: Zero-Copy External Model Folder",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        OutlinedTextField(
+                                            value = extPath,
+                                            onValueChange = { extPath = it },
+                                            label = { Text("Optional external directory path") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Button(onClick = {
+                                            vm.setCustomExternalDir(extPath)
+                                            onToast("Updated external scan directory")
+                                        }) {
+                                            Text("Scan External Folder")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-
-        // Custom Model (BYOM · Locked Harmony Engine) section
-        item {
-            CustomModelsSectionCard(
-                profiles = state.customProfiles,
-                activeCustomProfileId = state.activeCustomProfileId,
-                engineRunning = state.telemetry.running,
-                onOpenLoadDialog = { showCustomModelDialog = true },
-                onActivateProfile = { profile ->
-                    vm.activateCustomProfile(profile.id)
-                    onToast(
-                        if (state.telemetry.running) {
-                            "Selected BYOM '${profile.displayName}' — restart engine to apply"
-                        } else {
-                            "Active BYOM: ${profile.displayName} (Locked Harmony Engine)"
-                        },
-                    )
-                },
-                onSwitchToOfficial = {
-                    vm.switchToOfficialHarmonyModel()
-                    onToast(
-                        if (state.telemetry.running) {
-                            "Switched to Official Harmony — restart engine to apply"
-                        } else {
-                            "Switched to Official Harmony Catalog"
-                        },
-                    )
-                },
-                onDeleteProfile = { profile ->
-                    vm.deleteCustomProfile(profile.id)
-                    onToast("Deleted BYOM profile '${profile.displayName}'")
-                },
-            )
-        }
-
-        // Optional sideload-flavor zero-copy external folder picker
-        if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE) {
-            item {
-                var extPath by remember(state.customExternalModelDir) {
-                    mutableStateOf(state.customExternalModelDir)
-                }
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Sideload Flavor: Zero-Copy External Model Folder",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        OutlinedTextField(
-                            value = extPath,
-                            onValueChange = { extPath = it },
-                            label = { Text("Optional external directory path") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Button(onClick = {
-                            vm.setCustomExternalDir(extPath)
-                            onToast("Updated external scan directory")
-                        }) {
-                            Text("Scan External Folder")
-                        }
-                    }
-                }
-            }
-        }
-
-        items(state.catalog, key = { it.id }) { artifact ->
-            val installed = installedByName[artifact.filename]
-            val partial = partialByName[artifact.filename]
-            val dl = state.downloads[artifact.filename]
-            val isSelectedTrunk = artifact.role == ModelRole.TRUNK &&
-                state.activeCustomProfileId.isBlank() &&
-                state.selectedModelFile == artifact.filename
-            val isOverlayReady = artifact.role == ModelRole.OVERLAY &&
-                installed?.file?.let { ModelRepository.isOverlayReady(it) } == true
-
-            ModelArtifactCard(
-                artifact = artifact,
-                installedFile = installed?.file,
-                installedBytes = installed?.sizeBytes,
-                partialBytes = partial?.sizeBytes,
-                downloadState = dl,
-                isSelectedTrunk = isSelectedTrunk,
-                isOverlayReady = isOverlayReady,
-                swiftOverlayEnabled = state.swiftOverlayEnabled,
-                onToggleSwiftOverlay = { enabled ->
-                    vm.setSwiftOverlayEnabled(enabled)
-                    onToast(
-                        if (state.telemetry.running) {
-                            "Swift-Qwen4 overlay ${if (enabled) "enabled" else "disabled"} — restart engine to apply"
-                        } else {
-                            "Swift-Qwen4 overlay ${if (enabled) "enabled (+0 B RAM)" else "disabled"}"
-                        },
-                    )
-                },
-                onDownload = {
-                    onRequestNotifications()
-                    vm.startArtifactDownload(artifact)
-                },
-                onCancel = { vm.cancelArtifactDownload(artifact.filename) },
-                onSelectTrunk = {
-                    vm.selectActiveTrunk(artifact.filename)
-                    onToast("Selected ${artifact.filename}")
-                },
-                onVerify = {
-                    installed?.file?.let { vm.verifyLocalArtifact(it, artifact.sha256) }
-                },
-                onDelete = {
-                    installed?.file?.let {
-                        vm.deleteLocalArtifact(it)
-                        onToast("Deleted ${artifact.filename}")
-                    }
-                },
-            )
         }
     }
 
@@ -425,7 +515,7 @@ fun ModelsScreen(
         AlertDialog(
             onDismissRequest = { showCellularConfirm = false },
             title = { Text("Allow Mobile Data Downloads?") },
-            text = { Text("Model files can be 10–21 GB. Allow downloads on metered cellular networks?") },
+            text = { Text("Offline AI packs can be 10–21 GB. Allow downloads on metered cellular networks?") },
             confirmButton = {
                 TextButton(onClick = {
                     showCellularConfirm = false
@@ -443,6 +533,34 @@ fun ModelsScreen(
     }
 }
 
+private fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artifact.role) {
+    ModelRole.TRUNK -> if (artifact.generation == ModelGeneration.V5A) "Qwen4 AI Core (V5-A)" else "Qwen4 AI Core"
+    ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
+        "Knowledge Pack · Recommended"
+    } else {
+        "Knowledge Pack · Studio"
+    }
+    ModelRole.VISION -> "Camera & Photo Vision"
+    ModelRole.DFLASH2 -> if (artifact.generation == ModelGeneration.V5A) "Speed Booster (V5-A)" else "Speed Booster"
+    ModelRole.OVERLAY -> "Swift Reasoning Mode"
+    ModelRole.TOKENIZER -> "Language Tokenizer"
+    else -> artifact.name
+}
+
+private fun friendlyArtifactSubtitle(artifact: ModelArtifact): String = when (artifact.role) {
+    ModelRole.TRUNK -> "Core offline intelligence powering chat and reasoning"
+    ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
+        "Fast everyday world knowledge (compact download)"
+    } else {
+        "Maximum world knowledge for deep research"
+    }
+    ModelRole.VISION -> "Read street signs, menus, documents, and short video clips"
+    ModelRole.DFLASH2 -> "Accelerates response generation speed on-device"
+    ModelRole.OVERLAY -> "Optional mode for faster, sharper replies"
+    ModelRole.TOKENIZER -> "Text vocabulary and chat formatting"
+    else -> artifact.description
+}
+
 @Composable
 private fun ModelArtifactCard(
     artifact: ModelArtifact,
@@ -453,6 +571,7 @@ private fun ModelArtifactCard(
     isSelectedTrunk: Boolean,
     isOverlayReady: Boolean,
     swiftOverlayEnabled: Boolean,
+    showTechnicalDetails: Boolean,
     onToggleSwiftOverlay: (Boolean) -> Unit,
     onDownload: () -> Unit,
     onCancel: () -> Unit,
@@ -460,21 +579,29 @@ private fun ModelArtifactCard(
     onVerify: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val displayTitle = friendlyArtifactTitle(artifact)
+    val displaySub = friendlyArtifactSubtitle(artifact)
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = artifact.name,
+                        text = displayTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${artifact.filename} • ${formatBytes(artifact.sizeBytes)} • ${artifact.role.label}",
+                        text = if (showTechnicalDetails) {
+                            "${artifact.filename} · ${formatBytes(artifact.sizeBytes)}"
+                        } else {
+                            formatBytes(installedBytes ?: artifact.sizeBytes)
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -489,7 +616,7 @@ private fun ModelArtifactCard(
             }
 
             Text(
-                text = artifact.description,
+                text = displaySub,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -501,20 +628,16 @@ private fun ModelArtifactCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isOverlayReady) {
-                                "Use Swift-Qwen4 Reasoning Overlay"
-                            } else {
-                                "Companion .q4sc.json manifest missing"
-                            },
+                            text = if (isOverlayReady) "Swift Mode Active" else "Setup file incomplete",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isOverlayReady) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
                         )
                         Text(
                             text = if (isOverlayReady) {
-                                "+0 B RAM · Shorter <think> chains · Higher DFlash2 acceptance"
+                                "Faster, sharper replies"
                             } else {
-                                "Tap Fetch .json below (fail-closed Base fallback until manifest is present)."
+                                "Tap Finish Download below to enable Swift Mode."
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -534,27 +657,15 @@ private fun ModelArtifactCard(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val speedMb = downloadState.speedBps / (1024.0 * 1024.0)
-                val streamInfo = if (downloadState.maxStreams > 1) {
-                    " • ${downloadState.activeStreams}/${downloadState.maxStreams} streams"
-                } else {
-                    ""
-                }
                 val etaInfo = if (downloadState.etaSeconds >= 0L) {
                     val m = downloadState.etaSeconds / 60L
                     val s = downloadState.etaSeconds % 60L
-                    if (m > 0L) " • ETA ${m}m${s}s" else " • ETA ${s}s"
+                    if (m > 0L) " · ${m}m ${s}s left" else " · ${s}s left"
                 } else {
                     ""
                 }
                 Text(
-                    text = String.format(
-                        "%s • %d%% (%.1f MB/s%s%s)",
-                        downloadState.state,
-                        downloadState.percent,
-                        speedMb,
-                        streamInfo,
-                        etaInfo,
-                    ),
+                    text = String.format("%d%% · %.1f MB/s%s", downloadState.percent, speedMb, etaInfo),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -567,10 +678,10 @@ private fun ModelArtifactCard(
             } else if (partialBytes != null && installedFile == null) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
                 ) {
                     Text(
-                        text = "Paused partial file: ${formatBytes(partialBytes)} (HTTP Range resume ready)",
+                        text = "Paused at ${formatBytes(partialBytes)} — ready to resume",
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
@@ -597,7 +708,7 @@ private fun ModelArtifactCard(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             when {
-                                awaitingV5aRelease -> "Pending V5-A Release"
+                                awaitingV5aRelease -> "Coming Soon"
                                 partialBytes != null -> "Resume"
                                 else -> "Download"
                             },
@@ -607,33 +718,30 @@ private fun ModelArtifactCard(
                     if (artifact.role == ModelRole.TRUNK) {
                         if (isSelectedTrunk) {
                             OutlinedButton(onClick = {}, enabled = false) {
-                                Text("Active Trunk")
+                                Text("Active")
                             }
                         } else {
                             Button(onClick = onSelectTrunk) {
-                                Text("Use Trunk")
+                                Text("Use")
                             }
                         }
                     } else if (artifact.role == ModelRole.OVERLAY && !isOverlayReady) {
                         Button(onClick = onDownload) {
-                            Text("Fetch .json")
+                            Text("Finish Download")
                         }
                     }
-                    OutlinedButton(onClick = onVerify) {
-                        Icon(Icons.Default.VerifiedUser, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Verify")
+                    if (showTechnicalDetails) {
+                        OutlinedButton(onClick = onVerify) {
+                            Icon(Icons.Default.VerifiedUser, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Verify")
+                        }
                     }
                     Spacer(Modifier.weight(1f))
-                    Text(
-                        text = formatBytes(installedBytes ?: 0L),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     IconButton(onClick = onDelete) {
                         Icon(
                             Icons.Default.Delete,
-                            contentDescription = "Delete file",
+                            contentDescription = "Remove component",
                             tint = MaterialTheme.colorScheme.error,
                         )
                     }
@@ -644,12 +752,12 @@ private fun ModelArtifactCard(
 }
 
 private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "size TBD"
+    if (bytes <= 0L) return "pending"
     val gib = bytes / (1024.0 * 1024.0 * 1024.0)
-    if (gib >= 1.0) return String.format("%.2f GiB", gib)
+    if (gib >= 1.0) return String.format("%.1f GB", gib)
     val mib = bytes / (1024.0 * 1024.0)
-    if (mib >= 1.0) return String.format("%.1f MiB", mib)
-    return "${bytes / 1024L} KiB"
+    if (mib >= 1.0) return String.format("%.0f MB", mib)
+    return "${bytes / 1024L} KB"
 }
 
 @Composable

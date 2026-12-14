@@ -162,6 +162,7 @@ data class HarmonyUiState(
     val typingPrewarmEnabled: Boolean = HarmonyPreferences.DEFAULT_TYPING_PREWARM,
     val stateCacheEnabled: Boolean = HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED,
     val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
+    val showPerformanceStats: Boolean = HarmonyPreferences.DEFAULT_SHOW_PERFORMANCE_STATS,
     val lastPrewarmWarmedTokens: Int = 0,
     val v4Migration: ModelCatalog.V4MigrationState = ModelCatalog.V4MigrationState(showBanner = false),
     val engineCapabilities: EngineCapabilities = EngineCapabilities.resolve(
@@ -244,6 +245,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 typingPrewarmEnabled = prefs.typingPrewarmEnabled,
                 stateCacheEnabled = prefs.stateCacheEnabled,
                 twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
+                showPerformanceStats = prefs.showPerformanceStats,
                 disclaimerAccepted = prefs.disclaimerAccepted,
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
                 memTotalMb = mem.memTotalMb,
@@ -814,6 +816,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(twoPassPrefillEnabled = enabled) }
     }
 
+    fun setShowPerformanceStats(enabled: Boolean) {
+        prefs.showPerformanceStats = enabled
+        _ui.update { it.copy(showPerformanceStats = enabled) }
+    }
+
     fun clearSessionCache() {
         viewModelScope.launch(Dispatchers.IO) {
             val cur = _ui.value
@@ -909,7 +916,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun attachImageUri(uri: Uri) {
-        val maxDim = _ui.value.visionPreset.maxDim
+        val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
             val res = MediaEncoder.encodeImageUri(appContext, uri, maxDim = maxDim)
             res.onSuccess { att ->
@@ -926,10 +933,28 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun attachCameraBitmap(bitmap: Bitmap) {
-        val maxDim = _ui.value.visionPreset.maxDim
+    fun attachCameraFile(file: File) {
+        val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
-            val res = MediaEncoder.encodeBitmap(bitmap, label = "Camera", maxDim = maxDim)
+            val res = MediaEncoder.encodeCameraFile(appContext, file, maxDim = maxDim)
+            res.onSuccess { att ->
+                _ui.update {
+                    it.copy(
+                        pendingAttachments = it.pendingAttachments + att,
+                        visionFreedNotice = false,
+                    )
+                }
+                autoStartColdEngineIfReady()
+            }.onFailure { err ->
+                _ui.update { it.copy(engineStatusBanner = "Camera error: ${err.message}") }
+            }
+        }
+    }
+
+    fun attachCameraBitmap(bitmap: Bitmap) {
+        val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
+        viewModelScope.launch {
+            val res = MediaEncoder.encodeBitmap(bitmap, label = "Photo", maxDim = maxDim)
             res.onSuccess { att ->
                 _ui.update {
                     it.copy(
@@ -1126,10 +1151,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun sendMessage() {
+        val state = _ui.value
+        sendMessageInternal(
+            rawPrompt = state.composerText,
+            clearComposer = true,
+        )
+    }
+
+    fun sendMessageWithPrompt(prompt: String) {
+        sendMessageInternal(
+            rawPrompt = prompt,
+            clearComposer = true,
+        )
+    }
+
+    private fun sendMessageInternal(rawPrompt: String, clearComposer: Boolean) {
         cancelTypingPrewarm(resetFingerprint = true)
         val state = _ui.value
-        val prompt = state.composerText.trim()
         val atts = state.pendingAttachments
+        val prompt = resolveEffectivePrompt(rawPrompt, atts.isNotEmpty())
         if ((prompt.isEmpty() && atts.isEmpty()) || state.isGenerating) return
 
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
@@ -1154,7 +1194,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 activeConversationId = convId,
                 activeConversationTitle = convTitle,
                 messages = updatedHistory,
-                composerText = "",
+                composerText = if (clearComposer) "" else it.composerText,
                 pendingAttachments = emptyList(),
                 isGenerating = true,
                 engineStatusBanner = "",
@@ -1328,7 +1368,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     messages = wireMsgs,
                     reasoningEffort = state.thinkingMode.wireEffort,
                     thinkingBudget = state.thinkingMode.budgetTokens,
-                    visionMaxTokens = state.visionPreset.maxTokens,
+                    visionMaxTokens = if (state.visionPreset == VisionPreset.FAST) {
+                        state.visionPreset.maxTokens
+                    } else {
+                        maxOf(state.visionPreset.maxTokens, VisionPreset.DETAILED.maxTokens)
+                    },
                     includeLogprobs = state.rsiPreset.enableLogprobs,
                     draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                     draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
@@ -2107,6 +2151,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         const val SHORTCUT_NEW_CHAT = "com.harmony.qwen4.SHORTCUT_NEW_CHAT"
         const val SHORTCUT_PHOTO_QA = "com.harmony.qwen4.SHORTCUT_PHOTO_QA"
         const val SHORTCUT_TOGGLE_API = "com.harmony.qwen4.SHORTCUT_TOGGLE_API"
+
+        const val DEFAULT_PHOTO_PROMPT =
+            "What is in this photo? Read any visible text or signs and explain clearly."
+        const val QUICK_PHOTO_TRANSLATE_PROMPT =
+            "Read all text in this photo and translate it to English if it's in another language."
+        const val QUICK_PHOTO_EXPLAIN_PROMPT =
+            "Explain what's shown in this photo in simple, clear terms."
+
+        fun resolveEffectivePrompt(rawPrompt: String, hasAttachments: Boolean): String {
+            val trimmed = rawPrompt.trim()
+            if (trimmed.isNotEmpty()) return trimmed
+            return if (hasAttachments) DEFAULT_PHOTO_PROMPT else ""
+        }
 
         fun buildDiagnosticsText(
             appVersion: String,

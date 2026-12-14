@@ -136,6 +136,10 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_TWO_PASS_PREFILL_ENABLED, DEFAULT_TWO_PASS_PREFILL)
         set(value) = prefs.edit().putBoolean(KEY_TWO_PASS_PREFILL_ENABLED, value).apply()
 
+    var showPerformanceStats: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_PERFORMANCE_STATS, DEFAULT_SHOW_PERFORMANCE_STATS)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_PERFORMANCE_STATS, value).apply()
+
     var rsiPresetName: String
         get() = prefs.getString(KEY_RSI_PRESET, RsiPreset.OFF.name) ?: RsiPreset.OFF.name
         set(value) = prefs.edit().putString(KEY_RSI_PRESET, value).apply()
@@ -183,6 +187,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_STATE_CACHE_MAX_MB = 2048
         const val DEFAULT_TWO_PASS_PREFILL = false
         const val DEFAULT_TWO_PASS_K_SUPER = 512
+        const val DEFAULT_SHOW_PERFORMANCE_STATS = false
         const val TYPING_PREWARM_DEBOUNCE_MS = 350L
         const val TYPING_PREWARM_MIN_CHARS = 24
 
@@ -244,6 +249,7 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_TYPING_PREWARM_ENABLED = "typing_prewarm_enabled"
         private const val KEY_STATE_CACHE_ENABLED = "state_cache_enabled"
         private const val KEY_TWO_PASS_PREFILL_ENABLED = "two_pass_prefill_enabled"
+        private const val KEY_SHOW_PERFORMANCE_STATS = "show_performance_stats"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

@@ -4,18 +4,48 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 /**
- * Encodes user-picked images and 4-frame videos into bounded base64 JPEG data URIs
- * matching Harmony's native C `http_server.c` multimodal parser.
+ * Encodes user-picked photos, full-resolution camera captures (with EXIF auto-rotation),
+ * and 4-frame videos into bounded base64 JPEG data URIs matching Harmony's native C
+ * `http_server.c` multimodal parser.
  */
 object MediaEncoder {
+
+    private const val CAMERA_CAPTURE_DIR = "camera_captures"
+    private const val STALE_CAPTURE_AGE_MS = 10L * 60L * 1000L
+
+    /**
+     * Creates a scoped cache file inside `<cacheDir>/camera_captures/` for
+     * `ActivityResultContracts.TakePicture()` via `FileProvider` (zero CAMERA permission)
+     * and opportunistically prunes any stale temp captures older than 10 minutes.
+     */
+    fun createTempCameraFile(context: Context, nowMs: Long = System.currentTimeMillis()): File {
+        val dir = File(context.cacheDir, CAMERA_CAPTURE_DIR).apply { mkdirs() }
+        pruneStaleCameraFiles(dir, nowMs)
+        return File(dir, "snap_$nowMs.jpg")
+    }
+
+    fun pruneStaleCameraFiles(dir: File, nowMs: Long = System.currentTimeMillis()): Int {
+        if (!dir.isDirectory) return 0
+        var removed = 0
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && (nowMs - f.lastModified()) > STALE_CAPTURE_AGE_MS) {
+                if (f.delete()) removed++
+            }
+        }
+        return removed
+    }
 
     suspend fun encodeImageUri(context: Context, uri: Uri, maxDim: Int = 1024): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
@@ -23,23 +53,42 @@ object MediaEncoder {
                 val cr = context.contentResolver
                 val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() }
                     ?: return@withContext Result.failure(IllegalStateException("Unable to read image"))
-                val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                    ?: return@withContext Result.failure(IllegalStateException("Unsupported image format"))
-                val scaled = scaleBitmap(decoded, maxDim)
-                val uriStr = bitmapToJpegDataUri(scaled, quality = 85)
-                if (scaled !== decoded) scaled.recycle()
-                decoded.recycle()
-                Result.success(
-                    MediaAttachment(
-                        kind = MediaAttachment.Kind.IMAGE,
-                        label = "Image",
-                        dataUris = listOf(uriStr),
-                    ),
-                )
+                val orientation = readExifOrientation(rawBytes)
+                encodeDecodedBytes(rawBytes, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 86)
             } catch (t: Throwable) {
                 Result.failure(t)
             }
         }
+
+    /**
+     * Encodes a full-resolution camera capture written by `TakePicture()`, applying EXIF
+     * orientation auto-rotation and crisp scaling up to `maxDim` (default `1024px`), then
+     * immediately deletes the temporary file from cache (`0 B` storage leak).
+     */
+    suspend fun encodeCameraFile(
+        context: Context,
+        file: File,
+        maxDim: Int = 1024,
+    ): Result<MediaAttachment> = withContext(Dispatchers.IO) {
+        try {
+            if (!file.isFile || file.length() <= 0L) {
+                return@withContext Result.failure(IllegalStateException("Camera photo was empty"))
+            }
+            val orientation = runCatching {
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val rawBytes = file.readBytes()
+            encodeDecodedBytes(rawBytes, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 88)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            runCatching { if (file.exists()) file.delete() }
+            runCatching { pruneStaleCameraFiles(File(context.cacheDir, CAMERA_CAPTURE_DIR)) }
+        }
+    }
 
     suspend fun encodeVideo4Frames(context: Context, uri: Uri, maxDim: Int = 768): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
@@ -83,11 +132,11 @@ object MediaEncoder {
             }
         }
 
-    suspend fun encodeBitmap(bitmap: Bitmap, label: String = "Camera", maxDim: Int = 768): Result<MediaAttachment> =
+    suspend fun encodeBitmap(bitmap: Bitmap, label: String = "Photo", maxDim: Int = 1024): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             try {
                 val scaled = scaleBitmap(bitmap, maxDim)
-                val uriStr = bitmapToJpegDataUri(scaled, quality = 85)
+                val uriStr = bitmapToJpegDataUri(scaled, quality = 86)
                 if (scaled !== bitmap) scaled.recycle()
                 Result.success(
                     MediaAttachment(
@@ -101,7 +150,7 @@ object MediaEncoder {
             }
         }
 
-    fun decodeDataUriThumbnail(dataUri: String, maxThumbDim: Int = 144): Bitmap? {
+    fun decodeDataUriThumbnail(dataUri: String, maxThumbDim: Int = 256): Bitmap? {
         return try {
             val comma = dataUri.indexOf(',')
             if (comma <= 0) return null
@@ -116,6 +165,70 @@ object MediaEncoder {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun readExifOrientation(rawBytes: ByteArray): Int {
+        return runCatching {
+            ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    }
+
+    private fun encodeDecodedBytes(
+        rawBytes: ByteArray,
+        orientation: Int,
+        label: String,
+        maxDim: Int,
+        quality: Int,
+    ): Result<MediaAttachment> {
+        // Subsample huge 12-50 MP camera captures safely before decoding full bitmap
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+        var sample = 1
+        while (longest / (sample * 2) >= maxDim * 2) sample *= 2
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            ?: return Result.failure(IllegalStateException("Unsupported image format"))
+
+        val oriented = applyExifOrientation(decoded, orientation)
+        val scaled = scaleBitmap(oriented, maxDim)
+        val uriStr = bitmapToJpegDataUri(scaled, quality = quality)
+        if (scaled !== oriented) scaled.recycle()
+        if (oriented !== decoded) oriented.recycle()
+        decoded.recycle()
+        return Result.success(
+            MediaAttachment(
+                kind = MediaAttachment.Kind.IMAGE,
+                label = label,
+                dataUris = listOf(uriStr),
+            ),
+        )
+    }
+
+    private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                m.postRotate(90f)
+                m.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                m.postRotate(270f)
+                m.postScale(-1f, 1f)
+            }
+            else -> return src
+        }
+        return runCatching {
+            Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+        }.getOrDefault(src)
     }
 
     private fun scaleBitmap(src: Bitmap, maxDim: Int): Bitmap {
