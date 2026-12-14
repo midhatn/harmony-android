@@ -95,7 +95,7 @@ jobs:
           cat dist/SHA256SUMS.txt
 
       - name: Generate build provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/harmony-${{ env.RELEASE_TAG }}-arm64-v8a-sideload.apk
