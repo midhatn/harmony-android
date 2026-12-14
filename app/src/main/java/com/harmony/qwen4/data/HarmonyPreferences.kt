@@ -70,6 +70,14 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getString(KEY_SELECTED_MODEL, "") ?: ""
         set(value) = prefs.edit().putString(KEY_SELECTED_MODEL, value).apply()
 
+    var selectedEngramFile: String
+        get() = prefs.getString(KEY_SELECTED_ENGRAM, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SELECTED_ENGRAM, value.trim()).apply()
+
+    var onboardingDismissed: Boolean
+        get() = prefs.getBoolean(KEY_ONBOARDING_DISMISSED, DEFAULT_ONBOARDING_DISMISSED)
+        set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_DISMISSED, value).apply()
+
     var customExternalModelDir: String
         get() = prefs.getString(KEY_CUSTOM_EXTERNAL_DIR, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CUSTOM_EXTERNAL_DIR, value.trim()).apply()
@@ -316,6 +324,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_TAVILY_SEARCH_DEPTH = "basic"
         const val DEFAULT_SERIAL_TEAM_WEB_ENABLED = true
         const val DEFAULT_JS_MARKDOWN_READER_ENABLED = true
+        const val DEFAULT_ONBOARDING_DISMISSED = false
 
         fun clampTavilySearchDepth(raw: String): String =
             if (raw.trim().equals("advanced", ignoreCase = true)) "advanced" else DEFAULT_TAVILY_SEARCH_DEPTH
@@ -382,6 +391,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_LAN_ENABLED = "lan_enabled"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_SELECTED_MODEL = "selected_model"
+        private const val KEY_SELECTED_ENGRAM = "selected_engram_file"
+        private const val KEY_ONBOARDING_DISMISSED = "onboarding_dismissed"
         private const val KEY_CUSTOM_EXTERNAL_DIR = "custom_external_dir"
         private const val KEY_EFFORT = "reasoning_effort"
         private const val KEY_MAX_CONTEXT = "max_context"

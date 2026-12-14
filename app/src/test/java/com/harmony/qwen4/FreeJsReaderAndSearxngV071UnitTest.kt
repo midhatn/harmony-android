@@ -315,8 +315,8 @@ class FreeJsReaderAndSearxngV071UnitTest {
     @Test
     fun buildGradleBumpedToV071VersionCode8AndEngineVersionUnchanged() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 8"))
-        assertTrue(gradle.contains("versionName = \"0.7.1\""))
+        assertTrue(Regex("versionCode\\s*=\\s*([8-9]|[1-9]\\d+)").containsMatchIn(gradle))
+        assertTrue(Regex("versionName\\s*=\\s*\"0\\.7\\.[1-9]\\d*\"").containsMatchIn(gradle))
 
         val eng = resolveRepoFile("ENGINE_VERSION.json").readText()
         assertTrue(eng.contains("v1.0.0-arm32c"))

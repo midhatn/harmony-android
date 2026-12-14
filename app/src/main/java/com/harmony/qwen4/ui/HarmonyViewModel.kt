@@ -250,6 +250,9 @@ data class HarmonyUiState(
     val customEndpointUrl: String = "",
     val customEndpointApiKey: String = "",
     val selectedModelFile: String = "",
+    val selectedEngramFile: String = "",
+    val onboardingDismissed: Boolean = HarmonyPreferences.DEFAULT_ONBOARDING_DISMISSED,
+    val localFilesLoaded: Boolean = false,
     val customExternalModelDir: String = "",
     val customProfiles: List<CustomModelProfile> = emptyList(),
     val activeCustomProfileId: String = "",
@@ -310,6 +313,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 customEndpointUrl = prefs.customEndpointUrl,
                 customEndpointApiKey = prefs.customEndpointApiKey,
                 selectedModelFile = prefs.selectedModelFile,
+                selectedEngramFile = prefs.selectedEngramFile,
+                onboardingDismissed = prefs.onboardingDismissed,
+                onboardingEngram = if (prefs.selectedEngramFile.equals(ModelCatalog.ENGRAM_I8_FILENAME, ignoreCase = true)) {
+                    EngramChoice.I8_MAX
+                } else {
+                    EngramChoice.Q4_FAST
+                },
                 customExternalModelDir = prefs.customExternalModelDir,
                 customProfiles = CustomModelProfile.fromJsonArrayString(prefs.customProfilesJson),
                 activeCustomProfileId = prefs.activeCustomProfileId,
@@ -706,6 +716,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun acceptDisclaimer() {
         prefs.disclaimerAccepted = true
         _ui.update { it.copy(disclaimerAccepted = true) }
+    }
+
+    fun dismissOnboarding() {
+        prefs.onboardingDismissed = true
+        prefs.disclaimerAccepted = true
+        _ui.update { it.copy(onboardingDismissed = true, disclaimerAccepted = true) }
     }
 
     fun dismissSelfHealBanner() {
@@ -2801,14 +2817,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 sel = files.firstOrNull { it.role == ModelRole.TRUNK && !it.isPartial }?.file?.name.orEmpty()
                 if (sel.isNotBlank()) prefs.selectedModelFile = sel
             }
+            var selEngram = prefs.selectedEngramFile
+            val completeEngrams = files.filter { it.role == ModelRole.ENGRAM && !it.isPartial }
+            if (selEngram.isNotBlank() && completeEngrams.none { it.file.name == selEngram }) {
+                selEngram = ""
+                prefs.selectedEngramFile = ""
+            }
+            if (selEngram.isBlank() && completeEngrams.isNotEmpty()) {
+                selEngram = ModelRepository.resolvePairedLocalArtifacts(files, sel, "").engram?.file?.name.orEmpty()
+                if (selEngram.isNotBlank()) prefs.selectedEngramFile = selEngram
+            }
             _ui.update { cur ->
                 withDerivedEngineState(
                     cur.copy(
                         localFiles = files,
+                        localFilesLoaded = true,
                         storageSummary = storage,
                         prefixCacheSummary = pcSummary,
                         stateCacheSummary = stSummary,
                         selectedModelFile = sel,
+                        selectedEngramFile = selEngram,
                     ),
                 )
             }
@@ -2817,7 +2845,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private fun withDerivedEngineState(state: HarmonyUiState): HarmonyUiState {
         val activeCustom = state.customProfiles.firstOrNull { it.id == state.activeCustomProfileId }
-        val paired = ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
+        val paired = ModelRepository.resolvePairedLocalArtifacts(
+            files = state.localFiles,
+            selectedTrunkFilename = state.selectedModelFile,
+            selectedEngramFilename = state.selectedEngramFile,
+        )
         val overlayReady = if (activeCustom != null) {
             activeCustom.overlayPath.isNotBlank() && ModelRepository.isOverlayReady(File(activeCustom.overlayPath))
         } else {
@@ -2900,18 +2932,35 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startOneTapOnboardingDownload() {
+    fun startOneTapOnboardingDownload(preferMaxQuality: Boolean? = null) {
         val cur = _ui.value
-        val bundle = ModelCatalog.resolveOnboardingBundle(
+        val chosenEngram = when {
+            preferMaxQuality == true -> EngramChoice.I8_MAX
+            preferMaxQuality == false -> EngramChoice.Q4_FAST
+            cur.onboardingEngram == EngramChoice.I8_MAX -> EngramChoice.I8_MAX
+            else -> EngramChoice.Q4_FAST
+        }
+        // Always include Core Trunk + Tokenizer + chosen 10 GB / 20 GB Engram + Vision + DFlash2 by default!
+        val bundle = ModelCatalog.defaultBundleArtifacts(
+            engramChoice = chosenEngram,
             catalog = cur.catalog,
-            engramChoice = cur.onboardingEngram,
-            includeDflash2 = cur.onboardingIncludeDflash2,
-            includeVision = cur.onboardingIncludeVision,
         )
         if (bundle.isEmpty()) return
+        val chosenEngramFilename = ModelCatalog.engramFilenameFor(chosenEngram)
+        prefs.selectedEngramFile = chosenEngramFilename
+        prefs.disclaimerAccepted = true
         val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
         val pending = bundle.filter { it.filename !in installedNames }
         if (pending.isEmpty()) {
+            _ui.update {
+                it.copy(
+                    onboardingEngram = chosenEngram,
+                    onboardingIncludeDflash2 = true,
+                    onboardingIncludeVision = true,
+                    selectedEngramFile = chosenEngramFilename,
+                    disclaimerAccepted = true,
+                )
+            }
             startEngine()
             return
         }
@@ -2920,9 +2969,37 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         _ui.update {
             it.copy(
+                onboardingEngram = chosenEngram,
+                onboardingIncludeDflash2 = true,
+                onboardingIncludeVision = true,
+                selectedEngramFile = chosenEngramFilename,
+                disclaimerAccepted = true,
                 onboardingBundleFiles = bundle.map { b -> b.filename },
                 onboardingAutoStartPending = true,
                 engineStatusBanner = "Downloading ${pending.size} files via 8-stream parallel HTTPS (UIDT)…",
+            )
+        }
+    }
+
+    fun startRecommendedDownload(preferMaxQuality: Boolean = false) {
+        startOneTapOnboardingDownload(preferMaxQuality = preferMaxQuality)
+    }
+
+    fun selectActiveEngram(filename: String) {
+        val clean = filename.trim()
+        if (clean.isEmpty()) return
+        prefs.selectedEngramFile = clean
+        val choice = if (clean.equals(ModelCatalog.ENGRAM_I8_FILENAME, ignoreCase = true) || clean.contains("i8", ignoreCase = true)) {
+            EngramChoice.I8_MAX
+        } else {
+            EngramChoice.Q4_FAST
+        }
+        _ui.update { cur ->
+            withDerivedEngineState(
+                cur.copy(
+                    selectedEngramFile = clean,
+                    onboardingEngram = choice,
+                ),
             )
         }
     }
@@ -3120,11 +3197,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun deleteLocalArtifact(file: File) {
         viewModelScope.launch(Dispatchers.IO) {
             val cur = _ui.value
-            if (cur.telemetry.running && !cur.telemetry.attachedExternal) {
+            val paired = ModelRepository.resolvePairedLocalArtifacts(
+                files = cur.localFiles,
+                selectedTrunkFilename = cur.selectedModelFile,
+                selectedEngramFilename = cur.selectedEngramFile,
+            )
+            val isEngramFile = file.name.endsWith(".q4e2", ignoreCase = true) || file.name.endsWith(".q4e", ignoreCase = true)
+            val isInactiveEngram = isEngramFile && paired.engram?.file?.absolutePath != file.absolutePath
+            if (cur.telemetry.running && !cur.telemetry.attachedExternal && !isInactiveEngram) {
                 withContext(Dispatchers.Main) { stopEngine() }
                 delay(600L)
             }
             repo.deleteLocalFile(file)
+            if (prefs.selectedEngramFile == file.name) {
+                prefs.selectedEngramFile = ""
+            }
             refreshLocalModels()
         }
     }

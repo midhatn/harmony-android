@@ -7,6 +7,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -64,6 +67,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.data.NetworkMonitor
+import com.harmony.qwen4.data.NetworkStatus
+import com.harmony.qwen4.data.rememberLiveNetworkStatus
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.ModelArtifact
@@ -82,10 +88,45 @@ fun ModelsScreen(
     onBack: () -> Unit = {},
 ) {
     var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
+    var showMobileDataDownloadConfirm by rememberSaveable { mutableStateOf(false) }
+    var pendingMobileDataArtifactId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingMobileDataCoreBundle by rememberSaveable { mutableStateOf(false) }
+    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~21 GB") }
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     val strings = LocalAppStrings.current
+    val networkStatus = rememberLiveNetworkStatus()
     val clipboard = LocalClipboardManager.current
+
+    val requestArtifactDownload: (ModelArtifact) -> Unit = { art ->
+        if (networkStatus == NetworkStatus.OFFLINE) {
+            onToast(strings.offlineDownloadBlockedToast)
+        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, art.sizeBytes)) {
+            pendingMobileDataArtifactId = art.id
+            pendingMobileDataCoreBundle = false
+            pendingMobileDataSizeLabel = NetworkMonitor.formatApproximateDownloadSize(art.sizeBytes)
+            showMobileDataDownloadConfirm = true
+        } else {
+            onRequestNotifications()
+            vm.startArtifactDownload(art)
+            onToast("Downloading ${friendlyArtifactTitle(art)}…")
+        }
+    }
+
+    val requestCoreBundleDownload: () -> Unit = {
+        if (networkStatus == NetworkStatus.OFFLINE) {
+            onToast(strings.offlineDownloadBlockedToast)
+        } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
+            pendingMobileDataArtifactId = null
+            pendingMobileDataCoreBundle = true
+            pendingMobileDataSizeLabel = "~21 GB"
+            showMobileDataDownloadConfirm = true
+        } else {
+            onRequestNotifications()
+            vm.startRecommendedDownload(preferMaxQuality = false)
+            onToast("Downloading Qwen4 offline bundle…")
+        }
+    }
     val safPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -104,6 +145,22 @@ fun ModelsScreen(
         val hasCustom = state.activeCustomProfileId.isNotBlank() &&
             state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
         hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+    }
+    val pairedLocal = remember(state.localFiles, state.selectedModelFile, state.selectedEngramFile) {
+        ModelRepository.resolvePairedLocalArtifacts(
+            files = state.localFiles,
+            selectedTrunkFilename = state.selectedModelFile,
+            selectedEngramFilename = state.selectedEngramFile,
+        )
+    }
+    val activeEngramFilename = pairedLocal.engram?.file?.name.orEmpty()
+    val engramQ4Artifact = remember(state.catalog) {
+        state.catalog.firstOrNull { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME }
+            ?: state.catalog.firstOrNull { it.role == ModelRole.ENGRAM && it.filename.contains("q4", ignoreCase = true) }
+    }
+    val engramI8Artifact = remember(state.catalog) {
+        state.catalog.firstOrNull { it.filename == ModelCatalog.ENGRAM_I8_FILENAME }
+            ?: state.catalog.firstOrNull { it.role == ModelRole.ENGRAM && it.filename.contains("i8", ignoreCase = true) }
     }
     val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
     val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
@@ -177,6 +234,43 @@ fun ModelsScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (networkStatus != NetworkStatus.WIFI_UNMETERED) {
+                            Surface(
+                                color = if (networkStatus == NetworkStatus.OFFLINE) {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                                } else {
+                                    androidx.compose.ui.graphics.Color(0xFFF59E0B).copy(alpha = 0.14f)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (networkStatus == NetworkStatus.OFFLINE) Icons.Default.WifiOff else Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = if (networkStatus == NetworkStatus.OFFLINE) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            androidx.compose.ui.graphics.Color(0xFFD97706)
+                                        },
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = if (networkStatus == NetworkStatus.OFFLINE) {
+                                            strings.networkOfflineNotice21Gb
+                                        } else {
+                                            strings.networkCellularWarning21Gb
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -202,11 +296,7 @@ fun ModelsScreen(
                         }
                         if (!hasTrunk) {
                             Button(
-                                onClick = {
-                                    onRequestNotifications()
-                                    vm.startOneTapOnboardingDownload()
-                                    onToast("Downloading Qwen4 offline bundle…")
-                                },
+                                onClick = requestCoreBundleDownload,
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -227,6 +317,36 @@ fun ModelsScreen(
                         }
                     }
                 }
+            }
+
+            // 1B. Knowledge Memory (10 GB vs 20 GB) Easy Switcher / Add Later Card
+            item {
+                KnowledgeMemorySwitcherCard(
+                    q4Artifact = engramQ4Artifact,
+                    i8Artifact = engramI8Artifact,
+                    q4Installed = engramQ4Artifact?.let { installedByName[it.filename] },
+                    i8Installed = engramI8Artifact?.let { installedByName[it.filename] },
+                    q4Download = engramQ4Artifact?.let { state.downloads[it.filename] },
+                    i8Download = engramI8Artifact?.let { state.downloads[it.filename] },
+                    activeEngramFilename = activeEngramFilename,
+                    engineRunning = state.telemetry.running,
+                    onDownload = requestArtifactDownload,
+                    onCancel = { fname -> vm.cancelArtifactDownload(fname) },
+                    onSwitchActive = { fname, label ->
+                        vm.selectActiveEngram(fname)
+                        onToast(
+                            if (state.telemetry.running) {
+                                "Active memory set to $label — restart engine in Settings to apply"
+                            } else {
+                                "Active memory switched to $label"
+                            },
+                        )
+                    },
+                    onDeleteInactive = { file, label ->
+                        vm.deleteLocalArtifact(file)
+                        onToast("Removed $label (${formatBytes(file.length())} reclaimed)")
+                    },
+                )
             }
 
             // Graceful V4 -> V5-A Upgrade Banner (shown only when V4 installed without V5-A)
@@ -305,6 +425,9 @@ fun ModelsScreen(
                 val isSelectedTrunk = artifact.role == ModelRole.TRUNK &&
                     state.activeCustomProfileId.isBlank() &&
                     state.selectedModelFile == artifact.filename
+                val isSelectedEngram = artifact.role == ModelRole.ENGRAM &&
+                    state.activeCustomProfileId.isBlank() &&
+                    activeEngramFilename == artifact.filename
                 val isOverlayReady = artifact.role == ModelRole.OVERLAY &&
                     installed?.file?.let { ModelRepository.isOverlayReady(it) } == true
 
@@ -315,6 +438,7 @@ fun ModelsScreen(
                     partialBytes = partial?.sizeBytes,
                     downloadState = dl,
                     isSelectedTrunk = isSelectedTrunk,
+                    isSelectedEngram = isSelectedEngram,
                     isOverlayReady = isOverlayReady,
                     swiftOverlayEnabled = state.swiftOverlayEnabled,
                     showTechnicalDetails = showAdvanced,
@@ -329,13 +453,22 @@ fun ModelsScreen(
                         )
                     },
                     onDownload = {
-                        onRequestNotifications()
-                        vm.startArtifactDownload(artifact)
+                        requestArtifactDownload(artifact)
                     },
                     onCancel = { vm.cancelArtifactDownload(artifact.filename) },
                     onSelectTrunk = {
                         vm.selectActiveTrunk(artifact.filename)
                         onToast("Selected ${friendlyArtifactTitle(artifact)}")
+                    },
+                    onSelectEngram = {
+                        vm.selectActiveEngram(artifact.filename)
+                        onToast(
+                            if (state.telemetry.running) {
+                                "Selected ${friendlyArtifactTitle(artifact)} — restart engine to apply"
+                            } else {
+                                "Selected ${friendlyArtifactTitle(artifact)}"
+                            },
+                        )
                     },
                     onVerify = {
                         installed?.file?.let { vm.verifyLocalArtifact(it, artifact.sha256) }
@@ -513,6 +646,35 @@ fun ModelsScreen(
         )
     }
 
+    if (showMobileDataDownloadConfirm) {
+        MobileDataDownloadDialog(
+            sizeLabel = pendingMobileDataSizeLabel,
+            onWaitForWifi = {
+                showMobileDataDownloadConfirm = false
+                pendingMobileDataArtifactId = null
+                pendingMobileDataCoreBundle = false
+            },
+            onDownloadOnMobileData = {
+                val artId = pendingMobileDataArtifactId
+                val runCore = pendingMobileDataCoreBundle
+                showMobileDataDownloadConfirm = false
+                pendingMobileDataArtifactId = null
+                pendingMobileDataCoreBundle = false
+                vm.setWifiOnlyDownloads(false)
+                onRequestNotifications()
+                if (runCore) {
+                    vm.startRecommendedDownload(preferMaxQuality = false)
+                    onToast("Downloading Qwen4 offline bundle…")
+                } else if (artId != null) {
+                    state.catalog.firstOrNull { it.id == artId }?.let { art ->
+                        vm.startArtifactDownload(art)
+                        onToast("Downloading ${friendlyArtifactTitle(art)}…")
+                    }
+                }
+            },
+        )
+    }
+
     if (showCellularConfirm) {
         AlertDialog(
             onDismissRequest = { showCellularConfirm = false },
@@ -538,9 +700,9 @@ fun ModelsScreen(
 private fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artifact.role) {
     ModelRole.TRUNK -> if (artifact.generation == ModelGeneration.V5A) "Qwen4 AI Core (V5-A)" else "Qwen4 AI Core"
     ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
-        "Knowledge Pack · Recommended"
+        "Knowledge Memory · 10 GB (Recommended)"
     } else {
-        "Knowledge Pack · Studio"
+        "Knowledge Memory · 20 GB (Max Quality)"
     }
     ModelRole.VISION -> "Camera & Photo Vision"
     ModelRole.DFLASH2 -> if (artifact.generation == ModelGeneration.V5A) "Speed Booster (V5-A)" else "Speed Booster"
@@ -552,15 +714,227 @@ private fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artif
 private fun friendlyArtifactSubtitle(artifact: ModelArtifact): String = when (artifact.role) {
     ModelRole.TRUNK -> "Core offline intelligence powering chat and reasoning"
     ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
-        "Fast everyday world knowledge (compact download)"
+        "95.49% full-model match · Downloads ~2× faster & saves 10.6 GB"
     } else {
-        "Maximum world knowledge for deep research"
+        "96.02% full-model match (+0.53% higher for +10.6 GB storage)"
     }
-    ModelRole.VISION -> "Read street signs, menus, documents, and short video clips"
-    ModelRole.DFLASH2 -> "Accelerates response generation speed on-device"
+    ModelRole.VISION -> "Included by default · Read signs, menus, documents & short video clips"
+    ModelRole.DFLASH2 -> "Included by default · Accelerates response generation speed on-device"
     ModelRole.OVERLAY -> "Optional mode for faster, sharper replies"
     ModelRole.TOKENIZER -> "Text vocabulary and chat formatting"
     else -> artifact.description
+}
+
+@Composable
+private fun KnowledgeMemorySwitcherCard(
+    q4Artifact: ModelArtifact?,
+    i8Artifact: ModelArtifact?,
+    q4Installed: com.harmony.qwen4.models.LocalModelFile?,
+    i8Installed: com.harmony.qwen4.models.LocalModelFile?,
+    q4Download: DownloadUiState?,
+    i8Download: DownloadUiState?,
+    activeEngramFilename: String,
+    engineRunning: Boolean,
+    onDownload: (ModelArtifact) -> Unit,
+    onCancel: (String) -> Unit,
+    onSwitchActive: (String, String) -> Unit,
+    onDeleteInactive: (File, String) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val q4Active = q4Installed != null && activeEngramFilename == q4Installed.file.name
+    val i8Active = i8Installed != null && activeEngramFilename == i8Installed.file.name
+    val activeSummary = when {
+        i8Active -> "20 GB · ${ModelCatalog.ENGRAM_I8_MATCH_PCT} (${strings.knowledgeMemoryActiveBadge})"
+        q4Active -> "10 GB · ${ModelCatalog.ENGRAM_Q4_MATCH_PCT} (${strings.knowledgeMemoryActiveBadge})"
+        else -> strings.modelsNeededSubtitle
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = strings.knowledgeMemoryTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = activeSummary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = strings.onboardingReassuranceNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            // Tier 1: 10 GB Recommended (95.49%)
+            KnowledgeMemoryTierRow(
+                title = strings.qualityRecommendedTitle,
+                metric = strings.qualityRecommendedMetric,
+                installed = q4Installed,
+                isActive = q4Active,
+                canDeleteSafely = q4Installed != null && i8Installed != null && !q4Active,
+                downloadState = q4Download,
+                addButtonLabel = strings.knowledgeMemoryAdd10Gb,
+                activeBadgeLabel = strings.knowledgeMemoryActiveBadge,
+                switchButtonLabel = strings.knowledgeMemorySwitchActive,
+                removeButtonLabel = strings.knowledgeMemoryDeleteInactive,
+                onDownload = { q4Artifact?.let(onDownload) },
+                onCancel = { q4Artifact?.let { onCancel(it.filename) } },
+                onSwitchActive = { q4Installed?.let { onSwitchActive(it.file.name, "10 GB (95.49%)") } },
+                onDeleteInactive = { q4Installed?.let { onDeleteInactive(it.file, "10 GB Compact Memory") } },
+            )
+
+            // Tier 2: 20 GB Max Quality (96.02%, +0.53%)
+            KnowledgeMemoryTierRow(
+                title = strings.qualityStudioTitle,
+                metric = strings.qualityStudioMetric,
+                installed = i8Installed,
+                isActive = i8Active,
+                canDeleteSafely = i8Installed != null && q4Installed != null && !i8Active,
+                downloadState = i8Download,
+                addButtonLabel = strings.knowledgeMemoryAdd20Gb,
+                activeBadgeLabel = strings.knowledgeMemoryActiveBadge,
+                switchButtonLabel = strings.knowledgeMemorySwitchActive,
+                removeButtonLabel = strings.knowledgeMemoryDeleteInactive,
+                onDownload = { i8Artifact?.let(onDownload) },
+                onCancel = { i8Artifact?.let { onCancel(it.filename) } },
+                onSwitchActive = { i8Installed?.let { onSwitchActive(it.file.name, "20 GB Max Quality (96.02%)") } },
+                onDeleteInactive = { i8Installed?.let { onDeleteInactive(it.file, "20 GB Max Quality Memory") } },
+            )
+
+            if (engineRunning && q4Installed != null && i8Installed != null) {
+                Text(
+                    text = "Tip: Restart the engine in Settings after switching to reload the selected memory pack.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun KnowledgeMemoryTierRow(
+    title: String,
+    metric: String,
+    installed: com.harmony.qwen4.models.LocalModelFile?,
+    isActive: Boolean,
+    canDeleteSafely: Boolean,
+    downloadState: DownloadUiState?,
+    addButtonLabel: String,
+    activeBadgeLabel: String,
+    switchButtonLabel: String,
+    removeButtonLabel: String,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onSwitchActive: () -> Unit,
+    onDeleteInactive: () -> Unit,
+) {
+    Surface(
+        color = if (isActive) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        },
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            width = if (isActive) 1.5.dp else 1.dp,
+            color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = metric,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (isActive) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(
+                            text = activeBadgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
+                LinearProgressIndicator(
+                    progress = { (downloadState.percent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = String.format("%d%% · %.1f MB/s", downloadState.percent, downloadState.speedBps / (1024.0 * 1024.0)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    OutlinedButton(onClick = onCancel) {
+                        Text("Pause")
+                    }
+                }
+            } else if (installed != null) {
+                if (!isActive) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Button(onClick = onSwitchActive) {
+                            Text(switchButtonLabel)
+                        }
+                        if (canDeleteSafely) {
+                            OutlinedButton(onClick = onDeleteInactive) {
+                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("$removeButtonLabel (${formatBytes(installed.sizeBytes)})")
+                            }
+                        }
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(addButtonLabel)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -571,6 +945,7 @@ private fun ModelArtifactCard(
     partialBytes: Long?,
     downloadState: DownloadUiState?,
     isSelectedTrunk: Boolean,
+    isSelectedEngram: Boolean,
     isOverlayReady: Boolean,
     swiftOverlayEnabled: Boolean,
     showTechnicalDetails: Boolean,
@@ -578,6 +953,7 @@ private fun ModelArtifactCard(
     onDownload: () -> Unit,
     onCancel: () -> Unit,
     onSelectTrunk: () -> Unit,
+    onSelectEngram: () -> Unit,
     onVerify: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -725,6 +1101,16 @@ private fun ModelArtifactCard(
                         } else {
                             Button(onClick = onSelectTrunk) {
                                 Text("Use")
+                            }
+                        }
+                    } else if (artifact.role == ModelRole.ENGRAM) {
+                        if (isSelectedEngram) {
+                            OutlinedButton(onClick = {}, enabled = false) {
+                                Text("Active")
+                            }
+                        } else {
+                            Button(onClick = onSelectEngram) {
+                                Text("Switch Active")
                             }
                         }
                     } else if (artifact.role == ModelRole.OVERLAY && !isOverlayReady) {

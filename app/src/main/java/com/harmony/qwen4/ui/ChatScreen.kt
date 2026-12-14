@@ -55,7 +55,6 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -70,7 +69,6 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
@@ -181,8 +179,6 @@ import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallFormatter
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSource
-import com.harmony.qwen4.models.EngramChoice
-import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.delay
@@ -386,8 +382,12 @@ fun ChatScreen(
             state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
         hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
     }
-    val pairedLocal = remember(state.localFiles, state.selectedModelFile) {
-        ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
+    val pairedLocal = remember(state.localFiles, state.selectedModelFile, state.selectedEngramFile) {
+        ModelRepository.resolvePairedLocalArtifacts(
+            files = state.localFiles,
+            selectedTrunkFilename = state.selectedModelFile,
+            selectedEngramFilename = state.selectedEngramFile,
+        )
     }
     val overlayReady = remember(pairedLocal) {
         pairedLocal.overlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
@@ -504,6 +504,7 @@ fun ChatScreen(
                             state = state,
                             vm = vm,
                             onRequestNotifications = onRequestNotifications,
+                            onToast = onToast,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState()),
@@ -3551,407 +3552,26 @@ private fun WelcomeOnboardingCard(
     state: HarmonyUiState,
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
+    onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
-    var pendingDownloadAfterCellular by rememberSaveable { mutableStateOf(false) }
-
-    val bundle = remember(
-        state.catalog,
-        state.onboardingEngram,
-        state.onboardingIncludeDflash2,
-        state.onboardingIncludeVision,
+    Box(
+        modifier = modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        ModelCatalog.resolveOnboardingBundle(
-            catalog = state.catalog,
-            engramChoice = state.onboardingEngram,
-            includeDflash2 = state.onboardingIncludeDflash2,
-            includeVision = state.onboardingIncludeVision,
-        )
-    }
-    val installedByName = remember(state.localFiles) {
-        state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
-    }
-    val requiredBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
-    val freeBytes = state.storageSummary.freeBytes
-    val enoughSpace = state.storageSummary.hasRoomFor(requiredBytes)
-
-    val activeDownloads = state.downloads.values.filter { it.state == "RUNNING" || it.state == "ENQUEUED" }
-    val isDownloading = activeDownloads.isNotEmpty()
-    val totalBundleBytes = bundle.sumOf { it.sizeBytes }.coerceAtLeast(1L)
-    val doneBundleBytes = bundle.sumOf { art ->
-        val inst = installedByName[art.filename]
-        val dl = state.downloads[art.filename]
-        when {
-            inst != null -> art.sizeBytes
-            dl != null -> dl.bytesDone
-            else -> 0L
-        }
-    }
-    val aggFraction = (doneBundleBytes.toDouble() / totalBundleBytes.toDouble()).toFloat().coerceIn(0f, 1f)
-    val aggSpeedBps = activeDownloads.sumOf { it.speedBps }
-    val aggEtaSec = if (aggSpeedBps > 0L && totalBundleBytes > doneBundleBytes) {
-        (totalBundleBytes - doneBundleBytes) / aggSpeedBps
-    } else {
-        -1L
-    }
-
-    val freeGb = freeBytes / (1024.0 * 1024.0 * 1024.0)
-    val reqGb = requiredBytes / (1024.0 * 1024.0 * 1024.0)
-    val strings = LocalAppStrings.current
-
-    Column(
-        modifier = modifier.padding(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = strings.onboardingTitle,
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
-        Text(
-            text = strings.onboardingSubtitle,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        // 2 clean selectable quality cards (zero technical jargon!)
-        OnboardingQualityCard(
-            title = strings.qualityRecommendedTitle,
-            subtitle = strings.qualityRecommendedSubtitle,
-            selected = state.onboardingEngram == EngramChoice.Q4_FAST,
-            onClick = { vm.setOnboardingOptions(engram = EngramChoice.Q4_FAST) },
-        )
-        OnboardingQualityCard(
-            title = strings.qualityStudioTitle,
-            subtitle = strings.qualityStudioSubtitle,
-            selected = state.onboardingEngram == EngramChoice.I8_MAX,
-            onClick = { vm.setOnboardingOptions(engram = EngramChoice.I8_MAX) },
-        )
-
-        // Plain English Storage check line
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(horizontal = 2.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.CheckCircle,
-                contentDescription = null,
-                tint = if (enoughSpace) Color(0xFF34D399) else Color(0xFFF59E0B),
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = if (enoughSpace) {
-                    String.format("%.0f GB available · %.0f GB needed", freeGb, reqGb.coerceAtLeast(1.0))
-                } else {
-                    String.format("Storage is tight: %.1f GB available · %.1f GB needed", freeGb, reqGb)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (enoughSpace) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24),
-            )
-        }
-
-        // Wi-Fi only switch
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(18.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = strings.wifiOnlyLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "Recommended for large offline downloads",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = state.wifiOnlyDownloads,
-                    onCheckedChange = { checked ->
-                        if (!checked) {
-                            pendingDownloadAfterCellular = false
-                            showCellularConfirm = true
-                        } else {
-                            vm.setWifiOnlyDownloads(true)
-                        }
-                    },
-                )
-            }
-        }
-
-        if (isDownloading) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    LinearProgressIndicator(
-                        progress = { aggFraction },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                    )
-                    val speedMb = aggSpeedBps / (1024.0 * 1024.0)
-                    Text(
-                        text = String.format(
-                            "Downloading… %.0f%% · %.1f MB/s · %s left",
-                            aggFraction * 100f,
-                            speedMb,
-                            formatEta(aggEtaSec),
-                        ),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    OutlinedButton(
-                        onClick = { vm.pauseOnboardingDownloads() },
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                    ) {
-                        Icon(Icons.Default.Pause, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Pause Download")
-                    }
-                }
-            }
-        } else {
-            Button(
-                onClick = {
-                    onRequestNotifications()
-                    if (!state.wifiOnlyDownloads && vm.isActiveNetworkMetered()) {
-                        pendingDownloadAfterCellular = true
-                        showCellularConfirm = true
-                    } else {
-                        vm.startOneTapOnboardingDownload()
-                    }
-                },
-                enabled = enoughSpace,
-                shape = RoundedCornerShape(26.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-            ) {
-                Icon(Icons.Default.CloudDownload, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = strings.downloadAndStartCta,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            OutlinedButton(
-                onClick = { vm.enterPreviewDemoMode() },
-                shape = RoundedCornerShape(26.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-            ) {
-                Text(strings.tryPreviewFirstCta)
-            }
-        }
-
-        // Collapsible Advanced setup section (tucks all technical hardware/bundle details away!)
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(18.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showAdvanced = !showAdvanced },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = strings.advancedSetupLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                if (showAdvanced) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Text(
-                        text = "Hardware: ${state.socProfile.badgeLabel}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = socTierColor(state.socProfile.tier),
-                    )
-                    if (state.memTotalMb > 0L) {
-                        Text(
-                            text = String.format(
-                                "Physical RAM: %.1f GiB (Swap %d GiB excluded)",
-                                state.memTotalMb / 1024.0,
-                                state.swapTotalMb / 1024L,
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    state.fastRpcProbe?.let { p ->
-                        Text(
-                            text = p.humanDiagnosis,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (p.ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = { vm.runFastRpcSelfTest() },
-                        enabled = !state.isProbingNpu,
-                    ) {
-                        Text(if (state.isProbingNpu) "Checking compatibility…" else "Run 1s NPU Compatibility Check")
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable {
-                            vm.setOnboardingOptions(includeDflash2 = !state.onboardingIncludeDflash2)
-                        },
-                    ) {
-                        Checkbox(
-                            checked = state.onboardingIncludeDflash2,
-                            onCheckedChange = { vm.setOnboardingOptions(includeDflash2 = it) },
-                        )
-                        Text("Include Speed Booster (~263 MB)", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable {
-                            vm.setOnboardingOptions(includeVision = !state.onboardingIncludeVision)
-                        },
-                    ) {
-                        Checkbox(
-                            checked = state.onboardingIncludeVision,
-                            onCheckedChange = { vm.setOnboardingOptions(includeVision = it) },
-                        )
-                        Text("Include Camera & Photo Vision (~430 MB)", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        }
-    }
-
-    if (showCellularConfirm) {
-        AlertDialog(
-            onDismissRequest = { showCellularConfirm = false },
-            title = { Text("Download on Mobile Data?") },
-            text = {
-                Text(
-                    String.format(
-                        "This download is approximately %.1f GB. Downloading over cellular data may incur carrier charges. Continue?",
-                        reqGb,
-                    ),
-                )
+        FirstTimeModelSetupContent(
+            state = state,
+            vm = vm,
+            onRequestNotifications = onRequestNotifications,
+            onPreviewDemo = {
+                vm.dismissOnboarding()
+                vm.enterPreviewDemoMode()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    showCellularConfirm = false
-                    vm.setWifiOnlyDownloads(false)
-                    if (pendingDownloadAfterCellular) {
-                        vm.startOneTapOnboardingDownload()
-                    }
-                }) {
-                    Text("Allow Mobile Data")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCellularConfirm = false }) {
-                    Text("Keep Wi-Fi Only")
-                }
-            },
+            onToast = onToast,
+            showComplianceFooter = false,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 560.dp),
         )
-    }
-}
-
-@Composable
-private fun OnboardingQualityCard(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Default.CheckCircle,
-                    contentDescription = "Selected",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
-    }
-}
-
-private fun formatEta(seconds: Long): String {
-    if (seconds < 0L) return "calculating…"
-    val mins = seconds / 60L
-    val remSec = seconds % 60L
-    return if (mins >= 60L) {
-        String.format("%dh %02dm", mins / 60L, mins % 60L)
-    } else if (mins > 0L) {
-        String.format("%dm %02ds", mins, remSec)
-    } else {
-        "${remSec}s"
     }
 }

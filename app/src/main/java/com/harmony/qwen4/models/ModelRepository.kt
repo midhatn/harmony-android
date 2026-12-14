@@ -648,7 +648,11 @@ class ModelRepository(private val context: Context) {
                 twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
             )
         }
-        val paired = resolvePairedLocalArtifacts(files, prefs.selectedModelFile)
+        val paired = resolvePairedLocalArtifacts(
+            files = files,
+            selectedTrunkFilename = prefs.selectedModelFile,
+            selectedEngramFilename = prefs.selectedEngramFile,
+        )
         val activeOverlayPath = if (prefs.swiftOverlayEnabled && paired.overlay != null && isOverlayReady(paired.overlay.file)) {
             paired.overlay.file.absolutePath
         } else {
@@ -705,6 +709,7 @@ class ModelRepository(private val context: Context) {
         fun resolvePairedLocalArtifacts(
             files: List<LocalModelFile>,
             selectedTrunkFilename: String = "",
+            selectedEngramFilename: String = "",
         ): PairedLocalArtifacts {
             val complete = files.filter { !it.isPartial }
             val trunks = complete.filter { it.role == ModelRole.TRUNK }
@@ -714,9 +719,12 @@ class ModelRepository(private val context: Context) {
             val gen = trunk?.let { ModelCatalog.detectGeneration(it.file.name) } ?: ModelGeneration.V4
 
             val tok = complete.firstOrNull { it.role == ModelRole.TOKENIZER }
-            val engram = complete.firstOrNull {
-                it.role == ModelRole.ENGRAM && it.file.name.contains("q4", ignoreCase = true) && !it.file.name.contains("i8", ignoreCase = true)
-            } ?: complete.firstOrNull { it.role == ModelRole.ENGRAM }
+            val engrams = complete.filter { it.role == ModelRole.ENGRAM }
+            val engram = engrams.firstOrNull {
+                selectedEngramFilename.isNotBlank() && it.file.name == selectedEngramFilename
+            } ?: engrams.firstOrNull {
+                it.file.name.contains("q4", ignoreCase = true) && !it.file.name.contains("i8", ignoreCase = true)
+            } ?: engrams.firstOrNull()
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {

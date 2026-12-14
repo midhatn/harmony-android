@@ -43,14 +43,14 @@ enum class EngramChoice(
     val chipLabel: String,
 ) {
     Q4_FAST(
-        label = "Compact / Fast Download (Default · ~21 GB)",
-        subtitle = "10.57 GB Q4 Lloyd-4 — 95.5% Top-1, 0.015 KL, 1.87× RAM cache",
-        chipLabel = "Compact (~21 GB)",
+        label = "Recommended · 10 GB Memory (~21 GB total)",
+        subtitle = "10.57 GB · 95.49% full-model match · Downloads ~2× faster & saves 10.6 GB",
+        chipLabel = "10 GB (~21 GB)",
     ),
     I8_MAX(
-        label = "Max Intelligence (INT8 · ~32 GB)",
-        subtitle = "21.14 GB INT8 — 96.0% Top-1, 0.010 KL (43.9 dB SQNR)",
-        chipLabel = "Max Intel (~32 GB)",
+        label = "Max Quality · 20 GB Memory (~32 GB total)",
+        subtitle = "21.14 GB · 96.02% match (+0.53% higher for +10.6 GB storage)",
+        chipLabel = "20 GB (~32 GB)",
     ),
     NONE(
         label = "Skip Engram (Smallest Download)",
@@ -122,6 +122,22 @@ object ModelCatalog {
     const val V4_OVERLAY_FILENAME = "swift_attn_overlay_v4.q4sc"
     const val V4_DFLASH2_FILENAME = "dflash2_oceanz_hvx_w4q8.q4d"
 
+    const val ENGRAM_Q4_FILENAME = "engram_page4k_q4.q4e2"
+    const val ENGRAM_I8_FILENAME = "engram_page4k_i8.q4e2"
+    const val VISION_FILENAME = "qwen4_vision_q8.q4v"
+    const val TOKENIZER_FILENAME = "tokenizer.q4t"
+
+    // Exact real measured 40-layer BF16 evaluation match metrics (10 GB Q4 vs 20 GB INT8 Engram)
+    const val ENGRAM_Q4_MATCH_PCT = "95.49%"
+    const val ENGRAM_I8_MATCH_PCT = "96.02%"
+    const val ENGRAM_MATCH_DELTA_PCT = "+0.53%"
+    const val ENGRAM_STORAGE_DELTA_GB = "10.6 GB"
+
+    fun engramFilenameFor(choice: EngramChoice): String = when (choice) {
+        EngramChoice.I8_MAX -> ENGRAM_I8_FILENAME
+        else -> ENGRAM_Q4_FILENAME
+    }
+
     fun detectGeneration(filename: String): ModelGeneration {
         val f = filename.lowercase()
         return when {
@@ -182,12 +198,12 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "engram_q4",
-            name = "Engram Q4 Lloyd-4 — Compact / Fast Download (10.57 GB • Default)",
-            filename = "engram_page4k_q4.q4e2",
+            name = "Engram Q4 Lloyd-4 — Recommended 10 GB Memory (10.57 GB • Default)",
+            filename = ENGRAM_Q4_FILENAME,
             role = ModelRole.ENGRAM,
             sizeBytes = 10_570_530_816L,
             sha256 = "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38",
-            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~22 GB bundle): 95.5% Top-1, 0.015 Macro KL, 1.87× denser 906K-row RAM cache.",
+            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~21 GB bundle): 95.49% full-model match, downloads ~2× faster and saves 10.6 GB vs 20 GB.",
             required = false,
             recommended = true,
         ),
@@ -205,7 +221,7 @@ object ModelCatalog {
         ModelArtifact(
             id = "vision_27l",
             name = "Qwen4 27L Vision Encoder (Q8)",
-            filename = "qwen4_vision_q8.q4v",
+            filename = VISION_FILENAME,
             role = ModelRole.VISION,
             sizeBytes = 480_382_976L,
             sha256 = "018412fec7a094156af7507db57ea5a3e34d231e9a69d4a64482078f20445e4a",
@@ -215,12 +231,12 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "engram_q4e2",
-            name = "Engram INT8 — Max Intelligence (21.14 GB)",
-            filename = "engram_page4k_i8.q4e2",
+            name = "Engram INT8 — Max Quality 20 GB Memory (21.14 GB)",
+            filename = ENGRAM_I8_FILENAME,
             role = ModelRole.ENGRAM,
             sizeBytes = 21_141_057_536L,
             sha256 = "088ed5d8e0b98e99ac7c8dc7fd7e9966d439db91b3b875781b130f5cbb08466e",
-            description = "Max-Intelligence 0-RAM UFS 4.1 O_DIRECT Engram (~33 GB bundle): 96.0% Top-1, 0.010 Macro KL (43.9 dB SQNR).",
+            description = "Max-Quality 0-RAM UFS 4.1 O_DIRECT Engram (~32 GB bundle): 96.02% full-model match (+0.53% higher for +10.6 GB storage).",
             required = false,
             recommended = false,
         ),
@@ -351,6 +367,32 @@ object ModelCatalog {
                 ?: drafters.firstOrNull()
         }
     }
+
+    /**
+     * Canonical v0.7.2 default first-time bundle: ALWAYS includes Core Trunk + Tokenizer +
+     * Vision (`qwen4_vision_q8.q4v`) + Fast Boost (`DFlash2`) + chosen 10 GB (`Q4_FAST`) or
+     * 20 GB (`I8_MAX`) Engram — zero checkboxes or skipped defaults.
+     */
+    fun defaultBundleArtifacts(
+        engramChoice: EngramChoice = EngramChoice.Q4_FAST,
+        catalog: List<ModelArtifact> = defaultArtifacts,
+    ): List<ModelArtifact> {
+        val effectiveEngram = if (engramChoice == EngramChoice.I8_MAX) EngramChoice.I8_MAX else EngramChoice.Q4_FAST
+        return resolveOnboardingBundle(
+            catalog = catalog,
+            engramChoice = effectiveEngram,
+            includeDflash2 = true,
+            includeVision = true,
+        )
+    }
+
+    fun defaultBundleArtifacts(
+        preferMaxQuality: Boolean,
+        catalog: List<ModelArtifact> = defaultArtifacts,
+    ): List<ModelArtifact> = defaultBundleArtifacts(
+        engramChoice = if (preferMaxQuality) EngramChoice.I8_MAX else EngramChoice.Q4_FAST,
+        catalog = catalog,
+    )
 
     /**
      * Resolves the 1-tap onboarding bundle from the active catalog, preferring
