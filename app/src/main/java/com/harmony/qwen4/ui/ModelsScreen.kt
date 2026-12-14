@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 
@@ -206,6 +207,64 @@ fun ModelsScreen(
                     }
                     state.verifyBanner?.let { banner ->
                         Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+
+        // Graceful V4 -> V5-A Migration Banner (shown only when user has V4 installed without V5-A)
+        if (state.v4Migration.showBanner) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (state.v4Migration.v5aLiveDownloadable) {
+                                "Harmony V5-A Upgrade Available (V4 Still Supported)"
+                            } else {
+                                "Harmony V4 Active · V5-A Ready"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        Text(
+                            text = state.v4Migration.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (state.v4Migration.v5aLiveDownloadable) {
+                                Button(
+                                    onClick = {
+                                        onRequestNotifications()
+                                        onToast(vm.startV5aUpgrade())
+                                    },
+                                ) {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Upgrade to V5-A")
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.refreshRemoteManifest()
+                                        onToast("Checking HF manifest.json for V5-A release…")
+                                    },
+                                ) {
+                                    Text("Check Manifest")
+                                }
+                            }
+                            TextButton(onClick = { vm.dismissV4MigrationBanner() }) {
+                                Text("Dismiss")
+                            }
+                        }
                     }
                 }
             }
@@ -462,10 +521,20 @@ private fun ModelArtifactCard(
                         Text("Pause")
                     }
                 } else if (installedFile == null) {
-                    Button(onClick = onDownload) {
+                    val awaitingV5aRelease = artifact.generation == ModelGeneration.V5A && artifact.sha256.length != 64
+                    Button(
+                        onClick = onDownload,
+                        enabled = !awaitingV5aRelease,
+                    ) {
                         Icon(Icons.Default.CloudDownload, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
-                        Text(if (partialBytes != null) "Resume" else "Download")
+                        Text(
+                            when {
+                                awaitingV5aRelease -> "Pending V5-A Release"
+                                partialBytes != null -> "Resume"
+                                else -> "Download"
+                            },
+                        )
                     }
                 } else {
                     if (artifact.role == ModelRole.TRUNK) {

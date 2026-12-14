@@ -116,6 +116,14 @@ class HarmonyPreferences(context: Context) {
         get() = clampPrefillGpuShare(prefs.getInt(KEY_PREFILL_GPU_SHARE, DEFAULT_PREFILL_GPU_SHARE))
         set(value) = prefs.edit().putInt(KEY_PREFILL_GPU_SHARE, clampPrefillGpuShare(value)).apply()
 
+    var rsiPresetName: String
+        get() = prefs.getString(KEY_RSI_PRESET, RsiPreset.OFF.name) ?: RsiPreset.OFF.name
+        set(value) = prefs.edit().putString(KEY_RSI_PRESET, value).apply()
+
+    var v4MigrationDismissed: Boolean
+        get() = prefs.getBoolean(KEY_V4_MIGRATION_DISMISSED, false)
+        set(value) = prefs.edit().putBoolean(KEY_V4_MIGRATION_DISMISSED, value).apply()
+
     fun ensureApiKeyForLan(): String {
         val current = apiKey
         if (current.length >= MIN_LAN_KEY_LENGTH) return current
@@ -184,6 +192,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_PREFIX_CACHE_RAM_SLOTS = "prefix_cache_ram_slots"
         private const val KEY_MOE_TOP_K = "moe_top_k"
         private const val KEY_PREFILL_GPU_SHARE = "prefill_gpu_share"
+        private const val KEY_RSI_PRESET = "rsi_preset"
+        private const val KEY_V4_MIGRATION_DISMISSED = "v4_migration_dismissed"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

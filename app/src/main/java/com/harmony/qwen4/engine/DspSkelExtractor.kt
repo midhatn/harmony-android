@@ -11,9 +11,9 @@ import java.security.MessageDigest
  * Detects Qualcomm Hexagon DSP architecture once at startup (zero per-token cost) and
  * atomically extracts the matching skeleton ELF into `context.filesDir/hexagon-dsp/libq4_dsp_skel.so`
  * (mode 0644) with an arch+SHA-256 stamp:
- *  - `assets/hexagon/v81/libq4_dsp_skel.so` -> SM8850 (Hexagon v81, Live-Silicon Verified)
- *  - `assets/hexagon/v79/libq4_dsp_skel.so` -> SM8750 (Hexagon v79, Beta / Community-Tested)
- *  - Non-Snapdragon / unsupported SoC -> never extracts a mismatched ELF; fails closed to ARM64 CPU.
+ *  - `assets/hexagon/v81/libq4_dsp_skel.so` -> SM8850 (Hexagon v81, Live-Silicon Verified) & SM8845 (Snapdragon 8 Gen 5, Hexagon v81, Zero-Day Beta)
+ *  - `assets/hexagon/v79/libq4_dsp_skel.so` -> SM8750 (Snapdragon 8 Elite, Hexagon v79, Zero-Day Beta / Community-Tested)
+ *  - Tier 2 roadmap SoCs (v75/v73) & non-Snapdragon SoCs -> never extracts a mismatched ELF; fails closed to ARM64 CPU.
  *
  * Keeping EM_QDSP6 ELFs strictly under `assets/hexagon/` avoids Google Play's 16 KB ARM64
  * `jniLibs/arm64-v8a/` ELF verifier while remaining 100% compliant with Android 10–16 W^X.
@@ -29,6 +29,7 @@ object DspSkelExtractor {
 
     enum class SupportTier(val wire: String) {
         VERIFIED_SM8850("VERIFIED_SM8850"),
+        BETA_SM8845("BETA_SM8845"),
         BETA_SM8750("BETA_SM8750"),
         UNSUPPORTED("UNSUPPORTED"),
     }
@@ -55,29 +56,37 @@ object DspSkelExtractor {
     /**
      * Pure deterministic SoC-to-Hexagon architecture mapper (unit-tested on JVM).
      *
-     * Checks v81 (`SM8850` / `Kaanapali` / `sun_v2` / `v81`) strictly BEFORE v79
-     * (`SM8750` / `Pakala` / `sun` / `v79`) so `sun_v2` never misclassifies as `sun`.
+     * Tier 1 Zero-Day routing order:
+     *  1. `SM8850` family (`-AC`, `-5-AC`, `-1-AD`, `-1-AB`, `Kaanapali`, `sun_v2`, `v81`) -> `VERIFIED_SM8850` (`v81`)
+     *  2. `SM8845` (`Snapdragon 8 Gen 5`, `qc_schema` `socModel=97`) -> `BETA_SM8845` (`v81`, Zero-Day Beta)
+     *  3. `SM8750` family (`-AB`, `-AC`, `-3-AB`, `Pakala`, `sun`, `v79`) -> `BETA_SM8750` (`v79`, Zero-Day Beta)
+     *
+     * Checks `v81` strictly BEFORE `v79` so `sun_v2` / `8 Elite Gen 5` never misclassify as `v79`,
+     * and fails closed (`targetArch = null`) on Tier 2 (`SM8650`/`SM8735`/`SM8550`/`SM8635`) and non-Qualcomm SoCs.
      */
     fun resolveSocProfile(
         socModel: String,
         roSocModel: String = "",
         boardPlatform: String = "",
+        qnnSocModel: Int = 0,
     ): SocProfile {
         val rawCombined = listOf(socModel, roSocModel, boardPlatform)
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
-        val displaySoc = rawCombined.firstOrNull() ?: "Unknown"
+        val displaySoc = rawCombined.firstOrNull()
+            ?: if (qnnSocModel > 0) "QNN socModel=$qnnSocModel" else "Unknown"
         val lowerTokens = rawCombined.map { it.lowercase() }
         val joined = lowerTokens.joinToString(" ")
 
-        val isV81 = lowerTokens.any { tok ->
+        val isSm8850 = qnnSocModel == 87 || lowerTokens.any { tok ->
             tok.contains("sm8850") ||
                 tok.contains("kaanapali") ||
                 tok.contains("sun_v2") ||
+                tok.contains("8 elite gen 5") ||
                 tok == "v81" ||
                 tok.endsWith("_v81")
         }
-        if (isV81) {
+        if (isSm8850) {
             return SocProfile(
                 tier = SupportTier.VERIFIED_SM8850,
                 targetArch = "v81",
@@ -86,20 +95,38 @@ object DspSkelExtractor {
             )
         }
 
-        val isV79 = lowerTokens.any { tok ->
-            tok.contains("sm8750") ||
-                tok.contains("pakala") ||
-                tok == "sun" ||
-                tok == "v79" ||
-                tok.endsWith("_v79")
-        } && !joined.contains("sun_v2")
-        if (isV79) {
+        val isSm8845 = qnnSocModel == 97 || lowerTokens.any { tok ->
+            tok.contains("sm8845") ||
+                tok.contains("snapdragon 8 gen 5") ||
+                tok == "socmodel=97"
+        }
+        if (isSm8845) {
+            return SocProfile(
+                tier = SupportTier.BETA_SM8845,
+                targetArch = "v81",
+                detectedSoc = displaySoc,
+                badgeLabel = "SM8845 Hexagon v81 • Zero-Day Beta",
+                betaNote = "SM8845 (Snapdragon 8 Gen 5, Hexagon v81, 8 MiB VTCM, Adreno 829) runs the v81 skeleton zero-day (Beta).",
+            )
+        }
+
+        val isSm8750 = qnnSocModel == 69 || (
+            lowerTokens.any { tok ->
+                tok.contains("sm8750") ||
+                    tok.contains("pakala") ||
+                    tok == "sun" ||
+                    tok == "v79" ||
+                    tok.endsWith("_v79") ||
+                    (tok.contains("8 elite") && !tok.contains("gen 5"))
+            } && !joined.contains("sun_v2")
+            )
+        if (isSm8750) {
             return SocProfile(
                 tier = SupportTier.BETA_SM8750,
                 targetArch = "v79",
                 detectedSoc = displaySoc,
-                badgeLabel = "SM8750 Hexagon v79 • Beta (Community-Tested)",
-                betaNote = "SM8750 (Hexagon v79) is simulator-verified and community-tested (Beta).",
+                badgeLabel = "SM8750 Hexagon v79 • Zero-Day Beta",
+                betaNote = "SM8750 (Snapdragon 8 Elite, Hexagon v79) is simulator-verified and community-tested (Zero-Day Beta).",
             )
         }
 

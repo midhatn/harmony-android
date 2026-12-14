@@ -297,6 +297,46 @@ object ToolCallFormatter {
 }
 
 /**
+ * Verifiable Recursive Self-Improvement (RSI) prompt & telemetry presets.
+ * Zero latency overhead when `OFF`; enables explicit verification passes and optional
+ * OpenAI `logprobs` (`top_logprobs=3`) for DeepConf / local RSI workflows when enabled.
+ */
+enum class RsiPreset(
+    val shortLabel: String,
+    val menuTitle: String,
+    val menuSubtitle: String,
+    val enableLogprobs: Boolean,
+    val systemDirective: String,
+) {
+    OFF(
+        shortLabel = "Off",
+        menuTitle = "Standard (Single-Pass)",
+        menuSubtitle = "0% overhead · Direct model output",
+        enableLogprobs = false,
+        systemDirective = "",
+    ),
+    VERIFY(
+        shortLabel = "RSI Check",
+        menuTitle = "Verifiable RSI · Check",
+        menuSubtitle = "Self-verify arithmetic, code & JSON before final answer",
+        enableLogprobs = false,
+        systemDirective = "Before giving your final answer, explicitly verify all arithmetic, code edge cases, and structured JSON/schema constraints step-by-step and fix any discrepancy.",
+    ),
+    DEEP(
+        shortLabel = "RSI Deep",
+        menuTitle = "Verifiable RSI · Deep + Logprobs",
+        menuSubtitle = "Multi-step verification + logprobs=true for DeepConf/RSI",
+        enableLogprobs = true,
+        systemDirective = "Use rigorous verifiable reasoning: derive the solution, independently cross-check every calculation, unit assertion, or logical step, and emit the verified final answer concisely.",
+    );
+
+    companion object {
+        fun fromName(raw: String): RsiPreset =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: OFF
+    }
+}
+
+/**
  * Native Harmony context window presets (16K hot RAM ~138 MiB + lazy 4K UFS KV spill above 16K).
  */
 enum class ContextPreset(

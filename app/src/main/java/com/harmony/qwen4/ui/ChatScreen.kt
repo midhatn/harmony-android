@@ -131,10 +131,12 @@ import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallFormatter
 import com.harmony.qwen4.models.EngramChoice
 import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.launch
 
@@ -495,6 +497,24 @@ fun ChatScreen(
                 },
                 onRemoveAttachment = { idx -> vm.removeAttachment(idx) },
                 onSelectThinkingMode = { mode -> vm.setThinkingMode(mode) },
+                onToggleSwiftOverlay = { enabled ->
+                    vm.setSwiftOverlayEnabled(enabled)
+                    onToast(
+                        if (state.telemetry.running) {
+                            "Swift Reasoning Overlay ${if (enabled) "enabled" else "disabled"} — restart engine to apply"
+                        } else {
+                            "Swift Reasoning Overlay ${if (enabled) "enabled (+0 B RAM)" else "disabled"}"
+                        },
+                    )
+                },
+                onDownloadSwiftOverlay = {
+                    onRequestNotifications()
+                    onToast(vm.downloadMatchingSwiftOverlay())
+                },
+                onSelectRsiPreset = { preset ->
+                    vm.setRsiPreset(preset)
+                    onToast("Verifiable RSI: ${preset.menuTitle}")
+                },
                 onSelectMaxContext = { tokens ->
                     val label = ContextMeter.formatCompact(tokens)
                     vm.setMaxContext(tokens)
@@ -560,6 +580,9 @@ private fun UnifiedComposerBar(
     onPickVideo: () -> Unit,
     onRemoveAttachment: (Int) -> Unit,
     onSelectThinkingMode: (ThinkingMode) -> Unit,
+    onToggleSwiftOverlay: (Boolean) -> Unit,
+    onDownloadSwiftOverlay: () -> Unit,
+    onSelectRsiPreset: (RsiPreset) -> Unit,
     onSelectMaxContext: (Int) -> Unit,
     onApplyMaxContextRestart: () -> Unit,
     onCycleVisionPreset: () -> Unit,
@@ -750,9 +773,27 @@ private fun UnifiedComposerBar(
 
                     Spacer(Modifier.width(2.dp))
 
-                    // Left: Two-tone 'Qwen4' + Thinking Mode dropdown
+                    // Left: Two-tone 'Qwen4' + Thinking Mode, Swift Overlay & Verifiable RSI dropdown
                     Box {
-                        val thinkDesc = "Qwen4 ${state.thinkingMode.label} (${state.thinkingMode.budgetTokens} token budget)"
+                        val pairedLocal = remember(state.localFiles, state.selectedModelFile) {
+                            ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
+                        }
+                        val swiftOverlayReady = remember(pairedLocal) {
+                            pairedLocal.overlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
+                        }
+                        val matchingOverlayArtifact = remember(state.catalog, pairedLocal, state.selectedModelFile) {
+                            ModelCatalog.resolveOverlayForTrunk(
+                                trunkFilename = pairedLocal.trunk?.file?.name ?: state.selectedModelFile,
+                                catalog = state.catalog,
+                            )
+                        }
+                        val overlayDownload = matchingOverlayArtifact?.let { state.downloads[it.filename] }
+                        val modeSubtitle = if (state.rsiPreset != RsiPreset.OFF) {
+                            "${state.thinkingMode.label} · RSI"
+                        } else {
+                            state.thinkingMode.label
+                        }
+                        val thinkDesc = "Qwen4 $modeSubtitle (${state.thinkingMode.budgetTokens} token budget)"
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -771,7 +812,7 @@ private fun UnifiedComposerBar(
                             )
                             Spacer(Modifier.width(5.dp))
                             Text(
-                                text = state.thinkingMode.label,
+                                text = modeSubtitle,
                                 color = Color(0xFF8B92A0),
                                 fontSize = 13.sp,
                                 maxLines = 1,
@@ -812,6 +853,122 @@ private fun UnifiedComposerBar(
                                     onClick = {
                                         showThinkMenu = false
                                         onSelectThinkingMode(mode)
+                                    },
+                                )
+                            }
+                            HorizontalDivider(color = Color(0xFF2A2E38))
+                            if (swiftOverlayReady) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Swift Reasoning (+0 B RAM)",
+                                                color = Color(0xFFF3F4F6),
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                text = if (state.swiftOverlayEnabled) {
+                                                    "Active · shorter <think> chains"
+                                                } else {
+                                                    "Installed · tap to enable .q4sc"
+                                                },
+                                                color = Color(0xFF8B92A0),
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    },
+                                    trailingIcon = if (state.swiftOverlayEnabled) {
+                                        {
+                                            Icon(
+                                                Icons.Default.Check,
+                                                contentDescription = "Swift enabled",
+                                                tint = Color(0xFF34D399),
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        showThinkMenu = false
+                                        onToggleSwiftOverlay(!state.swiftOverlayEnabled)
+                                    },
+                                )
+                            } else if (overlayDownload != null && (overlayDownload.state == "RUNNING" || overlayDownload.state == "ENQUEUED")) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Swift Overlay · ${overlayDownload.percent}%",
+                                            color = Color(0xFF38BDF8),
+                                            fontSize = 13.sp,
+                                        )
+                                    },
+                                    onClick = { showThinkMenu = false },
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Download Swift Overlay (+0 B RAM)",
+                                                color = Color(0xFF38BDF8),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                text = "Optional 1.01 GiB .q4sc · faster reasoning",
+                                                color = Color(0xFF8B92A0),
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.CloudDownload,
+                                            contentDescription = null,
+                                            tint = Color(0xFF38BDF8),
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        showThinkMenu = false
+                                        onDownloadSwiftOverlay()
+                                    },
+                                )
+                            }
+                            HorizontalDivider(color = Color(0xFF2A2E38))
+                            RsiPreset.entries.forEach { preset ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = preset.menuTitle,
+                                                color = Color(0xFFF3F4F6),
+                                                fontSize = 13.5.sp,
+                                            )
+                                            Text(
+                                                text = preset.menuSubtitle,
+                                                color = Color(0xFF8B92A0),
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    },
+                                    trailingIcon = if (state.rsiPreset == preset) {
+                                        {
+                                            Icon(
+                                                Icons.Default.Check,
+                                                contentDescription = "Selected RSI preset",
+                                                tint = Color(0xFF34D399),
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        showThinkMenu = false
+                                        onSelectRsiPreset(preset)
                                     },
                                 )
                             }

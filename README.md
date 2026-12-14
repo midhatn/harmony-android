@@ -20,17 +20,80 @@ flowchart LR
 - **Bare-Metal Engine Repo:** [`https://github.com/midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81)
 - **Official Model Weights Hub:** [`https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81)
 
-## Hardware Support Matrix
+## Hardware Support Matrix (`>= 12 GB` RAM ONLY)
 
-| Device Tier | Target SoC | Hexagon DSP Arch | Status | RAM Guidance |
-| :--- | :--- | :---: | :--- | :--- |
-| **Verified Flagship** | Snapdragon 8 Elite Gen 5 (`SM8850` / Kaanapali) | **`v81`** | **Live-Silicon Verified** | 16 GB+ full FitQ; 12 GB capped `<= 6.5 GiB` `dma40` |
-| **Beta / Community** | Snapdragon 8 Elite (`SM8750` / Pakala / `sun`) | **`v79`** | **Beta (Simulator-Verified)** | 12–16 GB RAM |
-| **Universal Fallback** | Other ARM64 Android 12–16 devices | **ARM64 CPU** | **Supported + Preview Demo** | Physical `MemTotal` guard (`>= 9.5 GiB` for 35B; Preview Demo / Custom HTTPS on all phones) |
+> **Hard Memory Policy:** On-device 35B NPU execution requires **strictly `>= 12 GB` physical RAM** (`16 GB / 24 GB` recommended for `100%`-RAM trunk, 2-slot in-RAM `Q4PC` LRU, and optional Top-16 MoE; `12 GB` uses Compact Packaging capped `<= 6.5 GiB` `dma40` + UFS streaming). Devices with `< 12 GB` physical RAM (including `8 GB` phones with OEM virtual "RAM Expansion") are gated out from 35B NPU loading — **Preview Demo** and **Custom HTTPS Endpoint** modes remain available on all Android 12–16 devices.
 
-## Key Features
+### Tier 1 — Zero-Day Supported Snapdragon SoCs (`0` DSP Changes)
 
-- **Wave-11B `v0.6.0-arm29a` World-Record Engine (`114.5 tok/s` `P=2000`, `71×` Warm TTFT):** Out-of-the-box `K=128` + Adreno 840 Vulkan 1.4 (`55%`) co-execution, `BS-S2` 8T HMX QSA FlashAttention, automatic 2-slot in-RAM `Q4PC` prefix cache with sticky L0 `system`-prompt anchor (`26–71×` faster warm TTFT) + 1-tap cache cleanup, optional `+0 B` RAM **`Swift-Qwen4`** reasoning overlay (`swift_attn_overlay_v4.q4sc`), `16 GB` Top-16 MoE guard, and OpenAI `"logprobs": true` / `"top_logprobs": 0..5` SSE support for local `DeepConf` / RSI workflows (`tools/harmony_rsi.py`).
+| Tier | Target SoC Family | Exact Silicon SKUs | Hexagon DSP Arch | Status | RAM Guidance |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **Tier 1A (Verified)** | **Snapdragon 8 Elite Gen 5** | `SM8850-AC`, `SM8850-5-AC` *(7C)*, `SM8850-1-AD`, `SM8850-1-AB` *(V-Series)* *(Kaanapali / `sun_v2`)* | **`v81`** (`8×HVX`, `8 MiB` VTCM, `40-bit` VA) | **Live-Silicon Verified** | **`16 / 24 GB` Recommended**; `12 GB` Supported |
+| **Tier 1B (Zero-Day Beta)** | **Snapdragon 8 Gen 5** | `SM8845` *(`socModel=97`, Adreno 829)* | **`v81`** (`8×HVX`, `8 MiB` VTCM, `40-bit` VA) | **Zero-Day Beta (`v81`)** | **`16 GB` Recommended**; `12 GB` Supported |
+| **Tier 1C (Zero-Day Beta)** | **Snapdragon 8 Elite / Dragonwing Q-8750** | `SM8750-AB`, `SM8750-AC`, `SM8750-3-AB` *(7C)*, `Dragonwing Q-8750` / `Q8` / `CQ8750S` *(Pakala / `sun`)* | **`v79`** (`6×HVX`, `8 MiB` VTCM, `32-bit` VA) | **Zero-Day Beta (`v79`)** | **`16 / 24 GB` Recommended**; `12 GB` Supported |
+| **Universal Fallback** | Other ARM64 Android 12–16 devices | Non-Tier-1 / Non-Qualcomm | **ARM64 CPU** | **Supported + Preview Demo** | Physical `MemTotal >= 9.5 GiB` for 35B; Preview Demo / Custom HTTPS on all phones |
+
+### Exhaustive Tier 1 Zero-Day Device Catalog (`129` Verified Models · `155+` SKUs · `23` OEMs · `>= 12 GB` RAM ONLY)
+
+Full per-SKU specs, cooling notes, base-trim warnings, and verified lookalike exclusions live in **[`docs/TIER1_ALL_DEVICES.md`](docs/TIER1_ALL_DEVICES.md)**:
+
+| SoC Family (Hexagon ISA) | Smartphones | Gaming Phones | Foldables & Flips | Tablets | Gaming Handhelds | Dev Kits / SOMs | **Total** | `16/24 GB Rec` | `12 GB Only` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`SM8850` Family** *(8 Elite Gen 5 · `v81` Verified)* | 26 | 10 | 6 | 8 | 0 | 1 | **51** | 47 | 4 |
+| **`SM8845`** *(8 Gen 5 · `v81` Zero-Day Beta)* | 9 | 1 | 1 | 4 | 0 | 0 | **15** | 11 | 4 |
+| **`SM8750` Family** *(8 Elite / Q8 · `v79` Zero-Day Beta)* | 30 | 11 | 10 | 7 | 3 | 2 | **63** | 58 | 5 |
+| **ALL TIER 1 ZERO-DAY TOTAL** | **65** | **22** | **17** | **19** | **3** | **3** | **129** | **116** | **13** |
+
+<details>
+<summary><strong>Expand Complete 129-Device Tier 1 Zero-Day Roster (All 6 Form Factors · <code>16/24 GB Rec</code> vs <code>12 GB Only</code>)</strong></summary>
+
+#### Tier 1A — `SM8850` Family (Snapdragon 8 Elite Gen 5 · Hexagon `v81` · 51 Models)
+- **Smartphones (26):**
+  - *`16 GB / 24 GB` Recommended (24):* **Galaxy S26 Ultra** *(100% Snapdragon worldwide)*, **Xiaomi 17**, **Xiaomi 17 Pro**, **Xiaomi 17 Pro Max**, **Xiaomi 17 Max**, **Xiaomi 17 Ultra**, **Xiaomi 17 Ultra Leica Edition** *(CN)* / **Leica Leitzphone powered by Xiaomi** *(Global)*, **Redmi K90 Pro Max** *(CN)* / **POCO F8 Ultra** *(Global)*, **Redmi K100 Pro Max** *(CN)* / **POCO F9 Ultra** *(Global)*, **Redmi K100 Pro** *(CN)* / **POCO F9 Pro** *(Global, `SM8850-1-AB`)*, **OnePlus 15**, **OnePlus 15T**, **OPPO Find X9 Ultra** *(Ultra only)*, **vivo X300 Ultra** *(Ultra only)*, **Realme GT 8 Pro**, **Honor Magic8**, **Honor Magic8 Pro**, **Honor Magic8 RSR (Porsche Design)** *(24 GB)*, **Honor Magic9**, **Honor Magic9 Pro**, **Honor Robot Phone**, **Nubia Z80 Ultra**, **Nubia NaviX Ultra**, **Sony Xperia 1 VIII**
+  - *`12 GB` Only (2):* **Galaxy S26+** *(US/CA/CN/JP Snapdragon only; EU/KR/IN/RoW Exynos 2600 excluded)*, **Galaxy S26** *(US/CA/CN/JP Snapdragon only)*
+- **Gaming Phones (10 — all `16 GB / 24 GB` Rec):** **RedMagic 11 Pro (`NX809J`)** *(Live Verified Reference, 24 GB, active fan)*, **RedMagic 11 Pro+** *(incl. Golden Saga 24 GB, active fan)*, **RedMagic 11S Pro** *(24 GB, active fan)*, **RedMagic 11S Pro+** *(24 GB, active fan)*, **iQOO 15**, **iQOO 15 Ultra** *(24 GB, active fan)*, **iQOO Neo 12** *(active fan)*, **Honor Win** *(active fan)*, **OnePlus Ace 7 Pro** *(active fan)*, **OnePlus Ace 7** *(`SM8850-1-AB`, active fan)*
+- **Foldables & Flips (6):**
+  - *`16 GB` Rec (5):* **Galaxy Z Fold 8** *(100% Snapdragon)*, **Galaxy Z Fold 8 Ultra**, **Samsung W27** *(CN)*, **Honor Magic V6**, **OPPO Find N6** *(`SM8850-5-AC` / `-AC`)*
+  - *`12 GB` Only (1):* **Galaxy Z Flip 8** *(US/CA/CN Snapdragon only; RoW/EU/KR/IN Exynos 2600 excluded)*
+- **Tablets & Gaming Tablets (8 — exclude any `8 GB` base trim!):**
+  - *`16 GB / 24 GB` Rec (7):* **Legion Y700 Gen 5 / Y700 AI** *(CN)* / **Legion Tab Gen 5** *(Global, 24 GB)*, **RedMagic Astra 2** *(Global)* / **Gaming Tablet 5 Pro** *(CN, 24 GB, active fan)*, **Honor MagicPad 3 Pro (13.3")**, **iQOO Pad Pro 8.8** *(active fan; 12/16 GB only)*, **vivo Pad 6 Pro** / **iQOO Pad 6 Pro** *(12/16 GB only)*, **OnePlus Pad 4** *(Global)* / **OnePlus Pad 3 Pro** *(CN; 12/16 GB only)*, **OPPO Pad 5 Pro** *(CN; 12/16 GB only)*
+  - *`12 GB` Only (1):* **Honor WIN Pad** *(active fan; 12 GB trim only)*
+- **Gaming Handhelds (0):** None commercially shipped on `SM8850` as of Dec 2026 *(see `SM8750` below)*.
+- **Dev Kits & SOMs (1 — `24 GB` Rec):** **Qualcomm SM8850 QRD / MTP / HDK**
+
+#### Tier 1B — `SM8845` (Snapdragon 8 Gen 5 · Hexagon `v81` Zero-Day Beta · 15 Models)
+- **Smartphones (9):**
+  - *`16 GB` Rec (6):* **OnePlus Ace 6T** *(CN)* / **OnePlus 15R** *(Global/IN)*, **iQOO Z11 Turbo** *(CN)* / **iQOO 15R** *(Global/IN)*, **Realme Neo 8**, **Motorola Signature**, **vivo S50 Pro mini** *(CN)* / **vivo X300 FE** *(Global; 12/16 GB only)*, **Honor 700 Pro**
+  - *`12 GB` Only (3):* **iQOO Z12 Turbo** *(12 GB only)*, **Motorola Edge Max** *(12 GB only, semi-rugged IP69)*, **vivo X300 E**
+- **Gaming Phones (1 — `16 GB` Rec):** **Lenovo Legion Y70 (2026)**
+- **Foldables & Flips (1 — `16 GB` Rec):** **Motorola Razr Fold** *(2026)*
+- **Tablets (4 — exclude any `8 GB` base trim!):**
+  - *`16 GB` Rec (3):* **Honor MagicPad 4**, **Honor MagicPad 3 (12.3" OLED)** *(12/16 GB only)*, **Xiaomi Pad 9 Pro** *(12/16 GB only)*
+  - *`12 GB` Only (1):* **OPPO Pad Mini** *(verified `SM8845`; 12 GB trim only)*
+- **Gaming Handhelds (0) & Dev Kits (0):** None commercially shipped as of Dec 2026.
+
+#### Tier 1C — `SM8750` Family (Snapdragon 8 Elite & Dragonwing Q-8750/Q8 · Hexagon `v79` Zero-Day Beta · 63 Models)
+- **Smartphones (30):**
+  - *`16 GB / 24 GB` Rec (26):* **Galaxy S25 Ultra** *(100% Snapdragon worldwide)*, **Xiaomi 15**, **Xiaomi 15 Pro**, **Xiaomi 15 Ultra**, **Redmi K80 Pro** *(CN)* / **POCO F7 Ultra** *(Global)*, **Redmi K90** *(CN)* / **POCO F8 Pro** *(Global)*, **Redmi K90 Ultra**, **Redmi K100** *(Base)*, **OnePlus 13** *(24 GB CN)*, **OnePlus 13T** *(CN)* / **OnePlus 13s** *(IN/Global)*, **OnePlus Ace 5 Pro**, **OnePlus Ace 6**, **OPPO Find X8 Ultra** *(Ultra only)*, **vivo X200 Ultra** *(Ultra only)*, **Realme GT 7 Pro**, **Realme GT 7 Pro Racing Edition**, **Realme GT 8** *(CN)*, **Honor Magic7**, **Honor Magic7 Pro**, **Honor Magic7 RSR (Porsche Design)** *(24 GB)*, **Honor 500 Pro**, **Honor 600 Pro**, **Nubia Z70 Ultra** *(24 GB)*, **Nubia Z70S Ultra** *(24 GB)*, **ASUS Zenfone 12 Ultra**, **VERTU Agent Q**
+  - *`12 GB` Only (4):* **Galaxy S25+**, **Galaxy S25**, **Galaxy S25 Edge** *(all 100% Snapdragon worldwide)*, **Sony Xperia 1 VII**
+- **Gaming Phones (11 — all `16 GB / 24 GB` Rec):** **RedMagic 10 Pro** *(24 GB, active fan)*, **RedMagic 10 Pro+** *(24 GB, active fan)*, **RedMagic 10S Pro** *(24 GB, active fan)*, **RedMagic 10S Pro+** *(24 GB, active fan)*, **RedMagic 11 Air** *(active fan)*, **ASUS ROG Phone 9**, **ASUS ROG Phone 9 Pro** *(24 GB)*, **iQOO 13**, **iQOO Neo 11**, **Honor GT Pro**, **Honor Win RT** *(active fan)*
+- **Foldables & Flips (10):**
+  - *`16 GB` Rec (9):* **Galaxy Z Fold 7** *(100% Snapdragon)*, **Samsung W26** *(CN)*, **Galaxy Z TriFold**, **OPPO Find N5** *(`SM8750-3-AB`)*, **Honor Magic V5**, **Xiaomi MIX Flip 2**, **Motorola Razr 60 Ultra** *(Global)* / **Razr Ultra 2025** *(US)*, **Motorola Razr 70 Ultra**, **VERTU Quantum Flip**
+  - *`12 GB` Only (1):* **Nubia Fold**
+- **Tablets & Gaming Tablets (7 — all `16 GB / 24 GB` Rec; exclude any `8 GB` base trim!):** **RedMagic Astra** *(Global)* / **Gaming Tablet 3 Pro** *(CN, 24 GB, active fan)*, **Lenovo Legion Y700 (Gen 4 / 2025)**, **Lenovo Legion Y900 13" (2026)** *(12/16 GB only)*, **Lenovo Yoga Tab Plus Gen 2 (Late 2026)** *(12/16 GB only)*, **OnePlus Pad 3** *(Global)* / **OnePlus Pad 2 Pro** *(CN; 12/16 GB only)*, **OPPO Pad 4 Pro** *(CN; 12/16 GB only)*, **Xiaomi Pad 8 Pro** *(12/16 GB only)*
+- **Android Gaming Handhelds (3 — `Dragonwing Q8` / `SM8750`, active fans; exclude `8 GB` trims & non-Elite G3 Gen 3 models!):** **AYN Odin 3** *(Pro 12 GB / Max 16 GB / Ultra 24 GB)*, **AYN Odin 3 Portal** *(12/16 GB)*, **KONKR Pocket FIT Elite** *(AYANEO, 12/16/24 GB)*
+- **Dev Kits & Embedded SOMs (2 — `16 / 24 GB` Rec):** **Qualcomm SM8750 QRD / MTP / HDK** *(24 GB)*, **TurboX C8750 SOM / Dragonwing Q-8750 (`CQ8750S`) Dev Kit** *(Thundercomm, 16 GB)*
+
+</details>
+
+#### Critical Exclusions & Planned / Future Roadmap
+- **Excluded Lookalikes (NO Tier 1 NPU Support):** Regional Exynos 2600/2500 (**Galaxy S26/S26+** EU/KR/IN/RoW, **Galaxy Z Flip 8** RoW, ALL **Galaxy Z Flip 7**); Dimensity (**OPPO Find X9/X8** non-Ultra, **vivo X300/X200** non-Ultra, **Galaxy Tab S10/S11**); Xiaomi Xring (**15S Pro**, **MIX Fold 5**); **Snapdragon G3 Gen 3 / G3x Gen 2** handhelds (**AYANEO Pocket S2/S/EVO/DS**, standard non-Elite **KONKR Pocket FIT**, **OneXSugar Sugar 1**); **Galaxy XR** (`XR2+ Gen 2`); all **`8 GB` base trims**; and unverified next-gen `SM8950`/`SM8975` Gen 6 models. On `12 GB` ColorOS / OxygenOS / HyperOS devices, disable OEM virtual "RAM Expansion".
+- **Planned / Future Roadmap (NOT Zero-Day Today):** **Tier 2** Snapdragon ports (`Hexagon v75`: Snapdragon 8 Gen 3 `SM8650`, Snapdragon 8s Gen 4 `SM8735`; `Hexagon v73`: Snapdragon 8 Gen 2 `SM8550`, Snapdragon 8s Gen 3 `SM8635`, Snapdragon 7+ Gen 3 `SM7675`, strictly `>= 12 GB` trims only) are planned via future `-mv75` / `-mv73` DSP skeletons and currently fail closed to ARM64 CPU fallback.
+
+## Key Features (`v0.4.0` — `arm30a` / V5-A Ready)
+
+- **V5-A + V4 Backward-Compatible Model Stack & `arm30a` Engine Readiness:** Manifest-driven support for next-gen **`Harmony V5-A`** (`Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm`, `swift_attn_overlay_v5a.q4sc`, unified `dflash2_harmony_v5_ac_swift_w4q8.q4d`) while keeping **`V4`** (`v0.6.0-arm29a`, `114.5 tok/s` `P=2000`, `71×` warm TTFT) 100% supported with fail-closed generation-matched `.q4sc`/`.q4d` pairing and a graceful V4 -> V5-A migration banner.
+- **First-Class Swift Reasoning Mode (`+0 B` RAM) & Verifiable RSI Presets:** 1-tap optional **Swift-Qwen4** `.q4sc` overlay download & toggle inside the `Qwen4 Think ⌄` menu and Engine Controls, compact **Verifiable RSI** presets (`Standard` / `RSI Check` / `RSI Deep + Logprobs` with `0%` overhead when off), 2-slot in-RAM `Q4PC` LRU with sticky L0 `system`-prompt anchor (`26–71×` faster warm TTFT), `16 GB` Top-16 MoE guard, and structured `arm30a` capability diagnostics (`V5-A FITQ-t4 HMX`, `DFlash2`, `Swift Overlay`, `Q4PC RAM LRU`).
 - **Zero-Overhead Isolated `:engine` Architecture:** Runs native inference in `:engine` (`specialUse` FGS) with adaptive `1 s` busy / `30 s` idle monitoring, busy-only `PARTIAL_WAKE_LOCK`, and 15-minute idle auto-unload (or persistent mode for Hermes / Termux).
 - **Flagship True-AMOLED Chat UX (`0.0%` Decode Overhead):** `#000000` AMOLED dark theme, `40 ms` SSE frame coalescing, zero 120 Hz spinners (draw-phase `500 ms` blink cursor), incremental Markdown renderer with language-tagged 1-tap `Copy Code` blocks, live `Thinking…` drawer auto-collapsing to `Thought for Xs` on the first answer token, `Fast (0) / Think (1536) / Deep (4096)` budgets, and O(1) repetition loop breaker.
 - **Persistent On-Device History & Android Integrations:** Zero-bloat `SQLiteOpenHelper` chat history with search, date buckets, `.md` export, `Context Window Meter` (`85%` soft warning + `Summarize & Continue`), `"Ask Harmony"` (`ACTION_PROCESS_TEXT`), Share `text/image/video`, Static App Shortcuts (`New Chat`, `Photo Q&A`, `Toggle Local API`), 1-tap `Pin Quick Settings Tile`, and zero-permission on-device Voice Input (`RecognizerIntent`).

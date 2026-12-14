@@ -31,6 +31,12 @@ enum class ModelRole(val wire: String, val label: String) {
     }
 }
 
+enum class ModelGeneration(val label: String) {
+    V5A("Harmony V5-A"),
+    V4("Harmony V4"),
+    SHARED("Shared");
+}
+
 enum class EngramChoice(
     val label: String,
     val subtitle: String,
@@ -67,6 +73,7 @@ data class ModelArtifact(
     val companionFilename: String = "",
     val companionSizeBytes: Long = 0L,
     val companionSha256: String = "",
+    val generation: ModelGeneration = ModelCatalog.detectGeneration(filename),
 ) {
     val downloadUrl: String
         get() = "${ModelCatalog.HF_BASE_URL}$filename"
@@ -107,6 +114,23 @@ object ModelCatalog {
     const val GITHUB_REPO_URL = "https://github.com/midhatn/harmony-hexagon-v81"
     const val ANDROID_REPO_URL = "https://github.com/midhatn/harmony-android"
 
+    const val V5A_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm"
+    const val V5A_OVERLAY_FILENAME = "swift_attn_overlay_v5a.q4sc"
+    const val V5A_DFLASH2_FILENAME = "dflash2_harmony_v5_ac_swift_w4q8.q4d"
+
+    const val V4_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm"
+    const val V4_OVERLAY_FILENAME = "swift_attn_overlay_v4.q4sc"
+    const val V4_DFLASH2_FILENAME = "dflash2_oceanz_hvx_w4q8.q4d"
+
+    fun detectGeneration(filename: String): ModelGeneration {
+        val f = filename.lowercase()
+        return when {
+            f.contains("v5a") || f.contains("harmony_v5") || f.contains("harmony-v5") -> ModelGeneration.V5A
+            f.contains("_v4") || f.contains("-v4") || f.startsWith("v4_") || f.contains("oceanz") -> ModelGeneration.V4
+            else -> ModelGeneration.SHARED
+        }
+    }
+
     private val ALLOWED_HTTPS_PREFIXES: List<String> = listOf(
         HF_BASE_URL,
         "https://github.com/midhatn/harmony-hexagon-v81/releases/download/",
@@ -141,7 +165,7 @@ object ModelCatalog {
             role = ModelRole.TRUNK,
             sizeBytes = 12_168_491_008L,
             sha256 = "e024662f3d299810435177f31d16e904f7ffae0ff3d262c4f6eaba5eb07df28e",
-            description = "4-code FITQ {t2,t2p5,t3,t4} AlphaCentauri + lossless P12B BF16 trunk (11.33 GiB, 0.1228 Pooled KL) for 12-16 GB Snapdragon SM8850/SM8750 flagships.",
+            description = "4-code FITQ {t2,t2p5,t3,t4} AlphaCentauri + lossless P12B BF16 trunk (11.33 GiB, 0.1228 Pooled KL) for >= 12 GB (16/24 GB recommended) Snapdragon SM8850/SM8845 (v81) & SM8750 (v79) flagships.",
             required = true,
             recommended = true,
         ),
@@ -213,8 +237,120 @@ object ModelCatalog {
             companionFilename = "swift_attn_overlay_v4.q4sc.json",
             companionSizeBytes = 101_119L,
             companionSha256 = "c10ad45788d90eede45c037d20ceb54db6554e57e1acc31adeefec7313c73747",
+            generation = ModelGeneration.V4,
+        ),
+        ModelArtifact(
+            id = "trunk_v5a_fitq_10g",
+            name = "Qwen4-35B-A3B Harmony V5-A FitQ-t4 HMX (Next-Gen)",
+            filename = V5A_TRUNK_FILENAME,
+            role = ModelRole.TRUNK,
+            sizeBytes = 12_168_491_008L,
+            sha256 = "",
+            description = "Next-gen Harmony V5-A FITQ-t4 HMX + AlphaCentauri trunk (~11.3 GiB) for arm30a Hexagon v81 (SM8850/SM8845) & v79 (SM8750). Live SHA-256 populated automatically via manifest.json upon release; V4 remains 100% supported.",
+            required = false,
+            recommended = false,
+            generation = ModelGeneration.V5A,
+        ),
+        ModelArtifact(
+            id = "dflash2_v5a_unified",
+            name = "DFlash2 Unified Base+Swift Drafter (V5-A HVX W4/Q8)",
+            filename = V5A_DFLASH2_FILENAME,
+            role = ModelRole.DFLASH2,
+            sizeBytes = 275_714_048L,
+            sha256 = "",
+            description = "Unified Base+Swift co-distilled 5-layer DFlash2 drafter (~263 MiB) tuned for both Harmony V5-A Base and Swift overlay.",
+            required = false,
+            recommended = false,
+            generation = ModelGeneration.V5A,
+        ),
+        ModelArtifact(
+            id = "swift_overlay_v5a",
+            name = "Swift-Qwen4 V5-A Reasoning Overlay (+0 B RAM)",
+            filename = V5A_OVERLAY_FILENAME,
+            role = ModelRole.OVERLAY,
+            sizeBytes = 1_088_552_960L,
+            sha256 = "",
+            description = "+0 B RAM · Shorter <think> chains · Co-distilled with V5-A unified DFlash2. Streams in-place on load (paired with swift_attn_overlay_v5a.q4sc.json).",
+            required = false,
+            recommended = false,
+            companionFilename = "swift_attn_overlay_v5a.q4sc.json",
+            generation = ModelGeneration.V5A,
         ),
     )
+
+    data class V4MigrationState(
+        val showBanner: Boolean,
+        val installedV4Filename: String = "",
+        val v5aArtifact: ModelArtifact? = null,
+        val v5aLiveDownloadable: Boolean = false,
+        val message: String = "",
+    )
+
+    /**
+     * Evaluates whether a user with an existing V4 trunk installed should see a graceful,
+     * non-blocking V4 -> V5-A migration banner (keeps V4 100% functional alongside V5-A).
+     */
+    fun evaluateV4Migration(
+        localFiles: List<LocalModelFile>,
+        catalog: List<ModelArtifact>,
+        dismissed: Boolean = false,
+    ): V4MigrationState {
+        if (dismissed) return V4MigrationState(showBanner = false)
+        val installedTrunks = localFiles.filter { !it.isPartial && it.role == ModelRole.TRUNK }
+        if (installedTrunks.isEmpty()) return V4MigrationState(showBanner = false)
+        val hasV5a = installedTrunks.any { detectGeneration(it.file.name) == ModelGeneration.V5A }
+        if (hasV5a) return V4MigrationState(showBanner = false)
+        val v4Trunk = installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V4 }
+            ?: return V4MigrationState(showBanner = false)
+        val v5aArt = catalog.firstOrNull {
+            it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V5A
+        } ?: return V4MigrationState(showBanner = false)
+        val liveReady = v5aArt.sha256.length == 64
+        val msg = if (liveReady) {
+            "Harmony V5-A is live! Your V4 model, tokenizer, Engram & Vision weights remain 100% compatible — upgrade just the trunk in 1 tap or keep using V4."
+        } else {
+            "Your V4 trunk (${v4Trunk.file.name}) is fully supported in v0.4.0. Harmony V5-A will unlock automatically here as soon as manifest.json publishes."
+        }
+        return V4MigrationState(
+            showBanner = true,
+            installedV4Filename = v4Trunk.file.name,
+            v5aArtifact = v5aArt,
+            v5aLiveDownloadable = liveReady,
+            message = msg,
+        )
+    }
+
+    /**
+     * Resolves the generation-matched Swift `.q4sc` overlay artifact for a given trunk filename
+     * (V5-A trunk -> `swift_attn_overlay_v5a.q4sc`; V4 trunk -> `swift_attn_overlay_v4.q4sc`).
+     */
+    fun resolveOverlayForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
+        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V4
+        val overlays = catalog.filter { it.role == ModelRole.OVERLAY }
+        return when (gen) {
+            ModelGeneration.V5A -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V5A }
+                ?: overlays.firstOrNull()
+            else -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V4 }
+                ?: overlays.firstOrNull()
+        }
+    }
+
+    /**
+     * Resolves the best DFlash2 drafter artifact for a given trunk generation (prefers unified
+     * Base+Swift `dflash2_harmony_v5_ac_swift_w4q8.q4d` for V5-A, falling back cleanly).
+     */
+    fun resolveDrafterForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
+        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V4
+        val drafters = catalog.filter { it.role == ModelRole.DFLASH2 }
+        return when (gen) {
+            ModelGeneration.V5A -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V5A }
+                ?: drafters.firstOrNull { it.recommended }
+                ?: drafters.firstOrNull()
+            else -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V4 && it.recommended }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V4 }
+                ?: drafters.firstOrNull()
+        }
+    }
 
     /**
      * Resolves the 1-tap onboarding bundle from the active catalog, preferring
@@ -252,7 +388,10 @@ object ModelCatalog {
         }
 
         if (includeDflash2) {
-            catalog.firstOrNull { it.role == ModelRole.DFLASH2 }?.let { out += it }
+            val df = trunk?.let { resolveDrafterForTrunk(it.filename, catalog) }
+                ?: catalog.firstOrNull { it.role == ModelRole.DFLASH2 && it.recommended }
+                ?: catalog.firstOrNull { it.role == ModelRole.DFLASH2 }
+            if (df != null) out += df
         }
         if (includeVision) {
             catalog.firstOrNull { it.role == ModelRole.VISION }?.let { out += it }

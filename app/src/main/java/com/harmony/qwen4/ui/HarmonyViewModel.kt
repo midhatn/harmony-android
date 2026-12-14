@@ -36,6 +36,7 @@ import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.data.RepetitionLoopBreaker
+import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
 import com.harmony.qwen4.data.ThinkingMode
@@ -44,6 +45,7 @@ import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DspSkelExtractor
+import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcProbeResult
 import com.harmony.qwen4.engine.HarmonyEngineService
@@ -56,6 +58,7 @@ import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelDownloadWorker
+import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.PrefixCacheSummary
@@ -134,6 +137,7 @@ data class HarmonyUiState(
     val pendingAttachments: List<MediaAttachment> = emptyList(),
     val reasoningEffort: String = "medium",
     val thinkingMode: ThinkingMode = ThinkingMode.THINK,
+    val rsiPreset: RsiPreset = RsiPreset.OFF,
     val visionPreset: VisionPreset = VisionPreset.BALANCED,
     val visionFreedNotice: Boolean = false,
     val pendingPhotoQaShortcut: Boolean = false,
@@ -147,6 +151,18 @@ data class HarmonyUiState(
     val prefixCacheRamSlots: Int = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
     val moeTopK: Int = HarmonyPreferences.DEFAULT_MOE_TOP_K,
     val prefillGpuShare: Int = HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
+    val v4Migration: ModelCatalog.V4MigrationState = ModelCatalog.V4MigrationState(showBanner = false),
+    val engineCapabilities: EngineCapabilities = EngineCapabilities.resolve(
+        socTier = DspSkelExtractor.SupportTier.UNSUPPORTED,
+        telemetry = EngineTelemetry(),
+        installedTrunkFilename = "",
+        installedDrafterFilename = "",
+        overlayInstalledReady = false,
+        swiftOverlayEnabled = false,
+        prefixCacheRamSlots = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+        prefixCacheDiskFiles = 0,
+        memTotalMb = 0L,
+    ),
     val downloads: Map<String, DownloadUiState> = emptyMap(),
     val wifiOnlyDownloads: Boolean = true,
     val onboardingEngram: EngramChoice = EngramChoice.Q4_FAST,
@@ -190,6 +206,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             HarmonyUiState(
                 reasoningEffort = initMode.wireEffort,
                 thinkingMode = initMode,
+                rsiPreset = RsiPreset.fromName(prefs.rsiPresetName),
                 visionPreset = VisionPreset.fromName(prefs.visionPresetName),
                 contextMaxTokens = prefs.maxContext,
                 port = prefs.port,
@@ -313,14 +330,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val skel = DspSkelExtractor.extractIfNeeded(appContext)
             val probe = DeviceProbe.fromJson(HarmonyNative.safeProbeDeviceJson(skel.dspDirPath))
             val mem = MemoryGuard.readPhysicalMemInfo(appContext)
-            _ui.update {
-                it.copy(
-                    deviceProbe = probe,
-                    socProfile = skel.socProfile,
-                    memTotalMb = mem.memTotalMb,
-                    memAvailMb = mem.memAvailMb,
-                    swapTotalMb = mem.swapTotalMb,
-                    ignoringBatteryOpt = readBatteryOptIgnored(),
+            _ui.update { cur ->
+                withDerivedEngineState(
+                    cur.copy(
+                        deviceProbe = probe,
+                        socProfile = skel.socProfile,
+                        memTotalMb = mem.memTotalMb,
+                        memAvailMb = mem.memAvailMb,
+                        swapTotalMb = mem.swapTotalMb,
+                        ignoringBatteryOpt = readBatteryOptIgnored(),
+                    ),
                 )
             }
         }
@@ -619,13 +638,56 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSwiftOverlayEnabled(enabled: Boolean) {
         prefs.swiftOverlayEnabled = enabled
-        _ui.update { it.copy(swiftOverlayEnabled = enabled) }
+        _ui.update { cur -> withDerivedEngineState(cur.copy(swiftOverlayEnabled = enabled)) }
+    }
+
+    fun setRsiPreset(preset: RsiPreset) {
+        prefs.rsiPresetName = preset.name
+        _ui.update { it.copy(rsiPreset = preset) }
+    }
+
+    fun dismissV4MigrationBanner() {
+        prefs.v4MigrationDismissed = true
+        _ui.update { cur -> withDerivedEngineState(cur) }
+    }
+
+    fun downloadMatchingSwiftOverlay(): String {
+        val cur = _ui.value
+        val paired = ModelRepository.resolvePairedLocalArtifacts(cur.localFiles, cur.selectedModelFile)
+        val trunkName = paired.trunk?.file?.name ?: cur.selectedModelFile
+        val overlayArt = ModelCatalog.resolveOverlayForTrunk(trunkName, cur.catalog)
+            ?: return "No Swift overlay found in catalog."
+        if (overlayArt.generation == ModelGeneration.V5A && overlayArt.sha256.length != 64) {
+            val msg = "V5-A Swift overlay unlocks automatically once manifest.json publishes."
+            _ui.update { it.copy(manifestNotice = msg) }
+            return msg
+        }
+        startArtifactDownload(overlayArt)
+        return "Downloading ${overlayArt.filename} (+0 B RAM) via 8-stream parallel HTTPS…"
+    }
+
+    fun startV5aUpgrade(): String {
+        val cur = _ui.value
+        val mig = cur.v4Migration
+        val v5a = mig.v5aArtifact ?: return "V5-A artifact is not yet in the catalog."
+        if (!mig.v5aLiveDownloadable) {
+            val msg = "Harmony V5-A is awaiting live release in manifest.json; your V4 trunk remains fully active."
+            _ui.update { it.copy(manifestNotice = msg) }
+            return msg
+        }
+        startArtifactDownload(v5a)
+        val pairedDflash = ModelCatalog.resolveDrafterForTrunk(v5a.filename, cur.catalog)
+        if (pairedDflash != null && pairedDflash.sha256.length == 64) {
+            val hasIt = cur.localFiles.any { !it.isPartial && it.file.name == pairedDflash.filename }
+            if (!hasIt) startArtifactDownload(pairedDflash)
+        }
+        return "Downloading Harmony V5-A trunk via 8-stream parallel HTTPS (V4 kept intact)…"
     }
 
     fun setPrefixCacheRamSlots(slots: Int) {
         val clamped = HarmonyPreferences.clampPrefixCacheRamSlots(slots)
         prefs.prefixCacheRamSlots = clamped
-        _ui.update { it.copy(prefixCacheRamSlots = clamped) }
+        _ui.update { cur -> withDerivedEngineState(cur.copy(prefixCacheRamSlots = clamped)) }
     }
 
     fun setMoeTopK(topK: Int) {
@@ -1034,9 +1096,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         hadMedia: Boolean,
     ) {
         val state = _ui.value
-        val wireMsgs = promptHistory
+        val baseWireMsgs = promptHistory
             .filter { !it.redacted }
             .map { WireChatMessage(role = it.role, content = it.content, attachments = it.attachments) }
+        val wireMsgs = if (state.rsiPreset.systemDirective.isNotBlank() && baseWireMsgs.none { it.role == "system" }) {
+            listOf(WireChatMessage(role = "system", content = state.rsiPreset.systemDirective)) + baseWireMsgs
+        } else {
+            baseWireMsgs
+        }
 
         val endpoint = EndpointConfig(
             mode = state.endpointMode,
@@ -1117,6 +1184,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     reasoningEffort = state.thinkingMode.wireEffort,
                     thinkingBudget = state.thinkingMode.budgetTokens,
                     visionMaxTokens = state.visionPreset.maxTokens,
+                    includeLogprobs = state.rsiPreset.enableLogprobs,
                 ).collect { ev ->
                     val now = SystemClock.elapsedRealtime()
                     when (ev) {
@@ -1440,15 +1508,42 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 sel = files.firstOrNull { it.role == ModelRole.TRUNK && !it.isPartial }?.file?.name.orEmpty()
                 if (sel.isNotBlank()) prefs.selectedModelFile = sel
             }
-            _ui.update {
-                it.copy(
-                    localFiles = files,
-                    storageSummary = storage,
-                    prefixCacheSummary = pcSummary,
-                    selectedModelFile = sel,
+            _ui.update { cur ->
+                withDerivedEngineState(
+                    cur.copy(
+                        localFiles = files,
+                        storageSummary = storage,
+                        prefixCacheSummary = pcSummary,
+                        selectedModelFile = sel,
+                    ),
                 )
             }
         }
+    }
+
+    private fun withDerivedEngineState(state: HarmonyUiState): HarmonyUiState {
+        val paired = ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
+        val overlayReady = paired.overlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
+        val migration = ModelCatalog.evaluateV4Migration(
+            localFiles = state.localFiles,
+            catalog = state.catalog,
+            dismissed = prefs.v4MigrationDismissed,
+        )
+        val caps = EngineCapabilities.resolve(
+            socTier = state.socProfile.tier,
+            telemetry = state.telemetry,
+            installedTrunkFilename = paired.trunk?.file?.name.orEmpty(),
+            installedDrafterFilename = paired.dflash2?.file?.name.orEmpty(),
+            overlayInstalledReady = overlayReady,
+            swiftOverlayEnabled = state.swiftOverlayEnabled,
+            prefixCacheRamSlots = state.prefixCacheRamSlots,
+            prefixCacheDiskFiles = state.prefixCacheSummary.fileCount,
+            memTotalMb = state.memTotalMb,
+        )
+        return state.copy(
+            v4Migration = migration,
+            engineCapabilities = caps,
+        )
     }
 
     fun cleanOrphanTempFiles() {
@@ -1472,7 +1567,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun refreshRemoteManifest() {
         viewModelScope.launch {
             val (items, notice) = repo.fetchRemoteCatalog()
-            _ui.update { it.copy(catalog = items, manifestNotice = notice) }
+            _ui.update { cur ->
+                withDerivedEngineState(cur.copy(catalog = items, manifestNotice = notice))
+            }
         }
     }
 
@@ -1551,7 +1648,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectActiveTrunk(filename: String) {
         prefs.selectedModelFile = filename
-        _ui.update { it.copy(selectedModelFile = filename) }
+        _ui.update { cur -> withDerivedEngineState(cur.copy(selectedModelFile = filename)) }
     }
 
     fun importModelFromSaf(uri: Uri) {
@@ -1703,6 +1800,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             memTotalMb = s.memTotalMb,
             swapTotalMb = s.swapTotalMb,
             fastRpcStage = s.fastRpcProbe?.let { "${it.stage}:${it.rcHex}" } ?: "not_run",
+            capabilities = s.engineCapabilities,
         )
     }
 
@@ -1735,12 +1833,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             memTotalMb: Long = 0L,
             swapTotalMb: Long = 0L,
             fastRpcStage: String = "not_run",
+            capabilities: EngineCapabilities? = null,
         ): String {
             return buildString {
                 appendLine("=== Harmony: Chat with Qwen4 — Diagnostics (PII-Free) ===")
                 appendLine("App: $appVersion | Android API: $androidSdk | ABIs: $supportedAbis")
                 appendLine("SoC Tier: $socTier | PageSize: ${probe.pageSize} B | FastRPC libcdsprpc: ${probe.hasCdsprpc} ($fastRpcStage) | i8mm: ${probe.hasI8mm}")
                 appendLine("Engine: running=${telemetry.running} attached_external=${telemetry.attachedExternal} backend=${telemetry.backend}")
+                if (capabilities != null) {
+                    appendLine("Engine Target: ${capabilities.engineFamily}")
+                    appendLine("Capabilities: FITQ=${capabilities.fitqKernelStatus} | DFlash2=${capabilities.dflash2Status} | Swift=${capabilities.swiftOverlayStatus} | Q4PC=${capabilities.q4pcRamLruStatus}")
+                }
                 appendLine("Model: ${telemetry.modelProfile.ifBlank { "none" }} | Vision: ${telemetry.visionLoaded} | Engram O_DIRECT: ${telemetry.engramOdirect}")
                 appendLine("Memory: PhysicalMemTotal=${memTotalMb} MiB | MemAvail=${memAvailMb} MiB | SwapTotal=${swapTotalMb} MiB | VmRSS=${telemetry.vmRssMb.toInt()} MiB | DMA-BUF=${telemetry.dmaBufMb.toInt()} MiB")
                 appendLine("Perf: write=${String.format("%.2f", telemetry.lastWriteTps)} tok/s | read=${String.format("%.2f", telemetry.lastReadTps)} tok/s | zero_miss=${String.format("%.2f", telemetry.lastZeroMissTps)} tok/s")

@@ -28,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
@@ -63,6 +64,7 @@ import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
@@ -257,14 +259,22 @@ fun ApiIntegrationsScreen(
             }
         }
 
-        // 1a. V1.1 Engine Acceleration, Prefix Cache & Overlay Controls (0 JNI ABI breaks via Os.setenv)
+        // 1a. V1.1 / V2 Engine Acceleration, Prefix Cache, Overlay & RSI Controls (0 JNI ABI breaks via Os.setenv)
         item {
-            val installedOverlay = remember(state.localFiles) {
-                state.localFiles.firstOrNull { !it.isPartial && it.role == ModelRole.OVERLAY }
+            val pairedLocal = remember(state.localFiles, state.selectedModelFile) {
+                ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
             }
+            val installedOverlay = pairedLocal.overlay
             val overlayReady = remember(installedOverlay) {
                 installedOverlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
             }
+            val matchingOverlayArtifact = remember(state.catalog, pairedLocal, state.selectedModelFile) {
+                ModelCatalog.resolveOverlayForTrunk(
+                    trunkFilename = pairedLocal.trunk?.file?.name ?: state.selectedModelFile,
+                    catalog = state.catalog,
+                )
+            }
+            val overlayDownload = matchingOverlayArtifact?.let { state.downloads[it.filename] }
             val top16Allowed = HarmonyPreferences.isTop16Allowed(state.memTotalMb)
             val pcBytesMb = state.prefixCacheSummary.totalBytes / (1024.0 * 1024.0)
 
@@ -275,46 +285,94 @@ fun ApiIntegrationsScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "V1.1 Engine Controls (Prefix Cache, Overlay & NPU/GPU)",
+                        text = "V1.1 / V2 Engine Controls (Overlay, RSI, Cache & NPU)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
 
-                    // Swift-Qwen4 Runtime Dense Overlay (+0 B RAM)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Swift-Qwen4 Reasoning Overlay",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (overlayReady) {
-                                    "+0 B RAM · Shorter <think> chains · Higher DFlash2 acceptance"
-                                } else {
-                                    "+0 B RAM · Shorter <think> chains · Download swift_attn_overlay_v4.q4sc in Models tab"
+                    // Swift-Qwen4 Runtime Dense Overlay (+0 B RAM) + 1-Tap Optional Download
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Swift-Qwen4 Reasoning Overlay",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = when {
+                                        overlayReady ->
+                                            "+0 B RAM · Shorter <think> chains · Higher DFlash2 acceptance (${installedOverlay?.file?.name.orEmpty()})"
+                                        overlayDownload != null && (overlayDownload.state == "RUNNING" || overlayDownload.state == "ENQUEUED") ->
+                                            "Downloading ${overlayDownload.filename} · ${overlayDownload.percent}%…"
+                                        else ->
+                                            "+0 B RAM · Optional ${matchingOverlayArtifact?.filename ?: ModelCatalog.V4_OVERLAY_FILENAME} · Streams in-place on load"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.swiftOverlayEnabled && overlayReady,
+                                enabled = overlayReady,
+                                onCheckedChange = { enabled ->
+                                    vm.setSwiftOverlayEnabled(enabled)
+                                    onToast(
+                                        if (state.telemetry.running) {
+                                            "Overlay updated — tap Apply & Restart Engine"
+                                        } else {
+                                            "Swift-Qwen4 overlay ${if (enabled) "enabled" else "disabled"}"
+                                        },
+                                    )
                                 },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Switch(
-                            checked = state.swiftOverlayEnabled && overlayReady,
-                            enabled = overlayReady,
-                            onCheckedChange = { enabled ->
-                                vm.setSwiftOverlayEnabled(enabled)
-                                onToast(
-                                    if (state.telemetry.running) {
-                                        "Overlay updated — tap Apply & Restart Engine"
-                                    } else {
-                                        "Swift-Qwen4 overlay ${if (enabled) "enabled" else "disabled"}"
-                                    },
-                                )
-                            },
+                        if (!overlayReady && (overlayDownload == null || (overlayDownload.state != "RUNNING" && overlayDownload.state != "ENQUEUED"))) {
+                            OutlinedButton(
+                                onClick = {
+                                    onRequestNotifications()
+                                    onToast(vm.downloadMatchingSwiftOverlay())
+                                },
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download Swift Overlay (+0 B RAM)")
+                            }
+                        }
+                    }
+
+                    // Verifiable RSI Preset (Self-Verification & Optional Logprobs)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Verifiable RSI Mode (${state.rsiPreset.shortLabel})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
                         )
+                        Text(
+                            text = state.rsiPreset.menuSubtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            RsiPreset.entries.forEach { preset ->
+                                FilterChip(
+                                    selected = state.rsiPreset == preset,
+                                    onClick = {
+                                        vm.setRsiPreset(preset)
+                                        onToast("Verifiable RSI: ${preset.menuTitle}")
+                                    },
+                                    label = { Text(preset.shortLabel, maxLines = 1, softWrap = false) },
+                                )
+                            }
+                        }
                     }
 
                     // Q4PC Prefix Cache RAM LRU + Clear Prefix Cache
@@ -725,6 +783,43 @@ fun ApiIntegrationsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = "Engine Capabilities • ${state.engineCapabilities.engineFamily}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Kernel: ${state.engineCapabilities.fitqKernelStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "DFlash2: ${state.engineCapabilities.dflash2Status}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "Swift Overlay: ${state.engineCapabilities.swiftOverlayStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "Q4PC Cache: ${state.engineCapabilities.q4pcRamLruStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     Text(
                         text = "App: ${ModelCatalog.ANDROID_REPO_URL}\nEngine: ${ModelCatalog.GITHUB_REPO_URL}\nWeights: ${ModelCatalog.HF_REPO_ID}",
                         style = MaterialTheme.typography.labelSmall,

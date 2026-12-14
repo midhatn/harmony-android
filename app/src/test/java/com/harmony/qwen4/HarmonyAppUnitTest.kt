@@ -14,6 +14,7 @@ import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.RepetitionLoopBreaker
+import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
 import com.harmony.qwen4.data.ThinkingMode
@@ -23,6 +24,7 @@ import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DspSkelExtractor
+import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcProbeResult
 import com.harmony.qwen4.engine.HarmonyEngineService
@@ -33,7 +35,9 @@ import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.DownloadTransferStatus
 import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.ModelTransferJobService
@@ -1211,5 +1215,315 @@ class HarmonyAppUnitTest {
         val after = ModelRepository.inspectPrefixCacheDir(cacheDir)
         assertEquals(0, after.fileCount)
         assertEquals(0L, after.totalBytes)
+    }
+
+    @Test
+    fun v5aAndV4CatalogCoexistWithPairedOverlayAndDrafterResolution() {
+        // Both V4 and V5-A generations coexist cleanly in default catalog
+        assertEquals(ModelGeneration.V5A, ModelCatalog.detectGeneration(ModelCatalog.V5A_TRUNK_FILENAME))
+        assertEquals(ModelGeneration.V5A, ModelCatalog.detectGeneration(ModelCatalog.V5A_OVERLAY_FILENAME))
+        assertEquals(ModelGeneration.V5A, ModelCatalog.detectGeneration(ModelCatalog.V5A_DFLASH2_FILENAME))
+        assertEquals(ModelGeneration.V4, ModelCatalog.detectGeneration(ModelCatalog.V4_TRUNK_FILENAME))
+        assertEquals(ModelGeneration.V4, ModelCatalog.detectGeneration(ModelCatalog.V4_OVERLAY_FILENAME))
+        assertEquals(ModelGeneration.V4, ModelCatalog.detectGeneration(ModelCatalog.V4_DFLASH2_FILENAME))
+        assertEquals(ModelGeneration.SHARED, ModelCatalog.detectGeneration("engram_page4k_q4.q4e2"))
+
+        // Generation-matched catalog resolution
+        assertEquals(
+            ModelCatalog.V5A_OVERLAY_FILENAME,
+            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V5A_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+        )
+        assertEquals(
+            ModelCatalog.V4_OVERLAY_FILENAME,
+            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V4_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+        )
+        assertEquals(
+            ModelCatalog.V5A_DFLASH2_FILENAME,
+            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V5A_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+        )
+        assertEquals(
+            ModelCatalog.V4_DFLASH2_FILENAME,
+            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V4_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+        )
+
+        // Manifest promoting V5-A trunk pairs unified V5-A DFlash2 in onboarding and keeps overlay optional
+        val v5aManifest = """
+            {
+              "files": [
+                {
+                  "id": "trunk_v5a",
+                  "filename": "${ModelCatalog.V5A_TRUNK_FILENAME}",
+                  "role": "trunk",
+                  "size_bytes": 12168491008,
+                  "sha256": "${"a".repeat(64)}",
+                  "required": true,
+                  "recommended": true
+                },
+                {
+                  "id": "tok",
+                  "filename": "tokenizer.q4t",
+                  "role": "tokenizer",
+                  "size_bytes": 6074368,
+                  "sha256": "${"b".repeat(64)}",
+                  "required": true,
+                  "recommended": true
+                },
+                {
+                  "id": "df_v4",
+                  "filename": "${ModelCatalog.V4_DFLASH2_FILENAME}",
+                  "role": "dflash2",
+                  "size_bytes": 275714048,
+                  "sha256": "${"c".repeat(64)}",
+                  "recommended": false
+                },
+                {
+                  "id": "df_v5a",
+                  "filename": "${ModelCatalog.V5A_DFLASH2_FILENAME}",
+                  "role": "dflash2",
+                  "size_bytes": 275714048,
+                  "sha256": "${"d".repeat(64)}",
+                  "recommended": true
+                },
+                {
+                  "id": "ov_v5a",
+                  "filename": "${ModelCatalog.V5A_OVERLAY_FILENAME}",
+                  "role": "overlay",
+                  "size_bytes": 1088552960,
+                  "sha256": "${"e".repeat(64)}",
+                  "recommended": false
+                },
+                {
+                  "id": "ov_v5a_json",
+                  "filename": "${ModelCatalog.V5A_OVERLAY_FILENAME}.json",
+                  "role": "other",
+                  "size_bytes": 101119,
+                  "sha256": "${"f".repeat(64)}"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedV5a = ModelCatalog.parseManifestJson(v5aManifest)
+        val bundleV5a = ModelCatalog.resolveOnboardingBundle(parsedV5a, EngramChoice.NONE, includeDflash2 = true, includeVision = false)
+        assertTrue(bundleV5a.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
+        assertTrue(bundleV5a.any { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME })
+        assertFalse(bundleV5a.any { it.role == ModelRole.OVERLAY })
+
+        // Fail-closed local pairing: NEVER cross-apply V4 .q4sc overlay onto V5-A trunk (or vice versa)
+        val dir = tempFolder.newFolder("paired_gen_test")
+        val fTrunkV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
+        val fTrunkV4 = LocalModelFile(File(dir, ModelCatalog.V4_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
+        val fOvV4 = LocalModelFile(File(dir, ModelCatalog.V4_OVERLAY_FILENAME), ModelRole.OVERLAY, 512L, false)
+        val fOvV5 = LocalModelFile(File(dir, ModelCatalog.V5A_OVERLAY_FILENAME), ModelRole.OVERLAY, 512L, false)
+        val fDfV4 = LocalModelFile(File(dir, ModelCatalog.V4_DFLASH2_FILENAME), ModelRole.DFLASH2, 256L, false)
+        val fDfV5 = LocalModelFile(File(dir, ModelCatalog.V5A_DFLASH2_FILENAME), ModelRole.DFLASH2, 256L, false)
+
+        val v5WithOnlyV4Overlay = ModelRepository.resolvePairedLocalArtifacts(
+            files = listOf(fTrunkV5, fOvV4, fDfV4, fDfV5),
+            selectedTrunkFilename = ModelCatalog.V5A_TRUNK_FILENAME,
+        )
+        assertEquals(ModelGeneration.V5A, v5WithOnlyV4Overlay.trunkGeneration)
+        assertNull("V4 overlay must never pair with V5-A trunk", v5WithOnlyV4Overlay.overlay)
+        assertEquals(ModelCatalog.V5A_DFLASH2_FILENAME, v5WithOnlyV4Overlay.dflash2?.file?.name)
+
+        val v4WithBothOverlays = ModelRepository.resolvePairedLocalArtifacts(
+            files = listOf(fTrunkV4, fTrunkV5, fOvV4, fOvV5, fDfV4, fDfV5),
+            selectedTrunkFilename = ModelCatalog.V4_TRUNK_FILENAME,
+        )
+        assertEquals(ModelGeneration.V4, v4WithBothOverlays.trunkGeneration)
+        assertEquals(ModelCatalog.V4_OVERLAY_FILENAME, v4WithBothOverlays.overlay?.file?.name)
+        assertEquals(ModelCatalog.V4_DFLASH2_FILENAME, v4WithBothOverlays.dflash2?.file?.name)
+    }
+
+    @Test
+    fun v4ToV5aMigrationBannerEvaluatesGracefully() {
+        val dir = tempFolder.newFolder("migration_eval_test")
+        val fV4 = LocalModelFile(File(dir, ModelCatalog.V4_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
+        val fV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
+
+        // Fresh install without local V4 -> no migration banner
+        assertFalse(ModelCatalog.evaluateV4Migration(emptyList(), ModelCatalog.defaultArtifacts).showBanner)
+
+        // V4 installed against built-in default catalog (V5-A SHA not live yet) -> non-blocking V4-active notice
+        val preRelease = ModelCatalog.evaluateV4Migration(listOf(fV4), ModelCatalog.defaultArtifacts)
+        assertTrue(preRelease.showBanner)
+        assertFalse(preRelease.v5aLiveDownloadable)
+        assertEquals(ModelCatalog.V4_TRUNK_FILENAME, preRelease.installedV4Filename)
+
+        // V4 installed after manifest.json publishes V5-A 64-char SHA-256 -> live 1-tap upgrade CTA
+        val liveCatalog = ModelCatalog.defaultArtifacts.map { art ->
+            if (art.filename == ModelCatalog.V5A_TRUNK_FILENAME) art.copy(sha256 = "9".repeat(64)) else art
+        }
+        val liveReady = ModelCatalog.evaluateV4Migration(listOf(fV4), liveCatalog)
+        assertTrue(liveReady.showBanner)
+        assertTrue(liveReady.v5aLiveDownloadable)
+        assertEquals(ModelCatalog.V5A_TRUNK_FILENAME, liveReady.v5aArtifact?.filename)
+
+        // User dismissed -> suppressed
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4), liveCatalog, dismissed = true).showBanner)
+
+        // Already has V5-A installed alongside V4 -> suppressed
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4, fV5), liveCatalog).showBanner)
+    }
+
+    @Test
+    fun verifiableRsiPresetsWireLogprobsCleanly() {
+        assertEquals(RsiPreset.OFF, RsiPreset.fromName("unknown"))
+        assertEquals(RsiPreset.VERIFY, RsiPreset.fromName("VERIFY"))
+        assertEquals(RsiPreset.DEEP, RsiPreset.fromName("deep"))
+        assertFalse(RsiPreset.OFF.enableLogprobs)
+        assertFalse(RsiPreset.VERIFY.enableLogprobs)
+        assertTrue(RsiPreset.DEEP.enableLogprobs)
+        assertTrue(RsiPreset.VERIFY.systemDirective.isNotBlank())
+        assertTrue(RsiPreset.DEEP.systemDirective.isNotBlank())
+
+        val msgs = listOf(WireChatMessage(role = "user", content = "Solve 17*23"))
+        val jsonNoLogprobs = JSONObject(
+            HarmonyApiClient.buildChatRequestJson(
+                model = "qwen4-35b-a3b",
+                messages = msgs,
+                reasoningEffort = "medium",
+                thinkingBudget = 1536,
+                includeLogprobs = false,
+            ),
+        )
+        assertFalse("includeLogprobs=false must omit logprobs for 0% overhead", jsonNoLogprobs.has("logprobs"))
+        assertFalse(jsonNoLogprobs.has("top_logprobs"))
+
+        val jsonWithLogprobs = JSONObject(
+            HarmonyApiClient.buildChatRequestJson(
+                model = "qwen4-35b-a3b",
+                messages = msgs,
+                reasoningEffort = "high",
+                thinkingBudget = 4096,
+                includeLogprobs = true,
+                topLogprobs = 3,
+            ),
+        )
+        assertTrue(jsonWithLogprobs.getBoolean("logprobs"))
+        assertEquals(3, jsonWithLogprobs.getInt("top_logprobs"))
+    }
+
+    @Test
+    fun arm30aEngineCapabilitiesSummarizeFitqDflash2SwiftAndQ4pc() {
+        val caps = EngineCapabilities.resolve(
+            socTier = DspSkelExtractor.SupportTier.VERIFIED_SM8850,
+            telemetry = EngineTelemetry(running = true, dspAvailable = true, backend = "dsp_v81"),
+            installedTrunkFilename = ModelCatalog.V5A_TRUNK_FILENAME,
+            installedDrafterFilename = ModelCatalog.V5A_DFLASH2_FILENAME,
+            overlayInstalledReady = true,
+            swiftOverlayEnabled = true,
+            prefixCacheRamSlots = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+            prefixCacheDiskFiles = 2,
+            memTotalMb = 15_872L,
+        )
+        assertTrue(caps.engineFamily.contains("arm30a-ready"))
+        assertTrue(caps.fitqKernelStatus.contains("V5-A FITQ-t4 HMX"))
+        assertTrue(caps.dflash2Status.contains("Unified V5-A Base+Swift Drafter"))
+        assertTrue(caps.swiftOverlayStatus.contains("Active (+0 B RAM"))
+        assertTrue(caps.q4pcRamLruStatus.contains("Sticky L0 RAM LRU"))
+
+        val diag = HarmonyViewModel.buildDiagnosticsText(
+            appVersion = "0.4.0 (play)",
+            androidSdk = 36,
+            supportedAbis = "arm64-v8a",
+            probe = DeviceProbe(pageSize = 16384, hasCdsprpc = true, hasI8mm = true),
+            telemetry = EngineTelemetry(running = true, dspAvailable = true, backend = "dsp_v81", modelProfile = "V5A_fitq_10g"),
+            memAvailMb = 9200L,
+            installedCount = 5,
+            modelsUsedMb = 23_400L,
+            storageFreeMb = 140_000L,
+            socTier = "VERIFIED_SM8850 (v81)",
+            memTotalMb = 15_872L,
+            swapTotalMb = 4096L,
+            fastRpcStage = "complete:0x0",
+            capabilities = caps,
+        )
+        assertTrue(diag.contains("Engine Target: arm30a-ready"))
+        assertTrue(diag.contains("V5-A FITQ-t4 HMX"))
+        assertTrue(diag.contains("Unified V5-A Base+Swift Drafter"))
+        assertTrue(diag.contains("Sticky L0 RAM LRU"))
+    }
+
+    @Test
+    fun tier1ZeroDaySocRoutingAllSkusAndMin12GbRamGuard() {
+        // Tier 1A: All SM8850 silicon SKUs -> VERIFIED_SM8850 (Hexagon v81)
+        for (sku in listOf("SM8850", "SM8850-AC", "SM8850-5-AC", "SM8850-1-AD", "SM8850-1-AB", "Snapdragon 8 Elite Gen 5")) {
+            val res = DspSkelExtractor.resolveSocProfile(sku, sku, "")
+            assertEquals("Expected VERIFIED_SM8850 for $sku", DspSkelExtractor.SupportTier.VERIFIED_SM8850, res.tier)
+            assertEquals("v81", res.targetArch)
+        }
+
+        // Tier 1B: SM8845 (Snapdragon 8 Gen 5, socModel=97) -> BETA_SM8845 routing cleanly to v81!
+        for (sku in listOf("SM8845", "QTI SM8845", "Snapdragon 8 Gen 5", "socModel=97")) {
+            val res = DspSkelExtractor.resolveSocProfile(sku, sku, "")
+            assertEquals("Expected BETA_SM8845 for $sku", DspSkelExtractor.SupportTier.BETA_SM8845, res.tier)
+            assertEquals("v81", res.targetArch)
+            assertTrue(res.badgeLabel.contains("SM8845") && res.badgeLabel.contains("v81") && res.badgeLabel.contains("Zero-Day Beta"))
+            assertTrue(res.betaNote.contains("Adreno 829"))
+        }
+        val sm8845ByQnn = DspSkelExtractor.resolveSocProfile("", "", "", qnnSocModel = 97)
+        assertEquals(DspSkelExtractor.SupportTier.BETA_SM8845, sm8845ByQnn.tier)
+        assertEquals("v81", sm8845ByQnn.targetArch)
+
+        // EngineCapabilities surfaces SM8845 Zero-Day Beta cleanly
+        val sm8845Caps = EngineCapabilities.resolve(
+            socTier = DspSkelExtractor.SupportTier.BETA_SM8845,
+            telemetry = EngineTelemetry(running = false, dspAvailable = false),
+            installedTrunkFilename = ModelCatalog.V5A_TRUNK_FILENAME,
+            installedDrafterFilename = "",
+            overlayInstalledReady = false,
+            swiftOverlayEnabled = false,
+            prefixCacheRamSlots = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+            prefixCacheDiskFiles = 0,
+            memTotalMb = 15_872L,
+        )
+        assertTrue(sm8845Caps.fitqKernelStatus.contains("SM8845 Hexagon v81"))
+
+        // Tier 1C: All SM8750 silicon SKUs -> BETA_SM8750 (Hexagon v79)
+        for (sku in listOf("SM8750", "SM8750-AB", "SM8750-AC", "SM8750-3-AB", "Snapdragon 8 Elite")) {
+            val res = DspSkelExtractor.resolveSocProfile(sku, sku, "")
+            assertEquals("Expected BETA_SM8750 for $sku", DspSkelExtractor.SupportTier.BETA_SM8750, res.tier)
+            assertEquals("v79", res.targetArch)
+        }
+
+        // Tier 2 roadmap (v75/v73) & Tier 3 non-Qualcomm SoCs must NEVER claim zero-day support (fail closed!)
+        for (soc in listOf("SM8650", "SM8735", "SM8550", "SM8635", "SM7675", "Exynos 2600", "Dimensity 9500", "Tensor G5")) {
+            val res = DspSkelExtractor.resolveSocProfile(soc, soc, "")
+            assertEquals("Tier 2/3 SoC '$soc' must remain UNSUPPORTED zero-day", DspSkelExtractor.SupportTier.UNSUPPORTED, res.tier)
+            assertNull(res.targetArch)
+        }
+
+        // Strict >= 12 GB physical RAM guard: 8 GB phone (even with +8 GB OEM RAM Plus swap!) MUST fail closed
+        val trunkBytes = 12_168_491_008L
+        val ram8GbWithSwap = MemoryGuard.evaluatePreflight(
+            memAvailMb = 4_800L,
+            modelBytes = trunkBytes,
+            memTotalMb = 7_400L,
+            swapTotalMb = 8_192L,
+        )
+        assertFalse("8 GB physical DRAM phone must be gated out for 35B trunk", ram8GbWithSwap.allowed)
+        assertTrue(ram8GbWithSwap.reason.contains("Physical RAM too low"))
+
+        // 12 GB phone -> allowed with strict <= 6.5 GiB dma40 cap (Top-16 blocked)
+        val ram12Gb = MemoryGuard.evaluatePreflight(
+            memAvailMb = 7_800L,
+            modelBytes = trunkBytes,
+            memTotalMb = 11_264L,
+            swapTotalMb = 4_096L,
+        )
+        assertTrue("12 GB physical DRAM phone must be supported", ram12Gb.allowed)
+        assertTrue(ram12Gb.recommendedRamBudgetMb <= 6_656)
+        assertFalse(HarmonyPreferences.isTop16Allowed(11_264L))
+
+        // 16 GB phone -> full budget + Top-16 unlocked
+        val ram16Gb = MemoryGuard.evaluatePreflight(
+            memAvailMb = 11_500L,
+            modelBytes = trunkBytes,
+            memTotalMb = 15_872L,
+            swapTotalMb = 4_096L,
+        )
+        assertTrue("16 GB physical DRAM phone must be recommended & allowed", ram16Gb.allowed)
+        assertTrue(ram16Gb.recommendedRamBudgetMb > 6_656)
+        assertTrue(HarmonyPreferences.isTop16Allowed(15_872L))
     }
 }

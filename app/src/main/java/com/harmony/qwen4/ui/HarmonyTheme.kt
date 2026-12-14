@@ -12,11 +12,12 @@ import com.harmony.qwen4.engine.DspSkelExtractor
 /**
  * Semantic SoC verification badge color:
  *  - Emerald green strictly for live-silicon Verified SM8850 (Hexagon v81)
- *  - Crisp cyan for Beta / Community-Tested SM8750 (Hexagon v79)
- *  - Warm amber for Unsupported NPU SoCs running ARM64 CPU fallback
+ *  - Crisp cyan for Tier 1 Zero-Day Beta SM8845 (Hexagon v81) & SM8750 (Hexagon v79)
+ *  - Warm amber for Unsupported / Roadmap NPU SoCs running ARM64 CPU fallback
  */
 fun socTierColor(tier: DspSkelExtractor.SupportTier): Color = when (tier) {
     DspSkelExtractor.SupportTier.VERIFIED_SM8850 -> Color(0xFF34D399)
+    DspSkelExtractor.SupportTier.BETA_SM8845 -> Color(0xFF38BDF8)
     DspSkelExtractor.SupportTier.BETA_SM8750 -> Color(0xFF38BDF8)
     DspSkelExtractor.SupportTier.UNSUPPORTED -> Color(0xFFF59E0B)
 }

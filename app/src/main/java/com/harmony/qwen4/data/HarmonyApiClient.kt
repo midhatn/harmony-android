@@ -184,6 +184,8 @@ class HarmonyApiClient {
         temperature: Double = 0.7,
         thinkingBudget: Int? = null,
         visionMaxTokens: Int? = null,
+        includeLogprobs: Boolean = false,
+        topLogprobs: Int = 3,
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -204,6 +206,8 @@ class HarmonyApiClient {
                 temperature = temperature,
                 thinkingBudget = thinkingBudget,
                 visionMaxTokens = visionMaxTokens,
+                includeLogprobs = includeLogprobs,
+                topLogprobs = topLogprobs,
             )
             val req = Request.Builder()
                 .url(endpoint.chatCompletionsUrl)
@@ -339,6 +343,8 @@ class HarmonyApiClient {
             temperature: Double = 0.7,
             thinkingBudget: Int? = null,
             visionMaxTokens: Int? = null,
+            includeLogprobs: Boolean = false,
+            topLogprobs: Int = 3,
         ): String {
             val msgsArr = JSONArray()
             for (m in messages) {
@@ -404,6 +410,10 @@ class HarmonyApiClient {
                 }
                 if (visionMaxTokens != null && messages.any { it.attachments.isNotEmpty() }) {
                     put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                }
+                if (includeLogprobs) {
+                    put("logprobs", true)
+                    put("top_logprobs", topLogprobs.coerceIn(0, 5))
                 }
                 put("max_tokens", maxTokens)
                 put("temperature", temperature)

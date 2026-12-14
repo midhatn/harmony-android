@@ -471,3 +471,82 @@ object OemBackgroundGuidance {
         }
     }
 }
+
+/**
+ * Structured `arm30a` / Harmony v0.4.0 engine capability summary surfaced in
+ * Diagnostics / About without cluttering the chat screen.
+ */
+data class EngineCapabilities(
+    val engineFamily: String,
+    val fitqKernelStatus: String,
+    val dflash2Status: String,
+    val swiftOverlayStatus: String,
+    val q4pcRamLruStatus: String,
+) {
+    companion object {
+        const val ENGINE_TARGET_LABEL = "arm30a-ready (V5-A + V4 compatible)"
+
+        fun resolve(
+            socTier: DspSkelExtractor.SupportTier,
+            telemetry: EngineTelemetry,
+            installedTrunkFilename: String,
+            installedDrafterFilename: String,
+            overlayInstalledReady: Boolean,
+            swiftOverlayEnabled: Boolean,
+            prefixCacheRamSlots: Int,
+            prefixCacheDiskFiles: Int,
+            memTotalMb: Long,
+        ): EngineCapabilities {
+            val isV5aTrunk = installedTrunkFilename.contains("v5a", ignoreCase = true) ||
+                installedTrunkFilename.contains("harmony-v5", ignoreCase = true)
+            val fitqStatus = when {
+                socTier == DspSkelExtractor.SupportTier.BETA_SM8845 ->
+                    if (isV5aTrunk) {
+                        "V5-A FITQ-t4 HMX Zero-Day Beta (SM8845 Hexagon v81)"
+                    } else {
+                        "FITQ 4-Code + V5-A FITQ-t4 HMX Beta (SM8845 Hexagon v81)"
+                    }
+                socTier == DspSkelExtractor.SupportTier.BETA_SM8750 ->
+                    "FITQ 4-Code + V5-A FITQ-t4 HMX Beta (SM8750 Hexagon v79)"
+                telemetry.dspAvailable || socTier == DspSkelExtractor.SupportTier.VERIFIED_SM8850 ->
+                    if (isV5aTrunk) {
+                        "V5-A FITQ-t4 HMX (8T HVX + Deep-HMX)"
+                    } else {
+                        "FITQ 4-Code + V5-A FITQ-t4 HMX Ready (Hexagon v81)"
+                    }
+                else -> "ARM64 NEON / i8mm CPU Fallback"
+            }
+
+            val dflash2 = when {
+                installedDrafterFilename.contains("v5", ignoreCase = true) &&
+                    installedDrafterFilename.contains("swift", ignoreCase = true) ->
+                    "Unified V5-A Base+Swift Drafter ($installedDrafterFilename)"
+                installedDrafterFilename.isNotBlank() ->
+                    "DFlash2 Drafter ($installedDrafterFilename)"
+                else -> "Not installed (optional 263 MiB)"
+            }
+
+            val swift = when {
+                overlayInstalledReady && swiftOverlayEnabled -> "Active (+0 B RAM · In-Place .q4sc)"
+                overlayInstalledReady -> "Installed · Off (+0 B RAM)"
+                else -> "Not downloaded (optional +0 B RAM)"
+            }
+
+            val q4pc = when {
+                prefixCacheRamSlots == 0 -> "Disk-Only ($prefixCacheDiskFiles .q4pc on F2FS)"
+                prefixCacheRamSlots > 0 -> "Sticky L0 RAM LRU ($prefixCacheRamSlots slot(s) · $prefixCacheDiskFiles .q4pc)"
+                memTotalMb >= 14_500L || memTotalMb == 0L ->
+                    "Sticky L0 RAM LRU (Auto · 2 slots · $prefixCacheDiskFiles .q4pc)"
+                else -> "Disk-Backed Auto (<14.5 GiB DRAM · $prefixCacheDiskFiles .q4pc)"
+            }
+
+            return EngineCapabilities(
+                engineFamily = ENGINE_TARGET_LABEL,
+                fitqKernelStatus = fitqStatus,
+                dflash2Status = dflash2,
+                swiftOverlayStatus = swift,
+                q4pcRamLruStatus = q4pc,
+            )
+        }
+    }
+}

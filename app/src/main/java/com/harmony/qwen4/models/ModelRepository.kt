@@ -363,28 +363,19 @@ class ModelRepository(private val context: Context) {
 
     fun buildStartConfig(prefs: HarmonyPreferences): HarmonyEngineService.StartConfig {
         val files = listLocalFiles(prefs.customExternalModelDir).filter { !it.isPartial }
-        val selectedTrunk = files.firstOrNull {
-            it.role == ModelRole.TRUNK && it.file.name == prefs.selectedModelFile
-        } ?: files.firstOrNull { it.role == ModelRole.TRUNK }
-        val tok = files.firstOrNull { it.role == ModelRole.TOKENIZER }
-        val engram = files.firstOrNull {
-            it.role == ModelRole.ENGRAM && it.file.name.contains("q4", ignoreCase = true) && !it.file.name.contains("i8", ignoreCase = true)
-        } ?: files.firstOrNull { it.role == ModelRole.ENGRAM }
-        val dflash = files.firstOrNull { it.role == ModelRole.DFLASH2 }
-        val vision = files.firstOrNull { it.role == ModelRole.VISION }
-        val overlay = files.firstOrNull { it.role == ModelRole.OVERLAY }
-        val activeOverlayPath = if (prefs.swiftOverlayEnabled && overlay != null && isOverlayReady(overlay.file)) {
-            overlay.file.absolutePath
+        val paired = resolvePairedLocalArtifacts(files, prefs.selectedModelFile)
+        val activeOverlayPath = if (prefs.swiftOverlayEnabled && paired.overlay != null && isOverlayReady(paired.overlay.file)) {
+            paired.overlay.file.absolutePath
         } else {
             ""
         }
 
         return HarmonyEngineService.StartConfig(
-            modelPath = selectedTrunk?.file?.absolutePath ?: File(modelsDir, "V4_fitq_10g_base.q4rm").absolutePath,
-            engramPath = engram?.file?.absolutePath ?: "",
-            tokenizerPath = tok?.file?.absolutePath ?: File(modelsDir, "tokenizer.q4t").absolutePath,
-            dflash2Path = dflash?.file?.absolutePath ?: "",
-            visionPath = vision?.file?.absolutePath ?: "",
+            modelPath = paired.trunk?.file?.absolutePath ?: File(modelsDir, ModelCatalog.V4_TRUNK_FILENAME).absolutePath,
+            engramPath = paired.engram?.file?.absolutePath ?: "",
+            tokenizerPath = paired.tokenizer?.file?.absolutePath ?: File(modelsDir, "tokenizer.q4t").absolutePath,
+            dflash2Path = paired.dflash2?.file?.absolutePath ?: "",
+            visionPath = paired.vision?.file?.absolutePath ?: "",
             bindHost = prefs.bindHost,
             port = prefs.port,
             apiKey = prefs.apiKey,
@@ -401,9 +392,76 @@ class ModelRepository(private val context: Context) {
         )
     }
 
+    data class PairedLocalArtifacts(
+        val trunk: LocalModelFile?,
+        val trunkGeneration: ModelGeneration,
+        val tokenizer: LocalModelFile?,
+        val engram: LocalModelFile?,
+        val dflash2: LocalModelFile?,
+        val vision: LocalModelFile?,
+        val overlay: LocalModelFile?,
+    )
+
     companion object {
         const val WORK_TAG_MODEL_DL = "harmony_model_download"
         const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
+
+        /**
+         * Resolves generation-consistent local artifacts for engine startup:
+         *  - V5-A trunk pairs strictly with V5-A `.q4sc` overlay (never cross-applies V4 `.q4sc`!)
+         *    and prefers unified `dflash2_harmony_v5_ac_swift_w4q8.q4d` (falling back to any `.q4d`).
+         *  - V4 trunk pairs strictly with V4 `.q4sc` overlay and prefers OceanZ `.q4d`.
+         */
+        fun resolvePairedLocalArtifacts(
+            files: List<LocalModelFile>,
+            selectedTrunkFilename: String = "",
+        ): PairedLocalArtifacts {
+            val complete = files.filter { !it.isPartial }
+            val trunks = complete.filter { it.role == ModelRole.TRUNK }
+            val trunk = trunks.firstOrNull { it.file.name == selectedTrunkFilename }
+                ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
+                ?: trunks.firstOrNull()
+            val gen = trunk?.let { ModelCatalog.detectGeneration(it.file.name) } ?: ModelGeneration.V4
+
+            val tok = complete.firstOrNull { it.role == ModelRole.TOKENIZER }
+            val engram = complete.firstOrNull {
+                it.role == ModelRole.ENGRAM && it.file.name.contains("q4", ignoreCase = true) && !it.file.name.contains("i8", ignoreCase = true)
+            } ?: complete.firstOrNull { it.role == ModelRole.ENGRAM }
+
+            val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
+            val dflash = when (gen) {
+                ModelGeneration.V5A -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
+                    ?: drafters.firstOrNull()
+                else -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V4 }
+                    ?: drafters.firstOrNull()
+            }
+
+            val vision = complete.firstOrNull { it.role == ModelRole.VISION }
+
+            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A!)
+            val overlays = complete.filter { it.role == ModelRole.OVERLAY }
+            val overlay = when (gen) {
+                ModelGeneration.V5A -> overlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    og == ModelGeneration.V5A || og == ModelGeneration.SHARED
+                }
+                ModelGeneration.V4 -> overlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    og == ModelGeneration.V4 || og == ModelGeneration.SHARED
+                }
+                ModelGeneration.SHARED -> overlays.firstOrNull()
+            }
+
+            return PairedLocalArtifacts(
+                trunk = trunk,
+                trunkGeneration = gen,
+                tokenizer = tok,
+                engram = engram,
+                dflash2 = dflash,
+                vision = vision,
+                overlay = overlay,
+            )
+        }
 
         /**
          * Fail-closed check matching native `q4_dense_overlay_apply_slabs()`:
