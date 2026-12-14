@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -258,6 +259,13 @@ fun ChatScreen(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
         if (uri != null) vm.attachVideoUri(uri)
+    }
+
+    // Zero-storage-permission SAF OpenDocument picker for PDF, Markdown, HTML, Office, EPUB & code
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) vm.attachDocumentUri(uri)
     }
 
     // Full-resolution zero-CAMERA-permission capture via FileProvider -> cacheDir/camera_captures/
@@ -637,6 +645,14 @@ fun ChatScreen(
                                     onToggleSpeak = { vm.toggleSpeakMessage(msg.id, msg.content) },
                                     onOpenPhoto = { ref -> lightboxMediaRef = ref },
                                     onPreviewArtifact = { art -> vm.openArtifact(art) },
+                                    onShareArtifact = { art ->
+                                        shareArtifactExternally(
+                                            context = context,
+                                            artifact = art,
+                                            isIncognito = state.isIncognito,
+                                            onToast = onToast,
+                                        )
+                                    },
                                     onOpenSource = { src -> previewSource = src },
                                     onFollowUpClick = { prompt ->
                                         stickToBottom = true
@@ -686,6 +702,7 @@ fun ChatScreen(
                 onOpenAttachSheet = { showAttachSheet = true },
                 onTakePhoto = { launchFullResCamera() },
                 onRemoveAttachment = { idx -> vm.removeAttachment(idx) },
+                onRemoveDocument = { idx -> vm.removePendingDocument(idx) },
                 onOpenAttachment = { ref -> lightboxMediaRef = ref },
                 onQuickPhotoPrompt = { prompt ->
                     stickToBottom = true
@@ -784,6 +801,8 @@ fun ChatScreen(
                     stickToBottom = true
                     vm.askQwenToFixArtifact(art, err)
                 },
+                isIncognito = state.isIncognito,
+                onToast = onToast,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
@@ -857,6 +876,11 @@ fun ChatScreen(
                 onPickVideo = {
                     showAttachSheet = false
                     videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                },
+                onPickFile = {
+                    showAttachSheet = false
+                    runCatching { filePicker.launch(arrayOf("*/*")) }
+                        .onFailure { onToast("File picker unavailable on this device") }
                 },
                 onSelectAgentMode = { mode ->
                     showAttachSheet = false
@@ -936,6 +960,8 @@ fun ChatScreen(
                     stickToBottom = true
                     vm.askQwenToFixArtifact(art, err)
                 },
+                isIncognito = state.isIncognito,
+                onToast = onToast,
             )
         }
     }
@@ -1531,6 +1557,7 @@ private fun AttachMediaSheetContent(
     onTakePhoto: () -> Unit,
     onPickPhoto: () -> Unit,
     onPickVideo: () -> Unit,
+    onPickFile: () -> Unit,
     onSelectAgentMode: (AgentMode) -> Unit,
 ) {
     val strings = LocalAppStrings.current
@@ -1547,6 +1574,12 @@ private fun AttachMediaSheetContent(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
+        )
+        AttachOptionTile(
+            icon = Icons.Default.Description,
+            title = strings.attachFileTitle,
+            subtitle = strings.attachFileSubtitle,
+            onClick = onPickFile,
         )
         AttachOptionTile(
             icon = Icons.Outlined.PhotoCamera,
@@ -1666,6 +1699,7 @@ private fun UnifiedComposerBar(
     onOpenAttachSheet: () -> Unit,
     onTakePhoto: () -> Unit,
     onRemoveAttachment: (Int) -> Unit,
+    onRemoveDocument: (Int) -> Unit,
     onOpenAttachment: (String) -> Unit,
     onQuickPhotoPrompt: (String) -> Unit,
     onVoiceInput: () -> Unit,
@@ -1736,7 +1770,11 @@ private fun UnifiedComposerBar(
     }
 
     val hasAttachments = state.pendingAttachments.isNotEmpty()
-    val hasInput = composerFieldState.text.isNotBlank() || state.composerText.isNotBlank() || hasAttachments
+    val hasDocuments = state.pendingDocuments.isNotEmpty()
+    val hasInput = composerFieldState.text.isNotBlank() ||
+        state.composerText.isNotBlank() ||
+        hasAttachments ||
+        hasDocuments
     val matchingSlash = remember(state.composerText) { SlashCommand.matching(state.composerText) }
     val detectedUrl = remember(state.composerText, state.agentMode) {
         if (state.agentMode == AgentMode.OFF) {
@@ -1900,6 +1938,124 @@ private fun UnifiedComposerBar(
                 }
             }
 
+            // Inline "Reading <name>…" progress indicator while extracting PDF/Office/HTML on Dispatchers.IO
+            state.readingDocumentName?.let { readingName ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Description,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "${strings.readingFilePrefix} $readingName…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                )
+            }
+
+            // Crisp document attachment chips (PDF, Markdown, HTML, DOCX/XLSX/PPTX/ODT/EPUB, Code)
+            if (hasDocuments) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    state.pendingDocuments.forEachIndexed { idx, doc ->
+                        Surface(
+                            color = mutedCircleBg,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, composerBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Description,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(modifier = Modifier.widthIn(max = 180.dp)) {
+                                    Text(
+                                        text = doc.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = doc.badgeText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f))
+                                        .clickable { onRemoveDocument(idx) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = strings.removeFileDesc,
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (state.composerText.isBlank() && !state.isGenerating) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        QuickPhotoChip(
+                            label = strings.quickChipSummarize,
+                            onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_DOC_SUMMARIZE_PROMPT) },
+                        )
+                        QuickPhotoChip(
+                            label = strings.quickChipKeyPoints,
+                            onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_DOC_KEY_POINTS_PROMPT) },
+                        )
+                        QuickPhotoChip(
+                            label = strings.quickChipTranslate,
+                            onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_DOC_TRANSLATE_PROMPT) },
+                        )
+                    }
+                }
+            }
+
             // Crisp 64dp photo thumbnail preview + 1-tap street-sign Quick Action Chips when text is empty
             if (hasAttachments) {
                 Row(
@@ -1961,7 +2117,7 @@ private fun UnifiedComposerBar(
                     }
                 }
 
-                if (state.composerText.isBlank() && !state.isGenerating) {
+                if (!hasDocuments && state.composerText.isBlank() && !state.isGenerating) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2008,7 +2164,11 @@ private fun UnifiedComposerBar(
                             Box(modifier = Modifier.fillMaxWidth()) {
                                 if (composerFieldState.text.isEmpty()) {
                                     Text(
-                                        text = if (hasAttachments) strings.composerPhotoPlaceholder else strings.composerPlaceholder,
+                                        text = when {
+                                            hasDocuments -> strings.composerFilePlaceholder
+                                            hasAttachments -> strings.composerPhotoPlaceholder
+                                            else -> strings.composerPlaceholder
+                                        },
                                         style = MaterialTheme.typography.bodyLarge.copy(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         ),
@@ -2603,6 +2763,7 @@ private fun ChatMessageCard(
     onToggleSpeak: () -> Unit,
     onOpenPhoto: (String) -> Unit,
     onPreviewArtifact: (WebArtifact) -> Unit,
+    onShareArtifact: (WebArtifact) -> Unit,
     onOpenSource: (WebSource) -> Unit,
     onFollowUpClick: (String) -> Unit,
 ) {
@@ -2670,19 +2831,43 @@ private fun ChatMessageCard(
                                 )
                             }
                         }
-                    } else if (msg.attachmentLabels.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            msg.attachmentLabels.forEach { lbl ->
+                    }
+                    val nonMediaLabels = remember(msg.attachmentLabels, renderableMediaSources) {
+                        if (renderableMediaSources.isEmpty()) {
+                            msg.attachmentLabels
+                        } else {
+                            msg.attachmentLabels.drop(renderableMediaSources.size)
+                        }
+                    }
+                    if (nonMediaLabels.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            nonMediaLabels.forEach { lbl ->
                                 Surface(
                                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.45f),
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
-                                    Text(
-                                        text = lbl,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Description,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            text = lbl,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2867,6 +3052,7 @@ private fun ChatMessageCard(
                     isStreaming = true,
                     onCopyCode = onCopy,
                     onPreviewArtifact = onPreviewArtifact,
+                    onShareArtifact = onShareArtifact,
                 )
             } else {
                 // Partial text selection cleanly enabled for completed replies (disabled during live streaming so handles never jump)
@@ -2876,6 +3062,7 @@ private fun ChatMessageCard(
                         isStreaming = false,
                         onCopyCode = onCopy,
                         onPreviewArtifact = onPreviewArtifact,
+                        onShareArtifact = onShareArtifact,
                     )
                 }
             }
@@ -2884,64 +3071,6 @@ private fun ChatMessageCard(
                     sources = msg.sources,
                     onOpenSource = onOpenSource,
                 )
-            }
-            if (!isStreaming) {
-                val detectedArtifact = remember(msg.content) {
-                    ArtifactExtractor.extractFromMarkdown(msg.content)
-                }
-                if (detectedArtifact != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { onPreviewArtifact(detectedArtifact) },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primary,
-                                shape = CircleShape,
-                                modifier = Modifier.size(30.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Default.PlayArrow,
-                                        contentDescription = "Run preview",
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = detectedArtifact.title,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = strings.livePreviewCardSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                }
             }
         }
 

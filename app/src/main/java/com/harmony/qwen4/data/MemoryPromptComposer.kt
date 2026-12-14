@@ -123,8 +123,14 @@ object MemoryPromptComposer {
             }
         }
         absorb(memorySnapshot)
+        val memTagRe = Regex("(?s)<memory_context>([\\s\\S]*?)</memory_context>")
         for (rc in priorRecalledContexts) {
-            absorb(rc)
+            val matches = memTagRe.findAll(rc).toList()
+            if (matches.isNotEmpty()) {
+                for (m in matches) absorb(m.groupValues[1])
+            } else if (!rc.contains("<attached_file") && !rc.contains("<document_chunks")) {
+                absorb(rc)
+            }
         }
         return seen
     }

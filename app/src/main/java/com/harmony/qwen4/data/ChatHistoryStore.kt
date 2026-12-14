@@ -62,13 +62,17 @@ data class StoredMessage(
  */
 class ChatHistoryStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION),
-    MemoryStoreBackend {
+    MemoryStoreBackend,
+    DocumentChunkStoreBackend {
 
     @Volatile
     private var ftsReady: Boolean = true
 
     @Volatile
     private var memoryFtsMode: Int = MEM_FTS_5 // 5 = FTS5, 4 = FTS4, 0 = LIKE fallback
+
+    @Volatile
+    private var docChunksFtsMode: Int = MEM_FTS_5 // 5 = FTS5, 4 = FTS4, 0 = LIKE fallback
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -129,6 +133,7 @@ class ChatHistoryStore(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_conv_pinned_updated ON conversations(pinned DESC, updated_at DESC)")
         ftsReady = ensureFtsTable(db)
         ensureMemoriesSchema(db)
+        ensureDocChunksSchema(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -159,6 +164,9 @@ class ChatHistoryStore(context: Context) :
             addColumnIfMissing(db, "conversations", "memory_snapshot", "TEXT NOT NULL DEFAULT ''")
             addColumnIfMissing(db, "messages", "recalled_context", "TEXT NOT NULL DEFAULT ''")
             ensureMemoriesSchema(db)
+        }
+        if (oldVersion < 5) {
+            ensureDocChunksSchema(db)
         }
     }
 
@@ -458,6 +466,10 @@ class ChatHistoryStore(context: Context) :
             if (ftsReady) {
                 runCatching { db.delete("messages_fts", "conv_id = ?", arrayOf(convId)) }
             }
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("doc_chunks_fts", "conv_id = ?", arrayOf(convId)) }
+            }
+            runCatching { db.delete("doc_chunks", "conv_id = ?", arrayOf(convId)) }
             db.delete("messages", "conv_id = ?", arrayOf(convId))
             db.delete("conversations", "id = ?", arrayOf(convId))
             db.setTransactionSuccessful()
@@ -477,6 +489,10 @@ class ChatHistoryStore(context: Context) :
             if (ftsReady) {
                 runCatching { db.delete("messages_fts", null, null) }
             }
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("doc_chunks_fts", null, null) }
+            }
+            runCatching { db.delete("doc_chunks", null, null) }
             db.delete("messages", null, null)
             db.delete("conversations", null, null)
             db.setTransactionSuccessful()
@@ -950,6 +966,227 @@ class ChatHistoryStore(context: Context) :
         supersededBy = c.getString(13) ?: "",
     )
 
+    // ---- On-Device Bilingual Large-Document Chunk Index (DB_VERSION = 5) ----
+
+    private fun ensureDocChunksSchema(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS doc_chunks (
+                id TEXT PRIMARY KEY,
+                conv_id TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                doc_name TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                section_label TEXT NOT NULL DEFAULT '',
+                text TEXT NOT NULL,
+                normalized_text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_doc_chunks_conv ON doc_chunks(conv_id, doc_id, chunk_index)")
+        docChunksFtsMode = ensureDocChunksFtsTable(db)
+    }
+
+    private fun ensureDocChunksFtsTable(db: SQLiteDatabase): Int {
+        val fts5Diag = runCatching {
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(" +
+                    "chunk_id UNINDEXED, conv_id UNINDEXED, normalized_text, tokenize='unicode61 remove_diacritics 2')",
+            )
+            true
+        }.getOrDefault(false)
+        if (fts5Diag) return MEM_FTS_5
+
+        val fts5Plain = runCatching {
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(" +
+                    "chunk_id UNINDEXED, conv_id UNINDEXED, normalized_text)",
+            )
+            true
+        }.getOrDefault(false)
+        if (fts5Plain) return MEM_FTS_5
+
+        val fts4Ok = runCatching {
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts4(" +
+                    "chunk_id, conv_id, normalized_text, notindexed=chunk_id, notindexed=conv_id)",
+            )
+            true
+        }.getOrDefault(false)
+        return if (fts4Ok) MEM_FTS_4 else MEM_FTS_NONE
+    }
+
+    override fun insertDocumentChunks(chunks: List<DocumentChunk>) {
+        if (chunks.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (c in chunks) {
+                val cv = ContentValues().apply {
+                    put("id", c.id)
+                    put("conv_id", c.convId)
+                    put("doc_id", c.docId)
+                    put("doc_name", c.docName)
+                    put("chunk_index", c.chunkIndex)
+                    put("section_label", c.sectionLabel)
+                    put("text", c.text)
+                    put("normalized_text", c.normalizedText)
+                    put("created_at", c.createdAtMs)
+                }
+                db.insertWithOnConflict("doc_chunks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                if (docChunksFtsMode != MEM_FTS_NONE) {
+                    runCatching {
+                        db.delete("doc_chunks_fts", "chunk_id = ?", arrayOf(c.id))
+                        val ftsCv = ContentValues().apply {
+                            put("chunk_id", c.id)
+                            put("conv_id", c.convId)
+                            put("normalized_text", c.normalizedText)
+                        }
+                        db.insert("doc_chunks_fts", null, ftsCv)
+                    }.onFailure {
+                        docChunksFtsMode = MEM_FTS_NONE
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun listDocumentChunks(convId: String, limit: Int): List<DocumentChunk> {
+        if (convId.isBlank()) return emptyList()
+        val db = readableDatabase
+        val out = ArrayList<DocumentChunk>()
+        db.rawQuery(
+            "SELECT $DOC_CHUNK_COLUMNS FROM doc_chunks WHERE conv_id = ? ORDER BY created_at ASC, chunk_index ASC LIMIT ?",
+            arrayOf(convId, limit.coerceIn(1, 1000).toString()),
+        ).use { c ->
+            while (c.moveToNext()) out += readDocChunkRow(c)
+        }
+        return out
+    }
+
+    override fun hasDocumentChunks(convId: String): Boolean {
+        if (convId.isBlank()) return false
+        val db = readableDatabase
+        return runCatching {
+            db.rawQuery("SELECT 1 FROM doc_chunks WHERE conv_id = ? LIMIT 1", arrayOf(convId)).use { c ->
+                c.moveToFirst()
+            }
+        }.getOrDefault(false)
+    }
+
+    override fun searchDocumentChunks(
+        convId: String,
+        ftsQuery: String,
+        rawQuery: String,
+        limit: Int,
+    ): List<ScoredDocumentChunk> {
+        if (convId.isBlank()) return emptyList()
+        val db = readableDatabase
+        val bounded = limit.coerceIn(1, 50)
+
+        if (docChunksFtsMode == MEM_FTS_5 && ftsQuery.isNotBlank()) {
+            val hits = runCatching {
+                val out = ArrayList<ScoredDocumentChunk>(bounded)
+                db.rawQuery(
+                    """
+                    SELECT $DOC_CHUNK_COLUMNS_PREFIXED, bm25(doc_chunks_fts) AS rank_score
+                    FROM doc_chunks_fts f
+                    JOIN doc_chunks d ON d.id = f.chunk_id
+                    WHERE d.conv_id = ? AND doc_chunks_fts MATCH ?
+                    ORDER BY rank_score ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(convId, ftsQuery, bounded.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out += ScoredDocumentChunk(chunk = readDocChunkRow(c), score = -c.getDouble(9))
+                    }
+                }
+                out
+            }.getOrNull()
+            if (hits != null && hits.isNotEmpty()) return hits
+        }
+
+        if (docChunksFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
+            val hits = runCatching {
+                val out = ArrayList<ScoredDocumentChunk>(bounded)
+                db.rawQuery(
+                    """
+                    SELECT $DOC_CHUNK_COLUMNS_PREFIXED
+                    FROM doc_chunks_fts f
+                    JOIN doc_chunks d ON d.id = f.chunk_id
+                    WHERE d.conv_id = ? AND doc_chunks_fts MATCH ?
+                    ORDER BY d.chunk_index ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(convId, ftsQuery, bounded.toString()),
+                ).use { c ->
+                    var rank = 0
+                    while (c.moveToNext()) {
+                        out += ScoredDocumentChunk(chunk = readDocChunkRow(c), score = 1.0 / (++rank))
+                    }
+                }
+                out
+            }.getOrNull()
+            if (hits != null && hits.isNotEmpty()) return hits
+        }
+
+        // Safe LIKE + bilingual Jaccard fallback when FTS unavailable or query contains rare terms
+        val all = listDocumentChunks(convId, limit = 500)
+        if (all.isEmpty()) return emptyList()
+        val tokens = ArabicTextNormalizer.tokenize(rawQuery)
+        if (tokens.isEmpty()) return all.take(bounded).mapIndexed { i, ch -> ScoredDocumentChunk(ch, 1.0 / (i + 1)) }
+        return all.mapNotNull { ch ->
+            val sim = ArabicTextNormalizer.jaccardSimilarity(rawQuery, ch.text)
+            if (sim > 0.0) ScoredDocumentChunk(ch, sim) else null
+        }.sortedByDescending { it.score }.take(bounded)
+    }
+
+    override fun deleteDocumentChunksForConversation(convId: String) {
+        if (convId.isBlank()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("doc_chunks_fts", "conv_id = ?", arrayOf(convId)) }
+            }
+            db.delete("doc_chunks", "conv_id = ?", arrayOf(convId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun clearAllDocumentChunks() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                runCatching { db.delete("doc_chunks_fts", null, null) }
+            }
+            db.delete("doc_chunks", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun readDocChunkRow(c: Cursor): DocumentChunk = DocumentChunk(
+        id = c.getString(0),
+        convId = c.getString(1) ?: "",
+        docId = c.getString(2) ?: "",
+        docName = c.getString(3) ?: "",
+        chunkIndex = c.getInt(4),
+        sectionLabel = c.getString(5) ?: "",
+        text = c.getString(6) ?: "",
+        normalizedText = c.getString(7) ?: "",
+        createdAtMs = c.getLong(8),
+    )
+
     private fun ensureFtsTable(db: SQLiteDatabase): Boolean {
         val fts5Ok = runCatching {
             db.execSQL(
@@ -987,7 +1224,7 @@ class ChatHistoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "harmony_chat_history.db"
-        const val DB_VERSION = 4
+        const val DB_VERSION = 5
         const val DEFAULT_PAGE_SIZE = 60
 
         private const val MEM_FTS_5 = 5
@@ -1011,6 +1248,12 @@ class ChatHistoryStore(context: Context) :
         private const val MEM_COLUMNS_PREFIXED =
             "m.id, m.category, m.content, m.normalized_text, m.content_hash, m.confidence, m.pinned, " +
                 "m.source_chat_id, m.created_at, m.updated_at, m.last_used_at, m.use_count, m.active, m.superseded_by"
+
+        private const val DOC_CHUNK_COLUMNS =
+            "id, conv_id, doc_id, doc_name, chunk_index, section_label, text, normalized_text, created_at"
+
+        private const val DOC_CHUNK_COLUMNS_PREFIXED =
+            "d.id, d.conv_id, d.doc_id, d.doc_name, d.chunk_index, d.section_label, d.text, d.normalized_text, d.created_at"
 
         private val FTS_TOKEN_RE = Regex("[\\p{L}\\p{N}_]+")
         private val FTS_RESERVED = setOf("AND", "OR", "NOT", "NEAR")

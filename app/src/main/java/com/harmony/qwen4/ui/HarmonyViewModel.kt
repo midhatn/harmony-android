@@ -31,18 +31,23 @@ import com.harmony.qwen4.R
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.AttachedDocument
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ChatStreamEvent
 import com.harmony.qwen4.data.ContentSafetyFilter
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ConversationCompactor
 import com.harmony.qwen4.data.ConversationSummary
+import com.harmony.qwen4.data.DocumentChunker
+import com.harmony.qwen4.data.DocumentPromptComposer
+import com.harmony.qwen4.data.DocumentReader
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.InMemoryDocumentChunkIndex
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MediaEncoder
@@ -226,6 +231,8 @@ data class HarmonyUiState(
     val composerText: String = "",
     val composerExternalVersion: Long = 0L,
     val pendingAttachments: List<MediaAttachment> = emptyList(),
+    val pendingDocuments: List<AttachedDocument> = emptyList(),
+    val readingDocumentName: String? = null,
     val reasoningEffort: String = "medium",
     val thinkingMode: ThinkingMode = ThinkingMode.THINK,
     val rsiPreset: RsiPreset = RsiPreset.OFF,
@@ -328,6 +335,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val api = HarmonyApiClient()
     private val historyStore = ChatHistoryStore(appContext)
     private val memoryRepo = MemoryRepository(historyStore)
+    private val incognitoDocIndex = InMemoryDocumentChunkIndex()
     private val flagStoreFile = File(appContext.filesDir, "ai_flag_reports.json")
     private var memoryReflectionJob: Job? = null
     @Volatile
@@ -872,7 +880,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     role = it.role,
                     content = it.content,
                     redacted = it.redacted,
-                    recalledContext = if (s.isIncognito) "" else it.recalledContext,
+                    recalledContext = if (s.isIncognito) {
+                        DocumentPromptComposer.stripMemoryContextForIncognito(it.recalledContext)
+                    } else {
+                        it.recalledContext
+                    },
                 )
             }
         val prewarmDirective = Personalization.composeSystemDirective(
@@ -1295,6 +1307,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { historyStore.clearAllConversations() }
             runCatching { memoryRepo.clearAll() }
+            incognitoDocIndex.clearAllDocumentChunks()
+            runCatching { MediaCache.clearExportCache(appContext) }
             runCatching { MediaCache.pruneUnusedMedia(appContext, emptySet()) }
             runCatching { MediaCache.clearMemoryCache() }
             _ui.update {
@@ -1314,6 +1328,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerText = "",
                     composerExternalVersion = it.composerExternalVersion + 1L,
                     pendingAttachments = emptyList(),
+                    pendingDocuments = emptyList(),
+                    readingDocumentName = null,
                     pendingUndoDeleteTitle = null,
                     lastTtftMs = null,
                     contextUsedTokens = 0,
@@ -1344,6 +1360,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         draftDebounceJob?.cancel()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
+        incognitoDocIndex.clearAllDocumentChunks()
+        viewModelScope.launch(Dispatchers.IO) { runCatching { MediaCache.clearExportCache(appContext) } }
         _ui.update {
             it.copy(
                 isIncognito = next,
@@ -1358,6 +1376,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 composerText = "",
                 composerExternalVersion = it.composerExternalVersion + 1L,
                 pendingAttachments = emptyList(),
+                pendingDocuments = emptyList(),
+                readingDocumentName = null,
                 lastTtftMs = null,
                 lastPrewarmWarmedTokens = 0,
                 contextUsedTokens = 0,
@@ -1808,12 +1828,64 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Reads any user-picked or shared file (PDF, Markdown, HTML, DOCX/XLSX/PPTX/ODT/EPUB,
+     * CSV, JSON, code, plain text) strictly on `Dispatchers.IO` with zero storage permissions.
+     * Scanned PDF pages automatically route into `pendingAttachments` for Qwen4's 27L ViT!
+     */
+    fun attachDocumentUri(uri: Uri, mimeHint: String = "") {
+        val tentativeName = uri.lastPathSegment?.substringAfterLast('/')?.take(48) ?: "file"
+        viewModelScope.launch {
+            _ui.update { it.copy(readingDocumentName = tentativeName) }
+            val res = DocumentReader.readFromUri(appContext, uri, mimeHint = mimeHint)
+            res.onSuccess { doc ->
+                for (img in doc.scannedPageImages) {
+                    cacheAttachmentAsync(img)
+                }
+                _ui.update { cur ->
+                    val nextDocs = (cur.pendingDocuments + doc).takeLast(4)
+                    val nextMedia = if (doc.scannedPageImages.isNotEmpty()) {
+                        cur.pendingAttachments + doc.scannedPageImages
+                    } else {
+                        cur.pendingAttachments
+                    }
+                    cur.copy(
+                        pendingDocuments = nextDocs,
+                        pendingAttachments = nextMedia,
+                        readingDocumentName = null,
+                        engineStatusBanner = doc.warningNote.ifBlank { cur.engineStatusBanner },
+                        visionFreedNotice = false,
+                    )
+                }
+                autoStartColdEngineIfReady()
+            }.onFailure { err ->
+                _ui.update {
+                    it.copy(
+                        readingDocumentName = null,
+                        engineStatusBanner = "Could not read file: ${err.message ?: "unsupported format"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun removePendingDocument(index: Int) {
+        _ui.update { cur ->
+            val list = cur.pendingDocuments.toMutableList()
+            if (index in list.indices) list.removeAt(index)
+            cur.copy(pendingDocuments = list)
+        }
+    }
+
     fun newChat() {
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
+        if (_ui.value.isIncognito) {
+            incognitoDocIndex.clearAllDocumentChunks()
+        }
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
         val wasIncognito = _ui.value.isIncognito
@@ -1836,6 +1908,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 compactedUpToSeq = -1,
                 composerText = "",
                 composerExternalVersion = it.composerExternalVersion + 1L,
+                pendingAttachments = emptyList(),
+                pendingDocuments = emptyList(),
+                readingDocumentName = null,
                 lastTtftMs = null,
                 lastPrewarmWarmedTokens = 0,
                 contextUsedTokens = 0,
@@ -1885,6 +1960,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactedUpToSeq = compUpTo,
                     composerText = conv?.draftText.orEmpty(),
                     composerExternalVersion = it.composerExternalVersion + 1L,
+                    pendingDocuments = emptyList(),
+                    readingDocumentName = null,
                     lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
                     contextUsedTokens = used,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -1967,6 +2044,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactedUpToSeq = if (deletingActive) -1 else cur.compactedUpToSeq,
                     composerText = if (deletingActive) "" else cur.composerText,
                     composerExternalVersion = if (deletingActive) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
+                    pendingDocuments = if (deletingActive) emptyList() else cur.pendingDocuments,
                     contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
                     showContextWarning = if (deletingActive) false else cur.showContextWarning,
                 )
@@ -2331,13 +2409,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         memoryReflectionJob?.cancel()
         val state = _ui.value
         val atts = explicitAttachments ?: state.pendingAttachments
-        val prompt = resolveEffectivePrompt(rawPrompt, atts.isNotEmpty())
-        if ((prompt.isEmpty() && atts.isEmpty()) || state.isGenerating) return
+        val docs = if (explicitAttachments == null) state.pendingDocuments else emptyList()
+        val prompt = resolveEffectivePrompt(rawPrompt, atts.isNotEmpty(), docs.isNotEmpty())
+        if ((prompt.isEmpty() && atts.isEmpty() && docs.isEmpty()) || state.isGenerating) return
 
         val incognito = state.isIncognito
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val docLabels = docs.map { "${it.displayName} (${it.badgeText})" }
+        val combinedAttachmentLabels = atts.map { it.label } + docLabels
         val convTitle = if (state.messages.isEmpty() || state.activeConversationTitle == "New Chat" || state.activeConversationTitle == "Temporary Chat") {
-            if (incognito) "Temporary Chat" else ChatHistoryStore.autoTitleFromPrompt(prompt, atts.map { it.label })
+            if (incognito) "Temporary Chat" else ChatHistoryStore.autoTitleFromPrompt(prompt, combinedAttachmentLabels)
         } else {
             state.activeConversationTitle
         }
@@ -2381,14 +2462,74 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        // Universal On-Device File Reader: silent wire-only context (0 leakage to UI/export/WebSearch!)
+        val priorRecalled = state.messages.map { it.recalledContext }
+        val alreadyInjectedChunkIds = DocumentPromptComposer.collectAlreadyInjectedChunkIds(priorRecalled).toMutableSet()
+        val docContextParts = ArrayList<String>()
+        var attachedLargeDocThisTurn = false
+
+        for (doc in docs) {
+            if (doc.extractedText.isBlank()) continue
+            if (!doc.isLargeDocument) {
+                docContextParts += DocumentPromptComposer.buildSmallDocumentBlock(doc)
+            } else {
+                attachedLargeDocThisTurn = true
+                val chunks = DocumentChunker.chunkDocument(convId = convId, doc = doc)
+                if (chunks.isNotEmpty()) {
+                    val queryBackend = if (incognito) {
+                        incognitoDocIndex.insertDocumentChunks(chunks)
+                        incognitoDocIndex
+                    } else {
+                        // Score Turn 0 instantly in RAM (0 main-thread DB write) and persist FTS5 on Dispatchers.IO
+                        viewModelScope.launch(Dispatchers.IO) {
+                            runCatching { historyStore.insertDocumentChunks(chunks) }
+                        }
+                        InMemoryDocumentChunkIndex().apply { insertDocumentChunks(chunks) }
+                    }
+                    val block = DocumentPromptComposer.selectAndBuildLargeDocumentBlock(
+                        doc = doc,
+                        allChunks = chunks,
+                        backend = queryBackend,
+                        convId = convId,
+                        userPrompt = prompt,
+                        alreadyInjectedIds = alreadyInjectedChunkIds,
+                        isInitialAttach = true,
+                    )
+                    if (block.isNotBlank()) {
+                        docContextParts += block
+                        alreadyInjectedChunkIds += DocumentPromptComposer.collectAlreadyInjectedChunkIds(listOf(block))
+                    }
+                }
+            }
+        }
+        if (!attachedLargeDocThisTurn && prompt.isNotBlank()) {
+            val followUpBackend = if (incognito) incognitoDocIndex else historyStore
+            val followUpBlock = runCatching {
+                DocumentPromptComposer.retrieveFollowUpChunksBlock(
+                    backend = followUpBackend,
+                    convId = convId,
+                    userPrompt = prompt,
+                    alreadyInjectedIds = alreadyInjectedChunkIds,
+                )
+            }.getOrDefault("")
+            if (followUpBlock.isNotBlank()) {
+                docContextParts += followUpBlock
+            }
+        }
+
+        val combinedRecalledContext = listOfNotNull(
+            zoneBRecall.blockText.takeIf { it.isNotBlank() },
+            docContextParts.joinToString("\n\n").takeIf { it.isNotBlank() },
+        ).joinToString("\n\n")
+
         val nextSeq = (state.messages.lastOrNull()?.seq ?: -1) + 1
         val userMsg = ChatMessage(
             seq = nextSeq,
             role = "user",
             content = prompt,
             attachments = atts,
-            attachmentLabels = atts.map { it.label },
-            recalledContext = zoneBRecall.blockText,
+            attachmentLabels = combinedAttachmentLabels,
+            recalledContext = combinedRecalledContext,
         )
 
         // Google Play AI-Generated Content policy: deterministic on-device pre-inference guard for severe harms
@@ -2411,6 +2552,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerText = if (clearComposer) "" else it.composerText,
                     composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
                     pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
+                    pendingDocuments = if (explicitAttachments == null) emptyList() else it.pendingDocuments,
                     singleLinkUrlToRead = null,
                     isGenerating = false,
                     liveVoiceCaptionAssistant = if (voiceMode) safety.refusalMessage else it.liveVoiceCaptionAssistant,
@@ -2490,6 +2632,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 composerText = if (clearComposer) "" else it.composerText,
                 composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
                 pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
+                pendingDocuments = if (explicitAttachments == null) emptyList() else it.pendingDocuments,
                 singleLinkUrlToRead = null,
                 isGenerating = true,
                 engineStatusBanner = "",
@@ -2626,7 +2769,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 content = it.content,
                 redacted = it.redacted,
                 attachments = it.attachments,
-                recalledContext = if (state.isIncognito) "" else it.recalledContext,
+                recalledContext = if (state.isIncognito) {
+                    DocumentPromptComposer.stripMemoryContextForIncognito(it.recalledContext)
+                } else {
+                    it.recalledContext
+                },
             )
         }
         val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
@@ -2736,7 +2883,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     content = it.content,
                                     redacted = it.redacted,
                                     attachments = it.attachments,
-                                    recalledContext = if (state.isIncognito) "" else it.recalledContext,
+                                    recalledContext = if (state.isIncognito) {
+                                        DocumentPromptComposer.stripMemoryContextForIncognito(it.recalledContext)
+                                    } else {
+                                        it.recalledContext
+                                    },
                                 )
                             },
                             compactedSummary = state.compactedSummary,
@@ -2752,7 +2903,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
                 var finalWireMsgs = hydratedWireMsgs
                 var preparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
-                val latestUserPrompt = promptHistory.lastOrNull { it.role == "user" }?.content.orEmpty()
+                val latestUserPrompt = DocumentPromptComposer.stripDocumentTagsForWebQuery(
+                    promptHistory.lastOrNull { it.role == "user" }?.content.orEmpty(),
+                )
                 val modelId = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }
 
                 fun publishAgentProgress(steps: List<AgentStep>, sources: List<WebSource>? = null) {
@@ -3929,11 +4082,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             "Read all text in this photo and translate it to English if it's in another language."
         const val QUICK_PHOTO_EXPLAIN_PROMPT =
             "Explain what's shown in this photo in simple, clear terms."
+        const val DEFAULT_DOC_PROMPT =
+            "Summarize this document and highlight its key points."
+        const val QUICK_DOC_SUMMARIZE_PROMPT =
+            "Summarize this file clearly and concisely."
+        const val QUICK_DOC_KEY_POINTS_PROMPT =
+            "List the most important key points and takeaways from this file."
+        const val QUICK_DOC_TRANSLATE_PROMPT =
+            "Translate the key content of this file clearly."
 
-        fun resolveEffectivePrompt(rawPrompt: String, hasAttachments: Boolean): String {
+        fun resolveEffectivePrompt(
+            rawPrompt: String,
+            hasAttachments: Boolean,
+            hasDocuments: Boolean = false,
+        ): String {
             val trimmed = rawPrompt.trim()
             if (trimmed.isNotEmpty()) return trimmed
-            return if (hasAttachments) DEFAULT_PHOTO_PROMPT else ""
+            return when {
+                hasDocuments && !hasAttachments -> DEFAULT_DOC_PROMPT
+                hasAttachments -> DEFAULT_PHOTO_PROMPT
+                else -> ""
+            }
         }
 
         fun buildDiagnosticsText(

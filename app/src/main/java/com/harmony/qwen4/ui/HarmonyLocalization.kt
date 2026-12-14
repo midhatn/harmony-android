@@ -52,6 +52,24 @@ data class MemoryStrings(
 )
 
 @Immutable
+data class FileReaderStrings(
+    val attachFileTitle: String,
+    val attachFileSubtitle: String,
+    val readingFilePrefix: String,
+    val composerFilePlaceholder: String,
+    val quickChipSummarize: String,
+    val quickChipKeyPoints: String,
+    val quickChipTranslate: String,
+    val removeFileDesc: String,
+    val artifactTapToPreview: String,
+    val artifactBuildingPrefix: String,
+    val artifactSaveLabel: String,
+    val artifactShareLabel: String,
+    val artifactSavedPrefix: String,
+    val artifactCopiedToast: String,
+)
+
+@Immutable
 data class AppStrings(
     val isArabic: Boolean,
     val brandName: String,
@@ -246,6 +264,8 @@ data class AppStrings(
     val voiceSpeedLabel: String,
     // On-device Self-Improving Memory & Rules + Temporary Chat (nested to stay under JVM 255-slot ctor limit)
     val memory: MemoryStrings,
+    // Universal On-Device File Reader (nested to stay under JVM 255-slot ctor limit)
+    val files: FileReaderStrings,
     // Web Research & Serial Agents Settings
     val webResearchSectionTitle: String,
     val webResearchSectionSubtitle: String,
@@ -323,6 +343,20 @@ data class AppStrings(
     val tempChatToggleDesc: String get() = memory.tempChatToggleDesc
     val tempChatActiveBanner: String get() = memory.tempChatActiveBanner
     val tempChatTag: String get() = memory.tempChatTag
+    val attachFileTitle: String get() = files.attachFileTitle
+    val attachFileSubtitle: String get() = files.attachFileSubtitle
+    val readingFilePrefix: String get() = files.readingFilePrefix
+    val composerFilePlaceholder: String get() = files.composerFilePlaceholder
+    val quickChipSummarize: String get() = files.quickChipSummarize
+    val quickChipKeyPoints: String get() = files.quickChipKeyPoints
+    val quickChipTranslate: String get() = files.quickChipTranslate
+    val removeFileDesc: String get() = files.removeFileDesc
+    val artifactTapToPreview: String get() = files.artifactTapToPreview
+    val artifactBuildingPrefix: String get() = files.artifactBuildingPrefix
+    val artifactSaveLabel: String get() = files.artifactSaveLabel
+    val artifactShareLabel: String get() = files.artifactShareLabel
+    val artifactSavedPrefix: String get() = files.artifactSavedPrefix
+    val artifactCopiedToast: String get() = files.artifactCopiedToast
 
     fun localizeBucket(rawBucket: String): String = when (rawBucket) {
         "Pinned" -> bucketPinned
@@ -672,6 +706,22 @@ val EnglishStrings = AppStrings(
         tempChatActiveBanner = "Temporary Chat · Nothing saved or recalled",
         tempChatTag = "Temporary",
     ),
+    files = FileReaderStrings(
+        attachFileTitle = "Attach File",
+        attachFileSubtitle = "PDF, Markdown, HTML, Word, Excel, PowerPoint, EPUB & code",
+        readingFilePrefix = "Reading",
+        composerFilePlaceholder = "Ask anything about this file…",
+        quickChipSummarize = "Summarize",
+        quickChipKeyPoints = "Key points",
+        quickChipTranslate = "Translate",
+        removeFileDesc = "Remove file",
+        artifactTapToPreview = "Tap to preview",
+        artifactBuildingPrefix = "Building",
+        artifactSaveLabel = "Save",
+        artifactShareLabel = "Share",
+        artifactSavedPrefix = "Saved",
+        artifactCopiedToast = "Copied to clipboard",
+    ),
     webResearchSectionTitle = "Web Research",
     webResearchSectionSubtitle = "100% free, zero-key, instant out of the box — strictly opt-in",
     webResearchToggleTitle = "Web Research (DuckDuckGo + Wikipedia · Free)",
@@ -929,6 +979,22 @@ val ArabicStrings = AppStrings(
         tempChatToggleDesc = "محادثة مؤقتة",
         tempChatActiveBanner = "محادثة مؤقتة · لا يُحفظ شيء ولا تُستخدم الذاكرة",
         tempChatTag = "مؤقتة",
+    ),
+    files = FileReaderStrings(
+        attachFileTitle = "إرفاق ملف",
+        attachFileSubtitle = "PDF وMarkdown وHTML وWord وExcel وPowerPoint وEPUB وكود",
+        readingFilePrefix = "جارٍ قراءة",
+        composerFilePlaceholder = "اسأل أي شيء عن هذا الملف…",
+        quickChipSummarize = "لخّص",
+        quickChipKeyPoints = "أهم النقاط",
+        quickChipTranslate = "ترجم",
+        removeFileDesc = "إزالة الملف",
+        artifactTapToPreview = "اضغط للمعاينة",
+        artifactBuildingPrefix = "جارٍ إنشاء",
+        artifactSaveLabel = "حفظ",
+        artifactShareLabel = "مشاركة",
+        artifactSavedPrefix = "تم الحفظ",
+        artifactCopiedToast = "تم النسخ إلى الحافظة",
     ),
     webResearchSectionTitle = "بحث الويب",
     webResearchSectionSubtitle = "مجاني بالكامل بدون مفتاح أو حساب — اختياري بالكامل",

@@ -24,4 +24,6 @@
     <string name="hw_gate_cpu_slow_dialog_title">تحميل ~21 GB لوضع المعالج؟</string>
     <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع الذكاء الاصطناعي المدعوم من Snapdragon، سيكون توليد الإجابات على المعالج الرئيسي أبطأ بشكل ملحوظ ويستهلك طاقة أكبر. يمكنك تجربة المعاينة التفاعلية أولاً أو المتابعة لتحميل ~21 GB.</string>
     <string name="hw_gate_cpu_slow_confirm_btn">متابعة التحميل (~21 GB)</string>
+    <string name="attach_file_title">إرفاق ملف</string>
+    <string name="attach_file_subtitle">PDF وMarkdown وHTML وWord وExcel وPowerPoint وEPUB وكود</string>
 </resources>

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,13 +20,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -343,10 +350,14 @@ fun MarkdownMessageBody(
     isStreaming: Boolean,
     onCopyCode: (String) -> Unit,
     onPreviewArtifact: ((WebArtifact) -> Unit)? = null,
+    onShareArtifact: ((WebArtifact) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val blocks = remember(text, isStreaming) {
         if (isStreaming) MarkdownParser.parse(text) else MarkdownParser.parseCached(text)
+    }
+    val blockArtifacts = remember(blocks, isStreaming) {
+        if (isStreaming) emptyMap() else ArtifactExtractor.mapBlocksToArtifacts(blocks)
     }
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
@@ -379,79 +390,328 @@ fun MarkdownMessageBody(
                     }
 
                     is MdBlock.CodeBlock -> {
-                        // Code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        val isPreviewableBlock = onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)
+                        val streamingArtifact = isPreviewableBlock && isTail && !block.closed
+                        val resolvedArtifact = if (isPreviewableBlock && !streamingArtifact) {
+                            blockArtifacts[idx] ?: ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
+                        } else {
+                            null
+                        }
+
+                        if (streamingArtifact) {
+                            val (normLang, fileHint) = ArtifactExtractor.parseFenceHeader(block.lang)
+                            val buildingLabel = fileHint.ifBlank { normLang.uppercase().ifBlank { "HTML" } }
+                            val lineCount = block.code.count { it == '\n' } + 1
                             Surface(
-                                color = codeBg,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Text(
-                                            text = block.lang.ifBlank { "code" },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = codeLangFg,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            shape = CircleShape,
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    Icons.Default.Description,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.size(17.dp),
+                                                )
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${strings.artifactBuildingPrefix} $buildingLabel…",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "$lineCount lines",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(2.5.dp)
+                                            .clip(RoundedCornerShape(2.dp)),
+                                    )
+                                }
+                            }
+                        } else if (resolvedArtifact != null && onPreviewArtifact != null) {
+                            // Claude Artifacts / Gemini Canvas collapsed tappable card (zero raw HTML wall!)
+                            var showInlineCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+                                    shape = RoundedCornerShape(16.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable { onPreviewArtifact(resolvedArtifact) },
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
+                                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
                                             Surface(
-                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-                                                shape = RoundedCornerShape(12.dp),
-                                                onClick = {
-                                                    ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
-                                                        ?.let(onPreviewArtifact)
-                                                },
+                                                color = MaterialTheme.colorScheme.primary,
+                                                shape = CircleShape,
+                                                modifier = Modifier.size(34.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = if (resolvedArtifact.supportsRichPreview) {
+                                                            Icons.Default.PlayArrow
+                                                        } else {
+                                                            Icons.Default.Description
+                                                        },
+                                                        contentDescription = strings.previewPillLabel,
+                                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Text(
+                                                        text = resolvedArtifact.title,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false),
+                                                    )
+                                                    Surface(
+                                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                                        shape = RoundedCornerShape(6.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = resolvedArtifact.formatBadge,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = "${resolvedArtifact.resolvedFileName} · ${strings.artifactTapToPreview}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primary,
+                                                shape = RoundedCornerShape(10.dp),
+                                                onClick = { onPreviewArtifact(resolvedArtifact) },
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                 ) {
                                                     Icon(
                                                         Icons.Default.PlayArrow,
-                                                        contentDescription = strings.previewPillLabel,
-                                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Text(
+                                                        text = strings.previewPillLabel,
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onPrimary,
+                                                    )
+                                                }
+                                            }
+                                            if (onShareArtifact != null) {
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                    onClick = { onShareArtifact(resolvedArtifact) },
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Share,
+                                                            contentDescription = strings.artifactShareLabel,
+                                                            tint = MaterialTheme.colorScheme.onSurface,
+                                                            modifier = Modifier.size(13.dp),
+                                                        )
+                                                        Text(
+                                                            text = strings.artifactShareLabel,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                onClick = { showInlineCode = !showInlineCode },
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Code,
+                                                        contentDescription = strings.codeTabLabel,
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         modifier = Modifier.size(13.dp),
                                                     )
                                                     Text(
-                                                        strings.previewPillLabel,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        text = strings.codeTabLabel,
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
                                                 }
                                             }
                                         }
-                                        TextButton(onClick = { onCopyCode(block.code) }) {
-                                            Icon(
-                                                Icons.Default.ContentCopy,
-                                                contentDescription = strings.copyLabel,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(strings.copyLabel, fontSize = 11.sp)
+                                    }
+                                }
+                                if (showInlineCode) {
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                        Surface(
+                                            color = codeBg,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+                                        ) {
+                                            Column(modifier = Modifier.padding(10.dp)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = resolvedArtifact.resolvedFileName,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = codeLangFg,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    TextButton(onClick = { onCopyCode(block.code) }) {
+                                                        Icon(
+                                                            Icons.Default.ContentCopy,
+                                                            contentDescription = strings.copyLabel,
+                                                            modifier = Modifier.size(14.dp),
+                                                        )
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text(strings.copyLabel, fontSize = 11.sp)
+                                                    }
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState()),
+                                                ) {
+                                                    Text(
+                                                        text = block.code,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 12.sp,
+                                                        lineHeight = 17.sp,
+                                                        softWrap = false,
+                                                        color = codeFg,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                    ) {
-                                        Text(
-                                            text = block.code,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 12.sp,
-                                            lineHeight = 17.sp,
-                                            softWrap = false,
-                                            color = codeFg,
-                                        )
+                                }
+                            }
+                        } else {
+                            // Standard non-artifact code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Surface(
+                                    color = codeBg,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = block.lang.ifBlank { "code" },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = codeLangFg,
+                                                fontFamily = FontFamily.Monospace,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            TextButton(onClick = { onCopyCode(block.code) }) {
+                                                Icon(
+                                                    Icons.Default.ContentCopy,
+                                                    contentDescription = strings.copyLabel,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(strings.copyLabel, fontSize = 11.sp)
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                        ) {
+                                            Text(
+                                                text = block.code,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                lineHeight = 17.sp,
+                                                softWrap = false,
+                                                color = codeFg,
+                                            )
+                                        }
                                     }
                                 }
                             }

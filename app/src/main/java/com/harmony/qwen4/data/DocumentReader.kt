@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.PdfRendererPreV
+import android.graphics.pdf.RenderParams
+import android.net.Uri
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.ext.SdkExtensions
+import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.text.Normalizer
+import java.util.UUID
+
+enum class DocumentKind(val label: String) {
+    PDF("PDF"),
+    MARKDOWN("Markdown"),
+    HTML("HTML"),
+    DOCX("DOCX"),
+    XLSX("XLSX"),
+    PPTX("PPTX"),
+    ODT("ODT"),
+    EPUB("EPUB"),
+    CSV("CSV"),
+    CODE("Code"),
+    TEXT("Text"),
+}
+
+@Immutable
+data class AttachedDocument(
+    val id: String = UUID.randomUUID().toString(),
+    val displayName: String,
+    val kind: DocumentKind,
+    val badgeText: String,
+    val extractedText: String,
+    val estimatedTokens: Int,
+    val pageOrSectionCount: Int = 1,
+    val wordCount: Int = 0,
+    val scannedPageImages: List<MediaAttachment> = emptyList(),
+    val isLargeDocument: Boolean = false,
+    val warningNote: String = "",
+)
+
+/**
+ * Zero-dependency universal on-device file reader running strictly on `Dispatchers.IO`:
+ * - Text / Markdown / Code / JSON / YAML / XML / CSV / TSV / Logs (`<= 2 MiB` cap, UTF-8/UTF-16 BOM
+ *   + `windows-1256` Arabic fallback, binary NUL/control-byte rejection, CSV->GFM table, fenced code)
+ * - HTML / HTM / XHTML via [HtmlToMarkdown]
+ * - Office & Ebooks (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.epub`) via [OfficeDocumentExtractor]
+ * - PDF:
+ *   - Tier 1 (Android 15/16 API 35+): OS-native `PdfRenderer.Page.getTextContents()`
+ *   - Tier 2 (Android 12–14 API 31–34 w/ `SdkExtensions >= 13`): OS-native `PdfRendererPreV.Page.getTextContents()`
+ *   - Arabic Presentation Forms-A/B normalized via `Normalizer.Form.NFKC`
+ *   - Tier 3 automatic Scanned-Page Qwen4 Vision fallback (`< 40` non-ws chars/page -> render white
+ *     `1024px` bitmap -> up to 4 scanned pages attached as `MediaAttachment` images for Qwen4 27L ViT!)
+ *   - Non-seekable SAF streams copied to bounded `<= 25 MiB` `cacheDir/doc_tmp/` and deleted in `finally {}`
+ */
+object DocumentReader {
+
+    const val MAX_TEXT_BYTES = 2 * 1024 * 1024
+    const val MAX_BINARY_FILE_BYTES = 25L * 1024L * 1024L
+    const val SMALL_DOC_MAX_TOKENS = 3_000
+    const val SCANNED_PAGE_MIN_CHARS = 40
+    const val MAX_SCANNED_VISION_PAGES = 4
+    const val SCANNED_PAGE_MAX_DIM = 1024
+    const val MAX_PDF_TEXT_PAGES = 500
+    const val MAX_CSV_ROWS = 500
+
+    private const val DOC_TMP_DIR = "doc_tmp"
+    private const val STALE_TMP_AGE_MS = 10L * 60L * 1000L
+
+    private val CODE_EXTENSIONS: Map<String, String> = mapOf(
+        "kt" to "kotlin",
+        "kts" to "kotlin",
+        "java" to "java",
+        "py" to "python",
+        "c" to "c",
+        "h" to "c",
+        "cc" to "cpp",
+        "cpp" to "cpp",
+        "hpp" to "cpp",
+        "rs" to "rust",
+        "go" to "go",
+        "js" to "javascript",
+        "mjs" to "javascript",
+        "ts" to "typescript",
+        "tsx" to "tsx",
+        "jsx" to "jsx",
+        "json" to "json",
+        "jsonl" to "json",
+        "yaml" to "yaml",
+        "yml" to "yaml",
+        "toml" to "toml",
+        "xml" to "xml",
+        "sql" to "sql",
+        "sh" to "bash",
+        "bash" to "bash",
+        "ps1" to "powershell",
+        "css" to "css",
+        "scss" to "scss",
+        "rb" to "ruby",
+        "php" to "php",
+        "swift" to "swift",
+        "dart" to "dart",
+        "gradle" to "groovy",
+        "ini" to "ini",
+        "cfg" to "ini",
+        "properties" to "properties",
+        "dockerfile" to "dockerfile",
+    )
+
+    private val WINDOWS_1256: Charset = runCatching { Charset.forName("windows-1256") }.getOrDefault(Charsets.ISO_8859_1)
+
+    suspend fun readFromUri(
+        context: Context,
+        uri: Uri,
+        mimeHint: String = "",
+    ): Result<AttachedDocument> = withContext(Dispatchers.IO) {
+        try {
+            val cr = context.contentResolver
+            val displayName = resolveDisplayName(context, uri)
+            val resolvedMime = (mimeHint.ifBlank { cr.getType(uri).orEmpty() }).lowercase()
+            val kind = detectDocumentKind(displayName, resolvedMime)
+
+            val doc = when (kind) {
+                DocumentKind.PDF -> readPdfFromUri(context, uri, displayName)
+                DocumentKind.DOCX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.DOCX)
+                DocumentKind.XLSX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.XLSX)
+                DocumentKind.PPTX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.PPTX)
+                DocumentKind.ODT -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.ODT)
+                DocumentKind.EPUB -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.EPUB)
+                else -> {
+                    val raw = cr.openInputStream(uri)?.use { readBoundedBytes(it, MAX_TEXT_BYTES + 1) }
+                        ?: return@withContext Result.failure(IllegalStateException("Unable to open file"))
+                    val truncated = raw.size > MAX_TEXT_BYTES
+                    val slice = if (truncated) raw.copyOf(MAX_TEXT_BYTES) else raw
+                    parseTextBytes(displayName = displayName, bytes = slice, kind = kind, truncated = truncated)
+                }
+            }
+            Result.success(doc)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun detectDocumentKind(fileName: String, mimeType: String = ""): DocumentKind {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val mime = mimeType.lowercase()
+        return when {
+            ext == "pdf" || mime == "application/pdf" -> DocumentKind.PDF
+            ext == "docx" || mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> DocumentKind.DOCX
+            ext == "xlsx" || mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> DocumentKind.XLSX
+            ext == "pptx" || mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> DocumentKind.PPTX
+            ext == "odt" || mime == "application/vnd.oasis.opendocument.text" -> DocumentKind.ODT
+            ext == "epub" || mime == "application/epub+zip" -> DocumentKind.EPUB
+            ext == "html" || ext == "htm" || ext == "xhtml" || mime == "text/html" || mime == "application/xhtml+xml" -> DocumentKind.HTML
+            ext == "md" || ext == "markdown" || mime == "text/markdown" -> DocumentKind.MARKDOWN
+            ext == "csv" || ext == "tsv" || mime == "text/csv" || mime == "text/tab-separated-values" -> DocumentKind.CSV
+            ext in CODE_EXTENSIONS || mime == "application/json" || mime == "application/xml" || mime == "text/xml" -> DocumentKind.CODE
+            else -> DocumentKind.TEXT
+        }
+    }
+
+    /**
+     * Pure JVM-testable parser for text, Markdown, HTML, CSV/TSV, JSON/code, and log files.
+     */
+    fun parseTextBytes(
+        displayName: String,
+        bytes: ByteArray,
+        kind: DocumentKind = detectDocumentKind(displayName),
+        truncated: Boolean = false,
+    ): AttachedDocument {
+        if (bytes.isEmpty()) {
+            throw IllegalArgumentException("File \"$displayName\" is empty")
+        }
+        if (isLikelyBinary(bytes)) {
+            throw IllegalArgumentException("Unsupported binary file \"$displayName\"")
+        }
+        val decoded = decodeTextWithFallback(bytes).replace("\r\n", "\n").replace('\r', '\n')
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+
+        var sectionCount = 1
+        var badgeOverride: String? = null
+        val formatted = when (kind) {
+            DocumentKind.HTML -> HtmlToMarkdown.convert(decoded)
+            DocumentKind.CSV -> {
+                val delimiter = if (ext == "tsv") '\t' else ','
+                val (tableMd, rowCount) = csvToMarkdownTable(decoded, delimiter = delimiter, maxRows = MAX_CSV_ROWS)
+                sectionCount = rowCount
+                badgeOverride = "CSV · $rowCount ${if (rowCount == 1) "row" else "rows"}"
+                tableMd
+            }
+            DocumentKind.CODE -> {
+                val lang = CODE_EXTENSIONS[ext] ?: ""
+                "```$lang\n${decoded.trimEnd()}\n```"
+            }
+            DocumentKind.MARKDOWN, DocumentKind.TEXT -> decoded.trim()
+            else -> decoded.trim()
+        }
+
+        if (formatted.isBlank()) {
+            throw IllegalArgumentException("No readable text found in \"$displayName\"")
+        }
+        val words = countWords(formatted)
+        val tokens = ContextMeter.estimateTokens(formatted)
+        val badge = badgeOverride ?: buildBadgeText(kind.label, wordCount = words)
+        return AttachedDocument(
+            displayName = displayName,
+            kind = kind,
+            badgeText = badge,
+            extractedText = formatted,
+            estimatedTokens = tokens,
+            pageOrSectionCount = sectionCount,
+            wordCount = words,
+            isLargeDocument = tokens > SMALL_DOC_MAX_TOKENS,
+            warningNote = if (truncated) "Truncated at 2 MiB text limit." else "",
+        )
+    }
+
+    /**
+     * Detects UTF-8 BOM, UTF-16LE/BE BOM, strict UTF-8, and falls back to `windows-1256`
+     * (standard legacy Arabic Windows codepage) when input bytes are not valid UTF-8.
+     */
+    fun decodeTextWithFallback(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        val utf8Result = runCatching {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull()
+        if (utf8Result != null) return utf8Result
+        return String(bytes, WINDOWS_1256)
+    }
+
+    /**
+     * Rejects binary files (`NUL` byte present or `> 10%` non-whitespace control bytes in the
+     * first 8 KiB), while allowing UTF-16 BOM text files cleanly.
+     */
+    fun isLikelyBinary(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val hasUtf16Bom = bytes.size >= 2 && (
+            (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+                (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())
+            )
+        if (hasUtf16Bom) return false
+        val probeLen = minOf(bytes.size, 8192)
+        var controlCount = 0
+        for (i in 0 until probeLen) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 0) return true
+            if (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D && b != 0x0C) {
+                controlCount++
+            }
+        }
+        return (controlCount.toDouble() / probeLen.toDouble()) > 0.10
+    }
+
+    /**
+     * Normalizes Arabic Presentation Forms-A/B (`U+FB50..U+FEFF`, often emitted by PDFs) into
+     * canonical logical Arabic Unicode using `Normalizer.Form.NFKC`.
+     */
+    fun normalizeArabicPresentationForms(raw: String): String {
+        if (raw.isEmpty()) return ""
+        return Normalizer.normalize(raw, Normalizer.Form.NFKC)
+    }
+
+    /**
+     * Parses CSV/TSV into a clean GFM Markdown table (quote-aware, capped at `maxRows`).
+     */
+    fun csvToMarkdownTable(
+        raw: String,
+        delimiter: Char = ',',
+        maxRows: Int = MAX_CSV_ROWS,
+    ): Pair<String, Int> {
+        val parsedRows = ArrayList<List<String>>()
+        val row = ArrayList<String>()
+        val cell = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        val len = raw.length
+
+        while (i < len) {
+            val ch = raw[i]
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < len && raw[i + 1] == '"') {
+                        cell.append('"')
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    cell.append(if (ch == '\n' || ch == '\r') ' ' else ch)
+                }
+            } else {
+                when (ch) {
+                    '"' -> inQuotes = true
+                    delimiter -> {
+                        row += cell.toString().trim().replace("|", "\\|")
+                        cell.setLength(0)
+                    }
+                    '\n', '\r' -> {
+                        if (ch == '\r' && i + 1 < len && raw[i + 1] == '\n') i++
+                        row += cell.toString().trim().replace("|", "\\|")
+                        cell.setLength(0)
+                        if (row.any { it.isNotEmpty() }) {
+                            parsedRows += row.toList()
+                            if (parsedRows.size >= maxRows) {
+                                row.clear()
+                                break
+                            }
+                        }
+                        row.clear()
+                    }
+                    else -> cell.append(ch)
+                }
+            }
+            i++
+        }
+        if (parsedRows.size < maxRows && (cell.isNotEmpty() || row.isNotEmpty())) {
+            row += cell.toString().trim().replace("|", "\\|")
+            if (row.any { it.isNotEmpty() }) {
+                parsedRows += row.toList()
+            }
+        }
+        if (parsedRows.isEmpty()) return Pair("", 0)
+        val colCount = parsedRows.maxOf { it.size }.coerceIn(1, 32)
+        val sb = StringBuilder()
+        fun fmt(r: List<String>): String = (0 until colCount).joinToString(" | ", "| ", " |") { c ->
+            r.getOrElse(c) { "" }
+        }
+        sb.appendLine(fmt(parsedRows[0]))
+        sb.appendLine((0 until colCount).joinToString(" | ", "| ", " |") { "---" })
+        for (rIdx in 1 until parsedRows.size) {
+            sb.appendLine(fmt(parsedRows[rIdx]))
+        }
+        return Pair(sb.toString().trimEnd(), parsedRows.size)
+    }
+
+    fun countWords(text: String): Int {
+        if (text.isBlank()) return 0
+        var count = 0
+        var inWord = false
+        for (ch in text) {
+            if (ch.isWhitespace()) {
+                inWord = false
+            } else if (!inWord) {
+                count++
+                inWord = true
+            }
+        }
+        return count
+    }
+
+    fun formatWordCount(words: Int): String = when {
+        words >= 1000 -> String.format("%.1fK words", words / 1000.0)
+        words == 1 -> "1 word"
+        else -> "$words words"
+    }
+
+    fun buildBadgeText(
+        formatLabel: String,
+        pageCount: Int = 0,
+        scannedCount: Int = 0,
+        wordCount: Int = 0,
+        sectionCount: Int = 0,
+        sectionUnit: String = "",
+    ): String = when {
+        formatLabel == "PDF" && scannedCount > 0 && wordCount < 40 ->
+            "PDF · $scannedCount scanned ${if (scannedCount == 1) "page" else "pages"} (Vision)"
+        formatLabel == "PDF" && pageCount > 0 && scannedCount > 0 ->
+            "PDF · $pageCount ${if (pageCount == 1) "page" else "pages"} ($scannedCount Vision)"
+        formatLabel == "PDF" && pageCount > 0 ->
+            "PDF · $pageCount ${if (pageCount == 1) "page" else "pages"}"
+        sectionUnit in setOf("slide", "slides", "sheet", "sheets", "chapter", "chapters") && sectionCount > 0 ->
+            "$formatLabel · $sectionCount $sectionUnit"
+        else -> "$formatLabel · ${formatWordCount(wordCount)}"
+    }
+
+    private fun readOfficeFromUri(
+        context: Context,
+        uri: Uri,
+        displayName: String,
+        kind: DocumentKind,
+        format: OfficeDocumentExtractor.Format,
+    ): AttachedDocument {
+        val result = context.contentResolver.openInputStream(uri)?.use { stream ->
+            OfficeDocumentExtractor.extract(stream, format)
+        } ?: throw IllegalStateException("Unable to open $displayName")
+
+        if (result.markdown.isBlank()) {
+            throw IllegalArgumentException("No readable text found in \"$displayName\"")
+        }
+        val words = countWords(result.markdown)
+        val tokens = ContextMeter.estimateTokens(result.markdown)
+        val badge = buildBadgeText(
+            formatLabel = result.formatLabel,
+            wordCount = words,
+            sectionCount = result.sectionCount,
+            sectionUnit = result.sectionUnit,
+        )
+        return AttachedDocument(
+            displayName = displayName,
+            kind = kind,
+            badgeText = badge,
+            extractedText = result.markdown,
+            estimatedTokens = tokens,
+            pageOrSectionCount = result.sectionCount,
+            wordCount = words,
+            isLargeDocument = tokens > SMALL_DOC_MAX_TOKENS,
+            warningNote = if (result.truncated) {
+                "Large spreadsheet capped at ${OfficeDocumentExtractor.MAX_XLSX_ROWS_PER_SHEET} rows per sheet."
+            } else {
+                ""
+            },
+        )
+    }
+
+    private suspend fun readPdfFromUri(
+        context: Context,
+        uri: Uri,
+        displayName: String,
+    ): AttachedDocument {
+        val tmpDir = File(context.cacheDir, DOC_TMP_DIR).apply { mkdirs() }
+        pruneStaleTmpFiles(tmpDir)
+        val tmpFile = File(tmpDir, "pdf_${UUID.randomUUID()}.pdf")
+        try {
+            // Bounded <= 25 MiB copy from SAF/Drive stream into cacheDir/doc_tmp/, guaranteed deleted in finally{}
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmpFile).use { out ->
+                    val buf = ByteArray(16384)
+                    var copied = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        copied += n.toLong()
+                        if (copied > MAX_BINARY_FILE_BYTES) {
+                            throw IllegalArgumentException("PDF exceeds the 25 MiB on-device limit")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.fd.sync()
+                }
+            } ?: throw IllegalStateException("Unable to read PDF stream")
+
+            if (!tmpFile.isFile || tmpFile.length() < 5L) {
+                throw IllegalArgumentException("PDF file is empty or unreadable")
+            }
+
+            val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            pfd.use { fd ->
+                return extractPdfFromPfd(fd, displayName)
+            }
+        } catch (se: SecurityException) {
+            throw IllegalStateException("This PDF is password-protected and cannot be opened.")
+        } finally {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            runCatching { pruneStaleTmpFiles(tmpDir) }
+        }
+    }
+
+    private suspend fun extractPdfFromPfd(
+        pfd: ParcelFileDescriptor,
+        displayName: String,
+    ): AttachedDocument {
+        val pageBlocks = ArrayList<String>()
+        val scannedImages = ArrayList<MediaAttachment>()
+        var totalPages = 0
+        var scannedCount = 0
+
+        if (Build.VERSION.SDK_INT >= 35) {
+            // Tier 1: Android 15/16 native PdfRenderer.Page.getTextContents() + scanned Vision fallback
+            PdfRenderer(pfd).use { renderer ->
+                totalPages = renderer.pageCount
+                val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
+                for (i in 0 until limit) {
+                    renderer.openPage(i).use { page ->
+                        val rawText = runCatching {
+                            page.textContents.joinToString("\n") { it.text }
+                        }.getOrDefault("")
+                        val cleanText = normalizeArabicPresentationForms(rawText).trim()
+                        val nonWsLen = cleanText.count { !it.isWhitespace() }
+                        if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
+                            pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                        } else {
+                            scannedCount++
+                            if (scannedImages.size < MAX_SCANNED_VISION_PAGES) {
+                                renderPdfPageToAttachment(
+                                    width = page.width,
+                                    height = page.height,
+                                    label = "$displayName · p.${i + 1}",
+                                ) { bmp ->
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                }?.let { scannedImages += it }
+                            }
+                            if (cleanText.isNotEmpty()) {
+                                pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 13
+        ) {
+            // Tier 2: Android 12–14 with Play System Update SdkExtensions(S) >= 13 -> PdfRendererPreV
+            val renderParams = RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY).build()
+            PdfRendererPreV(pfd).use { renderer ->
+                totalPages = renderer.pageCount
+                val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
+                for (i in 0 until limit) {
+                    renderer.openPage(i).use { page ->
+                        val rawText = runCatching {
+                            page.textContents.joinToString("\n") { it.text }
+                        }.getOrDefault("")
+                        val cleanText = normalizeArabicPresentationForms(rawText).trim()
+                        val nonWsLen = cleanText.count { !it.isWhitespace() }
+                        if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
+                            pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                        } else {
+                            scannedCount++
+                            if (scannedImages.size < MAX_SCANNED_VISION_PAGES) {
+                                renderPdfPageToAttachment(
+                                    width = page.width,
+                                    height = page.height,
+                                    label = "$displayName · p.${i + 1}",
+                                ) { bmp ->
+                                    page.render(bmp, null, null, renderParams)
+                                }?.let { scannedImages += it }
+                            }
+                            if (cleanText.isNotEmpty()) {
+                                pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Tier 3: Unpatched Android 12–14 -> render up to 4 pages via OS PdfRenderer into Qwen4 Vision
+            PdfRenderer(pfd).use { renderer ->
+                totalPages = renderer.pageCount
+                val limit = minOf(totalPages, MAX_SCANNED_VISION_PAGES)
+                for (i in 0 until limit) {
+                    renderer.openPage(i).use { page ->
+                        scannedCount++
+                        renderPdfPageToAttachment(
+                            width = page.width,
+                            height = page.height,
+                            label = "$displayName · p.${i + 1}",
+                        ) { bmp ->
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }?.let { scannedImages += it }
+                    }
+                }
+            }
+        }
+
+        val combinedText = pageBlocks.joinToString("\n\n").trim()
+        if (combinedText.isEmpty() && scannedImages.isEmpty()) {
+            throw IllegalArgumentException("Could not read pages from \"$displayName\"")
+        }
+        val words = countWords(combinedText)
+        val tokens = ContextMeter.estimateTokens(combinedText)
+        val badge = buildBadgeText(
+            formatLabel = DocumentKind.PDF.label,
+            pageCount = totalPages.coerceAtLeast(1),
+            scannedCount = scannedImages.size.takeIf { scannedCount > 0 } ?: 0,
+            wordCount = words,
+        )
+        val warning = when {
+            scannedCount > MAX_SCANNED_VISION_PAGES ->
+                "Attached first $MAX_SCANNED_VISION_PAGES of $scannedCount scanned pages for Vision."
+            totalPages > MAX_PDF_TEXT_PAGES ->
+                "Indexed first $MAX_PDF_TEXT_PAGES of $totalPages pages."
+            else -> ""
+        }
+        return AttachedDocument(
+            displayName = displayName,
+            kind = DocumentKind.PDF,
+            badgeText = badge,
+            extractedText = combinedText,
+            estimatedTokens = tokens,
+            pageOrSectionCount = totalPages.coerceAtLeast(1),
+            wordCount = words,
+            scannedPageImages = scannedImages,
+            isLargeDocument = tokens > SMALL_DOC_MAX_TOKENS,
+            warningNote = warning,
+        )
+    }
+
+    private suspend fun renderPdfPageToAttachment(
+        width: Int,
+        height: Int,
+        label: String,
+        renderInto: (Bitmap) -> Unit,
+    ): MediaAttachment? {
+        val safeW = width.coerceAtLeast(1)
+        val safeH = height.coerceAtLeast(1)
+        val scale = SCANNED_PAGE_MAX_DIM.toFloat() / maxOf(safeW, safeH).toFloat()
+        val targetW = (safeW * scale).toInt().coerceIn(64, SCANNED_PAGE_MAX_DIM)
+        val targetH = (safeH * scale).toInt().coerceIn(64, SCANNED_PAGE_MAX_DIM)
+        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        return try {
+            Canvas(bmp).drawColor(Color.WHITE)
+            renderInto(bmp)
+            MediaEncoder.encodeBitmap(bmp, label = label, maxDim = SCANNED_PAGE_MAX_DIM).getOrNull()
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = c.getString(idx)?.trim()
+                        if (!name.isNullOrEmpty()) return name
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.trim()?.ifBlank { "document.txt" } ?: "document.txt"
+    }
+
+    private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = stream.read(buf, 0, toRead)
+            if (n <= 0) break
+            baos.write(buf, 0, n)
+            total += n
+        }
+        return baos.toByteArray()
+    }
+
+    private fun pruneStaleTmpFiles(dir: File, nowMs: Long = System.currentTimeMillis()) {
+        if (!dir.isDirectory) return
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && (nowMs - f.lastModified()) > STALE_TMP_AGE_MS) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+}

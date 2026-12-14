@@ -26,20 +26,20 @@ class ReleaseV080EngineV110UnitTest {
     }
 
     @Test
-    fun appBuildGradlePinsVersionCode10AndVersionName080() {
+    fun appBuildGradlePinsVersionCode11AndVersionName090() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 10"))
-        assertTrue(gradle.contains("versionName = \"0.8.0\""))
+        assertTrue(gradle.contains("versionCode = 11"))
+        assertTrue(gradle.contains("versionName = \"0.9.0\""))
         assertTrue(gradle.contains("enableSplit = false"))
     }
 
     @Test
-    fun engineVersionManifestPinsExactEngineV110CommitReleaseUrlAndSha256s() {
+    fun engineVersionManifestPinsExactEngineV120CommitReleaseUrlAndSha256s() {
         val json = JSONObject(resolveRepoFile("ENGINE_VERSION.json").readText())
-        assertEquals("v1.1.0", json.getString("engine_release_tag"))
-        assertEquals("f0caa285720ca0c5a5eccaf2db2978cb2b592969", json.getString("engine_commit"))
+        assertEquals("v1.2.0", json.getString("engine_release_tag"))
+        assertEquals("45d6cd0ffeba9ffd19b6fb2e75c01dc277b66807", json.getString("engine_commit"))
         assertEquals(
-            "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.1.0",
+            "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.2.0",
             json.getString("engine_release_url"),
         )
 
@@ -48,26 +48,26 @@ class ReleaseV080EngineV110UnitTest {
         val jni = arts.getJSONObject("jni_arm64")
         assertEquals("libharmony_engine.so", jni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_engine.so", jni.getString("stage_relpath"))
-        assertEquals(1270616L, jni.getLong("size_bytes"))
-        assertEquals("3ef5f897f355593227abe72b81ecbb24a4335e52475d42fee99618ec75b4b7de", jni.getString("sha256"))
+        assertEquals(1662552L, jni.getLong("size_bytes"))
+        assertEquals("239a74e6dbfd902b4c10a47be5ca19a02bfc92df82e1d5682189bd7383b6480d", jni.getString("sha256"))
         assertTrue(jni.getBoolean("required"))
 
         val v81 = arts.getJSONObject("dsp_v81")
         assertEquals("libq4_dsp_skel.so", v81.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v81/libq4_dsp_skel.so", v81.getString("stage_relpath"))
-        assertEquals(1168544L, v81.getLong("size_bytes"))
-        assertEquals("40ea6b65ed9b46d35eb692383839858e588a7422ab64a0698a8c9793c3106db4", v81.getString("sha256"))
+        assertEquals(1168640L, v81.getLong("size_bytes"))
+        assertEquals("a0a645f078e5d8fc44d795cab2cf730e0ff336df825ccd93b54719e401e900bd", v81.getString("sha256"))
         assertTrue(v81.getBoolean("required"))
 
         val v79 = arts.getJSONObject("dsp_v79")
         assertEquals("libq4_dsp_skel_v79.so", v79.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v79/libq4_dsp_skel.so", v79.getString("stage_relpath"))
-        assertEquals(1156320L, v79.getLong("size_bytes"))
-        assertEquals("eca4800f9fe227e08870797d44b7942c4a1e0a8bb386084aaf62583ec618b565", v79.getString("sha256"))
+        assertEquals(1156416L, v79.getLong("size_bytes"))
+        assertEquals("33ef6078000e349c957938c1e776e6531d4b8eb87a1b0c344a6c7cf42d261fc7", v79.getString("sha256"))
 
         val cli = json.getJSONObject("cli_reference")
         assertEquals("q4-npu", cli.getString("filename"))
-        assertEquals(1286552L, cli.getLong("size_bytes"))
-        assertEquals("4ccd8919b72a57355754da28a70d186ac911815ac203e7c58544deea2dd4e9fe", cli.getString("sha256"))
+        assertEquals(1678952L, cli.getLong("size_bytes"))
+        assertEquals("fdfca77f221e2dfa6f453994a7876047816c51c7a53b3c06e9f6196f49632b67", cli.getString("sha256"))
     }
 }

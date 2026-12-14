@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Gradle & Android Studio build outputs
 .gradle/
+.kotlin/
 build/
 app/build/
 .cxx/

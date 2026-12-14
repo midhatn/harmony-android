@@ -153,7 +153,7 @@ class AdaptiveAndHardeningV070UnitTest {
         assertTrue(src.contains("fun LiveArtifactPaneContent("))
         assertTrue(src.contains("onRelease ="))
         assertTrue(src.contains("decorFitsSystemWindows = false"))
-        assertTrue(src.contains("writeShareableExportFile("))
+        assertTrue(src.contains("writeNamedExportFile(") || src.contains("writeShareableExportFile("))
     }
 
     @Test

@@ -273,6 +273,41 @@ object MediaCache {
         return out
     }
 
+    /**
+     * Writes a clean human-readable document export (e.g., `solar-calculator.html`, `report.md`,
+     * `table.csv`) into `<cacheDir>/exports/` for `FileProvider` sharing to WhatsApp / Gmail.
+     */
+    fun writeNamedExportFile(
+        context: Context,
+        fileName: String,
+        content: String,
+    ): File {
+        val dir = File(context.cacheDir, EXPORTS_DIR).apply { mkdirs() }
+        pruneOlderThan(dir, STALE_SHARE_AGE_MS)
+        val cleanName = fileName
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .replace("..", "")
+            .replace(Regex("[^a-zA-Z0-9._-]"), "-")
+            .trim('-', '.')
+            .ifBlank { "harmony-artifact.html" }
+        val out = File(dir, cleanName)
+        out.writeText(content, Charsets.UTF_8)
+        return out
+    }
+
+    /**
+     * Removes all temporary export files from `<cacheDir>/exports/` (called on Incognito exit
+     * and 1-Tap Clear All Local Data).
+     */
+    fun clearExportCache(context: Context) {
+        val dir = File(context.cacheDir, EXPORTS_DIR)
+        if (!dir.isDirectory) return
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile) runCatching { f.delete() }
+        }
+    }
+
     private fun pruneOlderThan(dir: File, maxAgeMs: Long) {
         val now = System.currentTimeMillis()
         dir.listFiles()?.forEach { f ->

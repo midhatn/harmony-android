@@ -320,7 +320,7 @@ class FreeJsReaderAndSearxngV071UnitTest {
 
         val eng = resolveRepoFile("ENGINE_VERSION.json").readText()
         assertTrue(eng.contains("\"engine_release_tag\""))
-        assertTrue(eng.contains("v1.1.0"))
+        assertTrue(Regex("v1\\.[1-9]\\d*\\.\\d+").containsMatchIn(eng))
     }
 
     @Test

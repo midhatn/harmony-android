@@ -97,16 +97,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Intent.ACTION_SEND -> {
-                val mime = intent.type.orEmpty()
+                val mime = intent.type.orEmpty().lowercase()
+                val streamUri = extractStreamUri(intent)
                 when {
+                    mime.startsWith("image/") && streamUri != null -> {
+                        vm.attachImageUri(streamUri)
+                    }
+                    mime.startsWith("video/") && streamUri != null -> {
+                        vm.attachVideoUri(streamUri)
+                    }
+                    streamUri != null -> {
+                        vm.attachDocumentUri(streamUri, mimeHint = mime)
+                    }
                     mime.startsWith("text/") -> {
                         intent.getStringExtra(Intent.EXTRA_TEXT)?.let { vm.handleIncomingShareText(it) }
-                    }
-                    mime.startsWith("image/") -> {
-                        extractStreamUri(intent)?.let { vm.attachImageUri(it) }
-                    }
-                    mime.startsWith("video/") -> {
-                        extractStreamUri(intent)?.let { vm.attachVideoUri(it) }
                     }
                 }
             }

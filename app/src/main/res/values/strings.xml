@@ -24,4 +24,6 @@
     <string name="hw_gate_cpu_slow_dialog_title">Download ~21 GB for CPU Mode?</string>
     <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, generating answers on the main processor is significantly slower and uses more battery. Preview the interactive demo first, or continue downloading ~21 GB.</string>
     <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~21 GB)</string>
+    <string name="attach_file_title">Attach File</string>
+    <string name="attach_file_subtitle">PDF, Markdown, HTML, Word, Excel, PowerPoint, EPUB &amp; code</string>
 </resources>
