@@ -183,10 +183,19 @@ data class AppStrings(
     // Web Research & Serial Agents Settings
     val webResearchSectionTitle: String,
     val webResearchSectionSubtitle: String,
+    val webResearchToggleTitle: String,
+    val webResearchToggleSubtitle: String,
+    val smartPageReaderTitle: String,
+    val smartPageReaderSubtitle: String,
+    val advancedSearchProvidersTitle: String,
+    val advancedSearchProvidersSubtitle: String,
     val searchProviderLabel: String,
     val providerAutoLabel: String,
+    val providerSearxngLabel: String,
     val providerTavilyLabel: String,
     val providerDuckDuckGoLabel: String,
+    val searxngUrlTitle: String,
+    val searxngUrlHelper: String,
     val tavilyApiKeyTitle: String,
     val tavilyApiKeyHelper: String,
     val tavilyKeySavedPrefix: String,
@@ -237,8 +246,9 @@ data class AppStrings(
 
     fun localizeSearchProvider(provider: WebSearchProvider): String = when (provider) {
         WebSearchProvider.AUTO -> providerAutoLabel
-        WebSearchProvider.TAVILY -> providerTavilyLabel
         WebSearchProvider.DUCKDUCKGO -> providerDuckDuckGoLabel
+        WebSearchProvider.SEARXNG -> providerSearxngLabel
+        WebSearchProvider.TAVILY -> providerTavilyLabel
     }
 
     fun localizeResponseStyleLabel(style: ResponseStyle): String = if (!isArabic) {
@@ -469,12 +479,21 @@ val EnglishStrings = AppStrings(
     customInstructionsTitle = "About You & Instructions",
     customInstructionsPlaceholder = "e.g., Reply in Arabic when I write in Arabic; keep answers practical",
     voiceSpeedLabel = "Voice Speed",
-    webResearchSectionTitle = "Web Research & Serial Agents",
-    webResearchSectionSubtitle = "Strictly opt-in hybrid search — Tavily primary with automatic DuckDuckGo fallback",
+    webResearchSectionTitle = "Web Research",
+    webResearchSectionSubtitle = "100% free, zero-key, instant out of the box — strictly opt-in",
+    webResearchToggleTitle = "Web Research (DuckDuckGo + Wikipedia · Free)",
+    webResearchToggleSubtitle = "Search the live web when you tap Search, Deep Research, or Read Link — zero accounts",
+    smartPageReaderTitle = "Smart Page Reader (for modern JS websites · Free)",
+    smartPageReaderSubtitle = "Reads modern JavaScript pages as clean Markdown automatically — free, no account needed.",
+    advancedSearchProvidersTitle = "Advanced Search Providers (Optional)",
+    advancedSearchProvidersSubtitle = "BYO self-hosted SearXNG URL or optional Tavily key",
     searchProviderLabel = "Search Provider",
     providerAutoLabel = "Auto (Recommended)",
+    providerSearxngLabel = "SearXNG (Free)",
     providerTavilyLabel = "Tavily",
     providerDuckDuckGoLabel = "DuckDuckGo",
+    searxngUrlTitle = "Self-Hosted SearXNG URL (100% Free)",
+    searxngUrlHelper = "Optional custom SearXNG instance URL with JSON enabled (e.g., https://search.example.org)",
     tavilyApiKeyTitle = "Tavily API Key (Optional)",
     tavilyApiKeyHelper = "Optional free key from tavily.com for agentic AI search & Serial Agents — stored hardware-encrypted on device, auto-falls back to DuckDuckGo.",
     tavilyKeySavedPrefix = "Saved securely:",
@@ -654,12 +673,21 @@ val ArabicStrings = AppStrings(
     customInstructionsTitle = "نبذة عنك وتعليمات مخصصة",
     customInstructionsPlaceholder = "مثال: أجب بالعربية عندما أكتب بالعربية؛ اجعل الإجابات عملية ومختصرة",
     voiceSpeedLabel = "سرعة الصوت",
-    webResearchSectionTitle = "بحث الويب والوكلاء المتسلسلون",
-    webResearchSectionSubtitle = "بحث هجين اختياري — Tavily أولاً مع التبديل التلقائي إلى DuckDuckGo",
+    webResearchSectionTitle = "بحث الويب",
+    webResearchSectionSubtitle = "مجاني بالكامل بدون مفتاح أو حساب — اختياري بالكامل",
+    webResearchToggleTitle = "بحث الويب (DuckDuckGo + Wikipedia · مجاني)",
+    webResearchToggleSubtitle = "ابحث في الويب عند اختيار البحث أو البحث العميق أو قراءة رابط — دون أي حساب",
+    smartPageReaderTitle = "قارئ الصفحات الذكي للمواقع الحديثة · مجاني",
+    smartPageReaderSubtitle = "يقرأ صفحات JavaScript الحديثة بتنسيق واضح تلقائياً — مجاناً ودون حساب.",
+    advancedSearchProvidersTitle = "مزوّدو البحث المتقدمون (اختياري)",
+    advancedSearchProvidersSubtitle = "رابط خادم SearXNG الخاص بك أو مفتاح Tavily اختياري",
     searchProviderLabel = "مزوّد البحث",
     providerAutoLabel = "تلقائي (موصى به)",
+    providerSearxngLabel = "SearXNG (مجاني)",
     providerTavilyLabel = "Tavily",
     providerDuckDuckGoLabel = "DuckDuckGo",
+    searxngUrlTitle = "رابط خادم SearXNG الخاص (مجاني 100%)",
+    searxngUrlHelper = "رابط اختياري لخادم SearXNG مفعّل به JSON (مثل https://search.example.org)",
     tavilyApiKeyTitle = "مفتاح Tavily API (اختياري)",
     tavilyApiKeyHelper = "مفتاح مجاني اختياري من tavily.com لبحث الذكاء الاصطناعي والوكلاء — يُحفظ مشفراً بالعتاد على جهازك مع التبديل التلقائي إلى DuckDuckGo.",
     tavilyKeySavedPrefix = "محفوظ بأمان:",

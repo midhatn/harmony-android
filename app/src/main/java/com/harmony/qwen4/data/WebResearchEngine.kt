@@ -6,6 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -107,23 +110,36 @@ data class ExtractedPage(
 object WebResearchEngine {
 
     private const val MAX_PAGE_BYTES = 256 * 1024 // 256 KiB hard cap per fetched page
+    const val MAX_JINA_READER_BYTES = 128 * 1024 // 128 KiB hard cap per r.jina.ai response
+    const val JINA_MIN_INTERVAL_MS = 3_200L // Stays safely under 20 RPM zero-key limit
+    const val JINA_MAX_CALLS_PER_RUN = 3
     private const val MAX_REDIRECT_HOPS = 4
     private const val CONNECT_TIMEOUT_SEC = 6L
     private const val READ_TIMEOUT_SEC = 10L
     private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 16; Mobile) Harmony/0.7"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+    const val JINA_READER_PREFIX = "https://r.jina.ai/"
     const val TAVILY_SEARCH_URL = "https://api.tavily.com/search"
     const val TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
     const val PROVIDER_TAVILY = "Tavily"
     const val PROVIDER_DUCKDUCKGO = "DuckDuckGo"
     const val PROVIDER_SEARXNG = "SearXNG"
+    const val PROVIDER_WEB_MARKDOWN = "Web · Markdown"
 
     @Volatile
     private var tavilyCooldownUntilMs: Long = 0L
 
+    private val jinaRateMutex = Mutex()
+    @Volatile
+    private var lastJinaRequestMs: Long = 0L
+
     fun resetTavilyCooldown() {
         tavilyCooldownUntilMs = 0L
+    }
+
+    fun resetJinaRateLimit() {
+        lastJinaRequestMs = 0L
     }
 
     private val safePublicDns = object : Dns {
@@ -141,12 +157,44 @@ object WebResearchEngine {
             .dns(safePublicDns)
             .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .readTimeout(READ_TIMEOUT_SEC, TimeUnit.SECONDS)
-            .callTimeout(10L, TimeUnit.SECONDS)
+            .callTimeout(12L, TimeUnit.SECONDS)
             // Disable automatic redirects so every hop passes pre-flight SSRF validation
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
+
+    // Dedicated DNS guard for user-configured BYO SearXNG base URLs: blocks loopback,
+    // unspecified, link-local, and multicast while still allowing LAN/Tailscale self-hosted instances.
+    private val nonLoopbackDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val resolved = Dns.SYSTEM.lookup(hostname)
+            if (resolved.isEmpty() || resolved.any { isBlockedSearxngInetAddress(it) }) {
+                throw UnknownHostException("Blocked loopback/link-local SearXNG host: $hostname")
+            }
+            return resolved
+        }
+    }
+
+    // Dedicated client strictly for the user's explicitly configured BYO SearXNG base URL
+    // (allows self-hosted LAN/Tailscale SearXNG while ALL returned result URLs still pass strict SSRF!)
+    private val searxngClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(nonLoopbackDns)
+            .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(8L, TimeUnit.SECONDS)
+            .callTimeout(10L, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val JINA_DATA_IMG_RE = Regex("!\\[[^\\]]*]\\(data:[^)]+\\)")
+    private val SPA_MARKER_RE = Regex(
+        "(?i)(__NEXT_DATA__|id\\s*=\\s*[\"'](root|app|__next|__nuxt)[\"']|" +
+            "enable\\s+javascript|javascript\\s+(is\\s+)?required|" +
+            "turn\\s+javascript\\s+on|please\\s+enable\\s+cookies|checking\\s+your\\s+browser)",
+    )
 
     private val URL_IN_TEXT_RE = Regex("https://[^\\s<>\"'\\)\\]]+")
     private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
@@ -792,11 +840,302 @@ object WebResearchEngine {
     }
 
     /**
-     * Dual-engine hybrid search router:
-     * - [WebSearchProvider.AUTO]: Tavily primary when BYOK key is saved & not cooling down, with
-     *   automatic seamless fallback to DuckDuckGo + Wikipedia on `401`/`429`/`432`/`433`/`434`/`5xx`.
-     * - [WebSearchProvider.DUCKDUCKGO]: strictly zero-key DuckDuckGo + Wikipedia (zero Tavily traffic).
-     * - [WebSearchProvider.TAVILY]: strictly Tavily (surfaces exact `401`/`432`/`433` error without silent switch).
+     * DNS-level loopback/link-local guard for BYO self-hosted SearXNG base URLs.
+     * Blocks `127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`, `::1`, `::`, `fe80::/10`,
+     * IPv4-mapped loopback/link-local (`::ffff:127.*`), and multicast — preventing SearXNG
+     * from targeting Harmony's own local `:engine` (`127.0.0.1:8080`) while still permitting
+     * user self-hosted RFC-1918 LAN and Tailscale (`100.64-127.*`) instances.
+     */
+    fun isBlockedSearxngInetAddress(addr: InetAddress): Boolean {
+        if (
+            addr.isLoopbackAddress ||
+            addr.isAnyLocalAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return true
+        }
+        val raw = addr.address
+        if (raw.size == 4) {
+            return isLoopbackOrLinkLocalIpv4(
+                raw[0].toInt() and 0xFF,
+                raw[1].toInt() and 0xFF,
+            )
+        }
+        if (raw.size == 16) {
+            val b0 = raw[0].toInt() and 0xFF
+            val b1 = raw[1].toInt() and 0xFF
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10 link-local
+            if (b0 == 0xFF) return true // multicast
+            val isV4Mapped = (0 until 10).all { raw[it].toInt() == 0 } &&
+                (raw[10].toInt() and 0xFF) == 0xFF &&
+                (raw[11].toInt() and 0xFF) == 0xFF
+            if (isV4Mapped) {
+                return isLoopbackOrLinkLocalIpv4(
+                    raw[12].toInt() and 0xFF,
+                    raw[13].toInt() and 0xFF,
+                )
+            }
+        }
+        return false
+    }
+
+    private fun isLoopbackOrLinkLocalIpv4(a: Int, b: Int): Boolean =
+        a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224
+
+    /**
+     * Validates a user-configured BYO SearXNG instance URL (`http://` or `https://`, non-empty
+     * host, zero embedded credentials). Rejects loopback (`localhost`, `127.*`, `::1`, `::ffff:127.*`),
+     * unspecified (`0.0.0.0`, `::`), and link-local (`169.254.*`, `fe80:*`) hosts so SearXNG can
+     * never target Harmony's own local `:engine` API, while still allowing LAN/Tailscale self-hosted
+     * SearXNG base URLs. Every returned result URL STILL passes strict [isSafePublicHttpsUrl].
+     */
+    fun isValidSearxngBaseUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.length > 512) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "https" && scheme != "http") return false
+        if (!uri.userInfo.isNullOrBlank()) return false
+        val host = uri.host?.trim()?.lowercase()?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]")
+            ?: return false
+        if (host.isEmpty()) return false
+        if (
+            host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host == "0.0.0.0" ||
+            host == "::" ||
+            host == "::1" ||
+            host.startsWith("127.") ||
+            host.startsWith("0.") ||
+            host.startsWith("169.254.") ||
+            host.startsWith("fe80:") ||
+            host.startsWith("::ffff:127.") ||
+            host.startsWith("::ffff:0.") ||
+            host.startsWith("::ffff:169.254.")
+        ) {
+            return false
+        }
+        val hostParts = host.split('.')
+        val isAllNumericLabels = hostParts.all { part ->
+            part.isNotEmpty() && (
+                part.all { it.isDigit() } ||
+                    (part.startsWith("0x") && part.length > 2 && part.drop(2).all { it.isDigit() || it in 'a'..'f' })
+                )
+        }
+        if (isAllNumericLabels) {
+            if (hostParts.size != 4) return false
+            if (hostParts.any { it.startsWith("0x") || (it.length > 1 && it.startsWith("0")) }) {
+                return false
+            }
+        }
+        val ipv4 = IPV4_RE.matchEntire(host)
+        if (ipv4 != null) {
+            val a = ipv4.groupValues[1].toIntOrNull() ?: return false
+            val b = ipv4.groupValues[2].toIntOrNull() ?: return false
+            val c = ipv4.groupValues[3].toIntOrNull() ?: return false
+            val d = ipv4.groupValues[4].toIntOrNull() ?: return false
+            if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+            if (isLoopbackOrLinkLocalIpv4(a, b)) return false
+        }
+        if (host.contains(':')) {
+            val literalAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            if (isBlockedSearxngInetAddress(literalAddr)) return false
+        }
+        return true
+    }
+
+    /**
+     * Normalizes a user-configured SearXNG base URL (e.g. `https://searx.example.org` or
+     * `https://searx.example.org/search`) into `<base>/search?q=<encoded>&format=json`.
+     */
+    fun normalizeSearxngSearchUrl(rawBaseUrl: String, encodedQuery: String): String? {
+        if (!isValidSearxngBaseUrl(rawBaseUrl)) return null
+        val trimmed = rawBaseUrl.trim().trimEnd('/')
+        val baseWithPath = if (trimmed.contains("?")) {
+            trimmed
+        } else if (trimmed.endsWith("/search", ignoreCase = true)) {
+            trimmed
+        } else {
+            "$trimmed/search"
+        }
+        val sep = if (baseWithPath.contains('?')) "&" else "?"
+        val hasFormat = baseWithPath.contains("format=json", ignoreCase = true)
+        return if (hasFormat) {
+            "$baseWithPath${sep}q=$encodedQuery"
+        } else {
+            "$baseWithPath${sep}q=$encodedQuery&format=json"
+        }
+    }
+
+    /**
+     * Builds the free zero-key Jina Reader URL (`https://r.jina.ai/<targetUrl>`), strictly
+     * validating [targetUrl] with [isSafePublicHttpsUrl] first and rejecting `jina.ai` plus ALL
+     * `*.jina.ai` subdomains (`r.jina.ai`, `s.jina.ai`, etc.) to prevent recursion/SSRF.
+     */
+    fun buildJinaReaderUrl(targetUrl: String): String? {
+        val trimmed = targetUrl.trim()
+        if (!isSafePublicHttpsUrl(trimmed)) return null
+        val host = domainFromUrl(trimmed).trimEnd('.')
+        if (host == "jina.ai" || host.endsWith(".jina.ai")) return null
+        return "$JINA_READER_PREFIX$trimmed"
+    }
+
+    /**
+     * Pure heuristic deciding whether direct HTML extraction failed or yielded an empty JS SPA
+     * shell and should automatically fall back to the free zero-key Markdown reader (`r.jina.ai`).
+     */
+    fun shouldFallbackToJsReader(rawHtml: String?, extractedText: String): Boolean {
+        if (rawHtml == null) return true
+        val clean = extractedText.trim()
+        if (clean.length < 350) return true
+        if (SPA_MARKER_RE.containsMatchIn(rawHtml)) {
+            val density = if (rawHtml.isNotEmpty()) clean.length.toDouble() / rawHtml.length.toDouble() else 0.0
+            if (clean.length < 650 || density < 0.025) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Cleans Jina Reader markdown output by stripping preamble boilerplate and embedded data-URI
+     * image bloat, returning crisp bounded LLM-ready Markdown.
+     */
+    fun cleanJinaMarkdown(rawMarkdown: String, maxChars: Int = 2200): ExtractedPage {
+        if (rawMarkdown.isBlank()) return ExtractedPage("", "", "")
+        var title = ""
+        val bodyLines = mutableListOf<String>()
+        var inHeader = true
+        for (line in rawMarkdown.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            if (inHeader) {
+                when {
+                    t.startsWith("Title:", ignoreCase = true) -> {
+                        title = t.substringAfter(':').trim()
+                        continue
+                    }
+                    t.startsWith("URL Source:", ignoreCase = true) ||
+                        t.startsWith("Published Time:", ignoreCase = true) ||
+                        t.startsWith("Markdown Content:", ignoreCase = true) -> continue
+                    t.isEmpty() -> continue
+                    else -> {
+                        inHeader = false
+                        bodyLines += line
+                    }
+                }
+            } else {
+                bodyLines += line
+            }
+        }
+        val cleaned = JINA_DATA_IMG_RE.replace(bodyLines.joinToString("\n"), "")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+        val bounded = if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars).trimEnd() + "…"
+        val excerpt = bounded.replace(Regex("\\s+"), " ").trim().let {
+            if (it.length <= 220) it else it.take(217).trimEnd() + "…"
+        }
+        return ExtractedPage(title = title, excerpt = excerpt, cleanText = bounded)
+    }
+
+    /**
+     * Free zero-key JavaScript-capable Markdown page reader via `GET https://r.jina.ai/<url>`.
+     * Enforces strict public-HTTPS SSRF validation, `>= 3.2 s` client-side spacing (< 20 RPM),
+     * `<= 128 KiB` response cap, `safePublicDns`, and `followRedirects(false)`.
+     */
+    suspend fun fetchViaJinaReader(
+        targetUrl: String,
+        maxChars: Int = 2200,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+    ): ExtractedPage? = withContext(Dispatchers.IO) {
+        val readerUrl = buildJinaReaderUrl(targetUrl) ?: return@withContext null
+        jinaRateMutex.withLock {
+            val now = nowMs()
+            val elapsed = now - lastJinaRequestMs
+            if (lastJinaRequestMs > 0L && elapsed in 0 until JINA_MIN_INTERVAL_MS) {
+                delay(JINA_MIN_INTERVAL_MS - elapsed)
+            }
+            lastJinaRequestMs = nowMs()
+        }
+
+        val req = Request.Builder()
+            .url(readerUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/markdown")
+            .header("X-Return-Format", "markdown")
+            .get()
+            .build()
+
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val stream = body.byteStream()
+                val buf = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                while (total < MAX_JINA_READER_BYTES) {
+                    val toRead = minOf(buf.size, MAX_JINA_READER_BYTES - total)
+                    val n = stream.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                }
+                val rawMd = out.toString(StandardCharsets.UTF_8.name())
+                val page = cleanJinaMarkdown(rawMd, maxChars = maxChars)
+                if (page.cleanText.isBlank()) null else page
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Queries a user-configured BYO SearXNG instance (`<base>/search?q=...&format=json`) and
+     * enforces strict public-HTTPS SSRF filtering on EVERY returned search result URL.
+     */
+    suspend fun searchSearxng(
+        baseUrl: String,
+        query: String,
+        maxResults: Int = 5,
+    ): List<WebSource> = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return@withContext emptyList()
+        val encoded = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.name())
+        val searchUrl = normalizeSearxngSearchUrl(baseUrl, encoded) ?: return@withContext emptyList()
+        val req = Request.Builder()
+            .url(searchUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        runCatching {
+            searxngClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val body = resp.body ?: return@use emptyList()
+                val stream = body.byteStream()
+                val buf = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                while (total < MAX_PAGE_BYTES) {
+                    val toRead = minOf(buf.size, MAX_PAGE_BYTES - total)
+                    val n = stream.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                }
+                val boundedJson = out.toString(StandardCharsets.UTF_8.name())
+                deduplicateSources(parseSearxngJson(boundedJson, maxResults = maxResults), maxResults = maxResults)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Free-first hybrid search router:
+     * - [WebSearchProvider.AUTO]: 100% free DuckDuckGo + Wikipedia out of the box; if power user
+     *   explicitly configured a BYO SearXNG URL (or Tavily BYOK key) in Advanced, tries it first
+     *   with automatic seamless fallback to DuckDuckGo + Wikipedia!
+     * - [WebSearchProvider.DUCKDUCKGO]: strictly zero-key DuckDuckGo + Wikipedia.
+     * - [WebSearchProvider.SEARXNG]: user-configured self-hosted SearXNG instance.
+     * - [WebSearchProvider.TAVILY]: strictly Tavily (surfaces exact `401`/`432`/`433` error).
      */
     suspend fun searchHybrid(
         query: String,
@@ -807,6 +1146,9 @@ object WebResearchEngine {
         chunksPerSource: Int = 3,
         customSearchEndpoint: String = "",
         nowMs: Long = System.currentTimeMillis(),
+        searxngExecutor: suspend (String, String, Int) -> List<WebSource> = { base, q, m ->
+            searchSearxng(base, q, maxResults = m)
+        },
         tavilyExecutor: suspend (String, String, String, Int, Int) -> TavilySearchResponse = { q, k, d, m, c ->
             searchTavily(q, k, d, m, c)
         },
@@ -819,10 +1161,31 @@ object WebResearchEngine {
             return HybridSearchOutcome(emptyList(), PROVIDER_DUCKDUCKGO)
         }
         val cleanKey = tavilyApiKey.trim()
+        val cleanSearxng = customSearchEndpoint.trim()
 
         if (provider == WebSearchProvider.DUCKDUCKGO) {
-            val ddg = ddgExecutor(cleanQuery, maxResults, customSearchEndpoint)
+            val ddg = ddgExecutor(cleanQuery, maxResults, "")
             return HybridSearchOutcome(sources = ddg, activeProvider = PROVIDER_DUCKDUCKGO)
+        }
+
+        if (provider == WebSearchProvider.SEARXNG) {
+            if (!isValidSearxngBaseUrl(cleanSearxng)) {
+                return HybridSearchOutcome(
+                    sources = emptyList(),
+                    activeProvider = PROVIDER_SEARXNG,
+                    errorMessage = "SearXNG URL not configured. Add your instance URL in Settings → Web Research → Advanced or switch to Auto.",
+                )
+            }
+            val srcs = searxngExecutor(cleanSearxng, cleanQuery, maxResults)
+            return if (srcs.isNotEmpty()) {
+                HybridSearchOutcome(sources = srcs, activeProvider = PROVIDER_SEARXNG)
+            } else {
+                HybridSearchOutcome(
+                    sources = emptyList(),
+                    activeProvider = PROVIDER_SEARXNG,
+                    errorMessage = "SearXNG instance returned no results (verify JSON format is enabled).",
+                )
+            }
         }
 
         if (provider == WebSearchProvider.TAVILY) {
@@ -830,7 +1193,7 @@ object WebResearchEngine {
                 return HybridSearchOutcome(
                     sources = emptyList(),
                     activeProvider = PROVIDER_TAVILY,
-                    errorMessage = "Tavily API key not set. Add a key in Settings → Web Research or switch to Auto.",
+                    errorMessage = "Tavily API key not set. Add a key in Settings → Web Research → Advanced or switch to Auto.",
                 )
             }
             val resp = tavilyExecutor(cleanQuery, cleanKey, tavilySearchDepth, maxResults, chunksPerSource)
@@ -845,7 +1208,16 @@ object WebResearchEngine {
             return HybridSearchOutcome(sources = resp.sources, activeProvider = PROVIDER_TAVILY)
         }
 
-        // AUTO: Tavily when key saved & not cooling down -> seamless DuckDuckGo fallback on error/quota
+        // AUTO:
+        // 1) If power user explicitly configured BYO SearXNG -> try free SearXNG first, fallback to DDG
+        if (isValidSearxngBaseUrl(cleanSearxng)) {
+            val sx = searxngExecutor(cleanSearxng, cleanQuery, maxResults)
+            if (sx.isNotEmpty()) {
+                return HybridSearchOutcome(sources = sx, activeProvider = PROVIDER_SEARXNG)
+            }
+        }
+
+        // 2) If power user explicitly saved Tavily BYOK key & not cooling down -> try Tavily, fallback to DDG
         if (cleanKey.isNotEmpty() && nowMs >= tavilyCooldownUntilMs) {
             val resp = tavilyExecutor(cleanQuery, cleanKey, tavilySearchDepth, maxResults, chunksPerSource)
             val cls = classifyTavilyHttpStatus(resp.httpCode)
@@ -860,7 +1232,7 @@ object WebResearchEngine {
             } else {
                 ""
             }
-            val ddg = ddgExecutor(cleanQuery, maxResults, customSearchEndpoint)
+            val ddg = ddgExecutor(cleanQuery, maxResults, "")
             return HybridSearchOutcome(
                 sources = ddg,
                 activeProvider = PROVIDER_DUCKDUCKGO,
@@ -868,7 +1240,8 @@ object WebResearchEngine {
             )
         }
 
-        val ddg = ddgExecutor(cleanQuery, maxResults, customSearchEndpoint)
+        // 3) Zero-friction 100% free default: DuckDuckGo + Wikipedia
+        val ddg = ddgExecutor(cleanQuery, maxResults, "")
         return HybridSearchOutcome(sources = ddg, activeProvider = PROVIDER_DUCKDUCKGO)
     }
 
@@ -916,9 +1289,9 @@ object WebResearchEngine {
 
     /**
      * Fetches and cleans top `maxPages` web pages concurrently on `Dispatchers.IO` with strict
-     * `256 KiB` byte caps and post-redirect SSRF validation. When Tavily is active, preserves
-     * high-signal Tavily semantic chunks and falls back to `POST /extract` for JS-heavy SPAs
-     * where direct HTML scraping returns sparse content.
+     * `256 KiB` byte caps and post-redirect SSRF validation. Whenever direct HTML scraping fails
+     * or yields an empty JS SPA shell, automatically falls back to the free zero-key Markdown
+     * reader (`r.jina.ai`, rate-limited `<= 3` calls/run) when `jsMarkdownReaderEnabled == true`.
      */
     suspend fun fetchPagesParallel(
         sources: List<WebSource>,
@@ -927,22 +1300,23 @@ object WebResearchEngine {
         tavilyApiKey: String = "",
         query: String = "",
         allowTavilyExtractFallback: Boolean = false,
+        jsMarkdownReaderEnabled: Boolean = false,
     ): List<WebSource> = withContext(Dispatchers.IO) {
         val targets = sources.take(maxPages.coerceIn(1, 8))
-        val initial = coroutineScope {
+        val initialPairs = coroutineScope {
             targets.mapIndexed { idx, src ->
                 async {
                     // Tavily already returns clean query-ranked semantic chunks; avoid redundant HTML scrape
                     if (src.provider == PROVIDER_TAVILY && src.extractedText.length >= 260) {
-                        src.copy(index = idx + 1)
+                        Pair(src.copy(index = idx + 1), false)
                     } else {
                         val fetched = fetchBoundedText(src.url)
                         if (fetched == null) {
-                            src.copy(index = idx + 1)
+                            Pair(src.copy(index = idx + 1), true)
                         } else {
                             val (finalUrl, html) = fetched
                             val page = extractReadableText(html, maxChars = maxCharsPerPage)
-                            src.copy(
+                            val updated = src.copy(
                                 index = idx + 1,
                                 url = finalUrl,
                                 domain = domainFromUrl(finalUrl).ifBlank { src.domain },
@@ -950,14 +1324,37 @@ object WebResearchEngine {
                                 snippet = src.snippet.ifBlank { page.excerpt },
                                 extractedText = page.cleanText.ifBlank { src.extractedText.ifBlank { src.snippet } },
                             )
+                            val needsJs = shouldFallbackToJsReader(html, page.cleanText)
+                            Pair(updated, needsJs)
                         }
                     }
                 }
             }.awaitAll()
         }
 
+        val mutableResults = initialPairs.map { it.first }.toMutableList()
+        if (jsMarkdownReaderEnabled) {
+            var jinaCalls = 0
+            for (i in initialPairs.indices) {
+                if (jinaCalls >= JINA_MAX_CALLS_PER_RUN) break
+                val (src, needsJs) = initialPairs[i]
+                if (!needsJs) continue
+                if (buildJinaReaderUrl(src.url) == null) continue
+                jinaCalls++
+                val mdPage = fetchViaJinaReader(src.url, maxChars = maxCharsPerPage)
+                if (mdPage != null && mdPage.cleanText.length > src.extractedText.length) {
+                    mutableResults[i] = src.copy(
+                        title = src.title.ifBlank { mdPage.title.ifBlank { src.domain } },
+                        snippet = src.snippet.ifBlank { mdPage.excerpt },
+                        extractedText = mdPage.cleanText,
+                        provider = PROVIDER_WEB_MARKDOWN,
+                    )
+                }
+            }
+        }
+
         if (allowTavilyExtractFallback && tavilyApiKey.isNotBlank()) {
-            val sparseUrls = initial.filter { it.extractedText.length < 180 }.map { it.url }.take(3)
+            val sparseUrls = mutableResults.filter { it.extractedText.length < 180 }.map { it.url }.take(3)
             if (sparseUrls.isNotEmpty()) {
                 val ext = extractTavilyUrls(
                     urls = sparseUrls,
@@ -967,7 +1364,7 @@ object WebResearchEngine {
                     maxCharsPerUrl = maxCharsPerPage,
                 )
                 if (ext.extracted.isNotEmpty()) {
-                    return@withContext initial.map { src ->
+                    return@withContext mutableResults.map { src ->
                         val recovered = ext.extracted[canonicalizeUrl(src.url)]
                         if (!recovered.isNullOrBlank()) {
                             src.copy(
@@ -982,13 +1379,13 @@ object WebResearchEngine {
                 }
             }
         }
-        initial
+        mutableResults.toList()
     }
 
     /**
      * Fetches a single user-pasted safe `https://` URL and builds a grounded [WebSource],
-     * falling back to `POST /extract` when Tavily is enabled and direct HTML fetch fails or
-     * yields an empty JS-SPA shell.
+     * automatically falling back to the free zero-key Markdown reader (`r.jina.ai`) — or optional
+     * Tavily Extract — whenever direct HTML fetch fails or returns an empty JS SPA shell.
      */
     suspend fun fetchSingleUrlSource(
         rawUrl: String,
@@ -996,22 +1393,41 @@ object WebResearchEngine {
         tavilyApiKey: String = "",
         query: String = "",
         allowTavilyExtractFallback: Boolean = false,
+        jsMarkdownReaderEnabled: Boolean = false,
     ): WebSource? = withContext(Dispatchers.IO) {
         if (!isSafePublicHttpsUrl(rawUrl)) return@withContext null
         val fetched = fetchBoundedText(rawUrl)
+        var fallbackCandidate: WebSource? = null
         if (fetched != null) {
             val (finalUrl, html) = fetched
             val page = extractReadableText(html, maxChars = maxChars)
             val domain = domainFromUrl(finalUrl)
-            if (page.cleanText.length >= 120 || !allowTavilyExtractFallback || tavilyApiKey.isBlank()) {
+            val directSrc = WebSource(
+                index = 1,
+                title = page.title.ifBlank { domain },
+                url = finalUrl,
+                domain = domain,
+                snippet = page.excerpt.ifBlank { "Web page from $domain" },
+                extractedText = page.cleanText,
+                provider = PROVIDER_DUCKDUCKGO,
+            )
+            if (!shouldFallbackToJsReader(html, page.cleanText)) {
+                return@withContext directSrc
+            }
+            fallbackCandidate = directSrc
+        }
+        if (jsMarkdownReaderEnabled) {
+            val mdPage = fetchViaJinaReader(rawUrl, maxChars = maxChars)
+            if (mdPage != null && mdPage.cleanText.isNotBlank()) {
+                val domain = domainFromUrl(rawUrl)
                 return@withContext WebSource(
                     index = 1,
-                    title = page.title.ifBlank { domain },
-                    url = finalUrl,
+                    title = mdPage.title.ifBlank { fallbackCandidate?.title.orEmpty().ifBlank { domain } },
+                    url = rawUrl,
                     domain = domain,
-                    snippet = page.excerpt.ifBlank { "Web page from $domain" },
-                    extractedText = page.cleanText,
-                    provider = PROVIDER_DUCKDUCKGO,
+                    snippet = mdPage.excerpt.ifBlank { "Web page from $domain" },
+                    extractedText = mdPage.cleanText,
+                    provider = PROVIDER_WEB_MARKDOWN,
                 )
             }
         }
@@ -1028,7 +1444,7 @@ object WebResearchEngine {
                 val domain = domainFromUrl(rawUrl)
                 return@withContext WebSource(
                     index = 1,
-                    title = domain,
+                    title = fallbackCandidate?.title.orEmpty().ifBlank { domain },
                     url = rawUrl,
                     domain = domain,
                     snippet = recovered.take(220),
@@ -1037,7 +1453,7 @@ object WebResearchEngine {
                 )
             }
         }
-        null
+        fallbackCandidate
     }
 
     fun deduplicateSources(sources: List<WebSource>, maxResults: Int): List<WebSource> {

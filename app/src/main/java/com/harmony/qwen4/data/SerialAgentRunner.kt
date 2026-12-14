@@ -283,6 +283,7 @@ object SerialAgentRunner {
         searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
         tavilyApiKey: String = "",
         tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
+        jsMarkdownReaderEnabled: Boolean = false,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -327,6 +328,7 @@ object SerialAgentRunner {
                 tavilyApiKey = tavilyApiKey,
                 query = query,
                 allowTavilyExtractFallback = allowExtract,
+                jsMarkdownReaderEnabled = jsMarkdownReaderEnabled,
             )
         } else {
             emptyList()
@@ -369,6 +371,7 @@ object SerialAgentRunner {
         searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
         tavilyApiKey: String = "",
         tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
+        jsMarkdownReaderEnabled: Boolean = false,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -450,6 +453,7 @@ object SerialAgentRunner {
                 tavilyApiKey = tavilyApiKey,
                 query = userPrompt,
                 allowTavilyExtractFallback = allowExtract,
+                jsMarkdownReaderEnabled = jsMarkdownReaderEnabled,
             )
         } else {
             emptyList()
@@ -502,6 +506,7 @@ object SerialAgentRunner {
         tavilyApiKey: String = "",
         tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
         customSearchEndpoint: String = "",
+        jsMarkdownReaderEnabled: Boolean = false,
         searchExecutor: suspend (String, Int, Int) -> HybridSearchOutcome = { q, maxRes, chunks ->
             WebResearchEngine.searchHybrid(
                 query = q,
@@ -538,7 +543,23 @@ object SerialAgentRunner {
             val query = userPrompt.replace(Regex("\\s+"), " ").trim().take(160)
             val outcome = runCatching { searchExecutor(query, 5, 2) }
                 .getOrElse { HybridSearchOutcome(emptyList(), WebResearchEngine.PROVIDER_DUCKDUCKGO) }
-            groundingSources = outcome.sources
+            val rawGrounded = outcome.sources
+            // If sources lack rich extracted text (e.g. DuckDuckGo/SearXNG snippets), read top 2 pages cleanly
+            groundingSources = if (rawGrounded.isNotEmpty() && rawGrounded.any { it.extractedText.length < 220 }) {
+                runCatching {
+                    WebResearchEngine.fetchPagesParallel(
+                        sources = rawGrounded,
+                        maxPages = 2,
+                        maxCharsPerPage = 1600,
+                        tavilyApiKey = tavilyApiKey,
+                        query = query,
+                        allowTavilyExtractFallback = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank(),
+                        jsMarkdownReaderEnabled = jsMarkdownReaderEnabled,
+                    )
+                }.getOrDefault(rawGrounded)
+            } else {
+                rawGrounded
+            }
             activeProvider = outcome.activeProvider.ifBlank { WebResearchEngine.PROVIDER_DUCKDUCKGO }
             providerNotice = outcome.notice.ifBlank { outcome.errorMessage }
 
@@ -642,6 +663,7 @@ object SerialAgentRunner {
         baseDirective: String,
         searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
         tavilyApiKey: String = "",
+        jsMarkdownReaderEnabled: Boolean = false,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -658,6 +680,7 @@ object SerialAgentRunner {
             tavilyApiKey = tavilyApiKey,
             query = userPrompt,
             allowTavilyExtractFallback = allowExtract,
+            jsMarkdownReaderEnabled = jsMarkdownReaderEnabled,
         )
         val sources = listOfNotNull(source)
         val provSuffix = source?.provider?.takeIf(String::isNotBlank)?.let { " ($it)" }.orEmpty()

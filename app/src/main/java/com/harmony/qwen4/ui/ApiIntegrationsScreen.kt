@@ -77,6 +77,7 @@ import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsent
+import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.ResponseStyle
@@ -84,6 +85,7 @@ import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.models.ModelCatalog
@@ -106,7 +108,10 @@ fun ApiIntegrationsScreen(
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
     var customInstrInput by remember(state.customInstructions) { mutableStateOf(state.customInstructions) }
     var customSearchInput by remember(state.customSearchEndpoint) { mutableStateOf(state.customSearchEndpoint) }
+    var searxngUrlInput by remember(state.searxngUrl) { mutableStateOf(state.searxngUrl) }
     var tavilyKeyInput by remember { mutableStateOf("") }
+    var showAdvancedSearchProviders by rememberSaveable { mutableStateOf(false) }
+    var showWebConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showDevTools by rememberSaveable { mutableStateOf(false) }
     var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -555,7 +560,7 @@ fun ApiIntegrationsScreen(
                 }
             }
 
-            // 1B-2. Web Research & Serial Agents (Dual-Engine Tavily + DuckDuckGo + Hardware Keystore BYOK)
+            // 1B-2. Consumer-Simple Free-First Web Research (3 plain toggles; Advanced providers tucked away!)
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -580,149 +585,63 @@ fun ApiIntegrationsScreen(
                             )
                         }
 
-                        // 3-way provider pill selector: Auto (Recommended) / Tavily / DuckDuckGo
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.searchProviderLabel,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                WebSearchProvider.entries.forEach { prov ->
-                                    FilterChip(
-                                        selected = state.webSearchProvider == prov,
-                                        onClick = {
-                                            vm.setWebSearchProvider(prov)
-                                            onToast(strings.localizeSearchProvider(prov))
-                                        },
-                                        label = {
-                                            Text(
-                                                strings.localizeSearchProvider(prov),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        // Optional hardware-encrypted Tavily BYOK API key
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                        // Toggle 1: Web Research (DuckDuckGo + Wikipedia · Free)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = strings.tavilyApiKeyTitle,
+                                    text = strings.webResearchToggleTitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f),
                                 )
-                                if (state.hasTavilyKey && state.tavilyKeyMasked.isNotBlank()) {
-                                    Text(
-                                        text = "${strings.tavilyKeySavedPrefix} ${state.tavilyKeyMasked}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
+                                Text(
+                                    text = strings.webResearchToggleSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
-                            Text(
-                                text = strings.tavilyApiKeyHelper,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            OutlinedTextField(
-                                value = tavilyKeyInput,
-                                onValueChange = { tavilyKeyInput = it },
-                                placeholder = {
-                                    Text(
-                                        if (state.hasTavilyKey) state.tavilyKeyMasked else "tvly-...",
-                                        fontSize = 13.sp,
-                                    )
-                                },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val trimmed = tavilyKeyInput.trim()
-                                        if (trimmed.isNotEmpty()) {
-                                            vm.saveTavilyApiKey(trimmed) { ok ->
-                                                if (ok) {
-                                                    tavilyKeyInput = ""
-                                                    onToast("Tavily key saved securely")
-                                                } else {
-                                                    onToast("Could not store key securely")
-                                                }
-                                            }
-                                        }
-                                    },
-                                    enabled = tavilyKeyInput.trim().isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(strings.saveLabel)
-                                }
-                                if (state.hasTavilyKey) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            tavilyKeyInput = ""
-                                            vm.clearTavilyApiKey()
-                                            onToast("Tavily key cleared")
-                                        },
-                                    ) {
-                                        Text(strings.clearLabel)
+                            Switch(
+                                checked = state.webResearchConsentAccepted,
+                                onCheckedChange = { wantOn ->
+                                    if (wantOn) {
+                                        showWebConsentDialog = true
+                                    } else {
+                                        vm.setWebResearchEnabled(false)
                                     }
-                                }
-                            }
-                        }
-
-                        if (state.hasTavilyKey) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = strings.tavilyDepthTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    FilterChip(
-                                        selected = state.tavilySearchDepth == "basic",
-                                        onClick = { vm.setTavilySearchDepth("basic") },
-                                        label = { Text(strings.tavilyDepthBasic, maxLines = 1, softWrap = false) },
-                                    )
-                                    FilterChip(
-                                        selected = state.tavilySearchDepth == "advanced",
-                                        onClick = { vm.setTavilySearchDepth("advanced") },
-                                        label = { Text(strings.tavilyDepthAdvanced, maxLines = 1, softWrap = false) },
-                                    )
-                                }
-                            }
+                                },
+                            )
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                        // Compact toggle: Allow Serial Agents (/team) to search web (strictly gated on Web Research consent)
+                        // Toggle 2: Smart Page Reader (for modern JS websites · Free via r.jina.ai)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.smartPageReaderTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.smartPageReaderSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.jsMarkdownReaderEnabled,
+                                onCheckedChange = { vm.setJsMarkdownReaderEnabled(it) },
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Toggle 3: Allow Serial Agents (/team) to search web (strictly gated on Web Research consent)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -748,6 +667,235 @@ fun ApiIntegrationsScreen(
                                 enabled = state.webResearchConsentAccepted,
                                 onCheckedChange = { vm.setSerialTeamWebEnabled(it) },
                             )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Collapsed Advanced Search Providers (Optional: BYO SearXNG & optional Tavily BYOK)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAdvancedSearchProviders = !showAdvancedSearchProviders }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.advancedSearchProvidersTitle,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = strings.advancedSearchProvidersSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showAdvancedSearchProviders) {
+                                    Icons.Default.ExpandLess
+                                } else {
+                                    Icons.Default.ExpandMore
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (showAdvancedSearchProviders) {
+                            // 4-way Provider selector: Auto / DuckDuckGo / SearXNG / Tavily
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = strings.searchProviderLabel,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    WebSearchProvider.entries.forEach { prov ->
+                                        FilterChip(
+                                            selected = state.webSearchProvider == prov,
+                                            onClick = {
+                                                vm.setWebSearchProvider(prov)
+                                                onToast(strings.localizeSearchProvider(prov))
+                                            },
+                                            label = {
+                                                Text(
+                                                    strings.localizeSearchProvider(prov),
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            // 100% Free Self-Hosted BYO SearXNG Instance URL
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = strings.searxngUrlTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.searxngUrlHelper,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedTextField(
+                                    value = searxngUrlInput,
+                                    onValueChange = { searxngUrlInput = it },
+                                    placeholder = { Text("https://search.example.org", fontSize = 13.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp),
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val clean = searxngUrlInput.trim()
+                                            if (clean.isEmpty() || WebResearchEngine.isValidSearxngBaseUrl(clean)) {
+                                                vm.setSearxngUrl(clean)
+                                                onToast(if (clean.isEmpty()) "SearXNG URL cleared" else "SearXNG URL saved")
+                                            } else {
+                                                onToast("Enter a valid http:// or https:// SearXNG URL")
+                                            }
+                                        },
+                                    ) {
+                                        Text(strings.saveLabel)
+                                    }
+                                    if (state.searxngUrl.isNotBlank()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                searxngUrlInput = ""
+                                                vm.setSearxngUrl("")
+                                                onToast("SearXNG URL cleared")
+                                            },
+                                        ) {
+                                            Text(strings.clearLabel)
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            // Optional hardware-encrypted Tavily BYOK API key
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = strings.tavilyApiKeyTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (state.hasTavilyKey && state.tavilyKeyMasked.isNotBlank()) {
+                                        Text(
+                                            text = "${strings.tavilyKeySavedPrefix} ${state.tavilyKeyMasked}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.tavilyApiKeyHelper,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedTextField(
+                                    value = tavilyKeyInput,
+                                    onValueChange = { tavilyKeyInput = it },
+                                    placeholder = {
+                                        Text(
+                                            if (state.hasTavilyKey) state.tavilyKeyMasked else "tvly-...",
+                                            fontSize = 13.sp,
+                                        )
+                                    },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp),
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val trimmed = tavilyKeyInput.trim()
+                                            if (trimmed.isNotEmpty()) {
+                                                vm.saveTavilyApiKey(trimmed) { ok ->
+                                                    if (ok) {
+                                                        tavilyKeyInput = ""
+                                                        onToast("Tavily key saved securely")
+                                                    } else {
+                                                        onToast("Could not store key securely")
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        enabled = tavilyKeyInput.trim().isNotEmpty(),
+                                    ) {
+                                        Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.saveLabel)
+                                    }
+                                    if (state.hasTavilyKey) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                tavilyKeyInput = ""
+                                                vm.clearTavilyApiKey()
+                                                onToast("Tavily key cleared")
+                                            },
+                                        ) {
+                                            Text(strings.clearLabel)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (state.hasTavilyKey) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = strings.tavilyDepthTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        FilterChip(
+                                            selected = state.tavilySearchDepth == "basic",
+                                            onClick = { vm.setTavilySearchDepth("basic") },
+                                            label = { Text(strings.tavilyDepthBasic, maxLines = 1, softWrap = false) },
+                                        )
+                                        FilterChip(
+                                            selected = state.tavilySearchDepth == "advanced",
+                                            onClick = { vm.setTavilySearchDepth("advanced") },
+                                            label = { Text(strings.tavilyDepthAdvanced, maxLines = 1, softWrap = false) },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1745,6 +1893,30 @@ fun ApiIntegrationsScreen(
                 }
             }
         }
+    }
+
+    if (showWebConsentDialog) {
+        val (title, body, confirm, cancel) = strings.consentCopy(FeatureConsentType.WEB_RESEARCH)
+        AlertDialog(
+            onDismissRequest = { showWebConsentDialog = false },
+            title = { Text(title) },
+            text = { Text(body) },
+            dismissButton = {
+                TextButton(onClick = { showWebConsentDialog = false }) {
+                    Text(cancel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showWebConsentDialog = false
+                        vm.acceptFeatureConsent(FeatureConsentType.WEB_RESEARCH)
+                    },
+                ) {
+                    Text(confirm)
+                }
+            },
+        )
     }
 
     if (showConfirmDeleteAllDialog) {

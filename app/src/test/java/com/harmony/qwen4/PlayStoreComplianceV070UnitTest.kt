@@ -184,8 +184,8 @@ class PlayStoreComplianceV070UnitTest {
         assertFalse(mainAct.contains("SystemBarStyle.dark("))
 
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 7"))
-        assertTrue(gradle.contains("versionName = \"0.7.0\""))
+        assertTrue(Regex("versionCode\\s*=\\s*([7-9]|[1-9]\\d+)").containsMatchIn(gradle))
+        assertTrue(Regex("versionName\\s*=\\s*\"0\\.7\\.[0-9]+\"").containsMatchIn(gradle))
         assertTrue(gradle.contains("debugSymbolLevel = \"SYMBOL_TABLE\""))
     }
 

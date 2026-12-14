@@ -34,8 +34,9 @@ enum class AppLanguage {
 
 enum class WebSearchProvider {
     AUTO,
-    TAVILY,
-    DUCKDUCKGO;
+    DUCKDUCKGO,
+    SEARXNG,
+    TAVILY;
 
     companion object {
         fun fromName(raw: String): WebSearchProvider =
@@ -208,10 +209,25 @@ class HarmonyPreferences(context: Context) {
         get() = clampSpeechRate(prefs.getFloat(KEY_TTS_SPEECH_RATE, DEFAULT_TTS_SPEECH_RATE))
         set(value) = prefs.edit().putFloat(KEY_TTS_SPEECH_RATE, clampSpeechRate(value)).apply()
 
-    // Optional Custom Search Endpoint (SearXNG JSON URL; blank = free zero-key DuckDuckGo + Wikipedia)
+    // Optional Custom Search Endpoint / BYO SearXNG Instance URL (100% free self-hosted)
     var customSearchEndpoint: String
         get() = prefs.getString(KEY_CUSTOM_SEARCH_ENDPOINT, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CUSTOM_SEARCH_ENDPOINT, value.trim()).apply()
+
+    var searxngUrl: String
+        get() = (prefs.getString(KEY_SEARXNG_URL, null) ?: customSearchEndpoint).trim()
+        set(value) {
+            val clean = value.trim()
+            prefs.edit()
+                .putString(KEY_SEARXNG_URL, clean)
+                .putString(KEY_CUSTOM_SEARCH_ENDPOINT, clean)
+                .apply()
+        }
+
+    // Free zero-key JS Markdown Reader (r.jina.ai) automatic SPA fallback (default ON when Web Research is consented)
+    var jsMarkdownReaderEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JS_MARKDOWN_READER_ENABLED, DEFAULT_JS_MARKDOWN_READER_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_JS_MARKDOWN_READER_ENABLED, value).apply()
 
     // Hybrid Web Search Provider (Auto: Tavily primary -> DuckDuckGo fallback; or Tavily / DuckDuckGo)
     var webSearchProvider: WebSearchProvider
@@ -299,6 +315,7 @@ class HarmonyPreferences(context: Context) {
         val DEFAULT_WEB_SEARCH_PROVIDER: WebSearchProvider = WebSearchProvider.AUTO
         const val DEFAULT_TAVILY_SEARCH_DEPTH = "basic"
         const val DEFAULT_SERIAL_TEAM_WEB_ENABLED = true
+        const val DEFAULT_JS_MARKDOWN_READER_ENABLED = true
 
         fun clampTavilySearchDepth(raw: String): String =
             if (raw.trim().equals("advanced", ignoreCase = true)) "advanced" else DEFAULT_TAVILY_SEARCH_DEPTH
@@ -400,6 +417,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_CUSTOM_SEARCH_ENDPOINT = "custom_search_endpoint"
+        private const val KEY_SEARXNG_URL = "searxng_url"
+        private const val KEY_JS_MARKDOWN_READER_ENABLED = "js_markdown_reader_enabled"
         private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"
         private const val KEY_TAVILY_SEARCH_DEPTH = "tavily_search_depth"
         private const val KEY_SERIAL_TEAM_WEB_ENABLED = "serial_team_web_enabled"

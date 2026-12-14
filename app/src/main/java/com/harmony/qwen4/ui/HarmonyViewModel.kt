@@ -174,6 +174,8 @@ data class HarmonyUiState(
     val agentMode: AgentMode = AgentMode.OFF,
     val singleLinkUrlToRead: String? = null,
     val customSearchEndpoint: String = "",
+    val searxngUrl: String = "",
+    val jsMarkdownReaderEnabled: Boolean = HarmonyPreferences.DEFAULT_JS_MARKDOWN_READER_ENABLED,
     val webSearchProvider: WebSearchProvider = HarmonyPreferences.DEFAULT_WEB_SEARCH_PROVIDER,
     val tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
     val tavilyKeyMasked: String = "",
@@ -325,6 +327,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 customInstructions = prefs.customInstructions,
                 ttsSpeechRate = prefs.ttsSpeechRate,
                 customSearchEndpoint = prefs.customSearchEndpoint,
+                searxngUrl = prefs.searxngUrl,
+                jsMarkdownReaderEnabled = prefs.jsMarkdownReaderEnabled,
                 webSearchProvider = prefs.webSearchProvider,
                 tavilySearchDepth = prefs.tavilySearchDepth,
                 serialTeamWebEnabled = prefs.serialTeamWebEnabled,
@@ -1005,8 +1009,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setCustomSearchEndpoint(url: String) {
         val clean = url.trim()
-        prefs.customSearchEndpoint = clean
-        _ui.update { it.copy(customSearchEndpoint = clean) }
+        prefs.searxngUrl = clean
+        _ui.update { it.copy(customSearchEndpoint = clean, searxngUrl = clean) }
+    }
+
+    fun setSearxngUrl(url: String) {
+        val clean = url.trim()
+        prefs.searxngUrl = clean
+        _ui.update { it.copy(searxngUrl = clean, customSearchEndpoint = clean) }
+    }
+
+    fun setJsMarkdownReaderEnabled(enabled: Boolean) {
+        prefs.jsMarkdownReaderEnabled = enabled
+        _ui.update { it.copy(jsMarkdownReaderEnabled = enabled) }
+    }
+
+    fun setWebResearchEnabled(enabled: Boolean) {
+        prefs.webResearchConsentAccepted = enabled
+        _ui.update { cur ->
+            cur.copy(
+                webResearchConsentAccepted = enabled,
+                agentMode = if (!enabled && (cur.agentMode == AgentMode.WEB_SEARCH || cur.agentMode == AgentMode.DEEP_RESEARCH)) {
+                    AgentMode.OFF
+                } else {
+                    cur.agentMode
+                },
+                singleLinkUrlToRead = if (!enabled) null else cur.singleLinkUrlToRead,
+            )
+        }
     }
 
     fun setWebSearchProvider(provider: WebSearchProvider) {
@@ -2286,6 +2316,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val tavilyKey = cachedTavilyApiKey
+                val effectiveSearxng = state.searxngUrl.ifBlank { state.customSearchEndpoint }
+                val allowJsReader = state.webResearchConsentAccepted && state.jsMarkdownReaderEnabled
                 if (!voiceMode && singleLinkUrl != null) {
                     val prepared = SerialAgentRunner.prepareSingleUrlRead(
                         userPrompt = latestUserPrompt,
@@ -2293,6 +2325,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         baseDirective = composedDirective,
                         searchProvider = state.webSearchProvider,
                         tavilyApiKey = tavilyKey,
+                        jsMarkdownReaderEnabled = allowJsReader,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -2300,11 +2333,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } else if (!voiceMode && agentMode == AgentMode.WEB_SEARCH) {
                     val prepared = SerialAgentRunner.prepareWebSearch(
                         userPrompt = latestUserPrompt,
-                        customSearchEndpoint = state.customSearchEndpoint,
+                        customSearchEndpoint = effectiveSearxng,
                         baseDirective = composedDirective,
                         searchProvider = state.webSearchProvider,
                         tavilyApiKey = tavilyKey,
                         tavilySearchDepth = state.tavilySearchDepth,
+                        jsMarkdownReaderEnabled = allowJsReader,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -2315,11 +2349,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         api = api,
                         endpoint = endpoint,
                         model = modelId,
-                        customSearchEndpoint = state.customSearchEndpoint,
+                        customSearchEndpoint = effectiveSearxng,
                         baseDirective = composedDirective,
                         searchProvider = state.webSearchProvider,
                         tavilyApiKey = tavilyKey,
                         tavilySearchDepth = state.tavilySearchDepth,
+                        jsMarkdownReaderEnabled = allowJsReader,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -2336,7 +2371,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         searchProvider = state.webSearchProvider,
                         tavilyApiKey = tavilyKey,
                         tavilySearchDepth = state.tavilySearchDepth,
-                        customSearchEndpoint = state.customSearchEndpoint,
+                        customSearchEndpoint = effectiveSearxng,
+                        jsMarkdownReaderEnabled = allowJsReader && allowTeamWeb,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared

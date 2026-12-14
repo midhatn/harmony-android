@@ -106,6 +106,7 @@ jobs:
           ssrf_test_files = {
               "AgenticResearchAndSerialTeamUnitTest.kt",
               "AdaptiveAndHardeningV070UnitTest.kt",
+              "FreeJsReaderAndSearxngV071UnitTest.kt",
               "android-ci.yml",
           }
           missing = []
