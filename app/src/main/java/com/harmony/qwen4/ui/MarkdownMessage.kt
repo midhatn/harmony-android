@@ -19,12 +19,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -50,21 +52,56 @@ import kotlinx.coroutines.delay
  * Pure-Kotlin incremental Markdown block AST so completed blocks stay referentially
  * equal during streaming and only the live tail block recomposes.
  */
+@Immutable
 sealed interface MdBlock {
+    @Immutable
     data class Heading(val level: Int, val text: String) : MdBlock
+    @Immutable
     data class CodeBlock(val lang: String, val code: String, val closed: Boolean) : MdBlock
+    @Immutable
     data class BulletList(val items: List<String>) : MdBlock
+    @Immutable
     data class NumberedList(val items: List<Pair<String, String>>) : MdBlock
+    @Immutable
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
+    @Immutable
     data class Quote(val text: String) : MdBlock
+    @Immutable
     data class Paragraph(val text: String) : MdBlock
 }
 
 object MarkdownParser {
+    const val PARSED_CACHE_MAX_SIZE = 64
+
     private val HEADING_RE = Regex("^(#{1,4})\\s+(.+)$")
     private val BULLET_RE = Regex("^[-*•]\\s+(.+)$")
     private val NUMBERED_RE = Regex("^(\\d+\\.)\\s+(.+)$")
     private val TABLE_SEP_RE = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
+
+    // Bounded 64-entry LRU cache for completed messages so 144 Hz scrolling does zero re-parsing.
+    private val parsedCacheLock = Any()
+    private val parsedCache = object : LinkedHashMap<String, List<MdBlock>>(PARSED_CACHE_MAX_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MdBlock>>?): Boolean =
+            size > PARSED_CACHE_MAX_SIZE
+    }
+
+    fun parseCached(raw: String): List<MdBlock> {
+        if (raw.isEmpty()) return emptyList()
+        synchronized(parsedCacheLock) {
+            parsedCache[raw]?.let { return it }
+        }
+        val parsed = parse(raw)
+        synchronized(parsedCacheLock) {
+            parsedCache[raw] = parsed
+        }
+        return parsed
+    }
+
+    fun clearParsedCache() {
+        synchronized(parsedCacheLock) {
+            parsedCache.clear()
+        }
+    }
 
     fun parse(raw: String): List<MdBlock> {
         if (raw.isEmpty()) return emptyList()
@@ -301,9 +338,12 @@ fun MarkdownMessageBody(
     text: String,
     isStreaming: Boolean,
     onCopyCode: (String) -> Unit,
+    onPreviewArtifact: ((WebArtifact) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val blocks = remember(text) { MarkdownParser.parse(text) }
+    val blocks = remember(text, isStreaming) {
+        if (isStreaming) MarkdownParser.parse(text) else MarkdownParser.parseCached(text)
+    }
     val inlineBg = MaterialTheme.colorScheme.surfaceVariant
     val inlineFg = MaterialTheme.colorScheme.primary
 
@@ -337,7 +377,10 @@ fun MarkdownMessageBody(
                                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
                                     Text(
                                         text = block.lang.ifBlank { "code" },
                                         style = MaterialTheme.typography.labelSmall,
@@ -345,6 +388,35 @@ fun MarkdownMessageBody(
                                         fontFamily = FontFamily.Monospace,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    if (onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                                            shape = RoundedCornerShape(12.dp),
+                                            onClick = {
+                                                ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
+                                                    ?.let(onPreviewArtifact)
+                                            },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.PlayArrow,
+                                                    contentDescription = "Preview",
+                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                                Text(
+                                                    "Preview",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                )
+                                            }
+                                        }
+                                    }
                                     TextButton(onClick = { onCopyCode(block.code) }) {
                                         Icon(
                                             Icons.Default.ContentCopy,
@@ -352,7 +424,7 @@ fun MarkdownMessageBody(
                                             modifier = Modifier.size(14.dp),
                                         )
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Copy Code", fontSize = 11.sp)
+                                        Text("Copy", fontSize = 11.sp)
                                     }
                                 }
                                 Box(

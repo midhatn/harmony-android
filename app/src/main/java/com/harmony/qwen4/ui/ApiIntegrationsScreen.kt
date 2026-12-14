@@ -71,6 +71,7 @@ import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.VisionPreset
@@ -92,6 +93,8 @@ fun ApiIntegrationsScreen(
     var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
+    var customInstrInput by remember(state.customInstructions) { mutableStateOf(state.customInstructions) }
+    var customSearchInput by remember(state.customSearchEndpoint) { mutableStateOf(state.customSearchEndpoint) }
     var showDevTools by remember { mutableStateOf(false) }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
@@ -310,6 +313,140 @@ fun ApiIntegrationsScreen(
                                     },
                                 ) {
                                     Text(String.format("Clear Session Cache (%.0f MB)", totalSessionMb))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1B. Personalize Harmony (Claude Styles + ChatGPT Custom Instructions + Live Voice Speed)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Personalize Harmony",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Shape tone, instructions, and offline voice speed — stored locally only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        // 5 Claude-style Response Style chips
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Response Style",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ResponseStyle.entries.forEach { style ->
+                                    FilterChip(
+                                        selected = state.responseStyle == style,
+                                        onClick = {
+                                            vm.setResponseStyle(style)
+                                            onToast("Style: ${style.label}")
+                                        },
+                                        label = { Text(style.label, maxLines = 1, softWrap = false) },
+                                    )
+                                }
+                            }
+                            Text(
+                                text = state.responseStyle.subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Optional "About You & Instructions" (<= 1500 chars)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "About You & Instructions",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "${customInstrInput.length}/${HarmonyPreferences.MAX_CUSTOM_INSTRUCTIONS_CHARS}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            OutlinedTextField(
+                                value = customInstrInput,
+                                onValueChange = { next ->
+                                    val bounded = next.take(HarmonyPreferences.MAX_CUSTOM_INSTRUCTIONS_CHARS)
+                                    customInstrInput = bounded
+                                    vm.setCustomInstructions(bounded)
+                                },
+                                placeholder = {
+                                    Text(
+                                        "e.g., Reply in Arabic when I write in Arabic; keep answers practical",
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                minLines = 2,
+                                maxLines = 5,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Voice Speed chips (0.85x / 1.0x / 1.25x / 1.5x)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Voice Speed",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                HarmonyPreferences.TTS_SPEECH_RATE_PRESETS.forEach { preset ->
+                                    val selected = kotlin.math.abs(state.ttsSpeechRate - preset) < 0.03f
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            vm.setTtsSpeechRate(preset)
+                                            onToast("Voice speed: ${HarmonyPreferences.formatSpeechRate(preset)}")
+                                        },
+                                        label = {
+                                            Text(
+                                                HarmonyPreferences.formatSpeechRate(preset),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -1066,6 +1203,40 @@ fun ApiIntegrationsScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                // 2e-2. Optional Custom Web Search Endpoint (SearXNG JSON)
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Web Search Provider (Optional)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Leave blank to use free zero-key DuckDuckGo + Wikipedia. Or point to a private HTTPS SearXNG JSON endpoint.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = customSearchInput,
+                                onValueChange = {
+                                    customSearchInput = it
+                                    vm.setCustomSearchEndpoint(it)
+                                },
+                                label = { Text("Custom SearXNG HTTPS URL") },
+                                placeholder = { Text("https://search.example.com/search", fontSize = 12.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
                 }

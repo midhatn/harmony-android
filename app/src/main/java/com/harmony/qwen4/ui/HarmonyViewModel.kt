@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -24,9 +25,12 @@ import androidx.work.WorkManager
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
+import com.harmony.qwen4.data.AgentMode
+import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ChatStreamEvent
 import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ConversationCompactor
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
@@ -34,9 +38,15 @@ import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaAttachment
+import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.OfflineTtsController
+import com.harmony.qwen4.data.Personalization
 import com.harmony.qwen4.data.RepetitionLoopBreaker
+import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
+import com.harmony.qwen4.data.SentenceSpeechQueue
+import com.harmony.qwen4.data.SerialAgentRunner
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
 import com.harmony.qwen4.data.ThinkingMode
@@ -45,6 +55,7 @@ import com.harmony.qwen4.data.TypingPrewarmController
 import com.harmony.qwen4.data.TypingPrewarmPolicy
 import com.harmony.qwen4.data.TypingPrewarmSnapshot
 import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DspSkelExtractor
@@ -80,9 +91,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
+@Immutable
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
+    val seq: Int = 0,
     val role: String, // "user" or "assistant"
     val content: String = "",
     val reasoning: String = "",
@@ -92,6 +106,10 @@ data class ChatMessage(
     val toolCalls: List<ToolCallRecord> = emptyList(),
     val attachments: List<MediaAttachment> = emptyList(),
     val attachmentLabels: List<String> = emptyList(),
+    val mediaRefs: List<String> = emptyList(),
+    val agentSteps: List<AgentStep> = emptyList(),
+    val agentSummaryLabel: String = "",
+    val sources: List<WebSource> = emptyList(),
     val ttftMs: Long? = null,
     val tokPerSec: Double? = null,
     val promptTokens: Int = 0,
@@ -131,6 +149,23 @@ data class HarmonyUiState(
     val selfHealBanner: String = "",
     val engineStatusBanner: String = "",
     val messages: List<ChatMessage> = emptyList(),
+    val hasEarlierMessages: Boolean = false,
+    val totalMessagesCount: Int = 0,
+    val compactedSummary: String = "",
+    val compactedUpToSeq: Int = -1,
+    val isCompacting: Boolean = false,
+    val speakingMessageId: String? = null,
+    val isLiveVoiceActive: Boolean = false,
+    val liveSpeechDoneNonce: Int = 0,
+    val liveVoiceCaptionUser: String = "",
+    val liveVoiceCaptionAssistant: String = "",
+    val responseStyle: ResponseStyle = ResponseStyle.NATURAL,
+    val customInstructions: String = "",
+    val ttsSpeechRate: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE,
+    val agentMode: AgentMode = AgentMode.OFF,
+    val singleLinkUrlToRead: String? = null,
+    val customSearchEndpoint: String = "",
+    val pendingUndoDeleteTitle: String? = null,
     val conversations: List<ConversationSummary> = emptyList(),
     val activeConversationId: String = "",
     val activeConversationTitle: String = "New Chat",
@@ -212,6 +247,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val api = HarmonyApiClient()
     private val historyStore = ChatHistoryStore(appContext)
     private val flagStoreFile = File(appContext.filesDir, "ai_flag_reports.json")
+    private val ttsController = OfflineTtsController(
+        context = appContext,
+        onStateChanged = { speakingId ->
+            _ui.update { it.copy(speakingMessageId = speakingId) }
+        },
+        onAllSpoken = {
+            if (_ui.value.isLiveVoiceActive) {
+                _ui.update { it.copy(liveSpeechDoneNonce = it.liveSpeechDoneNonce + 1) }
+            }
+        },
+    ).apply {
+        setSpeechRate(prefs.ttsSpeechRate)
+    }
+    private var searchDebounceJob: Job? = null
+    private var draftDebounceJob: Job? = null
+    private var lastDeletedSnapshot: Pair<ConversationSummary, List<StoredMessage>>? = null
+    private val activeTurnId = AtomicLong(0L)
 
     private val uiForeground = MutableStateFlow(false)
 
@@ -246,6 +298,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 stateCacheEnabled = prefs.stateCacheEnabled,
                 twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
                 showPerformanceStats = prefs.showPerformanceStats,
+                responseStyle = ResponseStyle.fromName(prefs.responseStyleName),
+                customInstructions = prefs.customInstructions,
+                ttsSpeechRate = prefs.ttsSpeechRate,
+                customSearchEndpoint = prefs.customSearchEndpoint,
                 disclaimerAccepted = prefs.disclaimerAccepted,
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
                 memTotalMb = mem.memTotalMb,
@@ -593,6 +649,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun updateComposerText(text: String) {
         _ui.update { it.copy(composerText = text) }
         scheduleTypingPrewarm(text)
+        scheduleDraftSave(text)
+    }
+
+    private fun scheduleDraftSave(text: String) {
+        val convId = _ui.value.activeConversationId
+        if (convId.isBlank()) return
+        draftDebounceJob?.cancel()
+        draftDebounceJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(400L)
+            runCatching { historyStore.saveDraft(convId, text) }
+        }
     }
 
     private fun scheduleTypingPrewarm(draftText: String) {
@@ -610,14 +677,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             prewarmController.onDraftChanged(eligible = false, snapshot = null)
             return
         }
-        val baseWireMsgs = s.messages
+        val compactable = s.messages
             .filter { !it.redacted && it.attachments.isEmpty() && it.content.isNotBlank() }
-            .map { WireChatMessage(role = it.role, content = it.content) }
-        val wireMsgs = if (s.rsiPreset.systemDirective.isNotBlank() && baseWireMsgs.none { it.role == "system" }) {
-            listOf(WireChatMessage(role = "system", content = s.rsiPreset.systemDirective)) + baseWireMsgs
-        } else {
-            baseWireMsgs
-        }
+            .map {
+                ConversationCompactor.CompactableMessage(
+                    seq = it.seq,
+                    role = it.role,
+                    content = it.content,
+                    redacted = it.redacted,
+                )
+            }
+        val prewarmDirective = Personalization.composeSystemDirective(
+            style = s.responseStyle,
+            customInstructions = s.customInstructions,
+            rsiDirective = s.rsiPreset.systemDirective,
+        )
+        val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
+            allMessages = compactable,
+            compactedSummary = s.compactedSummary,
+            compactedUpToSeq = s.compactedUpToSeq,
+            rsiDirective = prewarmDirective,
+        )
         prewarmController.onDraftChanged(
             eligible = true,
             snapshot = TypingPrewarmSnapshot(
@@ -821,6 +901,179 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(showPerformanceStats = enabled) }
     }
 
+    fun setResponseStyle(style: ResponseStyle) {
+        prefs.responseStyleName = style.name
+        _ui.update { it.copy(responseStyle = style) }
+    }
+
+    fun setCustomInstructions(raw: String) {
+        val clamped = HarmonyPreferences.clampCustomInstructions(raw)
+        prefs.customInstructions = clamped
+        _ui.update { it.copy(customInstructions = clamped) }
+    }
+
+    fun setTtsSpeechRate(rate: Float) {
+        val clamped = HarmonyPreferences.clampSpeechRate(rate)
+        prefs.ttsSpeechRate = clamped
+        ttsController.setSpeechRate(clamped)
+        _ui.update { it.copy(ttsSpeechRate = clamped) }
+    }
+
+    fun cycleTtsSpeechRate() {
+        setTtsSpeechRate(HarmonyPreferences.nextSpeechRate(_ui.value.ttsSpeechRate))
+    }
+
+    fun setAgentMode(mode: AgentMode) {
+        _ui.update { cur ->
+            cur.copy(
+                agentMode = mode,
+                singleLinkUrlToRead = if (mode != AgentMode.OFF) null else cur.singleLinkUrlToRead,
+            )
+        }
+    }
+
+    fun toggleReadLinkUrl(url: String) {
+        _ui.update { cur ->
+            cur.copy(
+                singleLinkUrlToRead = if (cur.singleLinkUrlToRead == url) null else url,
+                agentMode = AgentMode.OFF,
+            )
+        }
+    }
+
+    fun setCustomSearchEndpoint(url: String) {
+        val clean = url.trim()
+        prefs.customSearchEndpoint = clean
+        _ui.update { it.copy(customSearchEndpoint = clean) }
+    }
+
+    /**
+     * Forks the active conversation cleanly up to `messageId` into a brand-new branched thread
+     * (`"Branch: ..."`), preserving the original conversation untouched.
+     */
+    fun forkConversationFrom(messageId: String) {
+        val state = _ui.value
+        if (state.isGenerating) return
+        val idx = state.messages.indexOfFirst { it.id == messageId }
+        if (idx < 0) return
+        val targetSeq = state.messages[idx].seq
+        val sourceConvId = state.activeConversationId
+        val branchTitle = "Branch: ${state.activeConversationTitle.removePrefix("Branch: ").take(40)}"
+        val newConvId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val allSource = if (sourceConvId.isNotBlank()) {
+                runCatching { historyStore.loadMessages(sourceConvId) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val prefixStored = if (allSource.isNotEmpty()) {
+                allSource.filter { it.seq <= targetSeq }
+            } else {
+                state.messages.subList(0, idx + 1).map { m -> m.toStoredMessage(sourceConvId.ifBlank { newConvId }, m.seq) }
+            }
+            val clonedStored = prefixStored.mapIndexed { i, m ->
+                m.copy(
+                    id = UUID.randomUUID().toString(),
+                    convId = newConvId,
+                    seq = i,
+                )
+            }
+            val keepCompaction = state.compactedSummary.isNotBlank() && state.compactedUpToSeq in 0..targetSeq
+            val newSummary = ConversationSummary(
+                id = newConvId,
+                title = branchTitle,
+                createdAtMs = now,
+                updatedAtMs = now,
+                modelProfile = state.telemetry.modelProfile,
+                compactedSummary = if (keepCompaction) state.compactedSummary else "",
+                compactedUpToSeq = if (keepCompaction) state.compactedUpToSeq else -1,
+            )
+            runCatching {
+                historyStore.restoreConversationSnapshot(newSummary, clonedStored)
+            }
+            val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(state.conversations)
+            val recent = clonedStored.takeLast(ChatHistoryStore.DEFAULT_PAGE_SIZE).map { it.toChatMessage() }
+            prefs.activeConversationId = newConvId
+            val compSummary = newSummary.compactedSummary
+            val compUpTo = newSummary.compactedUpToSeq
+            val used = computeContextTokens(recent, compSummary, compUpTo)
+            _ui.update { cur ->
+                cur.copy(
+                    conversations = list,
+                    activeConversationId = newConvId,
+                    activeConversationTitle = branchTitle,
+                    messages = recent,
+                    hasEarlierMessages = recent.size < clonedStored.size,
+                    totalMessagesCount = clonedStored.size,
+                    compactedSummary = compSummary,
+                    compactedUpToSeq = compUpTo,
+                    composerText = "",
+                    contextUsedTokens = used,
+                    showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                )
+            }
+        }
+    }
+
+    fun setLiveVoiceActive(active: Boolean) {
+        _ui.update { cur ->
+            cur.copy(
+                isLiveVoiceActive = active,
+                liveVoiceCaptionUser = if (active) "" else cur.liveVoiceCaptionUser,
+                liveVoiceCaptionAssistant = if (active) "" else cur.liveVoiceCaptionAssistant,
+            )
+        }
+        if (active) {
+            autoStartColdEngineIfReady()
+        } else {
+            ttsController.stop()
+        }
+    }
+
+    fun sendVoiceMessage(spokenText: String) {
+        val trimmed = spokenText.trim()
+        if (trimmed.isEmpty()) return
+        _ui.update {
+            it.copy(
+                liveVoiceCaptionUser = trimmed,
+                liveVoiceCaptionAssistant = "",
+            )
+        }
+        sendMessageInternal(
+            rawPrompt = trimmed,
+            clearComposer = false,
+            voiceMode = true,
+        )
+    }
+
+    fun sendVoicePhotoMessage(file: File) {
+        val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
+        _ui.update {
+            it.copy(
+                liveVoiceCaptionUser = "📷 Analyzing photo…",
+                liveVoiceCaptionAssistant = "",
+            )
+        }
+        viewModelScope.launch {
+            val res = MediaEncoder.encodeCameraFile(appContext, file, maxDim = maxDim)
+            res.onSuccess { att ->
+                cacheAttachmentAsync(att)
+                sendMessageInternal(
+                    rawPrompt = DEFAULT_PHOTO_PROMPT,
+                    clearComposer = false,
+                    voiceMode = true,
+                    explicitAttachments = listOf(att),
+                )
+            }.onFailure { err ->
+                _ui.update {
+                    it.copy(liveVoiceCaptionAssistant = "Couldn't read that photo: ${err.message}")
+                }
+            }
+        }
+    }
+
     fun clearSessionCache() {
         viewModelScope.launch(Dispatchers.IO) {
             val cur = _ui.value
@@ -915,11 +1168,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun cacheAttachmentAsync(att: MediaAttachment) {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (uri in att.dataUris) {
+                MediaCache.saveDataUriToDisk(appContext, uri)
+            }
+        }
+    }
+
     fun attachImageUri(uri: Uri) {
         val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
             val res = MediaEncoder.encodeImageUri(appContext, uri, maxDim = maxDim)
             res.onSuccess { att ->
+                cacheAttachmentAsync(att)
                 _ui.update {
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
@@ -938,6 +1200,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val res = MediaEncoder.encodeCameraFile(appContext, file, maxDim = maxDim)
             res.onSuccess { att ->
+                cacheAttachmentAsync(att)
                 _ui.update {
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
@@ -956,6 +1219,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val res = MediaEncoder.encodeBitmap(bitmap, label = "Photo", maxDim = maxDim)
             res.onSuccess { att ->
+                cacheAttachmentAsync(att)
                 _ui.update {
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
@@ -975,6 +1239,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(engineStatusBanner = "Extracting 4 video frames…") }
             val res = MediaEncoder.encodeVideo4Frames(appContext, uri, maxDim = maxDim)
             res.onSuccess { att ->
+                cacheAttachmentAsync(att)
                 _ui.update {
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
@@ -999,13 +1264,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun newChat() {
         cancelTypingPrewarm(resetFingerprint = true)
+        draftDebounceJob?.cancel()
+        ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
+        val prevId = _ui.value.activeConversationId
+        val prevDraft = _ui.value.composerText
+        if (prevId.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { historyStore.saveDraft(prevId, prevDraft) }
+            }
+        }
         prefs.activeConversationId = ""
         _ui.update {
             it.copy(
                 activeConversationId = "",
                 activeConversationTitle = "New Chat",
                 messages = emptyList(),
+                hasEarlierMessages = false,
+                totalMessagesCount = 0,
+                compactedSummary = "",
+                compactedUpToSeq = -1,
+                composerText = "",
                 lastTtftMs = null,
                 lastPrewarmWarmedTokens = 0,
                 contextUsedTokens = 0,
@@ -1019,19 +1298,37 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectConversation(convId: String) {
         cancelTypingPrewarm(resetFingerprint = true)
+        draftDebounceJob?.cancel()
+        ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
+        val prevId = _ui.value.activeConversationId
+        val prevDraft = _ui.value.composerText
         viewModelScope.launch(Dispatchers.IO) {
-            val stored = runCatching { historyStore.loadMessages(convId) }.getOrDefault(emptyList())
-            val conv = _ui.value.conversations.firstOrNull { it.id == convId }
+            if (prevId.isNotBlank() && prevId != convId) {
+                runCatching { historyStore.saveDraft(prevId, prevDraft) }
+            }
+            val conv = runCatching { historyStore.getConversation(convId) }.getOrNull()
+                ?: _ui.value.conversations.firstOrNull { it.id == convId }
+            val totalCount = runCatching { historyStore.countMessages(convId) }.getOrDefault(0)
+            val stored = runCatching {
+                historyStore.loadRecentMessages(convId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
+            }.getOrDefault(emptyList())
             val loaded = stored.map { it.toChatMessage() }
             prefs.activeConversationId = convId
-            val used = computeContextTokens(loaded)
+            val compSummary = conv?.compactedSummary.orEmpty()
+            val compUpTo = conv?.compactedUpToSeq ?: -1
+            val used = computeContextTokens(loaded, compSummary, compUpTo)
             val maxCtx = _ui.value.contextMaxTokens
             _ui.update {
                 it.copy(
                     activeConversationId = convId,
                     activeConversationTitle = conv?.title ?: "Chat",
                     messages = loaded,
+                    hasEarlierMessages = loaded.size < totalCount,
+                    totalMessagesCount = totalCount,
+                    compactedSummary = compSummary,
+                    compactedUpToSeq = compUpTo,
+                    composerText = conv?.draftText.orEmpty(),
                     lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
                     contextUsedTokens = used,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -1040,8 +1337,63 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun loadEarlierMessages() {
+        val state = _ui.value
+        val convId = state.activeConversationId
+        if (convId.isBlank() || !state.hasEarlierMessages || state.messages.isEmpty()) return
+        val earliestSeq = state.messages.first().seq
+        viewModelScope.launch(Dispatchers.IO) {
+            val older = runCatching {
+                historyStore.loadMessagesBefore(convId, earliestSeq, ChatHistoryStore.DEFAULT_PAGE_SIZE)
+            }.getOrDefault(emptyList())
+            if (older.isEmpty()) {
+                _ui.update { it.copy(hasEarlierMessages = false) }
+                return@launch
+            }
+            val olderChat = older.map { it.toChatMessage() }
+            _ui.update { cur ->
+                if (cur.activeConversationId != convId) return@update cur
+                val merged = olderChat + cur.messages
+                cur.copy(
+                    messages = merged,
+                    hasEarlierMessages = merged.size < cur.totalMessagesCount,
+                )
+            }
+        }
+    }
+
+    fun togglePinConversation(convId: String) {
+        val currentPinned = _ui.value.conversations.firstOrNull { it.id == convId }?.pinned ?: false
+        val nextPinned = !currentPinned
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { historyStore.setConversationPinned(convId, nextPinned) }
+            val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
+            _ui.update { it.copy(conversations = list) }
+        }
+    }
+
+    fun renameConversation(convId: String, newTitle: String) {
+        val cleaned = newTitle.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { historyStore.renameConversation(convId, cleaned) }
+            val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
+            _ui.update { cur ->
+                cur.copy(
+                    conversations = list,
+                    activeConversationTitle = if (cur.activeConversationId == convId) cleaned else cur.activeConversationTitle,
+                )
+            }
+        }
+    }
+
     fun deleteConversation(convId: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val existingConv = runCatching { historyStore.getConversation(convId) }.getOrNull()
+            val existingMsgs = runCatching { historyStore.loadMessages(convId) }.getOrDefault(emptyList())
+            if (existingConv != null) {
+                lastDeletedSnapshot = existingConv to existingMsgs
+            }
             runCatching { historyStore.deleteConversation(convId) }
             val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
             val deletingActive = _ui.value.activeConversationId == convId
@@ -1049,9 +1401,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { cur ->
                 cur.copy(
                     conversations = list,
+                    pendingUndoDeleteTitle = existingConv?.title ?: "Chat",
                     activeConversationId = if (deletingActive) "" else cur.activeConversationId,
                     activeConversationTitle = if (deletingActive) "New Chat" else cur.activeConversationTitle,
                     messages = if (deletingActive) emptyList() else cur.messages,
+                    hasEarlierMessages = if (deletingActive) false else cur.hasEarlierMessages,
+                    totalMessagesCount = if (deletingActive) 0 else cur.totalMessagesCount,
+                    compactedSummary = if (deletingActive) "" else cur.compactedSummary,
+                    compactedUpToSeq = if (deletingActive) -1 else cur.compactedUpToSeq,
+                    composerText = if (deletingActive) "" else cur.composerText,
                     contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
                     showContextWarning = if (deletingActive) false else cur.showContextWarning,
                 )
@@ -1059,9 +1417,32 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun undoDeleteConversation() {
+        val snap = lastDeletedSnapshot ?: return
+        lastDeletedSnapshot = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { historyStore.restoreConversationSnapshot(snap.first, snap.second) }
+            val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
+            _ui.update { it.copy(conversations = list, pendingUndoDeleteTitle = null) }
+        }
+    }
+
+    fun dismissUndoDelete() {
+        lastDeletedSnapshot = null
+        _ui.update { it.copy(pendingUndoDeleteTitle = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val refs = historyStore.listAllReferencedMediaRefs()
+                MediaCache.pruneUnusedMedia(appContext, refs)
+            }
+        }
+    }
+
     fun setHistorySearchQuery(query: String) {
         _ui.update { it.copy(historySearchQuery = query) }
-        viewModelScope.launch(Dispatchers.IO) {
+        searchDebounceJob?.cancel()
+        searchDebounceJob = viewModelScope.launch(Dispatchers.IO) {
+            if (query.isNotBlank()) delay(150L)
             val list = runCatching { historyStore.listConversations(query) }.getOrDefault(emptyList())
             _ui.update { it.copy(conversations = list) }
         }
@@ -1070,7 +1451,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun exportActiveConversationMarkdown(): String {
         val s = _ui.value
         val convId = s.activeConversationId.ifBlank { "draft" }
-        val stored = s.messages.mapIndexed { idx, m -> m.toStoredMessage(convId, idx) }
+        val stored = s.messages.map { m -> m.toStoredMessage(convId, m.seq) }
         return ChatHistoryStore.exportConversationMarkdown(
             title = s.activeConversationTitle,
             modelProfile = s.telemetry.modelProfile,
@@ -1078,7 +1459,116 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun compactConversationInPlace() {
+        val state = _ui.value
+        if (state.isGenerating || state.isCompacting) return
+        val convId = state.activeConversationId
+        if (convId.isBlank() && state.messages.size <= ConversationCompactor.DEFAULT_KEEP_RECENT_COUNT + 1) return
+
+        _ui.update { it.copy(isCompacting = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val allStored = if (convId.isNotBlank()) {
+                    runCatching { historyStore.loadMessages(convId) }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                val compactable = if (allStored.isNotEmpty()) {
+                    allStored.map {
+                        ConversationCompactor.CompactableMessage(
+                            seq = it.seq,
+                            role = it.role,
+                            content = it.content,
+                            redacted = it.redacted,
+                        )
+                    }
+                } else {
+                    state.messages.map {
+                        ConversationCompactor.CompactableMessage(
+                            seq = it.seq,
+                            role = it.role,
+                            content = it.content,
+                            redacted = it.redacted,
+                        )
+                    }
+                }
+
+                val split = ConversationCompactor.computeCompactionSplit(
+                    messages = compactable,
+                    keepRecentCount = ConversationCompactor.DEFAULT_KEEP_RECENT_COUNT,
+                )
+                if (split == null) {
+                    _ui.update { it.copy(isCompacting = false) }
+                    return@launch
+                }
+
+                val newlyCompacted = split.toCompact.filter { it.seq > state.compactedUpToSeq }
+                val sourceForSummary = newlyCompacted.ifEmpty { split.toCompact }
+                val existingSummary = if (newlyCompacted.isNotEmpty()) state.compactedSummary else ""
+
+                var generatedSummary = ""
+                val canQueryModel = state.endpointMode != EndpointMode.DEMO_REPLAY &&
+                    (state.endpointMode == EndpointMode.CUSTOM_URL || state.telemetry.running)
+                if (canQueryModel) {
+                    val prompt = ConversationCompactor.buildCompactionPrompt(
+                        olderMessages = sourceForSummary,
+                        existingSummary = existingSummary,
+                    )
+                    val endpoint = EndpointConfig(
+                        mode = state.endpointMode,
+                        localPort = state.port,
+                        customBaseUrl = state.customEndpointUrl,
+                        apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) state.customEndpointApiKey else state.apiKey,
+                    )
+                    val acc = StringBuilder()
+                    runCatching {
+                        api.streamChatCompletion(
+                            endpoint = endpoint,
+                            model = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                            messages = listOf(WireChatMessage(role = "user", content = prompt)),
+                            reasoningEffort = ThinkingMode.FAST.wireEffort,
+                            thinkingBudget = 0,
+                            maxTokens = 320,
+                        ).collect { ev ->
+                            if (ev is ChatStreamEvent.ContentDelta) acc.append(ev.text)
+                        }
+                    }
+                    generatedSummary = acc.toString().trim()
+                }
+
+                val finalSummary = generatedSummary.ifBlank {
+                    ConversationCompactor.buildExtractiveFallbackSummary(
+                        olderMessages = sourceForSummary,
+                        existingSummary = existingSummary,
+                    )
+                }
+
+                if (convId.isNotBlank()) {
+                    runCatching { historyStore.saveCompaction(convId, finalSummary, split.upToSeq) }
+                }
+                val refreshed = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(state.conversations)
+                _ui.update { cur ->
+                    val used = computeContextTokens(cur.messages, finalSummary, split.upToSeq)
+                    cur.copy(
+                        isCompacting = false,
+                        compactedSummary = finalSummary,
+                        compactedUpToSeq = split.upToSeq,
+                        conversations = refreshed,
+                        contextUsedTokens = used,
+                        showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                    )
+                }
+            } catch (_: Throwable) {
+                _ui.update { it.copy(isCompacting = false) }
+            }
+        }
+    }
+
     fun summarizeAndContinue() {
+        if (_ui.value.messages.size > ConversationCompactor.DEFAULT_KEEP_RECENT_COUNT + 1) {
+            compactConversationInPlace()
+            return
+        }
         val currentMsgs = _ui.value.messages
         if (currentMsgs.isEmpty() || _ui.value.isGenerating) return
         val digest = buildString {
@@ -1095,27 +1585,114 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         sendMessage()
     }
 
+    fun toggleSpeakMessage(messageId: String, markdownText: String) {
+        ttsController.speak(messageId, markdownText)
+    }
+
+    fun stopSpeaking() {
+        ttsController.stop()
+    }
+
+    fun askQwenToFixArtifact(artifact: WebArtifact, errorMsg: String) {
+        val fixPrompt = buildString {
+            append("The live preview of \"${artifact.title}\" threw this JavaScript error:\n")
+            append("`$errorMsg`\n\n")
+            append("Please fix the issue and return the corrected complete HTML/CSS/JS code.")
+        }
+        sendMessageWithPrompt(fixPrompt)
+    }
+
     private fun loadInitialChatHistory() {
         viewModelScope.launch(Dispatchers.IO) {
             val list = runCatching { historyStore.listConversations() }.getOrDefault(emptyList())
             val activeId = prefs.activeConversationId.takeIf { id -> list.any { it.id == id } }.orEmpty()
+            val activeConv = list.firstOrNull { it.id == activeId }
+            val totalCount = if (activeId.isNotBlank()) {
+                runCatching { historyStore.countMessages(activeId) }.getOrDefault(0)
+            } else {
+                0
+            }
             val msgs = if (activeId.isNotBlank()) {
-                runCatching { historyStore.loadMessages(activeId).map { it.toChatMessage() } }.getOrDefault(emptyList())
+                runCatching {
+                    historyStore.loadRecentMessages(activeId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
+                        .map { it.toChatMessage() }
+                }.getOrDefault(emptyList())
             } else {
                 emptyList()
             }
-            val used = computeContextTokens(msgs)
+            val compSummary = activeConv?.compactedSummary.orEmpty()
+            val compUpTo = activeConv?.compactedUpToSeq ?: -1
+            val used = computeContextTokens(msgs, compSummary, compUpTo)
             val maxCtx = prefs.maxContext
             _ui.update { cur ->
                 cur.copy(
                     conversations = list,
                     activeConversationId = activeId,
-                    activeConversationTitle = list.firstOrNull { it.id == activeId }?.title ?: "New Chat",
+                    activeConversationTitle = activeConv?.title ?: "New Chat",
                     messages = msgs,
+                    hasEarlierMessages = msgs.size < totalCount,
+                    totalMessagesCount = totalCount,
+                    compactedSummary = compSummary,
+                    compactedUpToSeq = compUpTo,
+                    composerText = activeConv?.draftText.orEmpty().ifBlank { cur.composerText },
                     contextUsedTokens = used,
                     contextMaxTokens = maxCtx,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                 )
+            }
+        }
+    }
+
+    private fun persistIncrementalTurn(
+        convId: String,
+        title: String,
+        touchedMessages: List<ChatMessage>,
+        allLoadedMessages: List<ChatMessage>,
+        clearDraft: Boolean = false,
+    ) {
+        if (convId.isBlank()) return
+        val now = System.currentTimeMillis()
+        val modelProfile = _ui.value.telemetry.modelProfile
+        val existingCreated = _ui.value.conversations.firstOrNull { it.id == convId }?.createdAtMs ?: now
+        val lastPromptTok = allLoadedMessages.lastOrNull { it.promptTokens > 0 }?.promptTokens ?: 0
+        val lastCompTok = allLoadedMessages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
+                val storedBatch = touchedMessages.map { m ->
+                    val resolvedRefs = if (m.mediaRefs.isNotEmpty() || m.attachments.isEmpty()) {
+                        m.mediaRefs
+                    } else {
+                        m.attachments.flatMap { att -> att.dataUris }.mapNotNull { uri ->
+                            MediaCache.saveDataUriToDisk(appContext, uri)
+                        }
+                    }
+                    if (resolvedRefs.isNotEmpty() && m.mediaRefs.isEmpty()) {
+                        _ui.update { cur ->
+                            cur.copy(
+                                messages = cur.messages.map { item ->
+                                    if (item.id == m.id) item.copy(mediaRefs = resolvedRefs) else item
+                                },
+                            )
+                        }
+                    }
+                    m.copy(mediaRefs = resolvedRefs).toStoredMessage(convId, m.seq)
+                }
+                historyStore.upsertConversationActivity(
+                    id = convId,
+                    title = title,
+                    createdAtMs = existingCreated,
+                    updatedAtMs = now,
+                    modelProfile = modelProfile,
+                    promptTokens = lastPromptTok,
+                    completionTokens = lastCompTok,
+                )
+                if (clearDraft) {
+                    historyStore.saveDraft(convId, "")
+                }
+                historyStore.upsertMessages(storedBatch)
+                val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
+                _ui.update { it.copy(conversations = refreshed) }
             }
         }
     }
@@ -1129,20 +1706,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val lastCompTok = messages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                historyStore.upsertConversation(
-                    ConversationSummary(
-                        id = convId,
-                        title = title,
-                        createdAtMs = existingCreated,
-                        updatedAtMs = now,
-                        modelProfile = modelProfile,
-                        promptTokens = lastPromptTok,
-                        completionTokens = lastCompTok,
-                    ),
+                historyStore.upsertConversationActivity(
+                    id = convId,
+                    title = title,
+                    createdAtMs = existingCreated,
+                    updatedAtMs = now,
+                    modelProfile = modelProfile,
+                    promptTokens = lastPromptTok,
+                    completionTokens = lastCompTok,
                 )
                 historyStore.replaceConversationMessages(
                     convId = convId,
-                    messages = messages.mapIndexed { idx, m -> m.toStoredMessage(convId, idx) },
+                    messages = messages.map { m -> m.toStoredMessage(convId, m.seq) },
                 )
                 val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                 _ui.update { it.copy(conversations = refreshed) }
@@ -1165,10 +1740,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private fun sendMessageInternal(rawPrompt: String, clearComposer: Boolean) {
+    private fun sendMessageInternal(
+        rawPrompt: String,
+        clearComposer: Boolean,
+        voiceMode: Boolean = false,
+        explicitAttachments: List<MediaAttachment>? = null,
+    ) {
         cancelTypingPrewarm(resetFingerprint = true)
         val state = _ui.value
-        val atts = state.pendingAttachments
+        val atts = explicitAttachments ?: state.pendingAttachments
         val prompt = resolveEffectivePrompt(rawPrompt, atts.isNotEmpty())
         if ((prompt.isEmpty() && atts.isEmpty()) || state.isGenerating) return
 
@@ -1180,34 +1760,50 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         prefs.activeConversationId = convId
 
+        val nextSeq = (state.messages.lastOrNull()?.seq ?: -1) + 1
         val userMsg = ChatMessage(
+            seq = nextSeq,
             role = "user",
             content = prompt,
             attachments = atts,
             attachmentLabels = atts.map { it.label },
         )
-        val assistantMsg = ChatMessage(role = "assistant")
+        val assistantMsg = ChatMessage(seq = nextSeq + 1, role = "assistant")
         val updatedHistory = state.messages + userMsg + assistantMsg
+
+        val selectedAgentMode = if (voiceMode) AgentMode.OFF else state.agentMode
+        val selectedSingleUrl = if (voiceMode || selectedAgentMode != AgentMode.OFF) null else state.singleLinkUrlToRead
 
         _ui.update {
             it.copy(
                 activeConversationId = convId,
                 activeConversationTitle = convTitle,
                 messages = updatedHistory,
+                totalMessagesCount = maxOf(it.totalMessagesCount + 2, updatedHistory.size),
                 composerText = if (clearComposer) "" else it.composerText,
-                pendingAttachments = emptyList(),
+                pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
+                singleLinkUrlToRead = null,
                 isGenerating = true,
                 engineStatusBanner = "",
                 visionFreedNotice = false,
             )
         }
-        persistActiveConversation(convId, convTitle, updatedHistory)
+        persistIncrementalTurn(
+            convId = convId,
+            title = convTitle,
+            touchedMessages = listOf(userMsg, assistantMsg),
+            allLoadedMessages = updatedHistory,
+            clearDraft = clearComposer,
+        )
         launchAssistantGeneration(
             convId = convId,
             convTitle = convTitle,
             promptHistory = state.messages + userMsg,
             assistantMsgId = assistantMsg.id,
             hadMedia = atts.isNotEmpty(),
+            voiceMode = voiceMode,
+            agentMode = selectedAgentMode,
+            singleLinkUrl = selectedSingleUrl,
         )
     }
 
@@ -1217,20 +1813,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val idx = state.messages.indexOfFirst { it.id == assistantMessageId }
         if (idx <= 0) return
         val prefix = state.messages.subList(0, idx)
-        val freshAssistant = ChatMessage(role = "assistant")
+        val targetSeq = state.messages[idx].seq
+        val freshAssistant = ChatMessage(seq = targetSeq, role = "assistant")
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
         val convTitle = state.activeConversationTitle
         val updatedHistory = prefix + freshAssistant
+        val clearCompaction = state.compactedUpToSeq >= targetSeq
         _ui.update {
             it.copy(
                 activeConversationId = convId,
                 messages = updatedHistory,
+                compactedSummary = if (clearCompaction) "" else it.compactedSummary,
+                compactedUpToSeq = if (clearCompaction) -1 else it.compactedUpToSeq,
                 isGenerating = true,
                 engineStatusBanner = "",
             )
         }
-        persistActiveConversation(convId, convTitle, updatedHistory)
-        val hadMedia = prefix.lastOrNull()?.attachments?.isNotEmpty() == true
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                historyStore.deleteMessagesFromSeq(convId, targetSeq)
+                if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+            }
+            persistIncrementalTurn(convId, convTitle, listOf(freshAssistant), updatedHistory)
+        }
+        val hadMedia = prefix.lastOrNull()?.let { it.attachments.isNotEmpty() || it.mediaRefs.isNotEmpty() } == true
         launchAssistantGeneration(convId, convTitle, prefix, freshAssistant.id, hadMedia)
     }
 
@@ -1243,30 +1849,39 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val oldMsg = state.messages[idx]
         val editedUser = oldMsg.copy(content = trimmed)
         val prefix = state.messages.subList(0, idx) + editedUser
-        val freshAssistant = ChatMessage(role = "assistant")
+        val freshAssistant = ChatMessage(seq = editedUser.seq + 1, role = "assistant")
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
-        val convTitle = if (idx == 0) {
+        val convTitle = if (idx == 0 && !state.hasEarlierMessages) {
             ChatHistoryStore.autoTitleFromPrompt(trimmed, editedUser.attachmentLabels)
         } else {
             state.activeConversationTitle
         }
         val updatedHistory = prefix + freshAssistant
+        val clearCompaction = state.compactedUpToSeq >= editedUser.seq
         _ui.update {
             it.copy(
                 activeConversationId = convId,
                 activeConversationTitle = convTitle,
                 messages = updatedHistory,
+                compactedSummary = if (clearCompaction) "" else it.compactedSummary,
+                compactedUpToSeq = if (clearCompaction) -1 else it.compactedUpToSeq,
                 isGenerating = true,
                 engineStatusBanner = "",
             )
         }
-        persistActiveConversation(convId, convTitle, updatedHistory)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                historyStore.deleteMessagesFromSeq(convId, editedUser.seq)
+                if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+            }
+            persistIncrementalTurn(convId, convTitle, listOf(editedUser, freshAssistant), updatedHistory)
+        }
         launchAssistantGeneration(
             convId = convId,
             convTitle = convTitle,
             promptHistory = prefix,
             assistantMsgId = freshAssistant.id,
-            hadMedia = editedUser.attachments.isNotEmpty(),
+            hadMedia = editedUser.attachments.isNotEmpty() || editedUser.mediaRefs.isNotEmpty(),
         )
     }
 
@@ -1276,17 +1891,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         promptHistory: List<ChatMessage>,
         assistantMsgId: String,
         hadMedia: Boolean,
+        voiceMode: Boolean = false,
+        agentMode: AgentMode = AgentMode.OFF,
+        singleLinkUrl: String? = null,
     ) {
         cancelTypingPrewarm(resetFingerprint = true)
+        val turnId = activeTurnId.incrementAndGet()
         val state = _ui.value
-        val baseWireMsgs = promptHistory
-            .filter { !it.redacted }
-            .map { WireChatMessage(role = it.role, content = it.content, attachments = it.attachments) }
-        val wireMsgs = if (state.rsiPreset.systemDirective.isNotBlank() && baseWireMsgs.none { it.role == "system" }) {
-            listOf(WireChatMessage(role = "system", content = state.rsiPreset.systemDirective)) + baseWireMsgs
-        } else {
-            baseWireMsgs
+        val composedDirective = Personalization.composeSystemDirective(
+            style = state.responseStyle,
+            customInstructions = state.customInstructions,
+            rsiDirective = state.rsiPreset.systemDirective,
+            voiceMode = voiceMode,
+        )
+        val compactable = promptHistory.map {
+            ConversationCompactor.CompactableMessage(
+                seq = it.seq,
+                role = it.role,
+                content = it.content,
+                redacted = it.redacted,
+                attachments = it.attachments,
+            )
         }
+        val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
+            allMessages = compactable,
+            compactedSummary = state.compactedSummary,
+            compactedUpToSeq = state.compactedUpToSeq,
+            rsiDirective = composedDirective,
+        )
 
         val endpoint = EndpointConfig(
             mode = state.endpointMode,
@@ -1298,6 +1930,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val startedMs = SystemClock.elapsedRealtime()
         var firstTokMs: Long? = null
         val thinkTracker = StreamingThinkTracker()
+        val speechQueue = if (voiceMode) SentenceSpeechQueue() else null
+        if (voiceMode) {
+            ttsController.beginStreamingTurn(assistantMsgId)
+        }
         val reasoningBuf = StringBuilder()
         val contentBuf = StringBuilder()
         val toolCallsAcc = mutableListOf<ToolCallRecord>()
@@ -1306,6 +1942,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         var loopTriggered = false
 
         fun flushUiNow(force: Boolean = false) {
+            if (activeTurnId.get() != turnId) return
             val now = SystemClock.elapsedRealtime()
             if (!force && (!dirty || now - lastFlushMs < FRAME_COALESCE_MS)) return
             dirty = false
@@ -1333,12 +1970,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         m
                     }
                 }
-                val used = computeContextTokens(updated)
+                val used = computeContextTokens(updated, cur.compactedSummary, cur.compactedUpToSeq)
                 cur.copy(
                     messages = updated,
                     lastTtftMs = fTok ?: cur.lastTtftMs,
                     contextUsedTokens = used,
                     showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                    liveVoiceCaptionAssistant = if (voiceMode) cSnap else cur.liveVoiceCaptionAssistant,
                 )
             }
         }
@@ -1362,12 +2000,115 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
+                val hydratedWireMsgs = if (hadMedia && promptHistory.lastOrNull()?.let { it.attachments.isEmpty() && it.mediaRefs.isNotEmpty() } == true) {
+                    val lastUser = promptHistory.last()
+                    val hydratedUris = lastUser.mediaRefs.mapNotNull { ref -> MediaCache.loadDataUriFromRef(appContext, ref) }
+                    if (hydratedUris.isNotEmpty()) {
+                        val hydratedAtt = listOf(
+                            MediaAttachment(
+                                kind = MediaAttachment.Kind.IMAGE,
+                                label = lastUser.attachmentLabels.firstOrNull() ?: "Photo",
+                                dataUris = hydratedUris,
+                            ),
+                        )
+                        val updatedHistory = promptHistory.dropLast(1) + lastUser.copy(attachments = hydratedAtt)
+                        ConversationCompactor.buildCompactedWireMessages(
+                            allMessages = updatedHistory.map {
+                                ConversationCompactor.CompactableMessage(
+                                    seq = it.seq,
+                                    role = it.role,
+                                    content = it.content,
+                                    redacted = it.redacted,
+                                    attachments = it.attachments,
+                                )
+                            },
+                            compactedSummary = state.compactedSummary,
+                            compactedUpToSeq = state.compactedUpToSeq,
+                            rsiDirective = composedDirective,
+                        )
+                    } else {
+                        wireMsgs
+                    }
+                } else {
+                    wireMsgs
+                }
+
+                var finalWireMsgs = hydratedWireMsgs
+                var preparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
+                val latestUserPrompt = promptHistory.lastOrNull { it.role == "user" }?.content.orEmpty()
+                val modelId = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }
+
+                fun publishAgentProgress(steps: List<AgentStep>, sources: List<WebSource>? = null) {
+                    if (activeTurnId.get() != turnId) return
+                    updateAssistantMessage(assistantMsgId) { m ->
+                        m.copy(
+                            agentSteps = steps,
+                            sources = sources ?: m.sources,
+                        )
+                    }
+                }
+
+                if (!voiceMode && singleLinkUrl != null) {
+                    val prepared = SerialAgentRunner.prepareSingleUrlRead(
+                        userPrompt = latestUserPrompt,
+                        url = singleLinkUrl,
+                        baseDirective = composedDirective,
+                        onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
+                    )
+                    preparedAgentTurn = prepared
+                    finalWireMsgs = prepared.wireMessages
+                } else if (!voiceMode && agentMode == AgentMode.WEB_SEARCH) {
+                    val prepared = SerialAgentRunner.prepareWebSearch(
+                        userPrompt = latestUserPrompt,
+                        customSearchEndpoint = state.customSearchEndpoint,
+                        baseDirective = composedDirective,
+                        onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
+                    )
+                    preparedAgentTurn = prepared
+                    finalWireMsgs = prepared.wireMessages
+                } else if (!voiceMode && agentMode == AgentMode.DEEP_RESEARCH) {
+                    val prepared = SerialAgentRunner.prepareDeepResearch(
+                        userPrompt = latestUserPrompt,
+                        api = api,
+                        endpoint = endpoint,
+                        model = modelId,
+                        customSearchEndpoint = state.customSearchEndpoint,
+                        baseDirective = composedDirective,
+                        onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
+                    )
+                    preparedAgentTurn = prepared
+                    finalWireMsgs = prepared.wireMessages
+                } else if (!voiceMode && agentMode == AgentMode.SERIAL_TEAM) {
+                    val prepared = SerialAgentRunner.prepareSerialTeam(
+                        userPrompt = latestUserPrompt,
+                        api = api,
+                        endpoint = endpoint,
+                        model = modelId,
+                        baseDirective = composedDirective,
+                        onStepsUpdate = { steps -> publishAgentProgress(steps) },
+                    )
+                    preparedAgentTurn = prepared
+                    finalWireMsgs = prepared.wireMessages
+                }
+
+                if (activeTurnId.get() != turnId) return@launch
+
+                preparedAgentTurn?.let { prep ->
+                    updateAssistantMessage(assistantMsgId) { m ->
+                        m.copy(
+                            agentSteps = prep.finalSteps,
+                            agentSummaryLabel = prep.summaryLabel,
+                            sources = prep.sources,
+                        )
+                    }
+                }
+
                 api.streamChatCompletion(
                     endpoint = endpoint,
-                    model = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
-                    messages = wireMsgs,
-                    reasoningEffort = state.thinkingMode.wireEffort,
-                    thinkingBudget = state.thinkingMode.budgetTokens,
+                    model = modelId,
+                    messages = finalWireMsgs,
+                    reasoningEffort = if (voiceMode) ThinkingMode.FAST.wireEffort else state.thinkingMode.wireEffort,
+                    thinkingBudget = if (voiceMode) 0 else state.thinkingMode.budgetTokens,
                     visionMaxTokens = if (state.visionPreset == VisionPreset.FAST) {
                         state.visionPreset.maxTokens
                     } else {
@@ -1413,6 +2154,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             if (split.contentDelta.isNotEmpty()) {
                                 contentBuf.append(split.contentDelta)
                                 dirty = true
+                                if (speechQueue != null && _ui.value.isLiveVoiceActive) {
+                                    for (sentence in speechQueue.pushDelta(split.contentDelta)) {
+                                        ttsController.enqueueSentence(sentence, assistantMsgId)
+                                    }
+                                }
                             }
                             val trig = RepetitionLoopBreaker.detect(contentBuf.toString())
                             if (trig != null) {
@@ -1508,7 +2254,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             } finally {
                 val tail = thinkTracker.flushTail(SystemClock.elapsedRealtime())
                 if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
-                if (tail.contentDelta.isNotEmpty()) contentBuf.append(tail.contentDelta)
+                if (tail.contentDelta.isNotEmpty()) {
+                    contentBuf.append(tail.contentDelta)
+                    if (speechQueue != null && _ui.value.isLiveVoiceActive) {
+                        for (sentence in speechQueue.pushDelta(tail.contentDelta)) {
+                            ttsController.enqueueSentence(sentence, assistantMsgId)
+                        }
+                    }
+                }
+                if (speechQueue != null) {
+                    if (_ui.value.isLiveVoiceActive) {
+                        val finalSentence = speechQueue.flush()
+                        if (finalSentence.isNotBlank()) {
+                            ttsController.enqueueSentence(finalSentence, assistantMsgId)
+                        }
+                        ttsController.markStreamingTurnComplete()
+                    } else {
+                        speechQueue.reset()
+                    }
+                }
                 dirty = true
                 flushUiNow(force = true)
                 val showVisionFreed = hadMedia && !_ui.value.telemetry.visionLoaded
@@ -1518,7 +2282,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         visionFreedNotice = if (showVisionFreed) true else cur.visionFreedNotice,
                     )
                 }
-                persistActiveConversation(convId, convTitle, _ui.value.messages)
+                val finalAssistant = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
+                if (finalAssistant != null) {
+                    persistIncrementalTurn(convId, convTitle, listOf(finalAssistant), _ui.value.messages)
+                } else {
+                    persistActiveConversation(convId, convTitle, _ui.value.messages)
+                }
                 if (!uiForeground.value && contentBuf.isNotBlank()) {
                     postBackgroundReplyReadyNotification(convTitle, contentBuf.toString())
                 }
@@ -1561,16 +2330,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun computeContextTokens(messages: List<ChatMessage>): Int {
-        val lastUsage = messages.lastOrNull { it.promptTokens > 0 || it.completionTokens > 0 }
-        if (lastUsage != null) {
-            val tailIdx = messages.indexOfLast { it.id == lastUsage.id }
-            val extra = messages.drop(tailIdx + 1).sumOf {
+    private fun computeContextTokens(
+        messages: List<ChatMessage>,
+        compactedSummary: String = _ui.value.compactedSummary,
+        compactedUpToSeq: Int = _ui.value.compactedUpToSeq,
+    ): Int {
+        val hasCompaction = compactedSummary.isNotBlank() && compactedUpToSeq >= 0
+        val activeWindow = if (hasCompaction) {
+            messages.filter { it.seq > compactedUpToSeq }
+        } else {
+            messages
+        }
+        val summaryTokens = if (hasCompaction) ContextMeter.estimateTokens(compactedSummary) + 16 else 0
+        val lastUsage = activeWindow.lastOrNull { it.promptTokens > 0 || it.completionTokens > 0 }
+        if (lastUsage != null && !hasCompaction) {
+            val tailIdx = activeWindow.indexOfLast { it.id == lastUsage.id }
+            val extra = activeWindow.drop(tailIdx + 1).sumOf {
                 ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning)
             }
             return (lastUsage.promptTokens + lastUsage.completionTokens + extra).coerceAtLeast(0)
         }
-        return messages.sumOf {
+        return summaryTokens + activeWindow.sumOf {
             ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning) + 4
         }
     }
@@ -1585,6 +2365,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         thinkingMs = thinkingMs,
         toolCalls = toolCalls,
         attachmentLabels = attachmentLabels.ifEmpty { attachments.map { it.label } },
+        mediaRefs = mediaRefs,
+        sources = sources,
+        agentSummary = agentSummaryLabel,
         ttftMs = ttftMs,
         tokPerSec = tokPerSec,
         promptTokens = promptTokens,
@@ -1596,6 +2379,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private fun StoredMessage.toChatMessage(): ChatMessage = ChatMessage(
         id = id,
+        seq = seq,
         role = role,
         content = content,
         reasoning = reasoning,
@@ -1603,6 +2387,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         hasAnswerStarted = content.isNotBlank(),
         toolCalls = toolCalls,
         attachmentLabels = attachmentLabels,
+        mediaRefs = mediaRefs,
+        agentSummaryLabel = agentSummary,
+        sources = sources,
         ttftMs = ttftMs,
         tokPerSec = tokPerSec,
         promptTokens = promptTokens,
@@ -1613,6 +2400,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     )
 
     fun abortGeneration() {
+        activeTurnId.incrementAndGet()
         cancelTypingPrewarm(resetFingerprint = true)
         streamJob?.cancel()
         _ui.update { it.copy(isGenerating = false) }
@@ -1659,7 +2447,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     },
                 )
             }
-            persistActiveConversation(_ui.value.activeConversationId, _ui.value.activeConversationTitle, _ui.value.messages)
+            val flaggedMsg = _ui.value.messages.firstOrNull { it.id == messageId }
+            if (flaggedMsg != null) {
+                persistIncrementalTurn(
+                    _ui.value.activeConversationId,
+                    _ui.value.activeConversationTitle,
+                    listOf(flaggedMsg),
+                    _ui.value.messages,
+                )
+            }
         }
     }
 
@@ -2139,6 +2935,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         runCatching { appContext.unregisterReceiver(stateReceiver) }
         cancelTypingPrewarm(resetFingerprint = true)
+        searchDebounceJob?.cancel()
+        draftDebounceJob?.cancel()
+        ttsController.shutdown()
         pollJob?.cancel()
         streamJob?.cancel()
         super.onCleared()

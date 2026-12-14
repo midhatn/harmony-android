@@ -157,6 +157,24 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getString(KEY_ACTIVE_CUSTOM_PROFILE_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_CUSTOM_PROFILE_ID, value.trim()).apply()
 
+    // Personalization & Live Voice (Claude Styles + ChatGPT Custom Instructions + TTS speed)
+    var responseStyleName: String
+        get() = prefs.getString(KEY_RESPONSE_STYLE, ResponseStyle.NATURAL.name) ?: ResponseStyle.NATURAL.name
+        set(value) = prefs.edit().putString(KEY_RESPONSE_STYLE, ResponseStyle.fromName(value).name).apply()
+
+    var customInstructions: String
+        get() = prefs.getString(KEY_CUSTOM_INSTRUCTIONS, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_INSTRUCTIONS, clampCustomInstructions(value)).apply()
+
+    var ttsSpeechRate: Float
+        get() = clampSpeechRate(prefs.getFloat(KEY_TTS_SPEECH_RATE, DEFAULT_TTS_SPEECH_RATE))
+        set(value) = prefs.edit().putFloat(KEY_TTS_SPEECH_RATE, clampSpeechRate(value)).apply()
+
+    // Optional Custom Search Endpoint (SearXNG JSON URL; blank = free zero-key DuckDuckGo + Wikipedia)
+    var customSearchEndpoint: String
+        get() = prefs.getString(KEY_CUSTOM_SEARCH_ENDPOINT, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_SEARCH_ENDPOINT, value.trim()).apply()
+
     fun ensureApiKeyForLan(): String {
         val current = apiKey
         if (current.length >= MIN_LAN_KEY_LENGTH) return current
@@ -188,8 +206,38 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_TWO_PASS_PREFILL = false
         const val DEFAULT_TWO_PASS_K_SUPER = 512
         const val DEFAULT_SHOW_PERFORMANCE_STATS = false
+        const val DEFAULT_TTS_SPEECH_RATE = 1.0f
+        const val MIN_TTS_SPEECH_RATE = 0.85f
+        const val MAX_TTS_SPEECH_RATE = 1.5f
+        const val MAX_CUSTOM_INSTRUCTIONS_CHARS = 1500
+        val TTS_SPEECH_RATE_PRESETS: List<Float> = listOf(0.85f, 1.0f, 1.25f, 1.5f)
         const val TYPING_PREWARM_DEBOUNCE_MS = 350L
         const val TYPING_PREWARM_MIN_CHARS = 24
+
+        fun clampSpeechRate(rate: Float): Float =
+            if (rate.isNaN() || rate.isInfinite()) DEFAULT_TTS_SPEECH_RATE
+            else rate.coerceIn(MIN_TTS_SPEECH_RATE, MAX_TTS_SPEECH_RATE)
+
+        fun nextSpeechRate(current: Float): Float = when {
+            current < 0.95f -> 1.0f
+            current < 1.15f -> 1.25f
+            current < 1.40f -> 1.5f
+            else -> 0.85f
+        }
+
+        fun formatSpeechRate(rate: Float): String {
+            val r = clampSpeechRate(rate)
+            return when {
+                kotlin.math.abs(r - 0.85f) < 0.03f -> "0.85×"
+                kotlin.math.abs(r - 1.0f) < 0.03f -> "1.0×"
+                kotlin.math.abs(r - 1.25f) < 0.03f -> "1.25×"
+                kotlin.math.abs(r - 1.5f) < 0.03f -> "1.5×"
+                else -> String.format("%.2f×", r)
+            }
+        }
+
+        fun clampCustomInstructions(raw: String): String =
+            raw.trim().take(MAX_CUSTOM_INSTRUCTIONS_CHARS)
 
         fun clampTwoPassKSuper(kSuper: Int): Int =
             if (kSuper == 1024) 1024 else DEFAULT_TWO_PASS_K_SUPER
@@ -250,6 +298,10 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_STATE_CACHE_ENABLED = "state_cache_enabled"
         private const val KEY_TWO_PASS_PREFILL_ENABLED = "two_pass_prefill_enabled"
         private const val KEY_SHOW_PERFORMANCE_STATS = "show_performance_stats"
+        private const val KEY_RESPONSE_STYLE = "response_style"
+        private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
+        private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
+        private const val KEY_CUSTOM_SEARCH_ENDPOINT = "custom_search_endpoint"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)
