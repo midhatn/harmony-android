@@ -30,6 +30,7 @@ flowchart LR
 
 ## Key Features
 
+- **Wave-11B `v0.6.0-arm29a` World-Record Engine (`114.5 tok/s` `P=2000`, `71×` Warm TTFT):** Out-of-the-box `K=128` + Adreno 840 Vulkan 1.4 (`55%`) co-execution, `BS-S2` 8T HMX QSA FlashAttention, automatic 2-slot in-RAM `Q4PC` prefix cache with sticky L0 `system`-prompt anchor (`26–71×` faster warm TTFT) + 1-tap cache cleanup, optional `+0 B` RAM **`Swift-Qwen4`** reasoning overlay (`swift_attn_overlay_v4.q4sc`), `16 GB` Top-16 MoE guard, and OpenAI `"logprobs": true` / `"top_logprobs": 0..5` SSE support for local `DeepConf` / RSI workflows (`tools/harmony_rsi.py`).
 - **Zero-Overhead Isolated `:engine` Architecture:** Runs native inference in `:engine` (`specialUse` FGS) with adaptive `1 s` busy / `30 s` idle monitoring, busy-only `PARTIAL_WAKE_LOCK`, and 15-minute idle auto-unload (or persistent mode for Hermes / Termux).
 - **Flagship True-AMOLED Chat UX (`0.0%` Decode Overhead):** `#000000` AMOLED dark theme, `40 ms` SSE frame coalescing, zero 120 Hz spinners (draw-phase `500 ms` blink cursor), incremental Markdown renderer with language-tagged 1-tap `Copy Code` blocks, live `Thinking…` drawer auto-collapsing to `Thought for Xs` on the first answer token, `Fast (0) / Think (1536) / Deep (4096)` budgets, and O(1) repetition loop breaker.
 - **Persistent On-Device History & Android Integrations:** Zero-bloat `SQLiteOpenHelper` chat history with search, date buckets, `.md` export, `Context Window Meter` (`85%` soft warning + `Summarize & Continue`), `"Ask Harmony"` (`ACTION_PROCESS_TEXT`), Share `text/image/video`, Static App Shortcuts (`New Chat`, `Photo Q&A`, `Toggle Local API`), 1-tap `Pin Quick Settings Tile`, and zero-permission on-device Voice Input (`RecognizerIntent`).
@@ -38,7 +39,7 @@ flowchart LR
 
 ## 1-Command Build Instructions (JDK 21 + Android SDK 36)
 
-Binary `.so` files are **never committed to git**. Instead, [`ENGINE_VERSION.json`](ENGINE_VERSION.json) pins exact SHA-256 hashes for `v0.4.0-arm24a` (`libharmony_engine.so`, `arm24a_fitq4code_v81.so`, and `arm24a_fitq4code_v79.so`).
+Binary `.so` files are **never committed to git**. Instead, [`ENGINE_VERSION.json`](ENGINE_VERSION.json) pins exact SHA-256 hashes for `v0.6.0-arm29a` (`libharmony_engine.so`, `arm29a_wave11b_v81.so`, and `arm29a_wave11b_v79.so`).
 
 ### Mode 1: Fetch Prebuilt Engine Release (No Hexagon SDK / Docker Needed!)
 

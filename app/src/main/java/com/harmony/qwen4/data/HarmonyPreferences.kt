@@ -99,6 +99,23 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getString(KEY_ACTIVE_CONV_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_CONV_ID, value).apply()
 
+    // V1.1 engine knobs (wired cleanly via Os.setenv/unsetenv in :engine; 0 JNI ABI changes)
+    var swiftOverlayEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SWIFT_OVERLAY_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_SWIFT_OVERLAY_ENABLED, value).apply()
+
+    var prefixCacheRamSlots: Int
+        get() = clampPrefixCacheRamSlots(prefs.getInt(KEY_PREFIX_CACHE_RAM_SLOTS, PREFIX_RAM_SLOTS_AUTO))
+        set(value) = prefs.edit().putInt(KEY_PREFIX_CACHE_RAM_SLOTS, clampPrefixCacheRamSlots(value)).apply()
+
+    var moeTopK: Int
+        get() = clampMoeTopK(prefs.getInt(KEY_MOE_TOP_K, DEFAULT_MOE_TOP_K))
+        set(value) = prefs.edit().putInt(KEY_MOE_TOP_K, clampMoeTopK(value)).apply()
+
+    var prefillGpuShare: Int
+        get() = clampPrefillGpuShare(prefs.getInt(KEY_PREFILL_GPU_SHARE, DEFAULT_PREFILL_GPU_SHARE))
+        set(value) = prefs.edit().putInt(KEY_PREFILL_GPU_SHARE, clampPrefillGpuShare(value)).apply()
+
     fun ensureApiKeyForLan(): String {
         val current = apiKey
         if (current.length >= MIN_LAN_KEY_LENGTH) return current
@@ -114,8 +131,33 @@ class HarmonyPreferences(context: Context) {
         const val MIN_CONTEXT = 1024
         const val DEFAULT_MAX_CONTEXT = 32_768
         const val MAX_CONTEXT_LIMIT = 1_048_576
+        const val PREFIX_RAM_SLOTS_AUTO = -1
+        const val MAX_PREFIX_RAM_SLOTS = 2
+        const val DEFAULT_MOE_TOP_K = 8
+        const val HIGH_REASONING_MOE_TOP_K = 16
+        const val MIN_MEM_TOTAL_FOR_TOP16_MB = 14_500L // 16 GB physical DRAM floor (~14.5 GiB kernel MemTotal)
+        const val DEFAULT_PREFILL_GPU_SHARE = 55
+        const val MAX_PREFILL_GPU_SHARE = 80
+        val PREFILL_GPU_SHARE_PRESETS: List<Int> = listOf(0, 35, 50, 55, 65)
 
         fun clampMaxContext(tokens: Int): Int = tokens.coerceIn(MIN_CONTEXT, MAX_CONTEXT_LIMIT)
+
+        fun clampPrefixCacheRamSlots(slots: Int): Int =
+            if (slots < 0) PREFIX_RAM_SLOTS_AUTO else slots.coerceIn(0, MAX_PREFIX_RAM_SLOTS)
+
+        fun clampMoeTopK(topK: Int): Int =
+            if (topK == HIGH_REASONING_MOE_TOP_K) HIGH_REASONING_MOE_TOP_K else DEFAULT_MOE_TOP_K
+
+        fun isTop16Allowed(memTotalMb: Long): Boolean = memTotalMb >= MIN_MEM_TOTAL_FOR_TOP16_MB
+
+        fun resolveEffectiveMoeTopK(requestedTopK: Int, memTotalMb: Long): Int =
+            if (clampMoeTopK(requestedTopK) == HIGH_REASONING_MOE_TOP_K && isTop16Allowed(memTotalMb)) {
+                HIGH_REASONING_MOE_TOP_K
+            } else {
+                DEFAULT_MOE_TOP_K
+            }
+
+        fun clampPrefillGpuShare(pct: Int): Int = pct.coerceIn(0, MAX_PREFILL_GPU_SHARE)
 
         private const val KEY_PORT = "port"
         private const val KEY_LAN_ENABLED = "lan_enabled"
@@ -138,6 +180,10 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_LAST_STATUS_JSON = "last_status_json"
         private const val KEY_VISION_PRESET = "vision_preset"
         private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"
+        private const val KEY_SWIFT_OVERLAY_ENABLED = "swift_overlay_enabled"
+        private const val KEY_PREFIX_CACHE_RAM_SLOTS = "prefix_cache_ram_slots"
+        private const val KEY_MOE_TOP_K = "moe_top_k"
+        private const val KEY_PREFILL_GPU_SHARE = "prefill_gpu_share"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

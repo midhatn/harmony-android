@@ -16,10 +16,12 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.service.quicksettings.TileService
+import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.models.ModelRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -220,6 +222,8 @@ class HarmonyEngineService : Service() {
             broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
 
             attachedExternal = false
+            // Apply V1.1 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
+            applyV11Environment(cfg, memInfo.memTotalMb)
             val rc = HarmonyNative.safeStartServer(
                 modelPath = modelFile.absolutePath,
                 engramPath = cfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
@@ -571,6 +575,10 @@ class HarmonyEngineService : Service() {
         val moeTier2Mode: String,
         val keepEngineLoaded: Boolean = false,
         val forceCpuFallback: Boolean = false,
+        val denseOverlayPath: String = "",
+        val prefixCacheRamSlots: Int = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+        val moeTopK: Int = HarmonyPreferences.DEFAULT_MOE_TOP_K,
+        val prefillGpuShare: Int = HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -592,12 +600,26 @@ class HarmonyEngineService : Service() {
                     bindHost = intent?.getStringExtra(EXTRA_BIND_HOST)?.ifBlank { "127.0.0.1" } ?: "127.0.0.1",
                     port = intent?.getIntExtra(EXTRA_PORT, HarmonyPreferences.DEFAULT_PORT) ?: HarmonyPreferences.DEFAULT_PORT,
                     apiKey = intent?.getStringExtra(EXTRA_API_KEY) ?: "",
-                    maxContext = intent?.getIntExtra(EXTRA_MAX_CONTEXT, 8192) ?: 8192,
+                    maxContext = intent?.getIntExtra(EXTRA_MAX_CONTEXT, HarmonyPreferences.DEFAULT_MAX_CONTEXT)
+                        ?: HarmonyPreferences.DEFAULT_MAX_CONTEXT,
                     ramBudgetMb = intent?.getIntExtra(EXTRA_RAM_BUDGET_MB, 0) ?: 0,
                     enableShortlist = intent?.getBooleanExtra(EXTRA_ENABLE_SHORTLIST, true) ?: true,
                     moeTier2Mode = intent?.getStringExtra(EXTRA_MOE_TIER2_MODE)?.ifBlank { "dma40" } ?: "dma40",
                     keepEngineLoaded = intent?.getBooleanExtra(EXTRA_KEEP_LOADED, false) ?: false,
                     forceCpuFallback = intent?.getBooleanExtra(EXTRA_FORCE_CPU, false) ?: false,
+                    denseOverlayPath = intent?.getStringExtra(EXTRA_DENSE_OVERLAY_PATH) ?: "",
+                    prefixCacheRamSlots = HarmonyPreferences.clampPrefixCacheRamSlots(
+                        intent?.getIntExtra(EXTRA_PREFIX_CACHE_RAM_SLOTS, HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO)
+                            ?: HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+                    ),
+                    moeTopK = HarmonyPreferences.clampMoeTopK(
+                        intent?.getIntExtra(EXTRA_MOE_TOP_K, HarmonyPreferences.DEFAULT_MOE_TOP_K)
+                            ?: HarmonyPreferences.DEFAULT_MOE_TOP_K,
+                    ),
+                    prefillGpuShare = HarmonyPreferences.clampPrefillGpuShare(
+                        intent?.getIntExtra(EXTRA_PREFILL_GPU_SHARE, HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE)
+                            ?: HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
+                    ),
                 )
             }
         }
@@ -630,8 +652,53 @@ class HarmonyEngineService : Service() {
         const val EXTRA_MOE_TIER2_MODE = "extra_moe_tier2_mode"
         const val EXTRA_KEEP_LOADED = "extra_keep_loaded"
         const val EXTRA_FORCE_CPU = "extra_force_cpu"
+        const val EXTRA_DENSE_OVERLAY_PATH = "extra_dense_overlay_path"
+        const val EXTRA_PREFIX_CACHE_RAM_SLOTS = "extra_prefix_cache_ram_slots"
+        const val EXTRA_MOE_TOP_K = "extra_moe_top_k"
+        const val EXTRA_PREFILL_GPU_SHARE = "extra_prefill_gpu_share"
         const val EXTRA_STATE_JSON = "extra_state_json"
         const val EXTRA_PROBE_JSON = "extra_probe_json"
+
+        const val ENV_DENSE_OVERLAY = "HARMONY_DENSE_OVERLAY"
+        const val ENV_PREFIX_CACHE_RAM_SLOTS = "HARMONY_PREFIX_CACHE_RAM_SLOTS"
+        const val ENV_MOE_TOP_K = "HARMONY_MOE_TOP_K"
+        const val ENV_PREFILL_GPU_SHARE = "HARMONY_PREFILL_GPU_SHARE"
+
+        /**
+         * Pure deterministic V1.1 environment plan matching `src/android_jni.c` verbatim:
+         * - non-null value -> `Os.setenv(key, value, true)`
+         * - null value     -> `Os.unsetenv(key)` (fail-closed default / Auto)
+         */
+        fun buildV11EnvPlan(cfg: StartConfig, memTotalMb: Long): Map<String, String?> {
+            val validOverlay = cfg.denseOverlayPath.takeIf {
+                it.isNotBlank() && ModelRepository.isOverlayReady(File(it))
+            }
+            val clampedRamSlots = HarmonyPreferences.clampPrefixCacheRamSlots(cfg.prefixCacheRamSlots)
+            val ramSlotsVal = if (clampedRamSlots < 0) null else clampedRamSlots.toString()
+            val effTopK = HarmonyPreferences.resolveEffectiveMoeTopK(cfg.moeTopK, memTotalMb)
+            val topKVal = if (effTopK > HarmonyPreferences.DEFAULT_MOE_TOP_K) effTopK.toString() else null
+            val gpuShareVal = HarmonyPreferences.clampPrefillGpuShare(cfg.prefillGpuShare).toString()
+
+            return linkedMapOf(
+                ENV_DENSE_OVERLAY to validOverlay,
+                ENV_PREFIX_CACHE_RAM_SLOTS to ramSlotsVal,
+                ENV_MOE_TOP_K to topKVal,
+                ENV_PREFILL_GPU_SHARE to gpuShareVal,
+            )
+        }
+
+        private fun applyV11Environment(cfg: StartConfig, memTotalMb: Long) {
+            val plan = buildV11EnvPlan(cfg, memTotalMb)
+            for ((key, value) in plan) {
+                runCatching {
+                    if (value != null) {
+                        Os.setenv(key, value, true)
+                    } else {
+                        Os.unsetenv(key)
+                    }
+                }
+            }
+        }
 
         fun buildStartIntent(context: Context, cfg: StartConfig): Intent {
             return Intent(context, HarmonyEngineService::class.java).apply {
@@ -650,6 +717,10 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_MOE_TIER2_MODE, cfg.moeTier2Mode)
                 putExtra(EXTRA_KEEP_LOADED, cfg.keepEngineLoaded)
                 putExtra(EXTRA_FORCE_CPU, cfg.forceCpuFallback)
+                putExtra(EXTRA_DENSE_OVERLAY_PATH, cfg.denseOverlayPath)
+                putExtra(EXTRA_PREFIX_CACHE_RAM_SLOTS, cfg.prefixCacheRamSlots)
+                putExtra(EXTRA_MOE_TOP_K, cfg.moeTopK)
+                putExtra(EXTRA_PREFILL_GPU_SHARE, cfg.prefillGpuShare)
             }
         }
 

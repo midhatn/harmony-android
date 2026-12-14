@@ -62,7 +62,10 @@ import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -254,6 +257,216 @@ fun ApiIntegrationsScreen(
             }
         }
 
+        // 1a. V1.1 Engine Acceleration, Prefix Cache & Overlay Controls (0 JNI ABI breaks via Os.setenv)
+        item {
+            val installedOverlay = remember(state.localFiles) {
+                state.localFiles.firstOrNull { !it.isPartial && it.role == ModelRole.OVERLAY }
+            }
+            val overlayReady = remember(installedOverlay) {
+                installedOverlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
+            }
+            val top16Allowed = HarmonyPreferences.isTop16Allowed(state.memTotalMb)
+            val pcBytesMb = state.prefixCacheSummary.totalBytes / (1024.0 * 1024.0)
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "V1.1 Engine Controls (Prefix Cache, Overlay & NPU/GPU)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+
+                    // Swift-Qwen4 Runtime Dense Overlay (+0 B RAM)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Swift-Qwen4 Reasoning Overlay",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (overlayReady) {
+                                    "+0 B RAM · Shorter <think> chains · Higher DFlash2 acceptance"
+                                } else {
+                                    "+0 B RAM · Shorter <think> chains · Download swift_attn_overlay_v4.q4sc in Models tab"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.swiftOverlayEnabled && overlayReady,
+                            enabled = overlayReady,
+                            onCheckedChange = { enabled ->
+                                vm.setSwiftOverlayEnabled(enabled)
+                                onToast(
+                                    if (state.telemetry.running) {
+                                        "Overlay updated — tap Apply & Restart Engine"
+                                    } else {
+                                        "Swift-Qwen4 overlay ${if (enabled) "enabled" else "disabled"}"
+                                    },
+                                )
+                            },
+                        )
+                    }
+
+                    // Q4PC Prefix Cache RAM LRU + Clear Prefix Cache
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Prefix Cache RAM LRU (Sticky L0 System Prompt)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Auto keeps 2 RAM slots on >=14.5 GiB RAM (>=640 MiB free) for 26–71× faster warm TTFT.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val ramSlotChoices = listOf(
+                            HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO to "Auto (2)",
+                            0 to "Disk Only",
+                            1 to "1 Slot",
+                            2 to "2 Slots",
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ramSlotChoices.forEach { (slotsVal, label) ->
+                                FilterChip(
+                                    selected = state.prefixCacheRamSlots == slotsVal,
+                                    onClick = {
+                                        vm.setPrefixCacheRamSlots(slotsVal)
+                                        onToast("Prefix Cache RAM LRU set to $label")
+                                    },
+                                    label = { Text(label, maxLines = 1, softWrap = false) },
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (state.prefixCacheSummary.fileCount > 0) {
+                                    String.format(
+                                        "Disk cache: %d .q4pc (%.1f MiB)",
+                                        state.prefixCacheSummary.fileCount,
+                                        pcBytesMb,
+                                    )
+                                } else {
+                                    "Disk cache: empty"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    vm.clearPrefixCache()
+                                    onToast("Clearing Q4PC prefix cache…")
+                                },
+                                enabled = state.prefixCacheSummary.fileCount > 0,
+                            ) {
+                                Text("Clear Prefix Cache")
+                            }
+                        }
+                    }
+
+                    // 16 GB High-Reasoning Top-16 Experts (BS-S4)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "MoE Active Experts (Top-K)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (top16Allowed) {
+                                "16 GB+ physical RAM detected: Top-16 High-Reasoning mode unlocked (auto-falls back to Top-8 if UFS-spilled)."
+                            } else {
+                                "Top-16 requires >= 14.5 GiB physical DRAM (stock Top-8 active)."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = state.moeTopK == HarmonyPreferences.DEFAULT_MOE_TOP_K,
+                                onClick = {
+                                    vm.setMoeTopK(HarmonyPreferences.DEFAULT_MOE_TOP_K)
+                                    onToast("MoE routing set to Top-8 (default)")
+                                },
+                                label = { Text("Top-8 (Default)", maxLines = 1, softWrap = false) },
+                            )
+                            FilterChip(
+                                selected = state.moeTopK == HarmonyPreferences.HIGH_REASONING_MOE_TOP_K && top16Allowed,
+                                enabled = top16Allowed,
+                                onClick = {
+                                    vm.setMoeTopK(HarmonyPreferences.HIGH_REASONING_MOE_TOP_K)
+                                    onToast("High-Reasoning Top-16 enabled — restart engine to apply")
+                                },
+                                label = { Text("Top-16 (16 GB+)", maxLines = 1, softWrap = false) },
+                            )
+                        }
+                    }
+
+                    // Vulkan 1.4 Prefill GPU Share (HARMONY_PREFILL_GPU_SHARE)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Vulkan 1.4 Prefill GPU Share (${state.prefillGpuShare}%)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Splits long-prompt MoE prefill across Adreno 840 Vulkan 1.4 + Hexagon v81 NPU (default: 55%).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            HarmonyPreferences.PREFILL_GPU_SHARE_PRESETS.forEach { pct ->
+                                val chipText = if (pct == 0) "0% (NPU)" else "$pct%"
+                                FilterChip(
+                                    selected = state.prefillGpuShare == pct,
+                                    onClick = {
+                                        vm.setPrefillGpuShare(pct)
+                                        onToast("Vulkan prefill share set to $chipText")
+                                    },
+                                    label = { Text(chipText, maxLines = 1, softWrap = false) },
+                                )
+                            }
+                        }
+                    }
+
+                    if (state.telemetry.running && !state.telemetry.attachedExternal) {
+                        OutlinedButton(
+                            onClick = {
+                                onRequestNotifications()
+                                vm.applyEngineSettingsAndRestart()
+                                onToast("Restarting engine with V1.1 settings…")
+                            },
+                        ) {
+                            Text("Apply V1.1 Settings & Restart Engine")
+                        }
+                    }
+                }
+            }
+        }
+
         // 1b. Endpoint Mode Switcher (Local NPU | Custom HTTPS | Preview Demo)
         item {
             Card(
@@ -335,7 +548,9 @@ fun ApiIntegrationsScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "Point Hermes APK to Harmony's loopback endpoint so both apps share one loaded model in RAM.",
+                        text = "Point Hermes APK to Harmony's loopback endpoint so both apps share one loaded model in RAM. " +
+                            "/v1/chat/completions automatically caches >=64-tok system prompts in Sticky L0 RAM (26–71× faster warm TTFT) " +
+                            "and supports OpenAI \"logprobs\": true / \"top_logprobs\": 0..5 for DeepConf & local RSI loops.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -375,6 +590,11 @@ fun ApiIntegrationsScreen(
                         text = "Termux & Python OpenAI SDK",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Supports Sticky L0 System-Prompt Prefix Caching (26–71× faster warm TTFT) and OpenAI \"logprobs\": true / \"top_logprobs\": 0..5 (0% overhead when false) for DeepConf / local RSI loops.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,

@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 
 @Composable
@@ -183,6 +184,19 @@ fun ModelsScreen(
                             }
                         }
                     }
+                    if (state.prefixCacheSummary.fileCount > 0) {
+                        OutlinedButton(
+                            onClick = {
+                                vm.clearPrefixCache()
+                                onToast("Clearing Q4PC prefix cache…")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                "Clear Prefix Cache (${state.prefixCacheSummary.fileCount} files • ${formatBytes(state.prefixCacheSummary.totalBytes)})",
+                            )
+                        }
+                    }
 
                     state.manifestNotice?.let { notice ->
                         Text(notice, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
@@ -237,6 +251,8 @@ fun ModelsScreen(
             val partial = partialByName[artifact.filename]
             val dl = state.downloads[artifact.filename]
             val isSelectedTrunk = artifact.role == ModelRole.TRUNK && state.selectedModelFile == artifact.filename
+            val isOverlayReady = artifact.role == ModelRole.OVERLAY &&
+                installed?.file?.let { ModelRepository.isOverlayReady(it) } == true
 
             ModelArtifactCard(
                 artifact = artifact,
@@ -245,6 +261,18 @@ fun ModelsScreen(
                 partialBytes = partial?.sizeBytes,
                 downloadState = dl,
                 isSelectedTrunk = isSelectedTrunk,
+                isOverlayReady = isOverlayReady,
+                swiftOverlayEnabled = state.swiftOverlayEnabled,
+                onToggleSwiftOverlay = { enabled ->
+                    vm.setSwiftOverlayEnabled(enabled)
+                    onToast(
+                        if (state.telemetry.running) {
+                            "Swift-Qwen4 overlay ${if (enabled) "enabled" else "disabled"} — restart engine to apply"
+                        } else {
+                            "Swift-Qwen4 overlay ${if (enabled) "enabled (+0 B RAM)" else "disabled"}"
+                        },
+                    )
+                },
                 onDownload = {
                     onRequestNotifications()
                     vm.startArtifactDownload(artifact)
@@ -297,6 +325,9 @@ private fun ModelArtifactCard(
     partialBytes: Long?,
     downloadState: DownloadUiState?,
     isSelectedTrunk: Boolean,
+    isOverlayReady: Boolean,
+    swiftOverlayEnabled: Boolean,
+    onToggleSwiftOverlay: (Boolean) -> Unit,
     onDownload: () -> Unit,
     onCancel: () -> Unit,
     onSelectTrunk: () -> Unit,
@@ -336,6 +367,40 @@ private fun ModelArtifactCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            if (artifact.role == ModelRole.OVERLAY && installedFile != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isOverlayReady) {
+                                "Use Swift-Qwen4 Reasoning Overlay"
+                            } else {
+                                "Companion .q4sc.json manifest missing"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isOverlayReady) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
+                        )
+                        Text(
+                            text = if (isOverlayReady) {
+                                "+0 B RAM · Shorter <think> chains · Higher DFlash2 acceptance"
+                            } else {
+                                "Tap Fetch .json below (fail-closed Base fallback until manifest is present)."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = swiftOverlayEnabled && isOverlayReady,
+                        enabled = isOverlayReady,
+                        onCheckedChange = onToggleSwiftOverlay,
+                    )
+                }
+            }
 
             if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
                 LinearProgressIndicator(
@@ -412,6 +477,10 @@ private fun ModelArtifactCard(
                             Button(onClick = onSelectTrunk) {
                                 Text("Use Trunk")
                             }
+                        }
+                    } else if (artifact.role == ModelRole.OVERLAY && !isOverlayReady) {
+                        Button(onClick = onDownload) {
+                            Text("Fetch .json")
                         }
                     }
                     OutlinedButton(onClick = onVerify) {

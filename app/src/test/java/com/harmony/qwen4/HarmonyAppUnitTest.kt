@@ -25,6 +25,7 @@ import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcProbeResult
+import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HarmonyNative
 import com.harmony.qwen4.engine.LmkdExitEvent
 import com.harmony.qwen4.engine.MemoryGuard
@@ -1035,5 +1036,180 @@ class HarmonyAppUnitTest {
         for (preset in ContextPreset.entries) {
             assertEquals(preset.shortLabel, ContextMeter.formatCompact(preset.tokens))
         }
+    }
+
+    @Test
+    fun modelRoleOverlayParsingCompanionAndOnboardingExclusion() {
+        // Wire and extension mapping for ModelRole.OVERLAY
+        assertEquals(ModelRole.OVERLAY, ModelRole.fromWire("overlay", "custom.bin"))
+        assertEquals(ModelRole.OVERLAY, ModelRole.fromWire("", "swift_attn_overlay_v4.q4sc"))
+        assertEquals("Reasoning Overlay (.q4sc)", ModelRole.OVERLAY.label)
+
+        // Built-in default catalog includes optional Swift-Qwen4 overlay with verified companion .q4sc.json
+        val swift = ModelCatalog.defaultArtifacts.firstOrNull { it.role == ModelRole.OVERLAY }
+        assertNotNull(swift)
+        assertEquals("swift_attn_overlay_v4.q4sc", swift!!.filename)
+        assertEquals(1_088_552_960L, swift.sizeBytes)
+        assertFalse(swift.required)
+        assertFalse(swift.recommended)
+        val comp = swift.companionArtifact
+        assertNotNull(comp)
+        assertEquals("swift_attn_overlay_v4.q4sc.json", comp!!.filename)
+        assertEquals(101_119L, comp.sizeBytes)
+        assertTrue(ModelCatalog.isAllowedDownloadUrl(comp.downloadUrl))
+
+        // Default 1-tap onboarding bundle must NEVER include ModelRole.OVERLAY across any EngramChoice
+        for (choice in EngramChoice.entries) {
+            val bundle = ModelCatalog.resolveOnboardingBundle(
+                catalog = ModelCatalog.defaultArtifacts,
+                engramChoice = choice,
+                includeDflash2 = true,
+                includeVision = true,
+            )
+            assertFalse(
+                "Onboarding bundle for $choice must exclude optional OVERLAY",
+                bundle.any { it.role == ModelRole.OVERLAY },
+            )
+        }
+
+        // Manifest JSON merges sibling .q4sc.json entry onto its parent .q4sc overlay artifact
+        val manifestJson = """
+            {
+              "files": [
+                {
+                  "id": "swift_v4",
+                  "name": "Swift-Qwen4 Overlay",
+                  "filename": "swift_attn_overlay_v4.q4sc",
+                  "role": "overlay",
+                  "size_bytes": 1088552960,
+                  "sha256": "99a5bae5f57e37a394558af0ea2862e042893f95c7829bf65eeef476ef8b09ea",
+                  "required": false,
+                  "recommended": false
+                },
+                {
+                  "id": "swift_v4_json",
+                  "filename": "swift_attn_overlay_v4.q4sc.json",
+                  "role": "other",
+                  "size_bytes": 101119,
+                  "sha256": "c10ad45788d90eede45c037d20ceb54db6554e57e1acc31adeefec7313c73747"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = ModelCatalog.parseManifestJson(manifestJson)
+        assertEquals(1, parsed.size)
+        assertEquals(ModelRole.OVERLAY, parsed[0].role)
+        assertEquals("swift_attn_overlay_v4.q4sc.json", parsed[0].companionFilename)
+        assertEquals(101_119L, parsed[0].companionSizeBytes)
+        assertEquals("c10ad45788d90eede45c037d20ceb54db6554e57e1acc31adeefec7313c73747", parsed[0].companionSha256)
+    }
+
+    @Test
+    fun v11PreferencesClampingAndTop16PhysicalRamGuard() {
+        // Prefix cache RAM LRU slots: -1 = Auto, 0 = Disk-only, 1..2 = Explicit
+        assertEquals(HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO, HarmonyPreferences.clampPrefixCacheRamSlots(-99))
+        assertEquals(HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO, HarmonyPreferences.clampPrefixCacheRamSlots(-1))
+        assertEquals(0, HarmonyPreferences.clampPrefixCacheRamSlots(0))
+        assertEquals(1, HarmonyPreferences.clampPrefixCacheRamSlots(1))
+        assertEquals(2, HarmonyPreferences.clampPrefixCacheRamSlots(2))
+        assertEquals(2, HarmonyPreferences.clampPrefixCacheRamSlots(8))
+
+        // 16 GB High-Reasoning Top-16 physical DRAM guard (>= 14,500 MiB)
+        assertFalse(HarmonyPreferences.isTop16Allowed(11_776L))
+        assertFalse(HarmonyPreferences.isTop16Allowed(14_499L))
+        assertTrue(HarmonyPreferences.isTop16Allowed(14_500L))
+        assertTrue(HarmonyPreferences.isTop16Allowed(15_872L))
+
+        assertEquals(8, HarmonyPreferences.resolveEffectiveMoeTopK(16, memTotalMb = 12_000L))
+        assertEquals(16, HarmonyPreferences.resolveEffectiveMoeTopK(16, memTotalMb = 15_872L))
+        assertEquals(8, HarmonyPreferences.resolveEffectiveMoeTopK(8, memTotalMb = 15_872L))
+        assertEquals(8, HarmonyPreferences.resolveEffectiveMoeTopK(12, memTotalMb = 15_872L))
+
+        // Vulkan 1.4 prefill GPU share clamping (0..80, default 55, UI presets)
+        assertEquals(55, HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE)
+        assertEquals(listOf(0, 35, 50, 55, 65), HarmonyPreferences.PREFILL_GPU_SHARE_PRESETS)
+        assertEquals(0, HarmonyPreferences.clampPrefillGpuShare(-10))
+        assertEquals(55, HarmonyPreferences.clampPrefillGpuShare(55))
+        assertEquals(80, HarmonyPreferences.clampPrefillGpuShare(100))
+    }
+
+    @Test
+    fun v11EngineEnvPlanWiresOverlayRamLruTop16AndGpuShareFailClosed() {
+        val dir = tempFolder.newFolder("overlay_env_test")
+        val q4sc = File(dir, "swift_attn_overlay_v4.q4sc").apply { writeBytes(ByteArray(128) { 1 }) }
+        val q4scJson = File(dir, "swift_attn_overlay_v4.q4sc.json")
+
+        // Fail-closed: .q4sc without companion .q4sc.json MUST NOT set HARMONY_DENSE_OVERLAY!
+        assertFalse(ModelRepository.isOverlayReady(q4sc))
+        val baseCfg = HarmonyEngineService.StartConfig(
+            modelPath = "/tmp/model.q4rm",
+            engramPath = "",
+            tokenizerPath = "/tmp/tokenizer.q4t",
+            dflash2Path = "",
+            visionPath = "",
+            bindHost = "127.0.0.1",
+            port = 8080,
+            apiKey = "",
+            maxContext = 32_768,
+            ramBudgetMb = 0,
+            enableShortlist = true,
+            moeTier2Mode = "dma40",
+            denseOverlayPath = q4sc.absolutePath,
+            prefixCacheRamSlots = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+            moeTopK = 16,
+            prefillGpuShare = 55,
+        )
+        val planMissingJson12Gb = HarmonyEngineService.buildV11EnvPlan(baseCfg, memTotalMb = 11_800L)
+        assertNull("Missing .q4sc.json must fail-closed to unset", planMissingJson12Gb[HarmonyEngineService.ENV_DENSE_OVERLAY])
+        assertNull("Auto RAM slots (-1) must unset env for native auto", planMissingJson12Gb[HarmonyEngineService.ENV_PREFIX_CACHE_RAM_SLOTS])
+        assertNull("12 GB phone must block Top-16 and unset HARMONY_MOE_TOP_K", planMissingJson12Gb[HarmonyEngineService.ENV_MOE_TOP_K])
+        assertEquals("55", planMissingJson12Gb[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+
+        // Once companion .q4sc.json is present + 16 GB RAM + explicit RAM slots = 2 -> all env vars populated!
+        q4scJson.writeText("""{"tensors":[]}""")
+        assertTrue(ModelRepository.isOverlayReady(q4sc))
+        val planReady16Gb = HarmonyEngineService.buildV11EnvPlan(
+            baseCfg.copy(prefixCacheRamSlots = 2, prefillGpuShare = 65),
+            memTotalMb = 15_872L,
+        )
+        assertEquals(q4sc.absolutePath, planReady16Gb[HarmonyEngineService.ENV_DENSE_OVERLAY])
+        assertEquals("2", planReady16Gb[HarmonyEngineService.ENV_PREFIX_CACHE_RAM_SLOTS])
+        assertEquals("16", planReady16Gb[HarmonyEngineService.ENV_MOE_TOP_K])
+        assertEquals("65", planReady16Gb[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+
+        // Explicit Disk-Only (0) passes "0" cleanly
+        val planDiskOnly = HarmonyEngineService.buildV11EnvPlan(
+            baseCfg.copy(denseOverlayPath = "", prefixCacheRamSlots = 0, moeTopK = 8, prefillGpuShare = 0),
+            memTotalMb = 15_872L,
+        )
+        assertNull(planDiskOnly[HarmonyEngineService.ENV_DENSE_OVERLAY])
+        assertEquals("0", planDiskOnly[HarmonyEngineService.ENV_PREFIX_CACHE_RAM_SLOTS])
+        assertNull(planDiskOnly[HarmonyEngineService.ENV_MOE_TOP_K])
+        assertEquals("0", planDiskOnly[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+    }
+
+    @Test
+    fun prefixCacheInspectAndCleanupDeletesOnlyQ4pcArtifacts() {
+        val cacheDir = tempFolder.newFolder("prefix_cache")
+        val f1 = File(cacheDir, "abcd1234_527_system.q4pc").apply { writeBytes(ByteArray(4096) { 0x11 }) }
+        val f2 = File(cacheDir, "ef567890_547_prethink.q4pc").apply { writeBytes(ByteArray(8192) { 0x22 }) }
+        val tmp = File(cacheDir, "ef567890_547_prethink.q4pc.tmp.1234").apply { writeBytes(ByteArray(512)) }
+        val keep = File(cacheDir, "README.txt").apply { writeText("keep") }
+
+        val before = ModelRepository.inspectPrefixCacheDir(cacheDir)
+        assertEquals(3, before.fileCount)
+        assertEquals(4096L + 8192L + 512L, before.totalBytes)
+
+        val (removed, freed) = ModelRepository.clearPrefixCacheDir(cacheDir)
+        assertEquals(3, removed)
+        assertEquals(4096L + 8192L + 512L, freed)
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertFalse(tmp.exists())
+        assertTrue("Unrelated non-.q4pc files must remain untouched", keep.exists())
+
+        val after = ModelRepository.inspectPrefixCacheDir(cacheDir)
+        assertEquals(0, after.fileCount)
+        assertEquals(0L, after.totalBytes)
     }
 }

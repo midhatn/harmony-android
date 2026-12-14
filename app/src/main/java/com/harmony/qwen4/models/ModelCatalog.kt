@@ -11,6 +11,7 @@ enum class ModelRole(val wire: String, val label: String) {
     DFLASH2("dflash2", "DFlash2 Drafter (.q4d)"),
     TOKENIZER("tokenizer", "Tokenizer (.q4t)"),
     PROFILE("profile", "Routing Profile (.q4p)"),
+    OVERLAY("overlay", "Reasoning Overlay (.q4sc)"),
     OTHER("other", "Model Artifact");
 
     companion object {
@@ -23,6 +24,7 @@ enum class ModelRole(val wire: String, val label: String) {
                 filename.endsWith(".q4d", ignoreCase = true) -> DFLASH2
                 filename.endsWith(".q4t", ignoreCase = true) -> TOKENIZER
                 filename.endsWith(".q4p", ignoreCase = true) -> PROFILE
+                filename.endsWith(".q4sc", ignoreCase = true) -> OVERLAY
                 else -> OTHER
             }
         }
@@ -62,12 +64,35 @@ data class ModelArtifact(
     val required: Boolean = false,
     val recommended: Boolean = false,
     val mirrors: List<String> = emptyList(),
+    val companionFilename: String = "",
+    val companionSizeBytes: Long = 0L,
+    val companionSha256: String = "",
 ) {
     val downloadUrl: String
         get() = "${ModelCatalog.HF_BASE_URL}$filename"
 
     val candidateUrls: List<String>
         get() = (listOf(downloadUrl) + mirrors.filter { ModelCatalog.isAllowedDownloadUrl(it) }).distinct()
+
+    val companionArtifact: ModelArtifact?
+        get() = companionFilename.takeIf { it.isNotBlank() }?.let { cf ->
+            ModelArtifact(
+                id = "${id}_manifest",
+                name = "$name (Manifest)",
+                filename = cf,
+                role = ModelRole.OTHER,
+                sizeBytes = companionSizeBytes,
+                sha256 = companionSha256,
+                description = "Companion manifest required alongside $filename.",
+                required = false,
+                recommended = false,
+                mirrors = mirrors.mapNotNull { m ->
+                    val base = m.substringBeforeLast('/')
+                    val cand = "$base/$cf"
+                    cand.takeIf { ModelCatalog.isAllowedDownloadUrl(it) }
+                },
+            )
+        }
 }
 
 /**
@@ -175,6 +200,20 @@ object ModelCatalog {
             required = false,
             recommended = false,
         ),
+        ModelArtifact(
+            id = "swift_overlay_v4",
+            name = "Swift-Qwen4 Reasoning Overlay (+0 B RAM)",
+            filename = "swift_attn_overlay_v4.q4sc",
+            role = ModelRole.OVERLAY,
+            sizeBytes = 1_088_552_960L,
+            sha256 = "99a5bae5f57e37a394558af0ea2862e042893f95c7829bf65eeef476ef8b09ea",
+            description = "+0 B RAM · Shorter <think> chains · Higher DFlash2 acceptance. Optional V1.1 dense attention overlay streamed in-place on load (paired with swift_attn_overlay_v4.q4sc.json).",
+            required = false,
+            recommended = false,
+            companionFilename = "swift_attn_overlay_v4.q4sc.json",
+            companionSizeBytes = 101_119L,
+            companionSha256 = "c10ad45788d90eede45c037d20ceb54db6554e57e1acc31adeefec7313c73747",
+        ),
     )
 
     /**
@@ -232,6 +271,7 @@ object ModelCatalog {
             ?: return defaultArtifacts
 
         val parsed = mutableListOf<ModelArtifact>()
+        val companionsByParent = mutableMapOf<String, Triple<String, Long, String>>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val rawPath = item.optString("filename", item.optString("path", "")).trim()
@@ -240,14 +280,26 @@ object ModelCatalog {
             val url = "${HF_BASE_URL}$safeRel"
             if (!isAllowedDownloadUrl(url)) continue
             val filename = sanitizeFilename(safeRel)
+            val size = item.optLong("size_bytes", item.optLong("size", 0L)).coerceAtLeast(0L)
+            val sha = item.optString("sha256", "").trim().lowercase()
+            if (filename.endsWith(".q4sc.json", ignoreCase = true)) {
+                companionsByParent[filename.removeSuffix(".json").lowercase()] = Triple(filename, size, sha)
+                continue
+            }
             val role = ModelRole.fromWire(item.optString("role", ""), filename)
             val id = item.optString("id", filename.substringBeforeLast('.'))
             val name = item.optString("name", filename)
-            val size = item.optLong("size_bytes", item.optLong("size", 0L)).coerceAtLeast(0L)
-            val sha = item.optString("sha256", "").trim().lowercase()
             val desc = item.optString("description", role.label)
             val required = item.optBoolean("required", role == ModelRole.TRUNK || role == ModelRole.TOKENIZER)
             val recommended = item.optBoolean("recommended", required)
+            val explicitComp = item.optString("companion_filename", "").trim()
+            val compName = when {
+                explicitComp.isNotBlank() -> sanitizeFilename(explicitComp)
+                role == ModelRole.OVERLAY -> "$filename.json"
+                else -> ""
+            }
+            val compSize = item.optLong("companion_size_bytes", 0L).coerceAtLeast(0L)
+            val compSha = item.optString("companion_sha256", "").trim().lowercase()
             val mirrors = mutableListOf<String>()
             val mArr = item.optJSONArray("mirrors")
             if (mArr != null) {
@@ -269,8 +321,27 @@ object ModelCatalog {
                 required = required,
                 recommended = recommended,
                 mirrors = mirrors,
+                companionFilename = compName,
+                companionSizeBytes = compSize,
+                companionSha256 = compSha,
             )
         }
-        return if (parsed.isNotEmpty()) parsed else defaultArtifacts
+        val merged = parsed.map { art ->
+            if (art.role == ModelRole.OVERLAY) {
+                val c = companionsByParent[art.filename.lowercase()]
+                if (c != null) {
+                    art.copy(
+                        companionFilename = c.first,
+                        companionSizeBytes = if (c.second > 0L) c.second else art.companionSizeBytes,
+                        companionSha256 = c.third.ifBlank { art.companionSha256 },
+                    )
+                } else {
+                    art
+                }
+            } else {
+                art
+            }
+        }
+        return if (merged.isNotEmpty()) merged else defaultArtifacts
     }
 }

@@ -58,6 +58,7 @@ import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelDownloadWorker
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.PrefixCacheSummary
 import com.harmony.qwen4.models.StorageSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -141,6 +142,11 @@ data class HarmonyUiState(
     val catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts,
     val localFiles: List<LocalModelFile> = emptyList(),
     val storageSummary: StorageSummary = StorageSummary("", 0L, 0L, 0L),
+    val prefixCacheSummary: PrefixCacheSummary = PrefixCacheSummary("", 0, 0L),
+    val swiftOverlayEnabled: Boolean = false,
+    val prefixCacheRamSlots: Int = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+    val moeTopK: Int = HarmonyPreferences.DEFAULT_MOE_TOP_K,
+    val prefillGpuShare: Int = HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
     val downloads: Map<String, DownloadUiState> = emptyMap(),
     val wifiOnlyDownloads: Boolean = true,
     val onboardingEngram: EngramChoice = EngramChoice.Q4_FAST,
@@ -195,6 +201,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 customEndpointApiKey = prefs.customEndpointApiKey,
                 selectedModelFile = prefs.selectedModelFile,
                 customExternalModelDir = prefs.customExternalModelDir,
+                swiftOverlayEnabled = prefs.swiftOverlayEnabled,
+                prefixCacheRamSlots = prefs.prefixCacheRamSlots,
+                moeTopK = HarmonyPreferences.resolveEffectiveMoeTopK(prefs.moeTopK, mem.memTotalMb),
+                prefillGpuShare = prefs.prefillGpuShare,
                 disclaimerAccepted = prefs.disclaimerAccepted,
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
                 memTotalMb = mem.memTotalMb,
@@ -594,12 +604,63 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun applyMaxContextAndRestart(tokens: Int) {
         setMaxContext(tokens)
-        if (_ui.value.telemetry.running) {
+        applyEngineSettingsAndRestart()
+    }
+
+    fun applyEngineSettingsAndRestart() {
+        if (_ui.value.telemetry.running && !_ui.value.telemetry.attachedExternal) {
             viewModelScope.launch {
                 stopEngine()
                 delay(600L)
                 startEngine()
             }
+        }
+    }
+
+    fun setSwiftOverlayEnabled(enabled: Boolean) {
+        prefs.swiftOverlayEnabled = enabled
+        _ui.update { it.copy(swiftOverlayEnabled = enabled) }
+    }
+
+    fun setPrefixCacheRamSlots(slots: Int) {
+        val clamped = HarmonyPreferences.clampPrefixCacheRamSlots(slots)
+        prefs.prefixCacheRamSlots = clamped
+        _ui.update { it.copy(prefixCacheRamSlots = clamped) }
+    }
+
+    fun setMoeTopK(topK: Int) {
+        val effective = HarmonyPreferences.resolveEffectiveMoeTopK(topK, _ui.value.memTotalMb)
+        prefs.moeTopK = effective
+        _ui.update { it.copy(moeTopK = effective) }
+    }
+
+    fun setPrefillGpuShare(pct: Int) {
+        val clamped = HarmonyPreferences.clampPrefillGpuShare(pct)
+        prefs.prefillGpuShare = clamped
+        _ui.update { it.copy(prefillGpuShare = clamped) }
+    }
+
+    fun clearPrefixCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = _ui.value
+            if (cur.telemetry.running && cur.telemetry.attachedExternal) {
+                val msg = "Stop the external daemon first before clearing prefix_cache."
+                _ui.update { it.copy(verifyBanner = msg, engineStatusBanner = msg) }
+                return@launch
+            }
+            if (cur.telemetry.running) {
+                withContext(Dispatchers.Main) { stopEngine() }
+                delay(600L)
+            }
+            val (count, freed) = repo.clearPrefixCache(prefs)
+            val mb = freed / (1024.0 * 1024.0)
+            val msg = if (count > 0) {
+                String.format("Cleared %d prefix cache file(s), reclaimed %.1f MiB.", count, mb)
+            } else {
+                "Prefix cache is already empty."
+            }
+            _ui.update { it.copy(verifyBanner = msg, engineStatusBanner = msg) }
+            refreshLocalModels()
         }
     }
 
@@ -1373,6 +1434,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val files = repo.listLocalFiles(prefs.customExternalModelDir)
             val activeNames = _ui.value.downloads.keys
             val storage = repo.getStorageSummary(activeNames)
+            val pcSummary = repo.getPrefixCacheSummary(prefs)
             var sel = prefs.selectedModelFile
             if (sel.isBlank()) {
                 sel = files.firstOrNull { it.role == ModelRole.TRUNK && !it.isPartial }?.file?.name.orEmpty()
@@ -1382,6 +1444,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     localFiles = files,
                     storageSummary = storage,
+                    prefixCacheSummary = pcSummary,
                     selectedModelFile = sel,
                 )
             }
@@ -1597,7 +1660,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val keyHint = if (s.apiKey.isNotBlank()) s.apiKey else "harmony-local"
         val model = s.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }
         return """
-            # Python OpenAI SDK (Termux / local client)
+            # Python OpenAI SDK (Termux / Hermes / DeepConf & local RSI loops)
+            # Supports Sticky L0 System-Prompt Prefix Caching (26-71x faster warm TTFT)
+            # and OpenAI logprobs=True / top_logprobs=0..5 (0% overhead when False).
             from openai import OpenAI
 
             client = OpenAI(
@@ -1606,7 +1671,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             resp = client.chat.completions.create(
                 model="$model",
-                messages=[{"role": "user", "content": "Hello from Termux!"}],
+                messages=[
+                    {"role": "system", "content": "You are a concise on-device coding assistant."},
+                    {"role": "user", "content": "Hello from Termux!"},
+                ],
+                logprobs=True,
+                top_logprobs=3,
                 extra_body={"reasoning_effort": "${s.reasoningEffort}"},
                 stream=True,
             )
