@@ -99,7 +99,7 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getString(KEY_ACTIVE_CONV_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_CONV_ID, value).apply()
 
-    // V1.1 engine knobs (wired cleanly via Os.setenv/unsetenv in :engine; 0 JNI ABI changes)
+    // V1.1 / v0.4.0 Wave-13B / 14C-1 / 15B engine knobs (0 JNI ABI changes)
     var swiftOverlayEnabled: Boolean
         get() = prefs.getBoolean(KEY_SWIFT_OVERLAY_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_SWIFT_OVERLAY_ENABLED, value).apply()
@@ -115,6 +115,26 @@ class HarmonyPreferences(context: Context) {
     var prefillGpuShare: Int
         get() = clampPrefillGpuShare(prefs.getInt(KEY_PREFILL_GPU_SHARE, DEFAULT_PREFILL_GPU_SHARE))
         set(value) = prefs.edit().putInt(KEY_PREFILL_GPU_SHARE, clampPrefillGpuShare(value)).apply()
+
+    var draftAdaptiveEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DRAFT_ADAPTIVE_ENABLED, DEFAULT_DRAFT_ADAPTIVE)
+        set(value) = prefs.edit().putBoolean(KEY_DRAFT_ADAPTIVE_ENABLED, value).apply()
+
+    var draftTreeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DRAFT_TREE_ENABLED, DEFAULT_DRAFT_TREE)
+        set(value) = prefs.edit().putBoolean(KEY_DRAFT_TREE_ENABLED, value).apply()
+
+    var typingPrewarmEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TYPING_PREWARM_ENABLED, DEFAULT_TYPING_PREWARM)
+        set(value) = prefs.edit().putBoolean(KEY_TYPING_PREWARM_ENABLED, value).apply()
+
+    var stateCacheEnabled: Boolean
+        get() = prefs.getBoolean(KEY_STATE_CACHE_ENABLED, DEFAULT_STATE_CACHE_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_STATE_CACHE_ENABLED, value).apply()
+
+    var twoPassPrefillEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TWO_PASS_PREFILL_ENABLED, DEFAULT_TWO_PASS_PREFILL)
+        set(value) = prefs.edit().putBoolean(KEY_TWO_PASS_PREFILL_ENABLED, value).apply()
 
     var rsiPresetName: String
         get() = prefs.getString(KEY_RSI_PRESET, RsiPreset.OFF.name) ?: RsiPreset.OFF.name
@@ -156,6 +176,20 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_PREFILL_GPU_SHARE = 55
         const val MAX_PREFILL_GPU_SHARE = 80
         val PREFILL_GPU_SHARE_PRESETS: List<Int> = listOf(0, 35, 50, 55, 65)
+        const val DEFAULT_DRAFT_ADAPTIVE = false
+        const val DEFAULT_DRAFT_TREE = false
+        const val DEFAULT_TYPING_PREWARM = true
+        const val DEFAULT_STATE_CACHE_ENABLED = false
+        const val DEFAULT_STATE_CACHE_MAX_MB = 2048
+        const val DEFAULT_TWO_PASS_PREFILL = false
+        const val DEFAULT_TWO_PASS_K_SUPER = 512
+        const val TYPING_PREWARM_DEBOUNCE_MS = 350L
+        const val TYPING_PREWARM_MIN_CHARS = 24
+
+        fun clampTwoPassKSuper(kSuper: Int): Int =
+            if (kSuper == 1024) 1024 else DEFAULT_TWO_PASS_K_SUPER
+
+        fun clampStateCacheMaxMb(maxMb: Int): Int = maxMb.coerceIn(64, 16_384)
 
         fun clampMaxContext(tokens: Int): Int = tokens.coerceIn(MIN_CONTEXT, MAX_CONTEXT_LIMIT)
 
@@ -205,6 +239,11 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_V4_MIGRATION_DISMISSED = "v4_migration_dismissed"
         private const val KEY_CUSTOM_PROFILES_JSON = "custom_profiles_json"
         private const val KEY_ACTIVE_CUSTOM_PROFILE_ID = "active_custom_profile_id"
+        private const val KEY_DRAFT_ADAPTIVE_ENABLED = "draft_adaptive_enabled"
+        private const val KEY_DRAFT_TREE_ENABLED = "draft_tree_enabled"
+        private const val KEY_TYPING_PREWARM_ENABLED = "typing_prewarm_enabled"
+        private const val KEY_STATE_CACHE_ENABLED = "state_cache_enabled"
+        private const val KEY_TWO_PASS_PREFILL_ENABLED = "two_pass_prefill_enabled"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

@@ -7,16 +7,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 enum class EndpointMode(val label: String) {
     LOCAL_NPU("Local NPU"),
@@ -110,6 +116,24 @@ sealed interface ChatStreamEvent {
     data class Error(val message: String) : ChatStreamEvent
 }
 
+data class PrewarmResult(
+    val httpCode: Int,
+    val status: String,
+    val reason: String = "",
+    val warmedTokens: Int = 0,
+    val targetTokens: Int = 0,
+    val matchedTokens: Int = 0,
+    val diskBytesWritten: Long = 0L,
+    val silentSkip: Boolean = false,
+    val cancelled: Boolean = false,
+) {
+    val isSuccess: Boolean
+        get() = httpCode == 200 && (status == "ok" || status == "already_cached")
+
+    val isSilentNonError: Boolean
+        get() = httpCode == 200 || httpCode == 202 || silentSkip || cancelled
+}
+
 /**
  * Generalized OpenAI HTTP/SSE client speaking to Harmony `:engine` (`LOCAL_NPU`),
  * user-supplied HTTPS OpenAI servers (`CUSTOM_URL`), or zero-download interactive
@@ -120,6 +144,12 @@ class HarmonyApiClient {
     private val shortClient = OkHttpClient.Builder()
         .connectTimeout(500, TimeUnit.MILLISECONDS)
         .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val prewarmClient = OkHttpClient.Builder()
+        .connectTimeout(500, TimeUnit.MILLISECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
         .build()
 
     private val streamClient = OkHttpClient.Builder()
@@ -175,6 +205,69 @@ class HarmonyApiClient {
         }
     }
 
+    /**
+     * Wave-15B RAM-only typing pre-warm (`POST /api/prewarm`, `0 B` flash wear).
+     * Strictly cancellable: cancelling the coroutine immediately aborts the underlying OkHttp call.
+     * HTTP `202` (busy / thermal / low_memory / cancelled) and transport cancellations return silently
+     * with `isSilentNonError == true` so the UI never displays an error toast.
+     */
+    suspend fun sendPrewarm(
+        port: Int,
+        apiKey: String = "",
+        messages: List<WireChatMessage>,
+        draftText: String,
+        reasoningEffort: String,
+        priority: String = "typing",
+        baseUrlOverride: String? = null,
+    ): PrewarmResult = withContext(Dispatchers.IO) {
+        val payload = buildPrewarmRequestJson(
+            messages = messages,
+            draftText = draftText,
+            reasoningEffort = reasoningEffort,
+            priority = priority,
+        )
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        val req = Request.Builder()
+            .url("$root/api/prewarm")
+            .applyAuth(apiKey)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        suspendCancellableCoroutine { cont ->
+            val call = prewarmClient.newCall(req)
+            cont.invokeOnCancellation {
+                call.cancel()
+            }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!cont.isActive) return
+                        val wasCancelled = call.isCanceled()
+                        cont.resume(
+                            PrewarmResult(
+                                httpCode = 0,
+                                status = if (wasCancelled) "cancelled" else "unavailable",
+                                reason = if (wasCancelled) "client_cancelled" else (e.message ?: "io_error"),
+                                silentSkip = true,
+                                cancelled = wasCancelled,
+                            ),
+                        )
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val parsed = response.use { resp ->
+                            val rawBody = runCatching { resp.body?.string() }.getOrNull()
+                            parsePrewarmResponse(resp.code, rawBody)
+                        }
+                        if (cont.isActive) {
+                            cont.resume(parsed)
+                        }
+                    }
+                },
+            )
+        }
+    }
+
     fun streamChatCompletion(
         endpoint: EndpointConfig,
         model: String,
@@ -186,6 +279,8 @@ class HarmonyApiClient {
         visionMaxTokens: Int? = null,
         includeLogprobs: Boolean = false,
         topLogprobs: Int = 3,
+        draftAdaptive: Boolean = false,
+        draftTree: Boolean = false,
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -208,6 +303,9 @@ class HarmonyApiClient {
                 visionMaxTokens = visionMaxTokens,
                 includeLogprobs = includeLogprobs,
                 topLogprobs = topLogprobs,
+                draftAdaptive = draftAdaptive,
+                draftTree = draftTree,
+                includeHarmonyExtensions = endpoint.mode == EndpointMode.LOCAL_NPU,
             )
             val req = Request.Builder()
                 .url(endpoint.chatCompletionsUrl)
@@ -345,6 +443,9 @@ class HarmonyApiClient {
             visionMaxTokens: Int? = null,
             includeLogprobs: Boolean = false,
             topLogprobs: Int = 3,
+            draftAdaptive: Boolean = false,
+            draftTree: Boolean = false,
+            includeHarmonyExtensions: Boolean = true,
         ): String {
             val msgsArr = JSONArray()
             for (m in messages) {
@@ -415,9 +516,86 @@ class HarmonyApiClient {
                     put("logprobs", true)
                     put("top_logprobs", topLogprobs.coerceIn(0, 5))
                 }
+                if (includeHarmonyExtensions) {
+                    put("draft_adaptive", draftAdaptive)
+                    put("draft_tree", draftTree)
+                }
                 put("max_tokens", maxTokens)
                 put("temperature", temperature)
             }.toString()
+        }
+
+        /**
+         * Builds the exact JSON payload accepted by native `POST /api/prewarm` (`src/http_server.c`):
+         * prior text-only `messages`, current composer `draft_text`, `priority` (`"typing"`),
+         * and matching `reasoning_effort`.
+         */
+        fun buildPrewarmRequestJson(
+            messages: List<WireChatMessage>,
+            draftText: String,
+            reasoningEffort: String,
+            priority: String = "typing",
+        ): String {
+            val msgsArr = JSONArray()
+            for (m in messages) {
+                if (m.attachments.isNotEmpty()) continue
+                if (m.content.isBlank()) continue
+                msgsArr.put(
+                    JSONObject().apply {
+                        put("role", m.role)
+                        put("content", m.content)
+                    },
+                )
+            }
+            val safePriority = when (priority.lowercase()) {
+                "idle", "explicit" -> priority.lowercase()
+                else -> "typing"
+            }
+            return JSONObject().apply {
+                put("priority", safePriority)
+                put("reasoning_effort", reasoningEffort.lowercase())
+                put("messages", msgsArr)
+                if (draftText.isNotBlank()) {
+                    put("draft_text", draftText)
+                }
+            }.toString()
+        }
+
+        /**
+         * Parses `POST /api/prewarm` HTTP `200` and `202` JSON bodies without throwing.
+         * HTTP `202` (`busy`, `skipped`/`thermal`, `skipped`/`low_memory`, `cancelled`) is treated
+         * strictly as a silent non-error skip (`silentSkip = true`, zero error toast).
+         */
+        fun parsePrewarmResponse(httpCode: Int, rawBody: String?): PrewarmResult {
+            val obj = try {
+                if (!rawBody.isNullOrBlank()) JSONObject(rawBody) else null
+            } catch (_: Throwable) {
+                null
+            }
+            val defaultStatus = when (httpCode) {
+                200 -> "ok"
+                202 -> "busy"
+                else -> "http_$httpCode"
+            }
+            val status = obj?.optString("status", defaultStatus)?.ifBlank { defaultStatus } ?: defaultStatus
+            val reason = obj?.optString("reason", "") ?: ""
+            val warmed = obj?.optInt("warmed_tokens", 0)?.coerceAtLeast(0) ?: 0
+            val target = obj?.optInt("target_tokens", 0)?.coerceAtLeast(0) ?: 0
+            val matched = obj?.optInt("matched_tokens", 0)?.coerceAtLeast(0) ?: 0
+            val diskBytes = obj?.optLong("disk_bytes_written", 0L)?.coerceAtLeast(0L) ?: 0L
+            val isCancelled = status.equals("cancelled", ignoreCase = true)
+            val isSilent = httpCode == 202 || isCancelled || status.equals("skipped", ignoreCase = true) || status.equals("busy", ignoreCase = true)
+            return PrewarmResult(
+                httpCode = httpCode,
+                status = status,
+                reason = reason,
+                warmedTokens = warmed,
+                targetTokens = target,
+                matchedTokens = matched,
+                diskBytesWritten = diskBytes,
+                silentSkip = isSilent,
+                cancelled = isCancelled,
+            )
         }
 
         fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> {

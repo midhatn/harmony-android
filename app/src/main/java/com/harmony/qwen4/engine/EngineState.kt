@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 data class EngineTelemetry(
     val running: Boolean = false,
@@ -26,6 +27,13 @@ data class EngineTelemetry(
     val lastWriteTps: Double = 0.0,
     val lastReadTps: Double = 0.0,
     val lastZeroMissTps: Double = 0.0,
+    val adaptiveK4Cycles: Long = 0L,
+    val adaptiveK6Cycles: Long = 0L,
+    val adaptiveK8Cycles: Long = 0L,
+    val emaPHat: Double = 0.0,
+    val treeCycles: Long = 0L,
+    val treeForkHits: Long = 0L,
+    val treeMeanForks: Double = 0.0,
     val engramOdirect: Boolean = false,
     val dspAvailable: Boolean = false,
     val visionLoaded: Boolean = false,
@@ -36,6 +44,73 @@ data class EngineTelemetry(
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
+
+    val totalAdaptiveCycles: Long
+        get() = (adaptiveK4Cycles.coerceAtLeast(0L) +
+            adaptiveK6Cycles.coerceAtLeast(0L) +
+            adaptiveK8Cycles.coerceAtLeast(0L))
+
+    val hasAdaptiveStats: Boolean
+        get() = totalAdaptiveCycles > 0L
+
+    val hasTreeStats: Boolean
+        get() = treeCycles > 0L
+
+    fun formatAdaptiveCompact(): String {
+        if (!hasAdaptiveStats) return ""
+        val pClamped = emaPHat.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 1.0) ?: 0.0
+        return String.format(
+            Locale.US,
+            "K4/6/8 %d/%d/%d (p=%.2f)",
+            adaptiveK4Cycles,
+            adaptiveK6Cycles,
+            adaptiveK8Cycles,
+            pClamped,
+        )
+    }
+
+    fun formatAdaptiveDiagnostics(): String {
+        if (!hasAdaptiveStats) return "Inactive (fixed K)"
+        val pClamped = emaPHat.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 1.0) ?: 0.0
+        return String.format(
+            Locale.US,
+            "K4=%d · K6=%d · K8=%d · ema_p_hat=%.3f",
+            adaptiveK4Cycles,
+            adaptiveK6Cycles,
+            adaptiveK8Cycles,
+            pClamped,
+        )
+    }
+
+    fun formatTreeCompact(): String {
+        if (!hasTreeStats) return ""
+        val fClamped = treeMeanForks.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 2.0) ?: 0.0
+        return String.format(
+            Locale.US,
+            "Tree %d/%d (%.2ff)",
+            treeForkHits,
+            treeCycles,
+            fClamped,
+        )
+    }
+
+    fun formatTreeDiagnostics(): String {
+        if (!hasTreeStats) return "Inactive (linear)"
+        val fClamped = treeMeanForks.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 2.0) ?: 0.0
+        return String.format(
+            Locale.US,
+            "cycles=%d · fork_hits=%d · mean_forks=%.2f",
+            treeCycles,
+            treeForkHits,
+            fClamped,
+        )
+    }
+
+    fun formatSpecTelemetryCompact(): String {
+        return listOf(formatAdaptiveCompact(), formatTreeCompact())
+            .filter { it.isNotEmpty() }
+            .joinToString(" · ")
+    }
 
     companion object {
         fun fromJson(json: String, fallbackPort: Int = 8080, fallbackHost: String = "127.0.0.1"): EngineTelemetry {
@@ -67,6 +142,17 @@ data class EngineTelemetry(
                     lastWriteTps = obj.optDouble("last_write_tps", obj.optDouble("write_tok_s", 0.0)),
                     lastReadTps = obj.optDouble("last_read_tps", obj.optDouble("read_tok_s", 0.0)),
                     lastZeroMissTps = obj.optDouble("last_zero_miss_tps", obj.optDouble("zero_miss_tok_s", 0.0)),
+                    adaptiveK4Cycles = obj.optLong("adaptive_k4_cycles", 0L).coerceAtLeast(0L),
+                    adaptiveK6Cycles = obj.optLong("adaptive_k6_cycles", 0L).coerceAtLeast(0L),
+                    adaptiveK8Cycles = obj.optLong("adaptive_k8_cycles", 0L).coerceAtLeast(0L),
+                    emaPHat = obj.optDouble("ema_p_hat", 0.0)
+                        .takeIf { !it.isNaN() && !it.isInfinite() }
+                        ?.coerceIn(0.0, 1.0) ?: 0.0,
+                    treeCycles = obj.optLong("tree_cycles", 0L).coerceAtLeast(0L),
+                    treeForkHits = obj.optLong("tree_fork_hits", 0L).coerceAtLeast(0L),
+                    treeMeanForks = obj.optDouble("tree_mean_forks", 0.0)
+                        .takeIf { !it.isNaN() && !it.isInfinite() }
+                        ?.coerceIn(0.0, 2.0) ?: 0.0,
                     engramOdirect = obj.optBoolean("engram_odirect", obj.optBoolean("engram_o_direct", false)),
                     dspAvailable = obj.optBoolean(
                         "dsp_available",

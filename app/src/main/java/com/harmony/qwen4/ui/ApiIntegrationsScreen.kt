@@ -277,6 +277,9 @@ fun ApiIntegrationsScreen(
             val overlayDownload = matchingOverlayArtifact?.let { state.downloads[it.filename] }
             val top16Allowed = HarmonyPreferences.isTop16Allowed(state.memTotalMb)
             val pcBytesMb = state.prefixCacheSummary.totalBytes / (1024.0 * 1024.0)
+            val stBytesMb = state.stateCacheSummary.totalBytes / (1024.0 * 1024.0)
+            val totalSessionFiles = state.prefixCacheSummary.fileCount + state.stateCacheSummary.fileCount
+            val totalSessionMb = pcBytesMb + stBytesMb
 
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -478,15 +481,206 @@ fun ApiIntegrationsScreen(
                         }
                     }
 
+                    // Adaptive Speculative Depth (Wave-14C-1 EMA K in {4,6,8})
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Adaptive Speculative Depth (K=4/6/8)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (state.telemetry.hasAdaptiveStats) {
+                                    "EMA-adaptive DFlash2 depth · ${state.telemetry.formatAdaptiveCompact()}"
+                                } else {
+                                    "Dynamically tunes DFlash2 draft depth K ∈ {4,6,8} from live acceptance EMA (default: Off)."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.draftAdaptiveEnabled,
+                            onCheckedChange = { enabled ->
+                                vm.setDraftAdaptiveEnabled(enabled)
+                                onToast("Adaptive Speculative Depth (K=4/6/8) ${if (enabled) "enabled" else "disabled"}")
+                            },
+                        )
+                    }
+
+                    // Spine-Tree Speculation (Wave-14C-2 Confidence-Adaptive 1-2 Fork K=8 Tree, +0 B DDR)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Spine-Tree Speculation (K=8 Forks)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (state.telemetry.hasTreeStats) {
+                                    "1–2 confidence-adaptive forks (+0 B DDR) · ${state.telemetry.formatTreeCompact()}"
+                                } else {
+                                    "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K on older DSP builds (default: Off)."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.draftTreeEnabled,
+                            onCheckedChange = { enabled ->
+                                vm.setDraftTreeEnabled(enabled)
+                                onToast("Spine-Tree Speculation (K=8 Forks) ${if (enabled) "enabled" else "disabled"}")
+                            },
+                        )
+                    }
+
+                    // RAM-Only Typing Pre-Warm (Wave-15B POST /api/prewarm, 0 B flash wear)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Typing Pre-Warm (RAM-Only)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "0 B flash wear · Prefills idle drafts after 350 ms (>=24 chars) into L1 RAM LRU; cancels immediately on Send.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.typingPrewarmEnabled,
+                            onCheckedChange = { enabled ->
+                                vm.setTypingPrewarmEnabled(enabled)
+                                onToast("Typing Pre-Warm (0 B flash wear) ${if (enabled) "enabled" else "disabled"}")
+                            },
+                        )
+                    }
+
+                    // Instant Session Resume (.q4state v2 Opt-In SSD Prefix Cache + Clear Session Cache)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Instant Session Resume (.q4state Cache)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Opt-in 2 GiB SSD prefix tree cache (<cache>/q4state); 0 B disk writes when Off (restart engine to apply).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.stateCacheEnabled,
+                                onCheckedChange = { enabled ->
+                                    vm.setStateCacheEnabled(enabled)
+                                    onToast(
+                                        if (state.telemetry.running) {
+                                            "Instant Session Resume updated — tap Apply & Restart Engine"
+                                        } else {
+                                            "Instant Session Resume (.q4state) ${if (enabled) "enabled" else "disabled"}"
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (totalSessionFiles > 0) {
+                                    String.format(
+                                        "Session cache: %d file(s) (%d .q4state, %d .q4pc · %.1f MiB)",
+                                        totalSessionFiles,
+                                        state.stateCacheSummary.fileCount,
+                                        state.prefixCacheSummary.fileCount,
+                                        totalSessionMb,
+                                    )
+                                } else {
+                                    "Session cache: empty (0 B on disk)"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    vm.clearSessionCache()
+                                    onToast("Clearing session cache (.q4state & .q4pc)…")
+                                },
+                                enabled = totalSessionFiles > 0,
+                            ) {
+                                Text("Clear Session Cache")
+                            }
+                        }
+                    }
+
+                    // Two-Pass Ultra Prefill (Wave-13B Experimental Solo-NPU K=512)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Two-Pass Ultra Prefill (K=512)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "Experimental Solo-NPU layer-major super-chunk prefill (K=512, GPU share forced to 0%; restart engine to apply).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.twoPassPrefillEnabled,
+                            onCheckedChange = { enabled ->
+                                vm.setTwoPassPrefillEnabled(enabled)
+                                onToast(
+                                    if (state.telemetry.running) {
+                                        "Two-Pass Ultra Prefill updated — tap Apply & Restart Engine"
+                                    } else {
+                                        "Two-Pass Ultra Prefill (K=512) ${if (enabled) "enabled" else "disabled"}"
+                                    },
+                                )
+                            },
+                        )
+                    }
+
                     // Vulkan 1.4 Prefill GPU Share (HARMONY_PREFILL_GPU_SHARE)
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "Vulkan 1.4 Prefill GPU Share (${state.prefillGpuShare}%)",
+                            text = if (state.twoPassPrefillEnabled) {
+                                "Vulkan 1.4 Prefill GPU Share (0% · Two-Pass Solo NPU)"
+                            } else {
+                                "Vulkan 1.4 Prefill GPU Share (${state.prefillGpuShare}%)"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "Splits long-prompt MoE prefill across Adreno 840 Vulkan 1.4 + Hexagon v81 NPU (default: 55%).",
+                            text = if (state.twoPassPrefillEnabled) {
+                                "Overridden to 0% (Solo NPU) while Two-Pass Ultra Prefill (K=512) is active."
+                            } else {
+                                "Splits long-prompt MoE prefill across Adreno 840 Vulkan 1.4 + Hexagon v81 NPU (default: 55%)."
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -823,6 +1017,20 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (state.telemetry.hasAdaptiveStats) {
+                                Text(
+                                    text = "Adaptive Spec: ${state.telemetry.formatAdaptiveDiagnostics()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                            if (state.telemetry.hasTreeStats) {
+                                Text(
+                                    text = "Spine Tree: ${state.telemetry.formatTreeDiagnostics()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
                         }
                     }
                     Text(

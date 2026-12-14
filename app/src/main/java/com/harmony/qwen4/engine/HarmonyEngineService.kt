@@ -222,7 +222,10 @@ class HarmonyEngineService : Service() {
             broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
 
             attachedExternal = false
-            // Apply V1.1 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
+            if (cfg.stateCacheEnabled && cfg.stateCacheDir.isNotBlank()) {
+                runCatching { File(cfg.stateCacheDir).mkdirs() }
+            }
+            // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
             applyV11Environment(cfg, memInfo.memTotalMb)
             val rc = HarmonyNative.safeStartServer(
                 modelPath = modelFile.absolutePath,
@@ -579,6 +582,11 @@ class HarmonyEngineService : Service() {
         val prefixCacheRamSlots: Int = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
         val moeTopK: Int = HarmonyPreferences.DEFAULT_MOE_TOP_K,
         val prefillGpuShare: Int = HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
+        val stateCacheEnabled: Boolean = HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED,
+        val stateCacheDir: String = "",
+        val stateCacheMaxMb: Int = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
+        val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
+        val twoPassKSuper: Int = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -623,6 +631,23 @@ class HarmonyEngineService : Service() {
                         intent?.getIntExtra(EXTRA_PREFILL_GPU_SHARE, HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE)
                             ?: HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
                     ),
+                    stateCacheEnabled = intent?.getBooleanExtra(
+                        EXTRA_STATE_CACHE_ENABLED,
+                        HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED,
+                    ) ?: HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED,
+                    stateCacheDir = intent?.getStringExtra(EXTRA_STATE_CACHE_DIR) ?: "",
+                    stateCacheMaxMb = HarmonyPreferences.clampStateCacheMaxMb(
+                        intent?.getIntExtra(EXTRA_STATE_CACHE_MAX_MB, HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB)
+                            ?: HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
+                    ),
+                    twoPassPrefillEnabled = intent?.getBooleanExtra(
+                        EXTRA_TWO_PASS_PREFILL_ENABLED,
+                        HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
+                    ) ?: HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
+                    twoPassKSuper = HarmonyPreferences.clampTwoPassKSuper(
+                        intent?.getIntExtra(EXTRA_TWO_PASS_K_SUPER, HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
+                            ?: HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
+                    ),
                 )
             }
         }
@@ -659,6 +684,11 @@ class HarmonyEngineService : Service() {
         const val EXTRA_PREFIX_CACHE_RAM_SLOTS = "extra_prefix_cache_ram_slots"
         const val EXTRA_MOE_TOP_K = "extra_moe_top_k"
         const val EXTRA_PREFILL_GPU_SHARE = "extra_prefill_gpu_share"
+        const val EXTRA_STATE_CACHE_ENABLED = "extra_state_cache_enabled"
+        const val EXTRA_STATE_CACHE_DIR = "extra_state_cache_dir"
+        const val EXTRA_STATE_CACHE_MAX_MB = "extra_state_cache_max_mb"
+        const val EXTRA_TWO_PASS_PREFILL_ENABLED = "extra_two_pass_prefill_enabled"
+        const val EXTRA_TWO_PASS_K_SUPER = "extra_two_pass_k_super"
         const val EXTRA_STATE_JSON = "extra_state_json"
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
@@ -666,9 +696,13 @@ class HarmonyEngineService : Service() {
         const val ENV_PREFIX_CACHE_RAM_SLOTS = "HARMONY_PREFIX_CACHE_RAM_SLOTS"
         const val ENV_MOE_TOP_K = "HARMONY_MOE_TOP_K"
         const val ENV_PREFILL_GPU_SHARE = "HARMONY_PREFILL_GPU_SHARE"
+        const val ENV_STATE_CACHE_DIR = "HARMONY_STATE_CACHE_DIR"
+        const val ENV_STATE_CACHE_MAX_MB = "HARMONY_STATE_CACHE_MAX_MB"
+        const val ENV_PREFILL_MODE = "HARMONY_PREFILL_MODE"
+        const val ENV_K_SUPER = "HARMONY_K_SUPER"
 
         /**
-         * Pure deterministic V1.1 environment plan matching `src/android_jni.c` verbatim:
+         * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
          * - non-null value -> `Os.setenv(key, value, true)`
          * - null value     -> `Os.unsetenv(key)` (fail-closed default / Auto)
          */
@@ -680,14 +714,57 @@ class HarmonyEngineService : Service() {
             val ramSlotsVal = if (clampedRamSlots < 0) null else clampedRamSlots.toString()
             val effTopK = HarmonyPreferences.resolveEffectiveMoeTopK(cfg.moeTopK, memTotalMb)
             val topKVal = if (effTopK > HarmonyPreferences.DEFAULT_MOE_TOP_K) effTopK.toString() else null
-            val gpuShareVal = HarmonyPreferences.clampPrefillGpuShare(cfg.prefillGpuShare).toString()
+            // Wave-13B two-pass layer-major prefill runs Solo NPU (forces GPU share to 0% cleanly)
+            val gpuShareVal = if (cfg.twoPassPrefillEnabled) {
+                "0"
+            } else {
+                HarmonyPreferences.clampPrefillGpuShare(cfg.prefillGpuShare).toString()
+            }
+            val cleanStateDir = cfg.stateCacheDir.trim()
+            val stateDirVal = if (cfg.stateCacheEnabled && cleanStateDir.isNotBlank()) cleanStateDir else null
+            val stateMaxMbVal = if (stateDirVal != null) {
+                HarmonyPreferences.clampStateCacheMaxMb(cfg.stateCacheMaxMb).toString()
+            } else {
+                null
+            }
+            val prefillModeVal = if (cfg.twoPassPrefillEnabled) "two-pass" else null
+            val kSuperVal = if (cfg.twoPassPrefillEnabled) {
+                HarmonyPreferences.clampTwoPassKSuper(cfg.twoPassKSuper).toString()
+            } else {
+                null
+            }
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
                 ENV_PREFIX_CACHE_RAM_SLOTS to ramSlotsVal,
                 ENV_MOE_TOP_K to topKVal,
                 ENV_PREFILL_GPU_SHARE to gpuShareVal,
+                ENV_STATE_CACHE_DIR to stateDirVal,
+                ENV_STATE_CACHE_MAX_MB to stateMaxMbVal,
+                ENV_PREFILL_MODE to prefillModeVal,
+                ENV_K_SUPER to kSuperVal,
             )
+        }
+
+        /**
+         * Equivalent native CLI flags (`src/cli_main.c`) for diagnostics & parity verification.
+         */
+        fun buildWaveCliFlagsPreview(cfg: StartConfig): List<String> {
+            val flags = mutableListOf<String>()
+            val cleanStateDir = cfg.stateCacheDir.trim()
+            if (cfg.stateCacheEnabled && cleanStateDir.isNotBlank()) {
+                flags += "--state-cache-dir"
+                flags += cleanStateDir
+                flags += "--state-cache-max-mb"
+                flags += HarmonyPreferences.clampStateCacheMaxMb(cfg.stateCacheMaxMb).toString()
+            }
+            if (cfg.twoPassPrefillEnabled) {
+                flags += "--prefill-mode"
+                flags += "two-pass"
+                flags += "--k-super"
+                flags += HarmonyPreferences.clampTwoPassKSuper(cfg.twoPassKSuper).toString()
+            }
+            return flags
         }
 
         private fun applyV11Environment(cfg: StartConfig, memTotalMb: Long) {
@@ -724,6 +801,11 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_PREFIX_CACHE_RAM_SLOTS, cfg.prefixCacheRamSlots)
                 putExtra(EXTRA_MOE_TOP_K, cfg.moeTopK)
                 putExtra(EXTRA_PREFILL_GPU_SHARE, cfg.prefillGpuShare)
+                putExtra(EXTRA_STATE_CACHE_ENABLED, cfg.stateCacheEnabled)
+                putExtra(EXTRA_STATE_CACHE_DIR, cfg.stateCacheDir)
+                putExtra(EXTRA_STATE_CACHE_MAX_MB, cfg.stateCacheMaxMb)
+                putExtra(EXTRA_TWO_PASS_PREFILL_ENABLED, cfg.twoPassPrefillEnabled)
+                putExtra(EXTRA_TWO_PASS_K_SUPER, cfg.twoPassKSuper)
             }
         }
 

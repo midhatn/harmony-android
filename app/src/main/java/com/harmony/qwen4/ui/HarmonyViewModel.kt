@@ -41,6 +41,9 @@ import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallRecord
+import com.harmony.qwen4.data.TypingPrewarmController
+import com.harmony.qwen4.data.TypingPrewarmPolicy
+import com.harmony.qwen4.data.TypingPrewarmSnapshot
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.DeviceProbe
@@ -149,10 +152,17 @@ data class HarmonyUiState(
     val localFiles: List<LocalModelFile> = emptyList(),
     val storageSummary: StorageSummary = StorageSummary("", 0L, 0L, 0L),
     val prefixCacheSummary: PrefixCacheSummary = PrefixCacheSummary("", 0, 0L),
+    val stateCacheSummary: PrefixCacheSummary = PrefixCacheSummary("", 0, 0L),
     val swiftOverlayEnabled: Boolean = false,
     val prefixCacheRamSlots: Int = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
     val moeTopK: Int = HarmonyPreferences.DEFAULT_MOE_TOP_K,
     val prefillGpuShare: Int = HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
+    val draftAdaptiveEnabled: Boolean = HarmonyPreferences.DEFAULT_DRAFT_ADAPTIVE,
+    val draftTreeEnabled: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
+    val typingPrewarmEnabled: Boolean = HarmonyPreferences.DEFAULT_TYPING_PREWARM,
+    val stateCacheEnabled: Boolean = HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED,
+    val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
+    val lastPrewarmWarmedTokens: Int = 0,
     val v4Migration: ModelCatalog.V4MigrationState = ModelCatalog.V4MigrationState(showBanner = false),
     val engineCapabilities: EngineCapabilities = EngineCapabilities.resolve(
         socTier = DspSkelExtractor.SupportTier.UNSUPPORTED,
@@ -229,6 +239,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 prefixCacheRamSlots = prefs.prefixCacheRamSlots,
                 moeTopK = HarmonyPreferences.resolveEffectiveMoeTopK(prefs.moeTopK, mem.memTotalMb),
                 prefillGpuShare = prefs.prefillGpuShare,
+                draftAdaptiveEnabled = prefs.draftAdaptiveEnabled,
+                draftTreeEnabled = prefs.draftTreeEnabled,
+                typingPrewarmEnabled = prefs.typingPrewarmEnabled,
+                stateCacheEnabled = prefs.stateCacheEnabled,
+                twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
                 disclaimerAccepted = prefs.disclaimerAccepted,
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
                 memTotalMb = mem.memTotalMb,
@@ -244,6 +259,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private var streamJob: Job? = null
     private var pollJob: Job? = null
+    private val prewarmController = TypingPrewarmController(
+        scope = viewModelScope,
+        debounceMs = HarmonyPreferences.TYPING_PREWARM_DEBOUNCE_MS,
+        dispatch = { snap ->
+            api.sendPrewarm(
+                port = snap.port,
+                apiKey = snap.apiKey,
+                messages = snap.messages,
+                draftText = snap.draftText,
+                reasoningEffort = snap.reasoningEffort,
+                priority = "typing",
+            )
+        },
+        onResult = { res ->
+            if (res.isSuccess && res.warmedTokens > 0) {
+                _ui.update { it.copy(lastPrewarmWarmedTokens = res.warmedTokens) }
+            }
+        },
+    )
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -556,6 +590,46 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateComposerText(text: String) {
         _ui.update { it.copy(composerText = text) }
+        scheduleTypingPrewarm(text)
+    }
+
+    private fun scheduleTypingPrewarm(draftText: String) {
+        val s = _ui.value
+        val eligible = TypingPrewarmPolicy.shouldTrigger(
+            enabled = s.typingPrewarmEnabled,
+            endpointMode = s.endpointMode,
+            engineRunning = s.telemetry.running,
+            modelLoaded = s.telemetry.modelLoaded,
+            isGenerating = s.isGenerating,
+            hasPendingMedia = s.pendingAttachments.isNotEmpty(),
+            draftText = draftText,
+        )
+        if (!eligible) {
+            prewarmController.onDraftChanged(eligible = false, snapshot = null)
+            return
+        }
+        val baseWireMsgs = s.messages
+            .filter { !it.redacted && it.attachments.isEmpty() && it.content.isNotBlank() }
+            .map { WireChatMessage(role = it.role, content = it.content) }
+        val wireMsgs = if (s.rsiPreset.systemDirective.isNotBlank() && baseWireMsgs.none { it.role == "system" }) {
+            listOf(WireChatMessage(role = "system", content = s.rsiPreset.systemDirective)) + baseWireMsgs
+        } else {
+            baseWireMsgs
+        }
+        prewarmController.onDraftChanged(
+            eligible = true,
+            snapshot = TypingPrewarmSnapshot(
+                port = s.port,
+                apiKey = s.apiKey,
+                messages = wireMsgs,
+                draftText = draftText,
+                reasoningEffort = s.thinkingMode.wireEffort,
+            ),
+        )
+    }
+
+    fun cancelTypingPrewarm(resetFingerprint: Boolean = false) {
+        prewarmController.cancelActive(resetFingerprint = resetFingerprint)
     }
 
     fun setReasoningEffort(effort: String) {
@@ -592,6 +666,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setEndpointMode(mode: EndpointMode) {
+        if (mode != EndpointMode.LOCAL_NPU) {
+            cancelTypingPrewarm(resetFingerprint = true)
+        }
         prefs.endpointModeName = mode.name
         _ui.update { it.copy(endpointMode = mode, engineStatusBanner = "") }
     }
@@ -707,6 +784,58 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val clamped = HarmonyPreferences.clampPrefillGpuShare(pct)
         prefs.prefillGpuShare = clamped
         _ui.update { it.copy(prefillGpuShare = clamped) }
+    }
+
+    fun setDraftAdaptiveEnabled(enabled: Boolean) {
+        prefs.draftAdaptiveEnabled = enabled
+        _ui.update { it.copy(draftAdaptiveEnabled = enabled) }
+    }
+
+    fun setDraftTreeEnabled(enabled: Boolean) {
+        prefs.draftTreeEnabled = enabled
+        _ui.update { it.copy(draftTreeEnabled = enabled) }
+    }
+
+    fun setTypingPrewarmEnabled(enabled: Boolean) {
+        prefs.typingPrewarmEnabled = enabled
+        if (!enabled) {
+            cancelTypingPrewarm(resetFingerprint = true)
+        }
+        _ui.update { it.copy(typingPrewarmEnabled = enabled) }
+    }
+
+    fun setStateCacheEnabled(enabled: Boolean) {
+        prefs.stateCacheEnabled = enabled
+        _ui.update { it.copy(stateCacheEnabled = enabled) }
+    }
+
+    fun setTwoPassPrefillEnabled(enabled: Boolean) {
+        prefs.twoPassPrefillEnabled = enabled
+        _ui.update { it.copy(twoPassPrefillEnabled = enabled) }
+    }
+
+    fun clearSessionCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = _ui.value
+            if (cur.telemetry.running && cur.telemetry.attachedExternal) {
+                val msg = "Stop the external daemon first before clearing session cache."
+                _ui.update { it.copy(verifyBanner = msg, engineStatusBanner = msg) }
+                return@launch
+            }
+            if (cur.telemetry.running) {
+                withContext(Dispatchers.Main) { stopEngine() }
+                delay(600L)
+            }
+            val (count, freed) = repo.clearSessionCache(prefs)
+            val mb = freed / (1024.0 * 1024.0)
+            val msg = if (count > 0) {
+                String.format("Cleared %d session cache file(s), reclaimed %.1f MiB.", count, mb)
+            } else {
+                "Session cache is already empty."
+            }
+            _ui.update { it.copy(verifyBanner = msg, engineStatusBanner = msg) }
+            refreshLocalModels()
+        }
     }
 
     fun clearPrefixCache() {
@@ -844,6 +973,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun newChat() {
+        cancelTypingPrewarm(resetFingerprint = true)
         if (_ui.value.isGenerating) abortGeneration()
         prefs.activeConversationId = ""
         _ui.update {
@@ -852,6 +982,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 activeConversationTitle = "New Chat",
                 messages = emptyList(),
                 lastTtftMs = null,
+                lastPrewarmWarmedTokens = 0,
                 contextUsedTokens = 0,
                 showContextWarning = false,
                 visionFreedNotice = false,
@@ -862,6 +993,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun clearChat() = newChat()
 
     fun selectConversation(convId: String) {
+        cancelTypingPrewarm(resetFingerprint = true)
         if (_ui.value.isGenerating) abortGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             val stored = runCatching { historyStore.loadMessages(convId) }.getOrDefault(emptyList())
@@ -994,6 +1126,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun sendMessage() {
+        cancelTypingPrewarm(resetFingerprint = true)
         val state = _ui.value
         val prompt = state.composerText.trim()
         val atts = state.pendingAttachments
@@ -1104,6 +1237,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         assistantMsgId: String,
         hadMedia: Boolean,
     ) {
+        cancelTypingPrewarm(resetFingerprint = true)
         val state = _ui.value
         val baseWireMsgs = promptHistory
             .filter { !it.redacted }
@@ -1196,6 +1330,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     thinkingBudget = state.thinkingMode.budgetTokens,
                     visionMaxTokens = state.visionPreset.maxTokens,
                     includeLogprobs = state.rsiPreset.enableLogprobs,
+                    draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
+                    draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                 ).collect { ev ->
                     val now = SystemClock.elapsedRealtime()
                     when (ev) {
@@ -1278,6 +1414,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 cur.copy(
                                     telemetry = ev.telemetry.copy(
                                         running = true,
+                                        modelLoaded = ev.telemetry.modelLoaded || cur.telemetry.modelLoaded,
+                                        modelProfile = ev.telemetry.modelProfile.ifBlank { cur.telemetry.modelProfile },
                                         port = cur.port,
                                         bindHost = if (cur.lanEnabled) "0.0.0.0" else "127.0.0.1",
                                     ),
@@ -1431,6 +1569,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     )
 
     fun abortGeneration() {
+        cancelTypingPrewarm(resetFingerprint = true)
         streamJob?.cancel()
         _ui.update { it.copy(isGenerating = false) }
         if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
@@ -1499,6 +1638,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopEngine() {
+        cancelTypingPrewarm(resetFingerprint = true)
         appContext.startService(HarmonyEngineService.buildStopIntent(appContext))
         _ui.update {
             it.copy(
@@ -1514,6 +1654,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val activeNames = _ui.value.downloads.keys
             val storage = repo.getStorageSummary(activeNames)
             val pcSummary = repo.getPrefixCacheSummary(prefs)
+            val stSummary = repo.getStateCacheSummary()
             var sel = prefs.selectedModelFile
             if (sel.isBlank()) {
                 sel = files.firstOrNull { it.role == ModelRole.TRUNK && !it.isPartial }?.file?.name.orEmpty()
@@ -1525,6 +1666,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         localFiles = files,
                         storageSummary = storage,
                         prefixCacheSummary = pcSummary,
+                        stateCacheSummary = stSummary,
                         selectedModelFile = sel,
                     ),
                 )
@@ -1952,6 +2094,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         runCatching { appContext.unregisterReceiver(stateReceiver) }
+        cancelTypingPrewarm(resetFingerprint = true)
         pollJob?.cancel()
         streamJob?.cancel()
         super.onCleared()
@@ -1994,6 +2137,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 appendLine("Model: ${telemetry.modelProfile.ifBlank { "none" }} | Vision: ${telemetry.visionLoaded} | Engram O_DIRECT: ${telemetry.engramOdirect}")
                 appendLine("Memory: PhysicalMemTotal=${memTotalMb} MiB | MemAvail=${memAvailMb} MiB | SwapTotal=${swapTotalMb} MiB | VmRSS=${telemetry.vmRssMb.toInt()} MiB | DMA-BUF=${telemetry.dmaBufMb.toInt()} MiB")
                 appendLine("Perf: write=${String.format("%.2f", telemetry.lastWriteTps)} tok/s | read=${String.format("%.2f", telemetry.lastReadTps)} tok/s | zero_miss=${String.format("%.2f", telemetry.lastZeroMissTps)} tok/s")
+                if (telemetry.hasAdaptiveStats) {
+                    appendLine("Adaptive Spec: ${telemetry.formatAdaptiveDiagnostics()}")
+                }
+                if (telemetry.hasTreeStats) {
+                    appendLine("Spine Tree: ${telemetry.formatTreeDiagnostics()}")
+                }
                 appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
                 appendLine("App Repo: ${ModelCatalog.ANDROID_REPO_URL}")
                 appendLine("Source: ${ModelCatalog.GITHUB_REPO_URL}")

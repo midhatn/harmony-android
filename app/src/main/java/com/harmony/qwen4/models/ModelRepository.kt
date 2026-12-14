@@ -64,6 +64,13 @@ class ModelRepository(private val context: Context) {
     val customModelsRootDir: File
         get() = File(context.filesDir, "custom_models").apply { mkdirs() }
 
+    /**
+     * Opt-in Wave-15B `.q4state` v2 SSD prefix tree cache directory (`<app_cache_dir>/q4state`).
+     * Intentionally lazy (does NOT create directories on disk unless explicitly enabled).
+     */
+    val stateCacheDir: File
+        get() = File(context.cacheDir, "q4state")
+
     fun customProfileDir(profileId: String): File {
         val safeId = CustomModelProfile.sanitizeProfileId(profileId).ifBlank { CustomModelProfile.newProfileId() }
         return File(customModelsRootDir, safeId).apply { mkdirs() }
@@ -587,8 +594,22 @@ class ModelRepository(private val context: Context) {
         return inspectPrefixCacheDir(resolvePrefixCacheDir(prefs))
     }
 
+    fun getStateCacheSummary(): PrefixCacheSummary {
+        return inspectStateCacheDir(stateCacheDir)
+    }
+
     fun clearPrefixCache(prefs: HarmonyPreferences): Pair<Int, Long> {
         return clearPrefixCacheDir(resolvePrefixCacheDir(prefs))
+    }
+
+    /**
+     * One-tap session cache cleanup reclaiming both `.q4state` v2 SSD checkpoints
+     * (`<cacheDir>/q4state`) and legacy `.q4pc` files (`prefix_cache/`).
+     */
+    fun clearSessionCache(prefs: HarmonyPreferences): Pair<Int, Long> {
+        val (pcRemoved, pcFreed) = clearPrefixCacheDir(resolvePrefixCacheDir(prefs))
+        val (stRemoved, stFreed) = clearStateCacheDir(stateCacheDir)
+        return (pcRemoved + stRemoved) to (pcFreed + stFreed)
     }
 
     fun buildStartConfig(prefs: HarmonyPreferences): HarmonyEngineService.StartConfig {
@@ -620,6 +641,11 @@ class ModelRepository(private val context: Context) {
                 prefixCacheRamSlots = prefs.prefixCacheRamSlots,
                 moeTopK = prefs.moeTopK,
                 prefillGpuShare = prefs.prefillGpuShare,
+                stateCacheEnabled = prefs.stateCacheEnabled,
+                stateCacheDir = if (prefs.stateCacheEnabled) stateCacheDir.absolutePath else "",
+                stateCacheMaxMb = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
+                twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
+                twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
             )
         }
         val paired = resolvePairedLocalArtifacts(files, prefs.selectedModelFile)
@@ -648,6 +674,11 @@ class ModelRepository(private val context: Context) {
             prefixCacheRamSlots = prefs.prefixCacheRamSlots,
             moeTopK = prefs.moeTopK,
             prefillGpuShare = prefs.prefillGpuShare,
+            stateCacheEnabled = prefs.stateCacheEnabled,
+            stateCacheDir = if (prefs.stateCacheEnabled) stateCacheDir.absolutePath else "",
+            stateCacheMaxMb = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
+            twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
+            twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
         )
     }
 
@@ -748,6 +779,35 @@ class ModelRepository(private val context: Context) {
             if (!cacheDir.isDirectory) return 0 to 0L
             val entries = cacheDir.listFiles()?.filter {
                 it.isFile && (it.name.endsWith(".q4pc", ignoreCase = true) || it.name.contains(".q4pc.tmp"))
+            }.orEmpty()
+            var removed = 0
+            var freed = 0L
+            for (f in entries) {
+                val sz = f.length()
+                if (f.delete()) {
+                    removed++
+                    freed += sz
+                }
+            }
+            return removed to freed
+        }
+
+        fun inspectStateCacheDir(stateDir: File): PrefixCacheSummary {
+            if (!stateDir.isDirectory) return PrefixCacheSummary(stateDir.absolutePath, 0, 0L)
+            val entries = stateDir.listFiles()?.filter {
+                it.isFile && (it.name.endsWith(".q4state", ignoreCase = true) || it.name.contains(".q4state.tmp"))
+            }.orEmpty()
+            return PrefixCacheSummary(
+                dirPath = stateDir.absolutePath,
+                fileCount = entries.size,
+                totalBytes = entries.sumOf { it.length() },
+            )
+        }
+
+        fun clearStateCacheDir(stateDir: File): Pair<Int, Long> {
+            if (!stateDir.isDirectory) return 0 to 0L
+            val entries = stateDir.listFiles()?.filter {
+                it.isFile && (it.name.endsWith(".q4state", ignoreCase = true) || it.name.contains(".q4state.tmp"))
             }.orEmpty()
             var removed = 0
             var freed = 0L

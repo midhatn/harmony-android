@@ -1461,6 +1461,7 @@ private fun TelemetryHeaderBar(
     val ttftStr = state.lastTtftMs?.let { "${it}ms" } ?: "--"
     val memGb = (if (tel.memAvailMb > 0.0) tel.memAvailMb else state.memAvailMb.toDouble()) / 1024.0
     val ctxStr = "${ContextMeter.formatCompact(state.contextUsedTokens)} / ${ContextMeter.formatCompact(state.contextMaxTokens)}"
+    val specBadge = tel.formatSpecTelemetryCompact().let { if (it.isNotEmpty()) " • $it" else "" }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1494,7 +1495,7 @@ private fun TelemetryHeaderBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = String.format("Ctx %s • %.1f GiB free • :%d", ctxStr, memGb, state.port),
+                    text = String.format("Ctx %s • %.1f GiB free • :%d%s", ctxStr, memGb, state.port, specBadge),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (state.showContextWarning) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
