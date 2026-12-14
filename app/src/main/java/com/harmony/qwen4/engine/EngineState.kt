@@ -482,6 +482,7 @@ data class EngineCapabilities(
     val dflash2Status: String,
     val swiftOverlayStatus: String,
     val q4pcRamLruStatus: String,
+    val modelSourceStatus: String = "Official Harmony Catalog · Locked Engine",
 ) {
     companion object {
         const val ENGINE_TARGET_LABEL = "arm30a-ready (V5-A + V4 compatible)"
@@ -496,6 +497,7 @@ data class EngineCapabilities(
             prefixCacheRamSlots: Int,
             prefixCacheDiskFiles: Int,
             memTotalMb: Long,
+            activeCustomProfileName: String = "",
         ): EngineCapabilities {
             val isV5aTrunk = installedTrunkFilename.contains("v5a", ignoreCase = true) ||
                 installedTrunkFilename.contains("harmony-v5", ignoreCase = true)
@@ -540,12 +542,19 @@ data class EngineCapabilities(
                 else -> "Disk-Backed Auto (<14.5 GiB DRAM · $prefixCacheDiskFiles .q4pc)"
             }
 
+            val modelSource = if (activeCustomProfileName.isNotBlank()) {
+                "Custom Model (BYOM: $activeCustomProfileName) · Locked Harmony Engine"
+            } else {
+                "Official Harmony Catalog · Locked Harmony Engine"
+            }
+
             return EngineCapabilities(
                 engineFamily = ENGINE_TARGET_LABEL,
                 fitqKernelStatus = fitqStatus,
                 dflash2Status = dflash2,
                 swiftOverlayStatus = swift,
                 q4pcRamLruStatus = q4pc,
+                modelSourceStatus = modelSource,
             )
         }
     }

@@ -799,6 +799,11 @@ fun ApiIntegrationsScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
+                                text = "Source: ${state.engineCapabilities.modelSourceStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                            Text(
                                 text = "Kernel: ${state.engineCapabilities.fitqKernelStatus}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

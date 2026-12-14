@@ -48,9 +48,11 @@ class ModelDownloadWorker(
         val filename = ModelCatalog.sanitizeFilename(inputData.getString(KEY_FILENAME) ?: "")
         val expectedSize = inputData.getLong(KEY_SIZE_BYTES, 0L)
         val expectedSha = inputData.getString(KEY_SHA256) ?: ""
+        val customDestRel = inputData.getString(KEY_DEST_SUBDIR).orEmpty()
+        val expectedRoleWire = inputData.getString(KEY_EXPECTED_ROLE).orEmpty()
 
-        val modelsDir = File(applicationContext.noBackupFilesDir, "models").apply { mkdirs() }
-        val destFile = File(modelsDir, filename)
+        val destDir = resolveConfinedDestDir(applicationContext, customDestRel)
+        val destFile = File(destDir, filename)
         val notifId = notifIdFor(filename)
         ensureDownloadChannel(applicationContext)
 
@@ -134,13 +136,30 @@ class ModelDownloadWorker(
         }
 
         if (result.success) {
+            if (expectedRoleWire.isNotBlank()) {
+                val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
+                val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
+                if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
+                    runCatching { destFile.delete() }
+                    cancelDownloadNotification(applicationContext, notifId)
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "FAILED",
+                            error = check.errorMessage,
+                            backend = "workmanager",
+                        ),
+                    )
+                    return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to check.errorMessage))
+                }
+            }
             DownloadProgressBus.update(
                 DownloadTransferStatus(
                     filename = filename,
                     state = "SUCCEEDED",
                     percent = 100,
-                    bytesDone = expectedSize,
-                    bytesTotal = expectedSize,
+                    bytesDone = destFile.length().coerceAtLeast(expectedSize),
+                    bytesTotal = destFile.length().coerceAtLeast(expectedSize),
                     backend = "workmanager",
                 ),
             )
@@ -149,6 +168,7 @@ class ModelDownloadWorker(
                 workDataOf(
                     KEY_FILENAME to filename,
                     KEY_SHA256 to result.sha256,
+                    KEY_DEST_PATH to destFile.absolutePath,
                     KEY_PERCENT to 100,
                 ),
             )
@@ -173,6 +193,9 @@ class ModelDownloadWorker(
         const val KEY_FILENAME = "filename"
         const val KEY_SIZE_BYTES = "size_bytes"
         const val KEY_SHA256 = "sha256"
+        const val KEY_DEST_SUBDIR = "dest_subdir"
+        const val KEY_DEST_PATH = "dest_path"
+        const val KEY_EXPECTED_ROLE = "expected_role"
         const val KEY_BYTES_DONE = "bytes_done"
         const val KEY_BYTES_TOTAL = "bytes_total"
         const val KEY_PERCENT = "percent"
@@ -192,6 +215,35 @@ class ModelDownloadWorker(
             KEY_SIZE_BYTES to artifact.sizeBytes,
             KEY_SHA256 to artifact.sha256,
         )
+
+        fun buildCustomInputData(
+            url: String,
+            filename: String,
+            profileId: String,
+            expectedRole: ModelRole,
+        ): Data = workDataOf(
+            KEY_URL to url,
+            KEY_MIRRORS to emptyArray<String>(),
+            KEY_FILENAME to ModelCatalog.sanitizeFilename(filename),
+            KEY_SIZE_BYTES to 0L,
+            KEY_SHA256 to "",
+            KEY_DEST_SUBDIR to CustomModelProfile.sanitizeProfileId(profileId),
+            KEY_EXPECTED_ROLE to expectedRole.wire,
+        )
+
+        /**
+         * Strictly confines download destinations inside app-private storage:
+         *  - Official catalog: `noBackupFilesDir/models/`
+         *  - BYOM custom profile: `filesDir/custom_models/<sanitizedProfileId>/`
+         */
+        fun resolveConfinedDestDir(context: Context, customProfileSubdir: String): File {
+            val safeId = CustomModelProfile.sanitizeProfileId(customProfileSubdir)
+            return if (safeId.isNotBlank()) {
+                File(File(context.filesDir, "custom_models"), safeId).apply { mkdirs() }
+            } else {
+                File(context.noBackupFilesDir, "models").apply { mkdirs() }
+            }
+        }
 
         fun acquireDownloadWifiLock(context: Context): WifiManager.WifiLock? {
             return runCatching {
@@ -294,6 +346,8 @@ class ModelTransferJobService : JobService() {
         val filename = ModelCatalog.sanitizeFilename(extras.getString(ModelDownloadWorker.KEY_FILENAME) ?: "")
         val expectedSize = extras.getLong(ModelDownloadWorker.KEY_SIZE_BYTES, 0L)
         val expectedSha = extras.getString(ModelDownloadWorker.KEY_SHA256) ?: ""
+        val customDestRel = extras.getString(ModelDownloadWorker.KEY_DEST_SUBDIR).orEmpty()
+        val expectedRoleWire = extras.getString(ModelDownloadWorker.KEY_EXPECTED_ROLE).orEmpty()
         val notifId = ModelDownloadWorker.notifIdFor(filename)
 
         ModelDownloadWorker.ensureDownloadChannel(this)
@@ -320,8 +374,8 @@ class ModelTransferJobService : JobService() {
             ),
         )
 
-        val modelsDir = File(noBackupFilesDir, "models").apply { mkdirs() }
-        val destFile = File(modelsDir, filename)
+        val destDir = ModelDownloadWorker.resolveConfinedDestDir(this, customDestRel)
+        val destFile = File(destDir, filename)
 
         val job = scope.launch {
             val wifiLock = ModelDownloadWorker.acquireDownloadWifiLock(this@ModelTransferJobService)
@@ -377,30 +431,50 @@ class ModelTransferJobService : JobService() {
             }
 
             if (res.success) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val doneNotif = ModelDownloadWorker.buildDownloadNotification(
-                        context = this@ModelTransferJobService,
-                        filename = filename,
-                        percent = 100,
-                        bytesPerSec = 0L,
-                        activeStreams = 0,
-                        maxStreams = 0,
-                        done = true,
-                    )
-                    runCatching {
-                        setNotification(params, notifId, doneNotif, JOB_END_NOTIFICATION_POLICY_DETACH)
+                var validationFailedMsg: String? = null
+                if (expectedRoleWire.isNotBlank()) {
+                    val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
+                    val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
+                    if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
+                        runCatching { destFile.delete() }
+                        validationFailedMsg = check.errorMessage
                     }
                 }
-                DownloadProgressBus.update(
-                    DownloadTransferStatus(
-                        filename = filename,
-                        state = "SUCCEEDED",
-                        percent = 100,
-                        bytesDone = expectedSize,
-                        bytesTotal = expectedSize,
-                        backend = "uidt",
-                    ),
-                )
+                if (validationFailedMsg != null) {
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "FAILED",
+                            error = validationFailedMsg,
+                            backend = "uidt",
+                        ),
+                    )
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val doneNotif = ModelDownloadWorker.buildDownloadNotification(
+                            context = this@ModelTransferJobService,
+                            filename = filename,
+                            percent = 100,
+                            bytesPerSec = 0L,
+                            activeStreams = 0,
+                            maxStreams = 0,
+                            done = true,
+                        )
+                        runCatching {
+                            setNotification(params, notifId, doneNotif, JOB_END_NOTIFICATION_POLICY_DETACH)
+                        }
+                    }
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "SUCCEEDED",
+                            percent = 100,
+                            bytesDone = destFile.length().coerceAtLeast(expectedSize),
+                            bytesTotal = destFile.length().coerceAtLeast(expectedSize),
+                            backend = "uidt",
+                        ),
+                    )
+                }
             } else {
                 val cancelled = jobs[params.jobId]?.isActive != true
                 DownloadProgressBus.update(
@@ -473,6 +547,60 @@ class ModelTransferJobService : JobService() {
                             state = "ENQUEUED",
                             bytesTotal = artifact.sizeBytes,
                             maxStreams = if (artifact.sizeBytes >= 64L * 1024L * 1024L) 8 else 1,
+                            backend = "uidt",
+                        ),
+                    )
+                }
+                ok
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun scheduleCustomUserInitiatedTransfer(
+            context: Context,
+            url: String,
+            filename: String,
+            profileId: String,
+            expectedRole: ModelRole,
+            wifiOnly: Boolean = false,
+        ): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+            if (safeProfile.isBlank()) return false
+            return try {
+                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
+                val jobId = jobIdFor("${safeProfile}_$safeFile")
+                val extras = PersistableBundle().apply {
+                    putString(ModelDownloadWorker.KEY_URL, url)
+                    putStringArray(ModelDownloadWorker.KEY_MIRRORS, emptyArray())
+                    putString(ModelDownloadWorker.KEY_FILENAME, safeFile)
+                    putLong(ModelDownloadWorker.KEY_SIZE_BYTES, 0L)
+                    putString(ModelDownloadWorker.KEY_SHA256, "")
+                    putString(ModelDownloadWorker.KEY_DEST_SUBDIR, safeProfile)
+                    putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, expectedRole.wire)
+                }
+                val netReqBuilder = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (wifiOnly) {
+                    netReqBuilder.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                }
+                val info = JobInfo.Builder(jobId, ComponentName(context, ModelTransferJobService::class.java))
+                    .setUserInitiated(true)
+                    .setRequiredNetwork(netReqBuilder.build())
+                    .setEstimatedNetworkBytes(64L * 1024L * 1024L, 1024L * 1024L)
+                    .setExtras(extras)
+                    .build()
+                val ok = scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
+                if (ok) {
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = safeFile,
+                            state = "ENQUEUED",
+                            bytesTotal = 0L,
+                            maxStreams = 8,
                             backend = "uidt",
                         ),
                     )

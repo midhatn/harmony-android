@@ -124,6 +124,15 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_V4_MIGRATION_DISMISSED, false)
         set(value) = prefs.edit().putBoolean(KEY_V4_MIGRATION_DISMISSED, value).apply()
 
+    // Bring Your Own Model (BYOM — locked bundled engine only; zero engine .so override keys!)
+    var customProfilesJson: String
+        get() = prefs.getString(KEY_CUSTOM_PROFILES_JSON, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_PROFILES_JSON, value).apply()
+
+    var activeCustomProfileId: String
+        get() = prefs.getString(KEY_ACTIVE_CUSTOM_PROFILE_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_ACTIVE_CUSTOM_PROFILE_ID, value.trim()).apply()
+
     fun ensureApiKeyForLan(): String {
         val current = apiKey
         if (current.length >= MIN_LAN_KEY_LENGTH) return current
@@ -194,6 +203,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_PREFILL_GPU_SHARE = "prefill_gpu_share"
         private const val KEY_RSI_PRESET = "rsi_preset"
         private const val KEY_V4_MIGRATION_DISMISSED = "v4_migration_dismissed"
+        private const val KEY_CUSTOM_PROFILES_JSON = "custom_profiles_json"
+        private const val KEY_ACTIVE_CUSTOM_PROFILE_ID = "active_custom_profile_id"
 
         fun generateApiKey(): String {
             val bytes = ByteArray(24)

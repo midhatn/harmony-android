@@ -11,21 +11,29 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -43,14 +51,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.models.CustomModelProfile
+import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import java.io.File
 
 @Composable
 fun ModelsScreen(
@@ -60,6 +75,8 @@ fun ModelsScreen(
     onToast: (String) -> Unit,
 ) {
     var showCellularConfirm by remember { mutableStateOf(false) }
+    var showCustomModelDialog by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     val safPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -270,6 +287,40 @@ fun ModelsScreen(
             }
         }
 
+        // Custom Model (BYOM · Locked Harmony Engine) section
+        item {
+            CustomModelsSectionCard(
+                profiles = state.customProfiles,
+                activeCustomProfileId = state.activeCustomProfileId,
+                engineRunning = state.telemetry.running,
+                onOpenLoadDialog = { showCustomModelDialog = true },
+                onActivateProfile = { profile ->
+                    vm.activateCustomProfile(profile.id)
+                    onToast(
+                        if (state.telemetry.running) {
+                            "Selected BYOM '${profile.displayName}' — restart engine to apply"
+                        } else {
+                            "Active BYOM: ${profile.displayName} (Locked Harmony Engine)"
+                        },
+                    )
+                },
+                onSwitchToOfficial = {
+                    vm.switchToOfficialHarmonyModel()
+                    onToast(
+                        if (state.telemetry.running) {
+                            "Switched to Official Harmony — restart engine to apply"
+                        } else {
+                            "Switched to Official Harmony Catalog"
+                        },
+                    )
+                },
+                onDeleteProfile = { profile ->
+                    vm.deleteCustomProfile(profile.id)
+                    onToast("Deleted BYOM profile '${profile.displayName}'")
+                },
+            )
+        }
+
         // Optional sideload-flavor zero-copy external folder picker
         if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE) {
             item {
@@ -309,7 +360,9 @@ fun ModelsScreen(
             val installed = installedByName[artifact.filename]
             val partial = partialByName[artifact.filename]
             val dl = state.downloads[artifact.filename]
-            val isSelectedTrunk = artifact.role == ModelRole.TRUNK && state.selectedModelFile == artifact.filename
+            val isSelectedTrunk = artifact.role == ModelRole.TRUNK &&
+                state.activeCustomProfileId.isBlank() &&
+                state.selectedModelFile == artifact.filename
             val isOverlayReady = artifact.role == ModelRole.OVERLAY &&
                 installed?.file?.let { ModelRepository.isOverlayReady(it) } == true
 
@@ -352,6 +405,20 @@ fun ModelsScreen(
                 },
             )
         }
+    }
+
+    if (showCustomModelDialog) {
+        LoadCustomModelDialog(
+            state = state,
+            vm = vm,
+            onRequestNotifications = onRequestNotifications,
+            onCopyText = { label, text ->
+                clipboard.setText(AnnotatedString(text))
+                onToast("Copied $label")
+            },
+            onToast = onToast,
+            onDismiss = { showCustomModelDialog = false },
+        )
     }
 
     if (showCellularConfirm) {
@@ -583,4 +650,622 @@ private fun formatBytes(bytes: Long): String {
     val mib = bytes / (1024.0 * 1024.0)
     if (mib >= 1.0) return String.format("%.1f MiB", mib)
     return "${bytes / 1024L} KiB"
+}
+
+@Composable
+private fun CustomModelsSectionCard(
+    profiles: List<CustomModelProfile>,
+    activeCustomProfileId: String,
+    engineRunning: Boolean,
+    onOpenLoadDialog: () -> Unit,
+    onActivateProfile: (CustomModelProfile) -> Unit,
+    onSwitchToOfficial: () -> Unit,
+    onDeleteProfile: (CustomModelProfile) -> Unit,
+) {
+    val activeCustom = profiles.firstOrNull { it.id == activeCustomProfileId }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Custom Model (BYOM)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc (e.g. GSQ-RCO IQ2_S + IQ4_NL Engram)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = "Locked Harmony Engine",
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (activeCustom != null) {
+                        "Active: Custom Model (BYOM: ${activeCustom.displayName}) · Locked Harmony Engine"
+                    } else {
+                        "Locked Harmony Engine · Engine binaries cannot be replaced; only verified model weights load."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (activeCustom != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onOpenLoadDialog) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Load Custom Model")
+                }
+                if (activeCustom != null) {
+                    OutlinedButton(onClick = onSwitchToOfficial) {
+                        Text("Use Official")
+                    }
+                }
+            }
+
+            if (profiles.isNotEmpty()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                profiles.forEach { profile ->
+                    val isActive = profile.id == activeCustomProfileId
+                    val engramSummary = when {
+                        profile.useOfficialEngram -> "Official Engram"
+                        profile.engramBadge.isNotBlank() -> profile.engramBadge
+                        profile.engramPath.isNotBlank() -> File(profile.engramPath).name
+                        else -> "No Engram"
+                    }
+                    val tokSummary = if (profile.useOfficialTokenizer) "Official Tokenizer" else File(profile.tokenizerPath).name
+                    Surface(
+                        color = if (isActive) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = profile.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "${profile.trunkBadge} • $engramSummary • $tokSummary",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = File(profile.trunkPath).name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                if (isActive) {
+                                    OutlinedButton(onClick = {}, enabled = false) {
+                                        Text("Active")
+                                    }
+                                } else {
+                                    Button(onClick = { onActivateProfile(profile) }) {
+                                        Text("Use")
+                                    }
+                                }
+                                IconButton(onClick = { onDeleteProfile(profile) }) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Delete custom profile",
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                            if (isActive && engineRunning) {
+                                Text(
+                                    text = "Restart :engine in API & Tools if switching models while running.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoadCustomModelDialog(
+    state: HarmonyUiState,
+    vm: HarmonyViewModel,
+    onRequestNotifications: () -> Unit,
+    onCopyText: (String, String) -> Unit,
+    onToast: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val draftProfileId = remember { CustomModelProfile.newProfileId() }
+    var profileName by remember { mutableStateOf("") }
+
+    var trunkPath by remember { mutableStateOf("") }
+    var trunkUrl by remember { mutableStateOf("") }
+    var trunkValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
+
+    var useOfficialEngram by remember { mutableStateOf(true) }
+    var engramPath by remember { mutableStateOf("") }
+    var engramUrl by remember { mutableStateOf("") }
+    var engramValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
+
+    var useOfficialTokenizer by remember { mutableStateOf(true) }
+    var tokenizerPath by remember { mutableStateOf("") }
+    var tokenizerValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
+
+    var drafterPath by remember { mutableStateOf("") }
+    var drafterValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
+
+    var overlayPath by remember { mutableStateOf("") }
+    var overlayValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
+
+    var pendingPickRole by remember { mutableStateOf(ModelRole.TRUNK) }
+    var ggufAlert by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
+    var engineLockError by remember { mutableStateOf<String?>(null) }
+
+    fun applyValidation(role: ModelRole, file: File?, res: HarmonyBinaryValidator.ValidationResult) {
+        if (res.isBlockedEngineBinary) {
+            engineLockError = res.errorMessage
+        } else {
+            engineLockError = null
+        }
+        if (res.isRawGguf) {
+            ggufAlert = res
+        } else if (res.valid) {
+            ggufAlert = null
+        }
+        when (role) {
+            ModelRole.TRUNK -> {
+                trunkValidation = res
+                if (file != null && res.valid) {
+                    trunkPath = file.absolutePath
+                    if (profileName.isBlank()) {
+                        profileName = file.nameWithoutExtension
+                    }
+                }
+            }
+            ModelRole.ENGRAM -> {
+                engramValidation = res
+                if (file != null && res.valid) {
+                    engramPath = file.absolutePath
+                }
+            }
+            ModelRole.TOKENIZER -> {
+                tokenizerValidation = res
+                if (file != null && res.valid) {
+                    tokenizerPath = file.absolutePath
+                }
+            }
+            ModelRole.DFLASH2 -> {
+                drafterValidation = res
+                if (file != null && res.valid) {
+                    drafterPath = file.absolutePath
+                }
+            }
+            ModelRole.OVERLAY -> {
+                overlayValidation = res
+                if (file != null) {
+                    overlayPath = file.absolutePath
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    val customSafPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            val role = pendingPickRole
+            vm.importCustomFileForDraft(uri, draftProfileId, role) { file, res ->
+                applyValidation(role, file, res)
+            }
+        }
+    }
+
+    val canSave = trunkPath.isNotBlank() &&
+        trunkValidation?.valid == true &&
+        (useOfficialEngram || engramPath.isBlank() || engramValidation?.valid == true) &&
+        (useOfficialTokenizer || tokenizerPath.isBlank() || tokenizerValidation?.valid == true) &&
+        (drafterPath.isBlank() || drafterValidation?.valid == true) &&
+        (overlayPath.isBlank() || overlayValidation?.valid == true)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Load Custom Model (BYOM)", fontWeight = FontWeight.Bold)
+                Text(
+                    text = "Locked Harmony Engine · Fail-closed magic-byte check",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                state.customImportProgress?.let { prog ->
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(prog, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+
+                engineLockError?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                    }
+                }
+
+                ggufAlert?.let { gguf ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Raw GGUF Detected — Repack Required",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                )
+                            }
+                            Text(
+                                text = "Harmony's locked Hexagon engine runs lossless repacked containers (natively preserving GSQ-RCO IQ2_S & IQ4_NL):",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                            Text(
+                                text = "${gguf.repackTrunkCommand}\n${gguf.repackEngramCommand}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    onCopyText(
+                                        "GGUF repack commands",
+                                        "${gguf.repackTrunkCommand}\n${gguf.repackEngramCommand}",
+                                    )
+                                },
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy Repack Commands", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = profileName,
+                    onValueChange = { profileName = it },
+                    label = { Text("Profile Name (e.g. GSQ-RCO IQ2_S + IQ4_NL)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // 1. Trunk (.q4rm, Required)
+                CustomSlotSection(
+                    title = "1. Model Trunk (.q4rm · Required)",
+                    path = trunkPath,
+                    onPathChange = { trunkPath = it },
+                    url = trunkUrl,
+                    onUrlChange = { trunkUrl = it },
+                    validation = trunkValidation,
+                    onPickSaf = {
+                        pendingPickRole = ModelRole.TRUNK
+                        customSafPicker.launch(arrayOf("*/*"))
+                    },
+                    onValidatePath = {
+                        val res = vm.validateLocalCustomPath(trunkPath, ModelRole.TRUNK)
+                        applyValidation(ModelRole.TRUNK, if (res.valid) File(trunkPath.trim()) else null, res)
+                    },
+                    onDownloadUrl = {
+                        onRequestNotifications()
+                        val dl = vm.enqueueCustomUrlDownload(trunkUrl, draftProfileId, ModelRole.TRUNK)
+                        dl.onSuccess { dest ->
+                            trunkPath = dest.absolutePath
+                            onToast("Downloading ${dest.name} via 8-stream HTTPS… tap Verify Path when complete.")
+                        }.onFailure { err ->
+                            trunkValidation = HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = err.message ?: "Invalid URL",
+                            )
+                        }
+                    },
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                // 2. Engram (.q4e / .q4e2)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("2. Use Official Harmony Engram", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Turn OFF to load custom .q4e (IQ4_NL / Q8_0 / BF16) or .q4e2",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = useOfficialEngram, onCheckedChange = { useOfficialEngram = it })
+                }
+                if (!useOfficialEngram) {
+                    CustomSlotSection(
+                        title = "Custom Engram (.q4e / .q4e2)",
+                        path = engramPath,
+                        onPathChange = { engramPath = it },
+                        url = engramUrl,
+                        onUrlChange = { engramUrl = it },
+                        validation = engramValidation,
+                        onPickSaf = {
+                            pendingPickRole = ModelRole.ENGRAM
+                            customSafPicker.launch(arrayOf("*/*"))
+                        },
+                        onValidatePath = {
+                            val res = vm.validateLocalCustomPath(engramPath, ModelRole.ENGRAM)
+                            applyValidation(ModelRole.ENGRAM, if (res.valid) File(engramPath.trim()) else null, res)
+                        },
+                        onDownloadUrl = {
+                            onRequestNotifications()
+                            val dl = vm.enqueueCustomUrlDownload(engramUrl, draftProfileId, ModelRole.ENGRAM)
+                            dl.onSuccess { dest ->
+                                engramPath = dest.absolutePath
+                                onToast("Downloading ${dest.name} via 8-stream HTTPS… tap Verify Path when complete.")
+                            }.onFailure { err ->
+                                engramValidation = HarmonyBinaryValidator.ValidationResult(
+                                    valid = false,
+                                    errorMessage = err.message ?: "Invalid URL",
+                                )
+                            }
+                        },
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                // 3. Tokenizer (.q4t)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("3. Use Official Harmony Tokenizer", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Recommended (reuses Harmony tokenizer.q4t)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = useOfficialTokenizer, onCheckedChange = { useOfficialTokenizer = it })
+                }
+                if (!useOfficialTokenizer) {
+                    CustomSlotSection(
+                        title = "Custom Tokenizer (.q4t)",
+                        path = tokenizerPath,
+                        onPathChange = { tokenizerPath = it },
+                        url = "",
+                        onUrlChange = null,
+                        validation = tokenizerValidation,
+                        onPickSaf = {
+                            pendingPickRole = ModelRole.TOKENIZER
+                            customSafPicker.launch(arrayOf("*/*"))
+                        },
+                        onValidatePath = {
+                            val res = vm.validateLocalCustomPath(tokenizerPath, ModelRole.TOKENIZER)
+                            applyValidation(ModelRole.TOKENIZER, if (res.valid) File(tokenizerPath.trim()) else null, res)
+                        },
+                        onDownloadUrl = null,
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                // 4. Optional Drafter (.q4d) & Dense Overlay (.q4sc)
+                CustomSlotSection(
+                    title = "4. Optional DFlash2 Drafter (.q4d)",
+                    path = drafterPath,
+                    onPathChange = { drafterPath = it },
+                    url = "",
+                    onUrlChange = null,
+                    validation = drafterValidation,
+                    onPickSaf = {
+                        pendingPickRole = ModelRole.DFLASH2
+                        customSafPicker.launch(arrayOf("*/*"))
+                    },
+                    onValidatePath = {
+                        val res = vm.validateLocalCustomPath(drafterPath, ModelRole.DFLASH2)
+                        applyValidation(ModelRole.DFLASH2, if (res.valid) File(drafterPath.trim()) else null, res)
+                    },
+                    onDownloadUrl = null,
+                )
+
+                CustomSlotSection(
+                    title = "5. Optional Dense Overlay (.q4sc + .q4sc.json)",
+                    path = overlayPath,
+                    onPathChange = { overlayPath = it },
+                    url = "",
+                    onUrlChange = null,
+                    validation = overlayValidation,
+                    onPickSaf = {
+                        pendingPickRole = ModelRole.OVERLAY
+                        customSafPicker.launch(arrayOf("*/*"))
+                    },
+                    onValidatePath = {
+                        val res = vm.validateLocalCustomPath(overlayPath, ModelRole.OVERLAY)
+                        applyValidation(ModelRole.OVERLAY, if (res.valid) File(overlayPath.trim()) else null, res)
+                    },
+                    onDownloadUrl = null,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = canSave,
+                onClick = {
+                    val cleanName = profileName.trim().ifBlank { File(trunkPath.trim()).nameWithoutExtension }
+                    val profile = CustomModelProfile(
+                        id = draftProfileId,
+                        displayName = cleanName,
+                        trunkPath = trunkPath.trim(),
+                        engramPath = if (useOfficialEngram) "" else engramPath.trim(),
+                        useOfficialEngram = useOfficialEngram,
+                        tokenizerPath = if (useOfficialTokenizer) "" else tokenizerPath.trim(),
+                        useOfficialTokenizer = useOfficialTokenizer,
+                        drafterPath = drafterPath.trim(),
+                        overlayPath = overlayPath.trim(),
+                        trunkBadge = trunkValidation?.badgeLabel.orEmpty().ifBlank { "Q4RM Trunk" },
+                        engramBadge = engramValidation?.badgeLabel.orEmpty(),
+                    )
+                    vm.saveCustomProfile(profile, activate = true)
+                    onToast("Activated BYOM '${profile.displayName}' (Locked Harmony Engine)")
+                    onDismiss()
+                },
+            ) {
+                Text("Save & Activate")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun CustomSlotSection(
+    title: String,
+    path: String,
+    onPathChange: (String) -> Unit,
+    url: String,
+    onUrlChange: ((String) -> Unit)?,
+    validation: HarmonyBinaryValidator.ValidationResult?,
+    onPickSaf: () -> Unit,
+    onValidatePath: () -> Unit,
+    onDownloadUrl: (() -> Unit)?,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = onPickSaf) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Pick File", fontSize = 12.sp)
+            }
+            if (path.isNotBlank()) {
+                OutlinedButton(onClick = onValidatePath) {
+                    Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Verify Path", fontSize = 12.sp)
+                }
+            }
+        }
+        OutlinedTextField(
+            value = path,
+            onValueChange = onPathChange,
+            label = { Text("Local file path (auto-filled after Pick)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (onUrlChange != null && onDownloadUrl != null) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = onUrlChange,
+                    label = { Text("Or direct HTTPS / HF URL") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = onDownloadUrl,
+                    enabled = url.isNotBlank(),
+                ) {
+                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+        validation?.let { res ->
+            if (res.valid) {
+                Text(
+                    text = "✓ ${res.badgeLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            } else if (res.errorMessage.isNotBlank()) {
+                Text(
+                    text = res.errorMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
 }

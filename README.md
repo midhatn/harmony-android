@@ -94,6 +94,22 @@ Full per-SKU specs, cooling notes, base-trim warnings, and verified lookalike ex
 
 - **V5-A + V4 Backward-Compatible Model Stack & `arm30a` Engine Readiness:** Manifest-driven support for next-gen **`Harmony V5-A`** (`Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm`, `swift_attn_overlay_v5a.q4sc`, unified `dflash2_harmony_v5_ac_swift_w4q8.q4d`) while keeping **`V4`** (`v0.6.0-arm29a`, `114.5 tok/s` `P=2000`, `71×` warm TTFT) 100% supported with fail-closed generation-matched `.q4sc`/`.q4d` pairing and a graceful V4 -> V5-A migration banner.
 - **First-Class Swift Reasoning Mode (`+0 B` RAM) & Verifiable RSI Presets:** 1-tap optional **Swift-Qwen4** `.q4sc` overlay download & toggle inside the `Qwen4 Think ⌄` menu and Engine Controls, compact **Verifiable RSI** presets (`Standard` / `RSI Check` / `RSI Deep + Logprobs` with `0%` overhead when off), 2-slot in-RAM `Q4PC` LRU with sticky L0 `system`-prompt anchor (`26–71×` faster warm TTFT), `16 GB` Top-16 MoE guard, and structured `arm30a` capability diagnostics (`V5-A FITQ-t4 HMX`, `DFlash2`, `Swift Overlay`, `Q4PC RAM LRU`).
+- **Bring Your Own Model (BYOM · Locked Engine):** Load custom repacked Harmony weights (`.q4rm` trunk, `.q4e`/`.q4e2` Engram, `.q4t` tokenizer, optional `.q4d`/`.q4sc`) via Android SAF file picker, readable local path, or direct HTTPS/HF URL with fail-closed magic-byte validation (`Q4RM` / `Q4EN` / `Q4E2` / `Q4TK` / `Q4DF`), smart raw-`GGUF` repack guidance, and strict engine lock (bundled `.so` / Hexagon DSP binaries can never be swapped).
+
+## Bring Your Own Model (BYOM — e.g., GSQ-RCO `IQ2_S` + `IQ4_NL` Engram)
+
+Harmony lets you load your own repacked Qwen4-35B-A3B quantizations on the **locked, bundled Harmony engine** (native `libharmony_engine.so` and Hexagon `libq4_dsp_skel*.so` remain strictly read-only and non-overridable):
+
+1. **Losslessly repack your desktop GGUF weights into Harmony containers** using the tools from [`harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81):
+   ```bash
+   # Trunk (natively preserves GSQ-RCO IQ2_S / IQ3_XXS / Q2_K_XL without requantization!)
+   pack_qwen4 --src Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf --out qwen4_iq2s.q4rm
+
+   # Engram (4 KiB-aligned O_DIRECT IQ4_NL / Q8_0 / BF16 flat-row .q4e)
+   pack_engram --src Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --out engram_iq4nl.q4e --mode iq4nl
+   ```
+2. Open Harmony's **Models** tab -> **Custom Model (BYOM)** -> **Load Custom Model**, pick your `.q4rm` trunk and `.q4e` Engram via Android's file picker or direct HTTPS/HF URL (reusing Harmony's official `tokenizer.q4t` by default), confirm the live validation badges (`✓ Q4RM Trunk`, `✓ Engram: IQ4_NL (.q4e)`), and tap **Save & Activate**.
+3. If you accidentally select a raw `.gguf` file, Harmony detects the `GGUF` header immediately without copying gigabytes of data and gives you the copyable 1-line repack commands. Any `.so` / ELF binary is rejected immediately to preserve engine integrity.
 - **Zero-Overhead Isolated `:engine` Architecture:** Runs native inference in `:engine` (`specialUse` FGS) with adaptive `1 s` busy / `30 s` idle monitoring, busy-only `PARTIAL_WAKE_LOCK`, and 15-minute idle auto-unload (or persistent mode for Hermes / Termux).
 - **Flagship True-AMOLED Chat UX (`0.0%` Decode Overhead):** `#000000` AMOLED dark theme, `40 ms` SSE frame coalescing, zero 120 Hz spinners (draw-phase `500 ms` blink cursor), incremental Markdown renderer with language-tagged 1-tap `Copy Code` blocks, live `Thinking…` drawer auto-collapsing to `Thought for Xs` on the first answer token, `Fast (0) / Think (1536) / Deep (4096)` budgets, and O(1) repetition loop breaker.
 - **Persistent On-Device History & Android Integrations:** Zero-bloat `SQLiteOpenHelper` chat history with search, date buckets, `.md` export, `Context Window Meter` (`85%` soft warning + `Summarize & Continue`), `"Ask Harmony"` (`ACTION_PROCESS_TEXT`), Share `text/image/video`, Static App Shortcuts (`New Chat`, `Photo Q&A`, `Toggle Local API`), 1-tap `Pin Quick Settings Tile`, and zero-permission on-device Voice Input (`RecognizerIntent`).

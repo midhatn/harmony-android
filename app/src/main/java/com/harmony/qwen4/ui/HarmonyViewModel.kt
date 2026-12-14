@@ -52,8 +52,10 @@ import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HarmonyNative
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.OemBackgroundGuidance
+import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
@@ -182,6 +184,9 @@ data class HarmonyUiState(
     val customEndpointApiKey: String = "",
     val selectedModelFile: String = "",
     val customExternalModelDir: String = "",
+    val customProfiles: List<CustomModelProfile> = emptyList(),
+    val activeCustomProfileId: String = "",
+    val customImportProgress: String? = null,
     val disclaimerAccepted: Boolean = false,
     val ignoringBatteryOpt: Boolean = false,
     val oemGuide: OemBackgroundGuidance.Guide = OemBackgroundGuidance.forManufacturer(),
@@ -218,6 +223,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 customEndpointApiKey = prefs.customEndpointApiKey,
                 selectedModelFile = prefs.selectedModelFile,
                 customExternalModelDir = prefs.customExternalModelDir,
+                customProfiles = CustomModelProfile.fromJsonArrayString(prefs.customProfilesJson),
+                activeCustomProfileId = prefs.activeCustomProfileId,
                 swiftOverlayEnabled = prefs.swiftOverlayEnabled,
                 prefixCacheRamSlots = prefs.prefixCacheRamSlots,
                 moeTopK = HarmonyPreferences.resolveEffectiveMoeTopK(prefs.moeTopK, mem.memTotalMb),
@@ -764,7 +771,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun autoStartColdEngineIfReady() {
         val s = _ui.value
         if (s.endpointMode != EndpointMode.LOCAL_NPU || s.telemetry.running) return
-        val hasTrunk = s.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+        val hasActiveCustom = s.activeCustomProfileId.isNotBlank() &&
+            s.customProfiles.any { it.id == s.activeCustomProfileId && File(it.trunkPath).isFile }
+        val hasTrunk = hasActiveCustom || s.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
         if (hasTrunk) {
             startEngine()
         }
@@ -1165,7 +1174,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             try {
                 // Auto-reload :engine transparently if it auto-unloaded after 15m idle and local trunk exists
                 if (endpoint.mode == EndpointMode.LOCAL_NPU && !state.telemetry.running) {
-                    val hasTrunk = state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+                    val hasActiveCustom = state.activeCustomProfileId.isNotBlank() &&
+                        state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+                    val hasTrunk = hasActiveCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
                     if (hasTrunk) {
                         startEngine()
                         val waitEnd = System.currentTimeMillis() + 30_000L
@@ -1522,23 +1533,37 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun withDerivedEngineState(state: HarmonyUiState): HarmonyUiState {
+        val activeCustom = state.customProfiles.firstOrNull { it.id == state.activeCustomProfileId }
         val paired = ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
-        val overlayReady = paired.overlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
-        val migration = ModelCatalog.evaluateV4Migration(
-            localFiles = state.localFiles,
-            catalog = state.catalog,
-            dismissed = prefs.v4MigrationDismissed,
-        )
+        val overlayReady = if (activeCustom != null) {
+            activeCustom.overlayPath.isNotBlank() && ModelRepository.isOverlayReady(File(activeCustom.overlayPath))
+        } else {
+            paired.overlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
+        }
+        val migration = if (activeCustom != null) {
+            ModelCatalog.V4MigrationState(showBanner = false)
+        } else {
+            ModelCatalog.evaluateV4Migration(
+                localFiles = state.localFiles,
+                catalog = state.catalog,
+                dismissed = prefs.v4MigrationDismissed,
+            )
+        }
+        val effectiveTrunkName = activeCustom?.let { File(it.trunkPath).name } ?: paired.trunk?.file?.name.orEmpty()
+        val effectiveDrafterName = activeCustom?.let {
+            if (it.drafterPath.isNotBlank()) File(it.drafterPath).name else ""
+        } ?: paired.dflash2?.file?.name.orEmpty()
         val caps = EngineCapabilities.resolve(
             socTier = state.socProfile.tier,
             telemetry = state.telemetry,
-            installedTrunkFilename = paired.trunk?.file?.name.orEmpty(),
-            installedDrafterFilename = paired.dflash2?.file?.name.orEmpty(),
+            installedTrunkFilename = effectiveTrunkName,
+            installedDrafterFilename = effectiveDrafterName,
             overlayInstalledReady = overlayReady,
-            swiftOverlayEnabled = state.swiftOverlayEnabled,
+            swiftOverlayEnabled = if (activeCustom != null) overlayReady else state.swiftOverlayEnabled,
             prefixCacheRamSlots = state.prefixCacheRamSlots,
             prefixCacheDiskFiles = state.prefixCacheSummary.fileCount,
             memTotalMb = state.memTotalMb,
+            activeCustomProfileName = activeCustom?.displayName.orEmpty(),
         )
         return state.copy(
             v4Migration = migration,
@@ -1648,7 +1673,128 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectActiveTrunk(filename: String) {
         prefs.selectedModelFile = filename
-        _ui.update { cur -> withDerivedEngineState(cur.copy(selectedModelFile = filename)) }
+        prefs.activeCustomProfileId = ""
+        _ui.update { cur ->
+            withDerivedEngineState(cur.copy(selectedModelFile = filename, activeCustomProfileId = ""))
+        }
+    }
+
+    fun importCustomFileForDraft(
+        uri: Uri,
+        profileId: String,
+        role: ModelRole,
+        onComplete: (File?, HarmonyBinaryValidator.ValidationResult) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _ui.update { it.copy(customImportProgress = "Validating header & importing ${role.label}…") }
+            val (file, validation) = repo.importCustomFileFromSafUri(uri, profileId, role) { done, total ->
+                val pct = if (total > 0L) ((done * 100L) / total).toInt() else -1
+                val msg = if (pct >= 0) {
+                    "Importing ${role.label}… $pct% (${done / (1024 * 1024)} MiB)"
+                } else {
+                    "Importing ${role.label}… ${done / (1024 * 1024)} MiB"
+                }
+                _ui.update { it.copy(customImportProgress = msg) }
+            }
+            _ui.update { it.copy(customImportProgress = null) }
+            onComplete(file, validation)
+        }
+    }
+
+    fun validateLocalCustomPath(
+        path: String,
+        role: ModelRole,
+    ): HarmonyBinaryValidator.ValidationResult {
+        val trimmed = path.trim()
+        if (trimmed.isBlank()) {
+            return HarmonyBinaryValidator.ValidationResult(
+                valid = false,
+                errorMessage = "Enter a readable local file path.",
+            )
+        }
+        return HarmonyBinaryValidator.validateFile(File(trimmed), role)
+    }
+
+    fun enqueueCustomUrlDownload(
+        url: String,
+        profileId: String,
+        role: ModelRole,
+    ): Result<File> {
+        return repo.enqueueCustomModelDownload(
+            url = url,
+            profileId = profileId,
+            expectedRole = role,
+            preferUidt = true,
+            wifiOnly = _ui.value.wifiOnlyDownloads,
+        )
+    }
+
+    fun saveCustomProfile(profile: CustomModelProfile, activate: Boolean = true) {
+        val current = _ui.value.customProfiles.filterNot { it.id == profile.id }
+        val updated = listOf(profile) + current
+        prefs.customProfilesJson = CustomModelProfile.toJsonArrayString(updated)
+        if (activate) {
+            prefs.activeCustomProfileId = profile.id
+        }
+        val activeId = if (activate) profile.id else _ui.value.activeCustomProfileId
+        _ui.update { cur ->
+            withDerivedEngineState(
+                cur.copy(
+                    customProfiles = updated,
+                    activeCustomProfileId = activeId,
+                    verifyBanner = "Saved Custom Model (BYOM): ${profile.displayName} (Locked Harmony Engine).",
+                ),
+            )
+        }
+    }
+
+    fun activateCustomProfile(profileId: String) {
+        val target = _ui.value.customProfiles.firstOrNull { it.id == profileId } ?: return
+        prefs.activeCustomProfileId = target.id
+        _ui.update { cur ->
+            withDerivedEngineState(
+                cur.copy(
+                    activeCustomProfileId = target.id,
+                    verifyBanner = "Active BYOM: ${target.displayName} · Locked Harmony Engine",
+                ),
+            )
+        }
+    }
+
+    fun switchToOfficialHarmonyModel() {
+        prefs.activeCustomProfileId = ""
+        _ui.update { cur ->
+            withDerivedEngineState(
+                cur.copy(
+                    activeCustomProfileId = "",
+                    verifyBanner = "Switched back to Official Harmony Catalog.",
+                ),
+            )
+        }
+    }
+
+    fun deleteCustomProfile(profileId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = _ui.value
+            val wasActive = cur.activeCustomProfileId == profileId
+            if (wasActive && cur.telemetry.running && !cur.telemetry.attachedExternal) {
+                withContext(Dispatchers.Main) { stopEngine() }
+                delay(600L)
+            }
+            repo.deleteCustomProfileDir(profileId)
+            val remaining = cur.customProfiles.filterNot { it.id == profileId }
+            prefs.customProfilesJson = CustomModelProfile.toJsonArrayString(remaining)
+            if (wasActive) prefs.activeCustomProfileId = ""
+            _ui.update { s ->
+                withDerivedEngineState(
+                    s.copy(
+                        customProfiles = remaining,
+                        activeCustomProfileId = if (wasActive) "" else s.activeCustomProfileId,
+                        verifyBanner = "Deleted custom model profile.",
+                    ),
+                )
+            }
+        }
     }
 
     fun importModelFromSaf(uri: Uri) {
@@ -1842,6 +1988,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 appendLine("Engine: running=${telemetry.running} attached_external=${telemetry.attachedExternal} backend=${telemetry.backend}")
                 if (capabilities != null) {
                     appendLine("Engine Target: ${capabilities.engineFamily}")
+                    appendLine("Model Source: ${capabilities.modelSourceStatus}")
                     appendLine("Capabilities: FITQ=${capabilities.fitqKernelStatus} | DFlash2=${capabilities.dflash2Status} | Swift=${capabilities.swiftOverlayStatus} | Q4PC=${capabilities.q4pcRamLruStatus}")
                 }
                 appendLine("Model: ${telemetry.modelProfile.ifBlank { "none" }} | Vision: ${telemetry.visionLoaded} | Engram O_DIRECT: ${telemetry.engramOdirect}")

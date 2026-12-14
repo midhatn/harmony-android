@@ -61,6 +61,14 @@ class ModelRepository(private val context: Context) {
     val modelsDir: File
         get() = File(context.noBackupFilesDir, "models").apply { mkdirs() }
 
+    val customModelsRootDir: File
+        get() = File(context.filesDir, "custom_models").apply { mkdirs() }
+
+    fun customProfileDir(profileId: String): File {
+        val safeId = CustomModelProfile.sanitizeProfileId(profileId).ifBlank { CustomModelProfile.newProfileId() }
+        return File(customModelsRootDir, safeId).apply { mkdirs() }
+    }
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -256,6 +264,213 @@ class ModelRepository(private val context: Context) {
         DownloadProgressBus.remove(filename)
     }
 
+    /**
+     * Enqueues a user-initiated BYOM custom model download into `filesDir/custom_models/<profileId>/`
+     * reusing the 8-stream resumable HTTPS downloader (UIDT primary, WorkManager fallback) and
+     * enforcing post-download magic-byte validation (`HarmonyBinaryValidator`).
+     */
+    fun enqueueCustomModelDownload(
+        url: String,
+        profileId: String,
+        expectedRole: ModelRole,
+        preferUidt: Boolean = true,
+        wifiOnly: Boolean = false,
+    ): Result<File> {
+        val (err, safeName) = CustomModelProfile.validateCustomDownloadUrl(url, expectedRole)
+        if (err != null) {
+            return Result.failure(IllegalArgumentException(err))
+        }
+        val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+        if (safeProfile.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid custom profile ID."))
+        }
+        val destDir = customProfileDir(safeProfile)
+        val destFile = File(destDir, safeName)
+        if (preferUidt && ModelTransferJobService.scheduleCustomUserInitiatedTransfer(
+                context = context,
+                url = url.trim(),
+                filename = safeName,
+                profileId = safeProfile,
+                expectedRole = expectedRole,
+                wifiOnly = wifiOnly,
+            )
+        ) {
+            return Result.success(destFile)
+        }
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
+        val req = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
+            .setConstraints(constraints)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setInputData(ModelDownloadWorker.buildCustomInputData(url.trim(), safeName, safeProfile, expectedRole))
+            .addTag(WORK_TAG_MODEL_DL)
+            .addTag("file:$safeName")
+            .build()
+        val uniqueName = "dl_byom_${safeProfile}_$safeName"
+        WorkManager.getInstance(context).enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, req)
+        DownloadProgressBus.update(
+            DownloadTransferStatus(
+                filename = safeName,
+                state = "ENQUEUED",
+                bytesTotal = 0L,
+                maxStreams = 8,
+                backend = "workmanager",
+            ),
+        )
+        return Result.success(destFile)
+    }
+
+    /**
+     * Imports a user-selected BYOM weight file via SAF into `filesDir/custom_models/<profileId>/`,
+     * peeking magic bytes BEFORE copying so raw `.gguf` or blocked `.so`/ELF files fail fast
+     * without wasting gigabytes of F2FS writes!
+     */
+    suspend fun importCustomFileFromSafUri(
+        uri: Uri,
+        profileId: String,
+        expectedRole: ModelRole,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): Pair<File?, HarmonyBinaryValidator.ValidationResult> = withContext(Dispatchers.IO) {
+        try {
+            val cr = context.contentResolver
+            var displayName = when (expectedRole) {
+                ModelRole.TRUNK -> "custom_trunk.q4rm"
+                ModelRole.ENGRAM -> "custom_engram.q4e"
+                ModelRole.TOKENIZER -> "custom_tokenizer.q4t"
+                ModelRole.DFLASH2 -> "custom_drafter.q4d"
+                ModelRole.OVERLAY -> "custom_overlay.q4sc"
+                ModelRole.VISION -> "custom_vision.q4v"
+                else -> "custom_artifact.bin"
+            }
+            var totalSize = -1L
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        val n = c.getString(nameIdx)
+                        if (!n.isNullOrBlank()) displayName = n
+                    }
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        totalSize = c.getLong(sizeIdx)
+                    }
+                }
+            }
+
+            val safeName = ModelCatalog.sanitizeFilename(displayName)
+            if (HarmonyBinaryValidator.isBlockedEngineFilename(safeName)) {
+                return@withContext null to HarmonyBinaryValidator.validateBytes(ByteArray(0), safeName, expectedRole)
+            }
+
+            val destDir = customProfileDir(profileId)
+            val isOverlayManifest = expectedRole == ModelRole.OVERLAY && safeName.lowercase().endsWith(".q4sc.json")
+
+            // 1. Fast header peek BEFORE allocating/copying multi-GB files
+            if (!isOverlayManifest) {
+                val peekStream = cr.openInputStream(uri)
+                    ?: return@withContext null to HarmonyBinaryValidator.ValidationResult(
+                        valid = false,
+                        errorMessage = "Unable to open selected document.",
+                    )
+                val siblingJson = if (expectedRole == ModelRole.OVERLAY) {
+                    val s = File(destDir, "$safeName.json")
+                    s.isFile && s.length() > 0L
+                } else {
+                    false
+                }
+                val peekRes = peekStream.use {
+                    HarmonyBinaryValidator.validateStreamPrefix(it, safeName, expectedRole, siblingJsonExists = siblingJson)
+                }
+                val allowOverlayPendingJson = expectedRole == ModelRole.OVERLAY &&
+                    !peekRes.isBlockedEngineBinary &&
+                    !peekRes.isRawGguf &&
+                    safeName.lowercase().endsWith(".q4sc")
+                if (!peekRes.valid && !allowOverlayPendingJson) {
+                    return@withContext null to peekRes
+                }
+            }
+
+            if (totalSize > 0L && !getStorageSummary().hasRoomFor(totalSize)) {
+                return@withContext null to HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Insufficient free F2FS storage for $safeName (requires file size + 2 GiB safety margin).",
+                )
+            }
+
+            val destFile = File(destDir, safeName)
+            val tmpFile = File(destDir, "$safeName.import.tmp")
+            val input = cr.openInputStream(uri)
+                ?: return@withContext null to HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Unable to open selected document.",
+                )
+            val buf = ByteArray(4 * 1024 * 1024)
+            var copied = 0L
+            input.use { ins ->
+                FileOutputStream(tmpFile).use { fos ->
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                        copied += n
+                        onProgress(copied, totalSize)
+                    }
+                    fos.flush()
+                    fos.fd.sync()
+                }
+            }
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+
+            if (isOverlayManifest) {
+                val parentQ4sc = File(destDir, safeName.removeSuffix(".json"))
+                val check = if (parentQ4sc.isFile) {
+                    HarmonyBinaryValidator.validateFile(parentQ4sc, ModelRole.OVERLAY)
+                } else {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.OVERLAY,
+                        magicTag = "JSON",
+                        badgeLabel = "Overlay manifest ($safeName)",
+                    )
+                }
+                return@withContext (if (parentQ4sc.isFile) parentQ4sc else destFile) to check
+            }
+
+            val finalCheck = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
+            val keepPendingOverlay = expectedRole == ModelRole.OVERLAY &&
+                !finalCheck.isBlockedEngineBinary &&
+                !finalCheck.isRawGguf &&
+                destFile.name.lowercase().endsWith(".q4sc")
+            if (!finalCheck.valid && !keepPendingOverlay) {
+                runCatching { destFile.delete() }
+                return@withContext null to finalCheck
+            }
+            destFile to finalCheck
+        } catch (t: Throwable) {
+            null to HarmonyBinaryValidator.ValidationResult(
+                valid = false,
+                errorMessage = "Import failed: ${t.message ?: "I/O error"}",
+            )
+        }
+    }
+
+    fun deleteCustomProfileDir(profileId: String): Boolean {
+        val safeId = CustomModelProfile.sanitizeProfileId(profileId)
+        if (safeId.isBlank()) return false
+        val target = File(customModelsRootDir, safeId)
+        val canonicalTarget = runCatching { target.canonicalFile }.getOrElse { target }
+        val canonicalRoot = runCatching { customModelsRootDir.canonicalFile }.getOrElse { customModelsRootDir }
+        if (!canonicalTarget.path.startsWith(canonicalRoot.path) || canonicalTarget == canonicalRoot) {
+            return false
+        }
+        return canonicalTarget.deleteRecursively()
+    }
+
     suspend fun verifyFileSha256(file: File, expectedSha256: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (!file.isFile) return@withContext false to "File not found"
         val actual = ResumableHttpDownloader.computeSha256(file)
@@ -345,12 +560,27 @@ class ModelRepository(private val context: Context) {
     }
 
     fun resolvePrefixCacheDir(prefs: HarmonyPreferences): File {
+        val activeCustom = loadActiveCustomProfile(prefs)
+        if (activeCustom != null) {
+            val customParent = File(activeCustom.trunkPath).parentFile
+            if (customParent != null && customParent.isDirectory && customParent.canWrite()) {
+                return File(customParent, "prefix_cache")
+            }
+            return File(customProfileDir(activeCustom.id), "prefix_cache")
+        }
         val files = listLocalFiles(prefs.customExternalModelDir).filter { !it.isPartial }
         val selectedTrunk = files.firstOrNull {
             it.role == ModelRole.TRUNK && it.file.name == prefs.selectedModelFile
         } ?: files.firstOrNull { it.role == ModelRole.TRUNK }
         val parent = selectedTrunk?.file?.parentFile ?: modelsDir
         return File(parent, "prefix_cache")
+    }
+
+    fun loadActiveCustomProfile(prefs: HarmonyPreferences): CustomModelProfile? {
+        val activeId = prefs.activeCustomProfileId
+        if (activeId.isBlank()) return null
+        val profiles = CustomModelProfile.fromJsonArrayString(prefs.customProfilesJson)
+        return profiles.firstOrNull { it.id == activeId }
     }
 
     fun getPrefixCacheSummary(prefs: HarmonyPreferences): PrefixCacheSummary {
@@ -363,6 +593,35 @@ class ModelRepository(private val context: Context) {
 
     fun buildStartConfig(prefs: HarmonyPreferences): HarmonyEngineService.StartConfig {
         val files = listLocalFiles(prefs.customExternalModelDir).filter { !it.isPartial }
+        val activeCustom = loadActiveCustomProfile(prefs)
+        if (activeCustom != null) {
+            val resolved = CustomModelProfile.resolveCustomStartPaths(
+                profile = activeCustom,
+                officialFiles = files,
+                fallbackModelsDir = modelsDir,
+                swiftOverlayEnabled = prefs.swiftOverlayEnabled,
+            )
+            return HarmonyEngineService.StartConfig(
+                modelPath = resolved.trunkPath,
+                engramPath = resolved.engramPath,
+                tokenizerPath = resolved.tokenizerPath,
+                dflash2Path = resolved.drafterPath,
+                visionPath = resolved.visionPath,
+                bindHost = prefs.bindHost,
+                port = prefs.port,
+                apiKey = prefs.apiKey,
+                maxContext = prefs.maxContext,
+                ramBudgetMb = prefs.ramBudgetMb,
+                enableShortlist = prefs.enableShortlist,
+                moeTier2Mode = prefs.moeTier2Mode,
+                keepEngineLoaded = prefs.keepEngineLoaded,
+                forceCpuFallback = prefs.cachedCpuFallback,
+                denseOverlayPath = resolved.overlayPath,
+                prefixCacheRamSlots = prefs.prefixCacheRamSlots,
+                moeTopK = prefs.moeTopK,
+                prefillGpuShare = prefs.prefillGpuShare,
+            )
+        }
         val paired = resolvePairedLocalArtifacts(files, prefs.selectedModelFile)
         val activeOverlayPath = if (prefs.swiftOverlayEnabled && paired.overlay != null && isOverlayReady(paired.overlay.file)) {
             paired.overlay.file.absolutePath

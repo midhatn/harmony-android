@@ -32,9 +32,11 @@ import com.harmony.qwen4.engine.HarmonyNative
 import com.harmony.qwen4.engine.LmkdExitEvent
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.OemBackgroundGuidance
+import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.DownloadTransferStatus
 import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
@@ -1525,5 +1527,211 @@ class HarmonyAppUnitTest {
         assertTrue("16 GB physical DRAM phone must be recommended & allowed", ram16Gb.allowed)
         assertTrue(ram16Gb.recommendedRamBudgetMb > 6_656)
         assertTrue(HarmonyPreferences.isTop16Allowed(15_872L))
+    }
+
+    @Test
+    fun binaryValidatorAcceptsValidQ4ContainersAndDecodesEngramQtypes() {
+        fun u32Le(v: Int): ByteArray = byteArrayOf(
+            (v and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 24) and 0xFF).toByte(),
+        )
+
+        // 1. Q4RM trunk with embedded quant_profile at offset 784
+        val rmHdr = ByteArray(896)
+        u32Le(HarmonyBinaryValidator.MAGIC_Q4RM).copyInto(rmHdr, 0)
+        "GSQ-RCO-IQ2_S".toByteArray(Charsets.US_ASCII).copyInto(rmHdr, 784)
+        val rmRes = HarmonyBinaryValidator.validateBytes(rmHdr, "qwen4_iq2s.q4rm", ModelRole.TRUNK)
+        assertTrue(rmRes.valid)
+        assertEquals("Q4RM", rmRes.magicTag)
+        assertEquals("GSQ-RCO-IQ2_S", rmRes.quantLabel)
+        assertTrue(rmRes.badgeLabel.contains("GSQ-RCO-IQ2_S"))
+
+        // 2. Q4EN flat-row Engrams (qtype at exact q4_engram_header_t offset 28)
+        for ((qt, expectedLabel) in listOf(
+            HarmonyBinaryValidator.QTYPE_IQ4_NL to "IQ4_NL",
+            HarmonyBinaryValidator.QTYPE_Q8_0 to "Q8_0",
+            HarmonyBinaryValidator.QTYPE_BF16 to "BF16",
+            HarmonyBinaryValidator.QTYPE_Q4_0 to "Q4_0",
+        )) {
+            val enHdr = ByteArray(64)
+            u32Le(HarmonyBinaryValidator.MAGIC_Q4EN).copyInto(enHdr, 0)
+            u32Le(4096).copyInto(enHdr, 8)
+            u32Le(qt).copyInto(enHdr, 28)
+            val res = HarmonyBinaryValidator.validateBytes(enHdr, "engram.q4e", ModelRole.ENGRAM)
+            assertTrue("Expected Q4EN qtype=$qt valid", res.valid)
+            assertEquals("Q4EN", res.magicTag)
+            assertEquals("Engram: $expectedLabel (.q4e)", res.badgeLabel)
+        }
+
+        // 3. Q4E2 4 KiB super-page Engram (Q4 Lloyd-Max & INT8)
+        val e2Hdr = ByteArray(64)
+        u32Le(HarmonyBinaryValidator.MAGIC_Q4E2).copyInto(e2Hdr, 0)
+        u32Le(HarmonyBinaryValidator.QTYPE_ENGRAM_P4K_Q4_LLOYD).copyInto(e2Hdr, 28)
+        val e2Res = HarmonyBinaryValidator.validateBytes(e2Hdr, "engram_page4k_q4.q4e2", ModelRole.ENGRAM)
+        assertTrue(e2Res.valid)
+        assertEquals("Q4E2", e2Res.magicTag)
+        assertEquals("Engram: Q4 Page-4K (.q4e2)", e2Res.badgeLabel)
+
+        // 4. Q4TK Tokenizer, Q4DF Drafter, Q4V1 Vision
+        val tkRes = HarmonyBinaryValidator.validateBytes(u32Le(HarmonyBinaryValidator.MAGIC_Q4TK) + ByteArray(16), "tokenizer.q4t", ModelRole.TOKENIZER)
+        assertTrue(tkRes.valid)
+        assertEquals("Q4TK", tkRes.magicTag)
+
+        val dfRes = HarmonyBinaryValidator.validateBytes(u32Le(HarmonyBinaryValidator.MAGIC_Q4DF) + ByteArray(16), "drafter.q4d", ModelRole.DFLASH2)
+        assertTrue(dfRes.valid)
+        assertEquals("Q4DF", dfRes.magicTag)
+
+        val visRes = HarmonyBinaryValidator.validateBytes(u32Le(HarmonyBinaryValidator.MAGIC_Q4V1) + ByteArray(16), "vision.q4v", ModelRole.VISION)
+        assertTrue(visRes.valid)
+        assertEquals("Q4V1", visRes.magicTag)
+
+        // 5. Dense Overlay (.q4sc) requires sibling .q4sc.json (fail-closed)
+        val ovMissing = HarmonyBinaryValidator.validateBytes(ByteArray(32) { 1 }, "custom.q4sc", ModelRole.OVERLAY, siblingJsonExists = false)
+        assertFalse(ovMissing.valid)
+        assertTrue(ovMissing.errorMessage.contains("custom.q4sc.json"))
+        val ovReady = HarmonyBinaryValidator.validateBytes(ByteArray(32) { 1 }, "custom.q4sc", ModelRole.OVERLAY, siblingJsonExists = true)
+        assertTrue(ovReady.valid)
+    }
+
+    @Test
+    fun binaryValidatorDetectsRawGgufAndBlocksElfEngineBinaries() {
+        val ggufBytes = byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte(), 3, 0, 0, 0)
+        val ggufTrunk = HarmonyBinaryValidator.validateBytes(
+            ggufBytes,
+            "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+            ModelRole.TRUNK,
+        )
+        assertFalse(ggufTrunk.valid)
+        assertTrue(ggufTrunk.isRawGguf)
+        assertFalse(ggufTrunk.isBlockedEngineBinary)
+        assertTrue(ggufTrunk.repackTrunkCommand.contains("pack_qwen4 --src"))
+        assertTrue(ggufTrunk.repackEngramCommand.contains("pack_engram"))
+        assertTrue(ggufTrunk.errorMessage.contains("IQ2_S"))
+
+        val ggufEngram = HarmonyBinaryValidator.validateBytes(
+            ggufBytes,
+            "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+            ModelRole.ENGRAM,
+        )
+        assertFalse(ggufEngram.valid)
+        assertTrue(ggufEngram.isRawGguf)
+        assertTrue(ggufEngram.repackEngramCommand.contains("--mode iq4nl"))
+
+        // Strict Engine Lock: ELF magic (\x7fELF) OR .so filename rejected unconditionally across ALL roles!
+        val elfBytes = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0)
+        for (role in listOf(ModelRole.TRUNK, ModelRole.ENGRAM, ModelRole.TOKENIZER, ModelRole.DFLASH2, ModelRole.OVERLAY)) {
+            val byMagic = HarmonyBinaryValidator.validateBytes(elfBytes, "disguised.q4rm", role, siblingJsonExists = true)
+            assertFalse(byMagic.valid)
+            assertTrue(byMagic.isBlockedEngineBinary)
+            assertEquals(HarmonyBinaryValidator.ENGINE_LOCK_ERROR, byMagic.errorMessage)
+
+            val byExt = HarmonyBinaryValidator.validateBytes(ByteArray(32) { 1 }, "libharmony_engine.so", role, siblingJsonExists = true)
+            assertFalse(byExt.valid)
+            assertTrue(byExt.isBlockedEngineBinary)
+            assertEquals(HarmonyBinaryValidator.ENGINE_LOCK_ERROR, byExt.errorMessage)
+        }
+
+        // Cross-role mismatch rejected fail-closed (e.g., Q4EN passed as TRUNK)
+        val engramMagic = byteArrayOf('Q'.code.toByte(), '4'.code.toByte(), 'E'.code.toByte(), 'N'.code.toByte(), 0, 0, 0, 0)
+        val wrongRole = HarmonyBinaryValidator.validateBytes(engramMagic, "engram.q4e", ModelRole.TRUNK)
+        assertFalse(wrongRole.valid)
+        assertTrue(wrongRole.errorMessage.contains("expected Q4RM"))
+    }
+
+    @Test
+    fun customModelProfileSerializationFallbackUrlsAndLockedEngineDiagnostics() {
+        val dir = tempFolder.newFolder("byom_profile_test")
+        val officialTok = File(dir, "tokenizer.q4t").apply { writeBytes(ByteArray(16) { 1 }) }
+        val officialEngram = File(dir, "engram_page4k_q4.q4e2").apply { writeBytes(ByteArray(16) { 2 }) }
+        val customTrunk = File(dir, "qwen4_iq2s.q4rm").apply { writeBytes(ByteArray(16) { 3 }) }
+        val customEngram = File(dir, "engram_iq4nl.q4e").apply { writeBytes(ByteArray(16) { 4 }) }
+        val customOv = File(dir, "custom_swift.q4sc").apply { writeBytes(ByteArray(16) { 5 }) }
+
+        val p1 = CustomModelProfile(
+            id = "byom_iq2s",
+            displayName = "GSQ-RCO IQ2_S + IQ4_NL",
+            trunkPath = customTrunk.absolutePath,
+            engramPath = customEngram.absolutePath,
+            useOfficialEngram = false,
+            tokenizerPath = "",
+            useOfficialTokenizer = true,
+            overlayPath = customOv.absolutePath,
+            trunkBadge = "Q4RM Trunk (GSQ-RCO-IQ2_S)",
+            engramBadge = "Engram: IQ4_NL (.q4e)",
+        )
+        val roundTrip = CustomModelProfile.fromJsonArrayString(CustomModelProfile.toJsonArrayString(listOf(p1)))
+        assertEquals(1, roundTrip.size)
+        assertEquals(p1.id, roundTrip[0].id)
+        assertEquals(p1.displayName, roundTrip[0].displayName)
+        assertEquals(p1.trunkPath, roundTrip[0].trunkPath)
+        assertEquals(p1.engramPath, roundTrip[0].engramPath)
+        assertFalse(roundTrip[0].useOfficialEngram)
+        assertTrue(roundTrip[0].useOfficialTokenizer)
+
+        // Resolve paths: uses custom IQ4_NL Engram, falls back cleanly to Official Harmony tokenizer,
+        // and fail-closes .q4sc overlay when .q4sc.json is absent!
+        val officialLocal = listOf(
+            LocalModelFile(officialTok, ModelRole.TOKENIZER, 16L, false),
+            LocalModelFile(officialEngram, ModelRole.ENGRAM, 16L, false),
+        )
+        val resolvedMissingJson = CustomModelProfile.resolveCustomStartPaths(
+            profile = p1,
+            officialFiles = officialLocal,
+            fallbackModelsDir = dir,
+            swiftOverlayEnabled = true,
+        )
+        assertEquals(customTrunk.absolutePath, resolvedMissingJson.trunkPath)
+        assertEquals(customEngram.absolutePath, resolvedMissingJson.engramPath)
+        assertEquals(officialTok.absolutePath, resolvedMissingJson.tokenizerPath)
+        assertEquals("", resolvedMissingJson.overlayPath)
+
+        // With Official Engram enabled & sibling .q4sc.json present -> both resolve cleanly
+        File(dir, "custom_swift.q4sc.json").writeText("""{"tensors":[]}""")
+        val resolvedOfficialEngram = CustomModelProfile.resolveCustomStartPaths(
+            profile = p1.copy(useOfficialEngram = true),
+            officialFiles = officialLocal,
+            fallbackModelsDir = dir,
+            swiftOverlayEnabled = false,
+        )
+        assertEquals(officialEngram.absolutePath, resolvedOfficialEngram.engramPath)
+        assertEquals(customOv.absolutePath, resolvedOfficialEngram.overlayPath)
+
+        // Custom HTTPS URL validation: allows HTTPS & loopback; blocks remote cleartext HTTP & .so URLs!
+        val (okErr, okName) = CustomModelProfile.validateCustomDownloadUrl(
+            "https://huggingface.co/example/qwen4-iq2s/resolve/main/qwen4_iq2s.q4rm",
+            ModelRole.TRUNK,
+        )
+        assertNull(okErr)
+        assertEquals("qwen4_iq2s.q4rm", okName)
+
+        val (httpErr, _) = CustomModelProfile.validateCustomDownloadUrl(
+            "http://example.com/qwen4_iq2s.q4rm",
+            ModelRole.TRUNK,
+        )
+        assertNotNull(httpErr)
+
+        val (soErr, _) = CustomModelProfile.validateCustomDownloadUrl(
+            "https://example.com/libharmony_engine.so",
+            ModelRole.TRUNK,
+        )
+        assertEquals(HarmonyBinaryValidator.ENGINE_LOCK_ERROR, soErr)
+
+        // Diagnostics clearly surface BYOM + Locked Harmony Engine
+        val caps = EngineCapabilities.resolve(
+            socTier = DspSkelExtractor.SupportTier.VERIFIED_SM8850,
+            telemetry = EngineTelemetry(running = true, dspAvailable = true, backend = "dsp_v81"),
+            installedTrunkFilename = "qwen4_iq2s.q4rm",
+            installedDrafterFilename = "",
+            overlayInstalledReady = false,
+            swiftOverlayEnabled = false,
+            prefixCacheRamSlots = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
+            prefixCacheDiskFiles = 0,
+            memTotalMb = 15_872L,
+            activeCustomProfileName = p1.displayName,
+        )
+        assertTrue(caps.modelSourceStatus.contains("Custom Model (BYOM: GSQ-RCO IQ2_S + IQ4_NL)"))
+        assertTrue(caps.modelSourceStatus.contains("Locked Harmony Engine"))
     }
 }
