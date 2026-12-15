@@ -75,6 +75,7 @@ import androidx.core.content.FileProvider
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.OfflineSpeechPolicy
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -113,19 +114,12 @@ fun LiveVoiceDialog(
     var showCameraConsentDialog by rememberSaveable { mutableStateOf(false) }
     var lastHandledSpeechNonce by remember { mutableIntStateOf(state.liveSpeechDoneNonce) }
 
-    val voiceIntent = remember(isArabic) {
-        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, strings.liveStatusListening)
-            if (isArabic) {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar")
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar")
-            }
-        }
-    }
     val voiceAvailable = remember(context) {
-        runCatching { voiceIntent.resolveActivity(context.packageManager) != null }.getOrDefault(false)
+        val probe = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        runCatching { probe.resolveActivity(context.packageManager) != null }.getOrDefault(false)
     }
+
+    var liveVoiceGateRef by remember { mutableStateOf<OfflineSpeechGateController?>(null) }
 
     val speechLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -137,26 +131,48 @@ fun LiveVoiceDialog(
             if (spoken.isNotEmpty()) {
                 vm.sendVoiceMessage(spoken)
             }
+        } else if (OfflineSpeechPolicy.isOfflinePackErrorResultCode(res.resultCode)) {
+            // Pause auto-loop cleanly on speech/offline-pack errors and offer friendly pack recovery
+            autoListen = false
+            liveVoiceGateRef?.handleRecognizerError(res.resultCode)
         } else {
             // User dismissed the mic prompt -> pause auto-loop cleanly instead of re-prompting aggressively
             autoListen = false
         }
     }
 
+    val liveVoiceGate = rememberOfflineSpeechGate(
+        isArabic = isArabic,
+        isIncognito = state.isIncognito,
+        voiceOnlineFallbackConsented = state.voiceOnlineFallbackConsented,
+        onPersistSystemFallbackConsent = { vm.setVoiceOnlineFallbackConsented(it) },
+        onLaunchVoice = { languageTag, preferOffline ->
+            vm.stopSpeaking()
+            if (state.isGenerating) vm.abortGeneration()
+            isListening = true
+            val intent = OfflineSpeechPolicy.buildRecognizerIntent(
+                languageTag = languageTag,
+                prompt = strings.liveStatusListening,
+                preferOffline = preferOffline,
+            )
+            runCatching {
+                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                speechLauncher.launch(intent)
+            }.onFailure {
+                isListening = false
+                autoListen = false
+                onToast("Could not start voice input")
+            }
+        },
+        onToast = onToast,
+    )
+    liveVoiceGateRef = liveVoiceGate
+
     val launchListening: () -> Unit = {
         if (!voiceAvailable) {
             onToast("On-device speech recognition is unavailable on this device")
         } else {
-            vm.stopSpeaking()
-            if (state.isGenerating) vm.abortGeneration()
-            isListening = true
-            runCatching {
-                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                speechLauncher.launch(voiceIntent)
-            }.onFailure {
-                isListening = false
-                onToast("Could not start voice input")
-            }
+            liveVoiceGate.requestVoiceLaunch()
         }
     }
 
@@ -317,17 +333,19 @@ fun LiveVoiceDialog(
                             fontWeight = FontWeight.SemiBold,
                             color = Color(0xFFF8FAFC),
                         )
-                        Surface(
-                            color = Color(0xFF14171F),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF242834)),
-                        ) {
-                            Text(
-                                text = strings.offlineBadge,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
+                        if (!liveVoiceGate.usingSystemFallback || state.isIncognito) {
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Color(0xFF242834)),
+                            ) {
+                                Text(
+                                    text = strings.offlineBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF94A3B8),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
                         }
                     }
 
@@ -368,6 +386,24 @@ fun LiveVoiceDialog(
                                 modifier = Modifier.size(18.dp),
                             )
                         }
+                    }
+                }
+
+                if (liveVoiceGate.usingSystemFallback && !state.isIncognito) {
+                    Surface(
+                        color = Color(0xFF14171F),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, Color(0xFF242834)),
+                        modifier = Modifier.padding(top = 8.dp),
+                    ) {
+                        Text(
+                            text = strings.voicePrivacy.systemSpeechBanner,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF94A3B8),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
                     }
                 }
 
@@ -619,6 +655,8 @@ fun LiveVoiceDialog(
             }
         }
     }
+
+    OfflineSpeechGateDialogs(controller = liveVoiceGate)
 
     if (showCameraConsentDialog) {
         val (title, body, confirm, cancel) = strings.consentCopy(FeatureConsentType.CAMERA)

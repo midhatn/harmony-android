@@ -88,6 +88,7 @@ import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MemoryCategory
 import com.harmony.qwen4.data.MemoryItem
+import com.harmony.qwen4.data.OfflineSpeechController
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.ThemeMode
@@ -1165,10 +1166,45 @@ fun ApiIntegrationsScreen(
                             )
                         }
 
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = strings.voicePrivacy.settingsAllowSystemFallbackTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.voicePrivacy.settingsAllowSystemFallbackSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.voiceOnlineFallbackConsented,
+                                onCheckedChange = { vm.setVoiceOnlineFallbackConsented(it) },
+                            )
+                        }
+
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (!OfflineSpeechController.openOfflineSpeechSettings(context)) {
+                                        onToast(strings.voicePrivacy.settingsUnavailableToast)
+                                    }
+                                },
+                            ) {
+                                Text(strings.voicePrivacy.settingsManageOfflinePacksBtn)
+                            }
                             OutlinedButton(
                                 onClick = {
                                     runCatching {

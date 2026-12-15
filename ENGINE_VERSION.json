@@ -1,7 +1,7 @@
 {
-  "engine_release_tag": "v1.2.0",
-  "engine_commit": "45d6cd0ffeba9ffd19b6fb2e75c01dc277b66807",
-  "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.2.0",
+  "engine_release_tag": "v1.3.0",
+  "engine_commit": "de95e42d6de051a01dbacee149f3255e988a616e",
+  "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.3.0",
   "engine_repo": "https://github.com/midhatn/harmony-hexagon-v81",
   "android_repo": "https://github.com/midhatn/harmony-android",
   "model_hub": "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81",
@@ -10,31 +10,31 @@
       "filename": "libharmony_engine.so",
       "local_relpath": "src/build/libharmony_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_engine.so",
-      "size_bytes": 1662552,
-      "sha256": "239a74e6dbfd902b4c10a47be5ca19a02bfc92df82e1d5682189bd7383b6480d",
+      "size_bytes": 1693456,
+      "sha256": "417d39086e69f110d26c8f6df3851548e066d66870b065ce22c178b84bcb8cee",
       "required": true
     },
     "dsp_v81": {
       "filename": "libq4_dsp_skel.so",
       "local_relpath": "dsp/build/libq4_dsp_skel.so",
       "stage_relpath": "app/src/main/assets/hexagon/v81/libq4_dsp_skel.so",
-      "size_bytes": 1168640,
-      "sha256": "a0a645f078e5d8fc44d795cab2cf730e0ff336df825ccd93b54719e401e900bd",
+      "size_bytes": 1210656,
+      "sha256": "77406b27ae71de65749ed2880f9e16f541b0e4fd6346d3c7f2abfa41b266f77f",
       "required": true
     },
     "dsp_v79": {
       "filename": "libq4_dsp_skel_v79.so",
       "local_relpath": "dsp/build/libq4_dsp_skel_v79.so",
       "stage_relpath": "app/src/main/assets/hexagon/v79/libq4_dsp_skel.so",
-      "size_bytes": 1156416,
-      "sha256": "33ef6078000e349c957938c1e776e6531d4b8eb87a1b0c344a6c7cf42d261fc7",
+      "size_bytes": 1202496,
+      "sha256": "1207e63b57e19a4e26a342d7d3016adf02f47912b4b40e05762d793da0770b18",
       "required": false
     }
   },
   "cli_reference": {
     "filename": "q4-npu",
     "local_relpath": "src/build/q4-npu",
-    "size_bytes": 1678952,
-    "sha256": "fdfca77f221e2dfa6f453994a7876047816c51c7a53b3c06e9f6196f49632b67"
+    "size_bytes": 1724352,
+    "sha256": "56f877ad4278546966773ace9aa4f12b0d92881886d698cf2f9b47832d6a8ddb"
   }
 }

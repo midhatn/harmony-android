@@ -188,6 +188,7 @@ import com.harmony.qwen4.data.FollowUpSuggester
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.OfflineSpeechPolicy
 import com.harmony.qwen4.data.SlashCommand
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallFormatter
@@ -320,20 +321,14 @@ fun ChatScreen(
         }
     }
 
-    // Native on-device speech-to-text via RecognizerIntent (ZERO RECORD_AUDIO manifest permission!)
-    val voiceIntent = remember(isArabic) {
-        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, strings.liveStatusListening)
-            if (isArabic) {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar")
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar")
-            }
-        }
-    }
+    // Native speech-to-text via RecognizerIntent (ZERO RECORD_AUDIO manifest permission!)
+    // Offline-first gate checks on-device speech packs (API 33+), enforces exact BCP-47 tags,
+    // hard-locks Temporary / Incognito chats offline, and requires explicit opt-in consent before fallback.
     val voiceAvailable = remember(context) {
-        runCatching { voiceIntent.resolveActivity(context.packageManager) != null }.getOrDefault(false)
+        val probe = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        runCatching { probe.resolveActivity(context.packageManager) != null }.getOrDefault(false)
     }
+    var voiceGateRef by remember { mutableStateOf<OfflineSpeechGateController?>(null) }
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { res ->
@@ -341,8 +336,27 @@ fun ChatScreen(
             val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val best = matches?.firstOrNull().orEmpty()
             if (best.isNotBlank()) vm.appendVoiceTranscript(best)
+        } else if (OfflineSpeechPolicy.isOfflinePackErrorResultCode(res.resultCode)) {
+            voiceGateRef?.handleRecognizerError(res.resultCode)
         }
     }
+    val chatVoiceGate = rememberOfflineSpeechGate(
+        isArabic = isArabic,
+        isIncognito = state.isIncognito,
+        voiceOnlineFallbackConsented = state.voiceOnlineFallbackConsented,
+        onPersistSystemFallbackConsent = { vm.setVoiceOnlineFallbackConsented(it) },
+        onLaunchVoice = { languageTag, preferOffline ->
+            val intent = OfflineSpeechPolicy.buildRecognizerIntent(
+                languageTag = languageTag,
+                prompt = strings.liveStatusListening,
+                preferOffline = preferOffline,
+            )
+            runCatching { voiceLauncher.launch(intent) }
+                .onFailure { onToast("Voice input unavailable on this device") }
+        },
+        onToast = onToast,
+    )
+    voiceGateRef = chatVoiceGate
 
     // Trigger full-res Camera or Photo Picker when launched via "Photo Q&A" App Shortcut
     LaunchedEffect(state.pendingPhotoQaShortcut) {
@@ -464,6 +478,13 @@ fun ChatScreen(
                         )
                     }
                 }
+            }
+
+            if (chatVoiceGate.usingSystemFallback && !state.isIncognito) {
+                SystemSpeechNoticeBanner(
+                    onDismiss = { chatVoiceGate.dismissSystemFallbackBanner() },
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
             }
 
             // Opt-in live performance HUD (STRICTLY hidden by default — toggle in Developer & Engine Settings)
@@ -710,8 +731,11 @@ fun ChatScreen(
                 },
                 onVoiceInput = {
                     requireVoiceConsent {
-                        runCatching { voiceLauncher.launch(voiceIntent) }
-                            .onFailure { onToast("Voice input unavailable on this device") }
+                        if (!voiceAvailable) {
+                            onToast("Voice input unavailable on this device")
+                        } else {
+                            chatVoiceGate.requestVoiceLaunch()
+                        }
                     }
                 },
                 onOpenLiveVoice = {
@@ -997,6 +1021,8 @@ fun ChatScreen(
             )
         }
     }
+
+    OfflineSpeechGateDialogs(controller = chatVoiceGate)
 
     pendingConsentRequest?.let { (consentType, onAccepted) ->
         val (title, body, confirm, cancel) = strings.consentCopy(consentType)

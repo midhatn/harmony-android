@@ -263,6 +263,12 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
         set(value) = prefs.edit().putBoolean(KEY_VOICE_CONSENT, value).apply()
 
+    // Explicit opt-in consent to route voice audio to Android's system speech servers when an
+    // offline speech pack is unavailable (strictly OFF by default, ALWAYS overridden in Incognito!)
+    var voiceOnlineFallbackConsented: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
+        set(value) = prefs.edit().putBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, value).apply()
+
     var webResearchConsentAccepted: Boolean
         get() = prefs.getBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
         set(value) = prefs.edit().putBoolean(KEY_WEB_RESEARCH_CONSENT, value).apply()
@@ -289,6 +295,7 @@ class HarmonyPreferences(context: Context) {
         prefs.edit()
             .putBoolean(KEY_CAMERA_CONSENT, DEFAULT_CAMERA_CONSENT)
             .putBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
+            .putBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
             .putBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
             .apply()
     }
@@ -326,6 +333,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_SHOW_PERFORMANCE_STATS = false
         const val DEFAULT_CAMERA_CONSENT = false
         const val DEFAULT_VOICE_CONSENT = false
+        const val DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT = false
         const val DEFAULT_WEB_RESEARCH_CONSENT = false
         val DEFAULT_THEME_MODE: ThemeMode = ThemeMode.SYSTEM
         val DEFAULT_APP_LANGUAGE: AppLanguage = AppLanguage.SYSTEM
@@ -446,6 +454,7 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_SERIAL_TEAM_WEB_ENABLED = "serial_team_web_enabled"
         private const val KEY_CAMERA_CONSENT = "camera_consent_accepted"
         private const val KEY_VOICE_CONSENT = "voice_consent_accepted"
+        private const val KEY_VOICE_ONLINE_FALLBACK_CONSENT = "voice_online_fallback_consented"
         private const val KEY_WEB_RESEARCH_CONSENT = "web_research_consent_accepted"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_APP_LANGUAGE = "app_language"

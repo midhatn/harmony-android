@@ -217,6 +217,7 @@ data class HarmonyUiState(
     val serialTeamWebEnabled: Boolean = HarmonyPreferences.DEFAULT_SERIAL_TEAM_WEB_ENABLED,
     val cameraConsentAccepted: Boolean = HarmonyPreferences.DEFAULT_CAMERA_CONSENT,
     val voiceConsentAccepted: Boolean = HarmonyPreferences.DEFAULT_VOICE_CONSENT,
+    val voiceOnlineFallbackConsented: Boolean = HarmonyPreferences.DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT,
     val webResearchConsentAccepted: Boolean = HarmonyPreferences.DEFAULT_WEB_RESEARCH_CONSENT,
     val themeMode: ThemeMode = HarmonyPreferences.DEFAULT_THEME_MODE,
     val appLanguage: AppLanguage = HarmonyPreferences.DEFAULT_APP_LANGUAGE,
@@ -421,6 +422,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 serialTeamWebEnabled = prefs.serialTeamWebEnabled,
                 cameraConsentAccepted = prefs.cameraConsentAccepted,
                 voiceConsentAccepted = prefs.voiceConsentAccepted,
+                voiceOnlineFallbackConsented = prefs.voiceOnlineFallbackConsented,
                 webResearchConsentAccepted = prefs.webResearchConsentAccepted,
                 themeMode = prefs.themeMode,
                 appLanguage = prefs.appLanguage,
@@ -1259,12 +1261,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setVoiceOnlineFallbackConsented(consented: Boolean) {
+        prefs.voiceOnlineFallbackConsented = consented
+        _ui.update { it.copy(voiceOnlineFallbackConsented = consented) }
+    }
+
     fun resetFeatureConsents() {
         prefs.resetFeatureConsents()
         _ui.update {
             it.copy(
                 cameraConsentAccepted = HarmonyPreferences.DEFAULT_CAMERA_CONSENT,
                 voiceConsentAccepted = HarmonyPreferences.DEFAULT_VOICE_CONSENT,
+                voiceOnlineFallbackConsented = HarmonyPreferences.DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT,
                 webResearchConsentAccepted = HarmonyPreferences.DEFAULT_WEB_RESEARCH_CONSENT,
                 agentMode = if (it.agentMode == AgentMode.WEB_SEARCH || it.agentMode == AgentMode.DEEP_RESEARCH) {
                     AgentMode.OFF

@@ -24,9 +24,10 @@ enum class FeatureConsentType(
     ),
     VOICE(
         title = "Use Voice with Harmony",
-        disclosure = "Harmony uses your phone's built-in speech recognition to turn your voice into text " +
-            "and offline text-to-speech to read replies aloud. Depending on your Android speech provider settings, " +
-            "voice transcription may be handled on-device or by your system speech service. All AI replies run locally.",
+        disclosure = "Harmony prioritizes Android's on-device offline speech recognition packs and offline " +
+            "text-to-speech so your voice stays private. If an offline speech pack is missing, Harmony helps " +
+            "you download one and will never use system speech servers without your explicit consent " +
+            "(and never in Temporary / Incognito chats). All AI replies run 100% locally.",
         positiveLabel = "Continue to Voice",
         negativeLabel = "Not now",
     ),
