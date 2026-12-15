@@ -1,7 +1,7 @@
 {
-  "engine_release_tag": "v1.3.0",
-  "engine_commit": "de95e42d6de051a01dbacee149f3255e988a616e",
-  "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.3.0",
+  "engine_release_tag": "v1.4.0",
+  "engine_commit": "8b6c0540c577469cb0a0911e75b39683cdb337b5",
+  "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.4.0",
   "engine_repo": "https://github.com/midhatn/harmony-hexagon-v81",
   "android_repo": "https://github.com/midhatn/harmony-android",
   "model_hub": "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81",
@@ -10,8 +10,16 @@
       "filename": "libharmony_engine.so",
       "local_relpath": "src/build/libharmony_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_engine.so",
-      "size_bytes": 1693456,
-      "sha256": "417d39086e69f110d26c8f6df3851548e066d66870b065ce22c178b84bcb8cee",
+      "size_bytes": 1723192,
+      "sha256": "d4657143a3498170cfc1bc213cd6d1f95845415708977d827f01be72f4ec7ac3",
+      "required": true
+    },
+    "img_jni_arm64": {
+      "filename": "libharmony_image_engine.so",
+      "local_relpath": "src_img/build/libharmony_image_engine.so",
+      "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_image_engine.so",
+      "size_bytes": 67064,
+      "sha256": "093d4ad9342c6dc9323c836d1dc53954a0ee0f30b103366860c75733abb2b214",
       "required": true
     },
     "dsp_v81": {
@@ -29,12 +37,34 @@
       "size_bytes": 1202496,
       "sha256": "1207e63b57e19a4e26a342d7d3016adf02f47912b4b40e05762d793da0770b18",
       "required": false
+    },
+    "img_dsp_v81": {
+      "filename": "libq4_img_skel.so",
+      "local_relpath": "dsp_img/build/libq4_img_skel.so",
+      "stage_relpath": "app/src/main/assets/hexagon/v81/libq4_img_skel.so",
+      "size_bytes": 364344,
+      "sha256": "f8f2442975cedba58d1274d9eb143b239d8b4719daad2941bd612aa2f7742558",
+      "required": true
+    },
+    "img_dsp_v79": {
+      "filename": "libq4_img_skel_v79.so",
+      "local_relpath": "dsp_img/build/libq4_img_skel_v79.so",
+      "stage_relpath": "app/src/main/assets/hexagon/v79/libq4_img_skel.so",
+      "size_bytes": 364312,
+      "sha256": "ffa6e392779e254701a232652724d40413ef6ff665e99a95f4e04bc5e5bb88ec",
+      "required": false
     }
   },
   "cli_reference": {
     "filename": "q4-npu",
     "local_relpath": "src/build/q4-npu",
-    "size_bytes": 1724352,
-    "sha256": "56f877ad4278546966773ace9aa4f12b0d92881886d698cf2f9b47832d6a8ddb"
+    "size_bytes": 1756984,
+    "sha256": "2eb8c6e9c9471aab1c5ed2191389237ae03da3dcf31b08075095c447c4291f1d"
+  },
+  "img_cli_reference": {
+    "filename": "q4-img",
+    "local_relpath": "src_img/build/q4-img",
+    "size_bytes": 66408,
+    "sha256": "d8d9372364bc891dee5512efeb87c29ed5a414ee934166bf3b6fe7563a6494b7"
   }
 }

@@ -48,7 +48,7 @@ function Verify-And-Stage {
     Write-Host "[fetch_engine] Verified & staged -> $DstRel ($len B, SHA256=$actualSha)"
 }
 
-$entries = @($Manifest.artifacts.jni_arm64, $Manifest.artifacts.dsp_v81, $Manifest.artifacts.dsp_v79)
+$entries = @($Manifest.artifacts.PSObject.Properties | ForEach-Object { $_.Value })
 
 if (-not [string]::IsNullOrWhiteSpace($EngineDir)) {
     $resolvedEngine = (Resolve-Path $EngineDir).Path

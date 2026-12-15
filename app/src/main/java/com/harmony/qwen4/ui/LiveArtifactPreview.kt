@@ -145,6 +145,71 @@ data class ArtifactShareSpec(
 )
 
 /**
+ * Pure-Kotlin, zero-CSP-change binder that embeds locally generated PNG illustrations into
+ * standalone HTML5 artifacts (`<img data-harmony-slot="slot_1" ...>`) as base64 `data:image/png;base64,...`
+ * URIs (strictly `<= 450 KiB` per slot so WhatsApp/Gmail `FileProvider` shares remain compact and
+ * 100% compatible with [ArtifactExtractor.STRICT_OFFLINE_CSP] `img-src data: blob:;`).
+ */
+object HtmlArtifactImageBinder {
+    const val MAX_INLINE_BYTES_PER_SLOT: Int = 450 * 1024
+
+    private val IMG_SLOT_TAG_RE = Regex(
+        """<img\b([^>]*?)\bdata-harmony-slot\s*=\s*["']([A-Za-z0-9_-]{1,32})["']([^>]*?)/?>""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ALT_ATTR_RE = Regex("""\balt\s*=\s*["']([^"']{0,160})["']""", RegexOption.IGNORE_CASE)
+
+    data class InlineBindResult(
+        val html: String,
+        val inlinedCount: Int,
+        val fallbackCount: Int,
+        val totalInlinedBytes: Int,
+    )
+
+    fun inlineSlots(
+        html: String,
+        slotPngBytes: Map<String, ByteArray>,
+    ): InlineBindResult {
+        if (html.isBlank()) return InlineBindResult("", 0, 0, 0)
+        var inlined = 0
+        var fallbacks = 0
+        var totalBytes = 0
+
+        val replaced = IMG_SLOT_TAG_RE.replace(html) { match ->
+            val beforeAttrs = match.groupValues[1]
+            val slotId = match.groupValues[2]
+            val afterAttrs = match.groupValues[3]
+            val combinedAttrs = "$beforeAttrs $afterAttrs"
+            val altRaw = ALT_ATTR_RE.find(combinedAttrs)?.groupValues?.getOrNull(1)
+                ?.ifBlank { "Local illustration" } ?: "Local illustration"
+            val safeAlt = altRaw
+                .replace("&", "&amp;")
+                .replace("\"", "&quot;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+
+            val rawBytes = slotPngBytes[slotId]
+            if (rawBytes != null && rawBytes.isNotEmpty() && rawBytes.size <= MAX_INLINE_BYTES_PER_SLOT) {
+                val b64 = java.util.Base64.getEncoder().encodeToString(rawBytes)
+                inlined++
+                totalBytes += rawBytes.size
+                """<img src="data:image/png;base64,$b64" alt="$safeAlt" data-harmony-slot="$slotId" style="max-width:100%;height:auto;border-radius:12px;" />"""
+            } else {
+                fallbacks++
+                """<div data-harmony-slot="$slotId" style="padding:14px;border-radius:12px;border:1px dashed #64748b;color:#64748b;text-align:center;font-size:13px;">$safeAlt</div>"""
+            }
+        }
+
+        return InlineBindResult(
+            html = replaced,
+            inlinedCount = inlined,
+            fallbackCount = fallbacks,
+            totalInlinedBytes = totalBytes,
+        )
+    }
+}
+
+/**
  * Pure, unit-testable multi-format Artifact extractor, offline sandboxed HTML5 shell builder,
  * clean standalone exporter, and strict URL perimeter validator for Claude Artifacts / Gemini
  * Canvas parity inside Harmony Android.

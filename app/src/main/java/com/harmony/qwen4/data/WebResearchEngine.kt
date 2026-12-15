@@ -46,7 +46,33 @@ data class AgentStep(
     val title: String,
     val detail: String = "",
     val status: AgentStepStatus = AgentStepStatus.PENDING,
-)
+    val progressFraction: Float? = null,
+    val previewBytes: ByteArray? = null,
+    val leaseBadge: String = "",
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AgentStep) return false
+        return id == other.id &&
+            title == other.title &&
+            detail == other.detail &&
+            status == other.status &&
+            progressFraction == other.progressFraction &&
+            (previewBytes contentEquals other.previewBytes) &&
+            leaseBadge == other.leaseBadge
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + title.hashCode()
+        result = 31 * result + detail.hashCode()
+        result = 31 * result + status.hashCode()
+        result = 31 * result + (progressFraction?.hashCode() ?: 0)
+        result = 31 * result + (previewBytes?.contentHashCode() ?: 0)
+        result = 31 * result + leaseBadge.hashCode()
+        return result
+    }
+}
 
 @Immutable
 data class WebSource(

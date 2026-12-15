@@ -956,7 +956,7 @@ class Wave13_14_15IntegrationUnitTest {
     }
 
     @Test
-    fun harmonyNativeExportsStayLockedAtExactEightJniMethods() {
+    fun harmonyNativeExportsStayLockedAtExactEightLegacyPlusThreeAdditiveSuspendHooks() {
         val nativeNames = HarmonyNative::class.java.declaredMethods
             .filter { Modifier.isNative(it.modifiers) }
             .map { it.name }
@@ -966,11 +966,14 @@ class Wave13_14_15IntegrationUnitTest {
                 "nativeGetTelemetryJson",
                 "nativeIsBusy",
                 "nativeIsRunning",
+                "nativeIsSuspended",
                 "nativeProbeDeviceJson",
                 "nativeProbeNpuFastRpc",
+                "nativeResumeEngine",
                 "nativeSetThermalStatus",
                 "nativeStartServer",
                 "nativeStopServer",
+                "nativeSuspendEngine",
             ),
             nativeNames,
         )

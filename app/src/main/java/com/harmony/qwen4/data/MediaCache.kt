@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Base64
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +32,8 @@ object MediaCache {
     private const val THUMBS_SUBDIR = "thumbs"
     private const val SHARED_MEDIA_DIR = "shared_media"
     private const val EXPORTS_DIR = "exports"
+    const val INCOGNITO_GEN_DIR = "incognito_gen"
+    const val INCOGNITO_REF_PREFIX = "incognito:"
     private const val STALE_SHARE_AGE_MS = 30L * 60L * 1000L
     private const val MAX_CACHE_BYTES = 24 * 1024 * 1024
     const val INLINE_SHARE_CHAR_LIMIT = 96_000
@@ -43,9 +48,10 @@ object MediaCache {
     }
 
     /**
-     * Deterministic content-addressed filename `<first16HexOfSha256>.jpg` (pure, JVM unit-testable).
+     * Deterministic content-addressed filename `<first16HexOfSha256>.<ext>` (pure, JVM unit-testable).
      */
-    fun hashFilenameForBytes(bytes: ByteArray): String {
+    fun hashFilenameForBytes(bytes: ByteArray, extension: String = "jpg"): String {
+        val safeExt = if (extension.equals("png", ignoreCase = true)) "png" else "jpg"
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val sb = StringBuilder(16)
         for (i in 0 until 8) {
@@ -53,31 +59,230 @@ object MediaCache {
             sb.append(HEX_CHARS[b ushr 4])
             sb.append(HEX_CHARS[b and 0x0F])
         }
-        return "$sb.jpg"
+        return "$sb.$safeExt"
+    }
+
+    fun isIncognitoMediaRef(ref: String): Boolean =
+        ref.startsWith(INCOGNITO_REF_PREFIX) && isFlatImageFilename(ref.removePrefix(INCOGNITO_REF_PREFIX))
+
+    private fun isFlatImageFilename(name: String): Boolean {
+        if (name.isBlank() || name.startsWith("data:")) return false
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
+        val extOk = name.endsWith(".jpg", ignoreCase = true) || name.endsWith(".png", ignoreCase = true)
+        return extOk && name.length in 5..64
     }
 
     /**
-     * Validates that a disk media ref is a safe flat filename (no path traversal).
+     * Validates that a disk media ref is either a safe flat `.jpg`/`.png` filename or a safe
+     * `incognito:<flat>.png` cache-only reference (strictly rejecting path traversal).
      */
     fun isSafeMediaRef(ref: String): Boolean {
-        if (ref.isBlank() || ref.startsWith("data:")) return false
-        if (ref.contains('/') || ref.contains('\\') || ref.contains("..")) return false
-        return ref.endsWith(".jpg", ignoreCase = true) && ref.length in 5..64
+        if (ref.startsWith(INCOGNITO_REF_PREFIX)) {
+            return isFlatImageFilename(ref.removePrefix(INCOGNITO_REF_PREFIX))
+        }
+        return isFlatImageFilename(ref)
     }
 
     fun mediaDir(context: Context): File = File(context.filesDir, MEDIA_DIR).apply { mkdirs() }
 
     fun thumbsDir(context: Context): File = File(mediaDir(context), THUMBS_SUBDIR).apply { mkdirs() }
 
+    fun incognitoGenDir(context: Context): File = File(context.cacheDir, INCOGNITO_GEN_DIR).apply { mkdirs() }
+
     fun resolveFullFile(context: Context, ref: String): File? {
         if (!isSafeMediaRef(ref)) return null
+        if (ref.startsWith(INCOGNITO_REF_PREFIX)) {
+            return File(incognitoGenDir(context), ref.removePrefix(INCOGNITO_REF_PREFIX))
+        }
         return File(mediaDir(context), ref)
     }
 
     fun resolveThumbFile(context: Context, ref: String): File? {
         if (!isSafeMediaRef(ref)) return null
+        // Incognito images never write persistent thumbnails under <filesDir>/media/thumbs
+        if (ref.startsWith(INCOGNITO_REF_PREFIX)) return null
         return File(thumbsDir(context), ref)
     }
+
+    fun isPngRef(refOrPath: String): Boolean =
+        refOrPath.endsWith(".png", ignoreCase = true) || refOrPath.startsWith("data:image/png", ignoreCase = true)
+
+    fun mimeTypeForFile(file: File): String =
+        if (file.name.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
+
+    /**
+     * Saves a locally generated PNG with verified IPTC `trainedAlgorithmicMedia` XMP provenance.
+     *
+     * - Normal chat: writes lossless PNG to `<filesDir>/media/<sha16>.png` (+ thumbnail).
+     * - Temporary / Incognito chat: writes ONLY to `<cacheDir>/incognito_gen/<sha16>.png` and
+     *   returns `incognito:<sha16>.png` — NEVER touches `<filesDir>/media/` or SQLite!
+     */
+    suspend fun saveGeneratedPng(
+        context: Context,
+        rawPngBytes: ByteArray,
+        isIncognito: Boolean,
+        modelLabel: String = "FLUX.2-klein-4B",
+        thumbMaxDim: Int = 384,
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            if (rawPngBytes.isEmpty()) return@withContext null
+            val pngBytes = PngProvenanceWriter.ensureTrainedAlgorithmicMediaIfPng(
+                bytes = rawPngBytes,
+                modelLabel = modelLabel,
+            )
+            val filename = hashFilenameForBytes(pngBytes, extension = "png")
+            if (isIncognito) {
+                val target = File(incognitoGenDir(context), filename)
+                val tmp = File(target.parentFile, "$filename.tmp")
+                tmp.writeBytes(pngBytes)
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(pngBytes)
+                    runCatching { tmp.delete() }
+                }
+                return@withContext "$INCOGNITO_REF_PREFIX$filename"
+            }
+
+            val fullFile = File(mediaDir(context), filename)
+            if (!fullFile.exists() || fullFile.length() == 0L) {
+                val tmp = File(fullFile.parentFile, "$filename.tmp")
+                tmp.writeBytes(pngBytes)
+                if (!tmp.renameTo(fullFile)) {
+                    fullFile.writeBytes(pngBytes)
+                    runCatching { tmp.delete() }
+                }
+            }
+            val thumbFile = File(thumbsDir(context), filename)
+            if (!thumbFile.exists() || thumbFile.length() == 0L) {
+                val thumbBmp = decodeSampledBytes(pngBytes, thumbMaxDim, useRgb565 = true)
+                if (thumbBmp != null) {
+                    val baos = ByteArrayOutputStream()
+                    thumbBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                    thumbFile.writeBytes(baos.toByteArray())
+                    thumbCache.put(cacheKey(filename, thumbMaxDim), thumbBmp)
+                }
+            }
+            filename
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Zero-permission Gallery Save on Android 10–16 via `MediaStore.Images.Media`
+     * (`Pictures/Harmony`, `IS_PENDING = 1 -> 0`, atomic `resolver.delete` cleanup on failure).
+     */
+    suspend fun saveImageToGallery(
+        context: Context,
+        refOrDataUri: String,
+        displayNamePrefix: String = "Harmony_AI",
+        isAiGenerated: Boolean = true,
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val rawBytes: ByteArray = if (refOrDataUri.startsWith("data:")) {
+                decodeDataUriBytes(refOrDataUri) ?: return@withContext false
+            } else if (isSafeMediaRef(refOrDataUri)) {
+                val f = resolveFullFile(context, refOrDataUri) ?: return@withContext false
+                if (!f.isFile || f.length() <= 0L) return@withContext false
+                f.readBytes()
+            } else {
+                return@withContext false
+            }
+            val isPng = PngProvenanceWriter.isPngBytes(rawBytes) || isPngRef(refOrDataUri)
+            val finalBytes = if (isPng && isAiGenerated) {
+                PngProvenanceWriter.ensureTrainedAlgorithmicMediaIfPng(rawBytes)
+            } else {
+                rawBytes
+            }
+            val ext = if (isPng) "png" else "jpg"
+            val mime = if (isPng) "image/png" else "image/jpeg"
+            val cleanPrefix = displayNamePrefix.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Harmony_AI" }
+            val displayName = "${cleanPrefix}_${System.currentTimeMillis()}.$ext"
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, mime)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Harmony")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = resolver.insert(collection, values) ?: return@withContext false
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(finalBytes)
+                    out.flush()
+                } ?: error("Null MediaStore OutputStream")
+                val commit = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, commit, null, null)
+                true
+            } catch (_: Throwable) {
+                // Prevent 0-byte ghost Gallery tiles on failure!
+                runCatching { resolver.delete(uri, null, null) }
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Pure directory-level helper for wiping Incognito generated PNGs and shared temp media
+     * (used by both runtime [clearIncognitoImageCache] and pure-JVM unit tests).
+     */
+    fun clearIncognitoImageCacheInDir(cacheDir: File): Int {
+        var removed = 0
+        for (dirName in listOf(INCOGNITO_GEN_DIR, SHARED_MEDIA_DIR)) {
+            val dir = File(cacheDir, dirName)
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && runCatching { f.delete() }.getOrDefault(false)) {
+                        removed++
+                    }
+                }
+            }
+        }
+        return removed
+    }
+
+    /**
+     * Pure directory-level helper for saving a generated PNG with verified IPTC XMP provenance.
+     * In Incognito mode writes STRICTLY under `<cacheDir>/incognito_gen/` and NEVER touches `<filesDir>/media/`.
+     */
+    fun saveGeneratedPngToDirs(
+        filesDir: File,
+        cacheDir: File,
+        rawPngBytes: ByteArray,
+        isIncognito: Boolean,
+        modelLabel: String = "FLUX.2-klein-4B",
+    ): String? {
+        if (rawPngBytes.isEmpty()) return null
+        val pngBytes = PngProvenanceWriter.ensureTrainedAlgorithmicMediaIfPng(
+            bytes = rawPngBytes,
+            modelLabel = modelLabel,
+        )
+        val filename = hashFilenameForBytes(pngBytes, extension = "png")
+        val targetDir = if (isIncognito) {
+            File(cacheDir, INCOGNITO_GEN_DIR).apply { mkdirs() }
+        } else {
+            File(filesDir, MEDIA_DIR).apply { mkdirs() }
+        }
+        val target = File(targetDir, filename)
+        val tmp = File(targetDir, "$filename.tmp")
+        tmp.writeBytes(pngBytes)
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(pngBytes)
+            runCatching { tmp.delete() }
+        }
+        return if (isIncognito) "$INCOGNITO_REF_PREFIX$filename" else filename
+    }
+
+    /**
+     * Wipes all Incognito generated images (`<cacheDir>/incognito_gen/`) and shared image temp files
+     * (`<cacheDir>/shared_media/`). Invoked on Incognito exit, Clear All Data, AND cold app startup.
+     */
+    fun clearIncognitoImageCache(context: Context): Int = clearIncognitoImageCacheInDir(context.cacheDir)
 
     /**
      * Persists a `data:image/...;base64,...` URI into content-addressed disk storage plus a
@@ -124,7 +329,8 @@ object MediaCache {
             val file = resolveFullFile(context, ref) ?: return@withContext null
             if (!file.isFile || file.length() <= 0L) return@withContext null
             val bytes = file.readBytes()
-            "data:image/jpeg;base64,${Base64.encodeToString(bytes, Base64.NO_WRAP)}"
+            val mime = if (PngProvenanceWriter.isPngBytes(bytes) || isPngRef(ref)) "image/png" else "image/jpeg"
+            "data:$mime;base64,${Base64.encodeToString(bytes, Base64.NO_WRAP)}"
         } catch (_: Throwable) {
             null
         }
@@ -246,7 +452,9 @@ object MediaCache {
                 }
                 val dir = File(context.cacheDir, SHARED_MEDIA_DIR).apply { mkdirs() }
                 pruneOlderThan(dir, STALE_SHARE_AGE_MS)
-                val out = File(dir, "share_${UUID.randomUUID()}.jpg")
+                val isPng = PngProvenanceWriter.isPngBytes(bytes) || isPngRef(refOrDataUri)
+                val ext = if (isPng) "png" else "jpg"
+                val out = File(dir, "share_${UUID.randomUUID()}.$ext")
                 out.writeBytes(bytes)
                 out
             } catch (_: Throwable) {

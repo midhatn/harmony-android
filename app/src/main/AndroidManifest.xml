@@ -91,7 +91,7 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
-        <!-- Isolated C11 Hexagon v81 + ARM64 engine & 127.0.0.1:8080/v1 server process -->
+        <!-- Isolated C11 Hexagon v81 + ARM64 engine & 127.0.0.1:8080/v1 server process (sole FGS lease holder) -->
         <service
             android:name=".engine.HarmonyEngineService"
             android:exported="false"
@@ -100,8 +100,14 @@
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-initiated on-device LLM inference engine (Hexagon NPU and ARM64 CPU) serving a local loopback OpenAI-compatible API for Harmony chat and local developer tools" />
+                android:value="User-initiated on-device LLM inference and local image generation engine (Hexagon NPU and ARM64 CPU) serving a local loopback OpenAI-compatible API for Harmony chat and local developer tools" />
         </service>
+
+        <!-- Ephemeral :image process bound exclusively by :engine under Single-Accelerator Lease (0 extra permissions) -->
+        <service
+            android:name=".service.HarmonyImageService"
+            android:exported="false"
+            android:process=":image" />
 
         <!-- 1-tap Android Quick Settings tile to start/stop the local API server -->
         <service

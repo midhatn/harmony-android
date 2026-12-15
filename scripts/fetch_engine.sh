@@ -55,11 +55,7 @@ def verify_and_stage(src: Path, dst_rel: str, expected_sha: str, required: bool)
     shutil.copy2(src, dst)
     print(f"[fetch_engine] Verified & staged -> {dst_rel} ({dst.stat().st_size} B, SHA256={actual})")
 
-arts = [
-    manifest["artifacts"]["jni_arm64"],
-    manifest["artifacts"]["dsp_v81"],
-    manifest["artifacts"]["dsp_v79"],
-]
+arts = list(manifest["artifacts"].values())
 
 if engine_dir:
     base = Path(engine_dir).resolve()

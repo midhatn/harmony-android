@@ -8,6 +8,7 @@ import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.MemoryCategory
 import com.harmony.qwen4.data.MemoryMutationKind
+import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.SlashCommand
 import com.harmony.qwen4.data.ThemeMode
@@ -96,6 +97,82 @@ data class VoicePrivacyStrings(
     val settingsAllowSystemFallbackSubtitle: String,
     val settingsManageOfflinePacksBtn: String,
 )
+
+@Immutable
+data class ImageGenStrings(
+    val phaseDraftingScene: String,
+    val phasePreparingEngine: String,
+    val phaseCreatingImagePrefix: String,
+    val phaseReviewingDetails: String,
+    val phaseRetryingImage: String,
+    val aiGeneratedBadge: String,
+    val saveToGalleryLabel: String,
+    val savedToGalleryToast: String,
+    val saveGalleryFailedToast: String,
+    val editFixLabel: String,
+    val reportImageLabel: String,
+    val reportImageDialogTitle: String,
+    val imageHiddenLocallyPrefix: String,
+    val thermalCooldownNotice: String,
+    val safetyBlockedOutputNotice: String,
+    val installPackCardTitle: String,
+    val installPackCardBody: String,
+    val installPackWifiHint: String,
+    val downloadImagePackBtn: String,
+    val importByomImagePackBtn: String,
+    val editPinnedToast: String,
+    // First-launch onboarding & Models 1-tap optional Image Studio pack (#1085)
+    val onboardingImagePackTitle: String,
+    val onboardingImagePackBadge: String,
+    val onboardingImagePackSubtitle: String,
+    val onboardingImagePackSelectedHint: String,
+    val modelsImageStudioSectionTitle: String,
+    val modelsImageStudioInstalledBadge: String,
+    val modelsImageStudioInstallBtnPrefix: String,
+    val modelsImageStudioPendingNotice: String,
+) {
+    fun onboardingDownloadCta(
+        isArabic: Boolean,
+        includeImagePack: Boolean,
+        totalSizeLabel: String,
+        default21GbCta: String,
+    ): String {
+        if (!includeImagePack) return default21GbCta
+        return if (isArabic) {
+            "تحميل Qwen4 + استوديو الصور ($totalSizeLabel)"
+        } else {
+            "Download Qwen4 + Image Studio ($totalSizeLabel)"
+        }
+    }
+
+    fun onboardingNetworkNotice(
+        isArabic: Boolean,
+        status: NetworkStatus,
+        totalSizeLabel: String,
+    ): String = when (status) {
+        NetworkStatus.WIFI_UNMETERED -> if (isArabic) {
+            "سيتم تحميل $totalSizeLabel · متصل بشبكة Wi-Fi (موصى به)"
+        } else {
+            "Downloads $totalSizeLabel · Wi-Fi connected (recommended)"
+        }
+        NetworkStatus.CELLULAR_OR_METERED -> if (isArabic) {
+            "سيتم تحميل $totalSizeLabel — لست متصلاً بـ Wi-Fi. يُنصح بالاتصال بشبكة Wi-Fi لتجنب استهلاك بيانات الجوال."
+        } else {
+            "Downloads $totalSizeLabel — You are not on Wi-Fi. Connect to Wi-Fi to avoid mobile data charges."
+        }
+        NetworkStatus.OFFLINE -> if (isArabic) {
+            "لا يوجد اتصال بالإنترنت — اتصل بشبكة Wi-Fi لتحميل ذكاء هارموني ($totalSizeLabel)."
+        } else {
+            "No internet connection — connect to Wi-Fi to download Harmony AI ($totalSizeLabel)."
+        }
+    }
+
+    fun installPackWifiHintFor(isArabic: Boolean, sizeGbLabel: String): String = if (isArabic) {
+        "يُوصى بالتنزيل عبر Wi-Fi (~$sizeGbLabel مع تحقق SHA-256)"
+    } else {
+        "Recommended over Wi-Fi (~$sizeGbLabel, SHA-256 verified)"
+    }
+}
 
 @Immutable
 data class AppStrings(
@@ -296,6 +373,8 @@ data class AppStrings(
     val files: FileReaderStrings,
     // Offline-First Speech Pack & Explicit System-Server Fallback Consent (nested for JVM 255-slot ctor limit)
     val voicePrivacy: VoicePrivacyStrings,
+    // Chat-Integrated On-Device Image Generation (nested for JVM 255-slot ctor limit)
+    val imageGen: ImageGenStrings,
     // Web Research & Serial Agents Settings
     val webResearchSectionTitle: String,
     val webResearchSectionSubtitle: String,
@@ -638,8 +717,8 @@ val EnglishStrings = AppStrings(
     includedVoiceChip = "Voice & Live Chat",
     includedFastBoostChip = "Fast Boost (DFlash2)",
     wifiOnlyLabel = "Download over Wi-Fi only",
-    downloadAndStartCta = "Download & Start (~21 GB)",
-    downloadAndStart21GbCta = "Download & Start (~21 GB)",
+    downloadAndStartCta = "Download Qwen4 (~21 GB)",
+    downloadAndStart21GbCta = "Download Qwen4 (~21 GB)",
     downloadAndStart32GbCta = "Download & Start (~32 GB)",
     tryPreviewFirstCta = "Preview demo first",
     advancedSetupLabel = "Advanced setup",
@@ -777,6 +856,37 @@ val EnglishStrings = AppStrings(
         settingsAllowSystemFallbackTitle = "Allow System Speech Fallback",
         settingsAllowSystemFallbackSubtitle = "Permit Android's system speech provider when an offline pack is missing (always blocked in Temporary Chat)",
         settingsManageOfflinePacksBtn = "Manage Offline Speech Packs",
+    ),
+    imageGen = ImageGenStrings(
+        phaseDraftingScene = "Drafting scene…",
+        phasePreparingEngine = "Preparing image engine…",
+        phaseCreatingImagePrefix = "Creating image",
+        phaseReviewingDetails = "Reviewing details…",
+        phaseRetryingImage = "Refining details…",
+        aiGeneratedBadge = "AI-generated locally",
+        saveToGalleryLabel = "Save",
+        savedToGalleryToast = "Saved to Pictures/Harmony",
+        saveGalleryFailedToast = "Could not save image to Gallery",
+        editFixLabel = "Edit / Fix",
+        reportImageLabel = "Report",
+        reportImageDialogTitle = "Report Generated Image",
+        imageHiddenLocallyPrefix = "Image hidden locally",
+        thermalCooldownNotice = "Your phone is warm right now — let it cool down briefly before creating another image.",
+        safetyBlockedOutputNotice = "The generated image was hidden by Harmony's on-device safety review.",
+        installPackCardTitle = "On-Device Image Pack Needed",
+        installPackCardBody = "Install the optional Harmony Image Studio pack (Ming-Image-0.2-Design, MIT) to create and edit images 100% locally — zero cloud uploads.",
+        installPackWifiHint = "Recommended over Wi-Fi (~15.5 GB, SHA-256 verified)",
+        downloadImagePackBtn = "Open Models to Download",
+        importByomImagePackBtn = "Import Local .q4img (BYOM)",
+        editPinnedToast = "Pinned image for editing — describe the changes you want",
+        onboardingImagePackTitle = "Harmony Image Studio",
+        onboardingImagePackBadge = "Optional",
+        onboardingImagePackSubtitle = "Optional extra download — skip now and add anytime later after trying Qwen4!",
+        onboardingImagePackSelectedHint = "Included in setup — create & edit images 100% locally on your phone.",
+        modelsImageStudioSectionTitle = "Harmony Image Studio (Optional)",
+        modelsImageStudioInstalledBadge = "Installed · Offline",
+        modelsImageStudioInstallBtnPrefix = "Download Image Studio",
+        modelsImageStudioPendingNotice = "Official Image Studio weights unlock automatically when published in manifest.json — or import a local .q4img pack below.",
     ),
     webResearchSectionTitle = "Web Research",
     webResearchSectionSubtitle = "100% free, zero-key, instant out of the box — strictly opt-in",
@@ -938,8 +1048,8 @@ val ArabicStrings = AppStrings(
     includedVoiceChip = "الصوت والمحادثة المباشرة",
     includedFastBoostChip = "التسريع الذكي (DFlash2)",
     wifiOnlyLabel = "التحميل عبر Wi-Fi فقط",
-    downloadAndStartCta = "تحميل والبدء (~21 GB)",
-    downloadAndStart21GbCta = "تحميل والبدء (~21 GB)",
+    downloadAndStartCta = "تحميل Qwen4 (~21 GB)",
+    downloadAndStart21GbCta = "تحميل Qwen4 (~21 GB)",
     downloadAndStart32GbCta = "تحميل والبدء (~32 GB)",
     tryPreviewFirstCta = "تجربة المعاينة أولاً",
     advancedSetupLabel = "إعدادات متقدمة",
@@ -1077,6 +1187,37 @@ val ArabicStrings = AppStrings(
         settingsAllowSystemFallbackTitle = "السماح بخوادم الصوت للنظام كبديل",
         settingsAllowSystemFallbackSubtitle = "السماح لمزوّد الصوت في النظام عند غياب الحزمة دون اتصال (محظور دائماً في المحادثة المؤقتة)",
         settingsManageOfflinePacksBtn = "إدارة حزم الصوت دون اتصال",
+    ),
+    imageGen = ImageGenStrings(
+        phaseDraftingScene = "جاري صياغة المشهد…",
+        phasePreparingEngine = "جاري تجهيز محرك الصور…",
+        phaseCreatingImagePrefix = "جاري إنشاء الصورة",
+        phaseReviewingDetails = "جاري مراجعة التفاصيل…",
+        phaseRetryingImage = "جاري تحسين التفاصيل…",
+        aiGeneratedBadge = "مُولَّد بالذكاء الاصطناعي محلياً",
+        saveToGalleryLabel = "حفظ",
+        savedToGalleryToast = "تم الحفظ في Pictures/Harmony",
+        saveGalleryFailedToast = "تعذّر حفظ الصورة في المعرض",
+        editFixLabel = "تعديل / تحسين",
+        reportImageLabel = "إبلاغ",
+        reportImageDialogTitle = "الإبلاغ عن الصورة المُولَّدة",
+        imageHiddenLocallyPrefix = "تم إخفاء الصورة محلياً",
+        thermalCooldownNotice = "جهازك دافئ حالياً — اتركه يبرد قليلاً قبل إنشاء صورة أخرى.",
+        safetyBlockedOutputNotice = "تم إخفاء الصورة المُولَّدة بواسطة مراجعة الأمان المحلية في هارموني.",
+        installPackCardTitle = "يلزم تثبيت حزمة الصور المحلية",
+        installPackCardBody = "ثبّت حزمة استوديو صور هارموني الاختيارية (Ming-Image-0.2-Design · MIT) لإنشاء الصور وتعديلها محلياً 100% دون رفعها للسحابة.",
+        installPackWifiHint = "يُوصى بالتنزيل عبر Wi-Fi (~15.5 GB مع تحقق SHA-256)",
+        downloadImagePackBtn = "فتح النماذج للتنزيل",
+        importByomImagePackBtn = "استيراد ملف .q4img محلي",
+        editPinnedToast = "تم تثبيت الصورة للتعديل — اكتب التغييرات المطلوبة",
+        onboardingImagePackTitle = "استوديو صور هارموني",
+        onboardingImagePackBadge = "اختياري",
+        onboardingImagePackSubtitle = "تنزيل إضافي اختياري — يمكنك تخطيه الآن وإضافته لاحقاً بعد تجربة Qwen4!",
+        onboardingImagePackSelectedHint = "مُضمن في الإعداد — أنشئ وعدّل الصور 100% محلياً على هاتفك.",
+        modelsImageStudioSectionTitle = "استوديو صور هارموني (اختياري)",
+        modelsImageStudioInstalledBadge = "مثبّت · بدون إنترنت",
+        modelsImageStudioInstallBtnPrefix = "تحميل استوديو الصور",
+        modelsImageStudioPendingNotice = "تتوفر أوزان استوديو الصور الرسمية تلقائياً عند نشرها في manifest.json — أو يمكنك استيراد ملف .q4img محلياً بالأسفل.",
     ),
     webResearchSectionTitle = "بحث الويب",
     webResearchSectionSubtitle = "مجاني بالكامل بدون مفتاح أو حساب — اختياري بالكامل",

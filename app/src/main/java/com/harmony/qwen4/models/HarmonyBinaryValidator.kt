@@ -27,8 +27,40 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4TK: Int = 0x4B543451 // "Q4TK"
     const val MAGIC_Q4DF: Int = 0x46443451 // "Q4DF"
     const val MAGIC_Q4V1: Int = 0x31563451 // "Q4V1"
+    const val MAGIC_Q4IM: Int = 0x4D493451 // "Q4IM" (.q4img Maximum-Quality Image Container)
     const val MAGIC_GGUF: Int = 0x46554747 // "GGUF"
     const val MAGIC_ELF: Int = 0x464C457F  // "\x7fELF"
+
+    // Exact q4_img_header_t constants & offsets matching include/q4_img_format.h (4096 B header)
+    const val Q4IMG_FMT_VERSION: Int = 1
+    const val Q4IMG_HEADER_BYTES: Int = 4096
+    const val Q4IMG_FLAG_COMMERCIAL_OK: Int = 1 shl 0
+    const val Q4IMG_FLAG_IS_DISTILLED: Int = 1 shl 1
+    const val Q4IMG_FLAG_HAS_PREVIEW_PROJ: Int = 1 shl 2
+    const val Q4IMG_FLAG_HAS_VAE_BN: Int = 1 shl 3
+    const val Q4IMG_FLAG_FP32_ADALN: Int = 1 shl 4
+    const val Q4IMG_ARCH_FLUX2_KLEIN_4B: Int = 1
+    const val Q4IMG_ARCH_Z_IMAGE_TURBO: Int = 2
+    const val Q4IMG_ARCH_QWEN_IMAGE_21: Int = 3
+    const val Q4IMG_ARCH_QWEN3_4B_TE: Int = 10
+    const val Q4IMG_ARCH_QWEN3_VL_8B_TE: Int = 11
+    const val Q4IMG_ARCH_VAE_FLUX2: Int = 20
+    const val Q4IMG_ARCH_VAE_FLUX1: Int = 21
+    const val Q4IMG_ARCH_VAE_QWEN21_RGBA: Int = 22
+    const val Q4IMG_COMP_DIT: Int = 1
+    const val Q4IMG_COMP_TE: Int = 2
+    const val Q4IMG_COMP_VAE: Int = 3
+    const val Q4IMG_COMP_BUNDLE: Int = 4
+    private const val Q4IMG_OFFSET_VERSION = 4
+    private const val Q4IMG_OFFSET_HEADER_BYTES = 8
+    private const val Q4IMG_OFFSET_ARCH_ID = 12
+    private const val Q4IMG_OFFSET_COMPONENT_KIND = 16
+    private const val Q4IMG_OFFSET_FLAGS = 20
+    private const val Q4IMG_OFFSET_LICENSE_SPDX = 208
+    private const val Q4IMG_LEN_LICENSE_SPDX = 32
+    private const val Q4IMG_OFFSET_QUANT_PROFILE = 240
+    private const val Q4IMG_LEN_QUANT_PROFILE = 64
+    private val COMMERCIAL_ALLOWED_LICENSES = setOf("Apache-2.0", "MIT")
 
     // Exact q4_qtype_t enum IDs from include/q4_format.h
     const val QTYPE_BF16: Int = 2
@@ -73,7 +105,111 @@ object HarmonyBinaryValidator {
         val isBlockedEngineBinary: Boolean = false,
         val repackTrunkCommand: String = "",
         val repackEngramCommand: String = "",
+        val licenseSpdx: String = "",
+        val commercialOk: Boolean = false,
+        val imgArchId: Int = 0,
+        val imgComponentKind: Int = 0,
     )
+
+    fun q4ImgArchLabel(archId: Int): String = when (archId) {
+        Q4IMG_ARCH_FLUX2_KLEIN_4B -> "FLUX.2-klein-4B"
+        Q4IMG_ARCH_Z_IMAGE_TURBO -> "Z-Image-Turbo"
+        Q4IMG_ARCH_QWEN_IMAGE_21 -> "Qwen-Image-2.1 (BYOM)"
+        Q4IMG_ARCH_QWEN3_4B_TE -> "Qwen3-4B Text Encoder"
+        Q4IMG_ARCH_QWEN3_VL_8B_TE -> "Qwen3-VL-8B TE (BYOM)"
+        Q4IMG_ARCH_VAE_FLUX2 -> "AutoencoderKLFlux2 VAE"
+        Q4IMG_ARCH_VAE_FLUX1 -> "FLUX.1 VAE"
+        Q4IMG_ARCH_VAE_QWEN21_RGBA -> "Qwen2.1 RGBA VAE (BYOM)"
+        else -> "Custom Image Pack"
+    }
+
+    fun validateQ4ImgFile(file: File, requireCommercialLicense: Boolean): ValidationResult {
+        if (isBlockedEngineFilename(file.name)) return blockedEngineResult()
+        if (!file.isFile || !file.canRead() || file.length() < 368L) {
+            return ValidationResult(
+                valid = false,
+                errorMessage = "Image pack file is missing, unreadable, or truncated: ${file.name}",
+            )
+        }
+        val header = try {
+            FileInputStream(file).use { readPrefixBytes(it, HEADER_PEEK_BYTES) }
+        } catch (t: Throwable) {
+            return ValidationResult(
+                valid = false,
+                errorMessage = "Failed reading Q4IM header from ${file.name}: ${t.message}",
+            )
+        }
+        return validateQ4ImgHeader(header, file.name, requireCommercialLicense = requireCommercialLicense)
+    }
+
+    /**
+     * Validates a `.q4img` (`Q4IM`) binary header against `include/q4_img_format.h` (`4096 B` ABI)
+     * and enforces the Play Store Commercial License Guard (`Apache-2.0` / `MIT` + `COMMERCIAL_OK=1`
+     * for official downloads; non-commercial packs allowed ONLY via explicit local BYOM import).
+     */
+    fun validateQ4ImgHeader(
+        headerBytes: ByteArray,
+        fileName: String,
+        requireCommercialLicense: Boolean,
+    ): ValidationResult {
+        if (isBlockedEngineFilename(fileName)) return blockedEngineResult()
+        if (headerBytes.size < 368) {
+            return ValidationResult(
+                valid = false,
+                errorMessage = "Image pack header too small (< 368 bytes): $fileName",
+            )
+        }
+        val magic = readU32Le(headerBytes, 0)
+        if (magic == MAGIC_ELF) return blockedEngineResult()
+        if (magic != MAGIC_Q4IM) {
+            return mismatchError(expected = "Q4IM (.q4img image pack)", actualMagic = magic, fileName = fileName)
+        }
+        val version = readU32Le(headerBytes, Q4IMG_OFFSET_VERSION)
+        val hdrBytes = readU32Le(headerBytes, Q4IMG_OFFSET_HEADER_BYTES)
+        if (version != Q4IMG_FMT_VERSION || hdrBytes != Q4IMG_HEADER_BYTES) {
+            return ValidationResult(
+                valid = false,
+                magicTag = "Q4IM",
+                errorMessage = "Unsupported Q4IM header version=$version header_bytes=$hdrBytes in $fileName",
+            )
+        }
+        val archId = readU32Le(headerBytes, Q4IMG_OFFSET_ARCH_ID)
+        val compKind = readU32Le(headerBytes, Q4IMG_OFFSET_COMPONENT_KIND)
+        val flags = readU32Le(headerBytes, Q4IMG_OFFSET_FLAGS)
+        val spdx = extractAsciiField(headerBytes, Q4IMG_OFFSET_LICENSE_SPDX, Q4IMG_LEN_LICENSE_SPDX)
+        val profile = extractAsciiField(headerBytes, Q4IMG_OFFSET_QUANT_PROFILE, Q4IMG_LEN_QUANT_PROFILE)
+        val hasCommercialFlag = (flags and Q4IMG_FLAG_COMMERCIAL_OK) != 0
+        val commercialLicenseOk = hasCommercialFlag && spdx in COMMERCIAL_ALLOWED_LICENSES
+
+        if (requireCommercialLicense && !commercialLicenseOk) {
+            return ValidationResult(
+                valid = false,
+                detectedRole = ModelRole.IMAGE_PACK,
+                magicTag = "Q4IM",
+                quantLabel = profile,
+                licenseSpdx = spdx,
+                commercialOk = false,
+                imgArchId = archId,
+                imgComponentKind = compKind,
+                errorMessage = "Official Play image packs require Apache-2.0/MIT + COMMERCIAL_OK flag " +
+                    "(found license='$spdx', commercialFlag=$hasCommercialFlag). Import locally via BYOM instead.",
+            )
+        }
+
+        val archLabel = q4ImgArchLabel(archId)
+        val licenseBadge = if (commercialLicenseOk) spdx else spdx.ifBlank { "BYOM" }
+        return ValidationResult(
+            valid = true,
+            detectedRole = ModelRole.IMAGE_PACK,
+            magicTag = "Q4IM",
+            badgeLabel = "$archLabel ($licenseBadge)",
+            quantLabel = profile,
+            licenseSpdx = spdx,
+            commercialOk = commercialLicenseOk,
+            imgArchId = archId,
+            imgComponentKind = compKind,
+        )
+    }
 
     fun isBlockedEngineFilename(filename: String): Boolean {
         val lower = filename.trim().lowercase()
@@ -283,6 +419,11 @@ object HarmonyBinaryValidator {
                     )
                 }
             }
+            ModelRole.IMAGE_PACK -> validateQ4ImgHeader(
+                headerBytes = headerBytes,
+                fileName = fileName,
+                requireCommercialLicense = false,
+            )
             else -> ValidationResult(
                 valid = false,
                 errorMessage = "Unsupported custom model role: ${expectedRole.label}",

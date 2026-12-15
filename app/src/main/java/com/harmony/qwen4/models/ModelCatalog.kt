@@ -12,6 +12,7 @@ enum class ModelRole(val wire: String, val label: String) {
     TOKENIZER("tokenizer", "Tokenizer (.q4t)"),
     PROFILE("profile", "Routing Profile (.q4p)"),
     OVERLAY("overlay", "Reasoning Overlay (.q4sc)"),
+    IMAGE_PACK("image_pack", "Image Pack (.q4img)"),
     OTHER("other", "Model Artifact");
 
     companion object {
@@ -25,6 +26,7 @@ enum class ModelRole(val wire: String, val label: String) {
                 filename.endsWith(".q4t", ignoreCase = true) -> TOKENIZER
                 filename.endsWith(".q4p", ignoreCase = true) -> PROFILE
                 filename.endsWith(".q4sc", ignoreCase = true) -> OVERLAY
+                filename.endsWith(".q4img", ignoreCase = true) -> IMAGE_PACK
                 else -> OTHER
             }
         }

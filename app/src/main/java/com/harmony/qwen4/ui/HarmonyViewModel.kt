@@ -31,6 +31,7 @@ import com.harmony.qwen4.R
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.ArabicTextOverlayCompositor
 import com.harmony.qwen4.data.AttachedDocument
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ChatStreamEvent
@@ -47,6 +48,8 @@ import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.ImageGenPhase
+import com.harmony.qwen4.data.ImageOrchestrator
 import com.harmony.qwen4.data.InMemoryDocumentChunkIndex
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaCache
@@ -68,12 +71,14 @@ import com.harmony.qwen4.data.SerialAgentRunner
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
 import com.harmony.qwen4.data.ThemeMode
+import com.harmony.qwen4.data.ThermalRetryPolicy
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallRecord
 import com.harmony.qwen4.data.TypingPrewarmController
 import com.harmony.qwen4.data.TypingPrewarmPolicy
 import com.harmony.qwen4.data.TypingPrewarmSnapshot
 import com.harmony.qwen4.data.VisionPreset
+import com.harmony.qwen4.data.VitCritiqueOutcome
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.data.WebSource
@@ -83,16 +88,24 @@ import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcProbeResult
+import com.harmony.qwen4.engine.HardwareLeaseExecutor
+import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HarmonyNative
 import com.harmony.qwen4.engine.HardwareCompatibility
 import com.harmony.qwen4.engine.HardwareCompatibilityReport
+import com.harmony.qwen4.engine.ImageHandoffPhase
+import com.harmony.qwen4.engine.ImageRenderJob
+import com.harmony.qwen4.engine.ImageRenderSlotResult
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.OemBackgroundGuidance
+import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.EngramChoice
 import com.harmony.qwen4.models.HarmonyBinaryValidator
+import com.harmony.qwen4.models.ImageModelCatalog
+import com.harmony.qwen4.models.ImageModelPack
 import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
@@ -102,6 +115,7 @@ import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.PrefixCacheSummary
 import com.harmony.qwen4.models.StorageSummary
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -112,6 +126,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -141,6 +158,9 @@ data class ChatMessage(
     val redacted: Boolean = false,
     val flagCategory: String = "",
     val recalledContext: String = "",
+    val generatedImageRefs: List<String> = emptyList(),
+    val generatedImageAspect: String = "1:1",
+    val imageGenState: ImageGenerationUiState? = null,
 )
 
 @Immutable
@@ -275,6 +295,8 @@ data class HarmonyUiState(
     val onboardingEngram: EngramChoice = EngramChoice.Q4_FAST,
     val onboardingIncludeDflash2: Boolean = true,
     val onboardingIncludeVision: Boolean = true,
+    val onboardingIncludeImagePack: Boolean = false,
+    val installedImagePackName: String? = null,
     val onboardingBundleFiles: List<String> = emptyList(),
     val onboardingAutoStartPending: Boolean = false,
     val manifestNotice: String? = null,
@@ -459,6 +481,250 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         },
     )
 
+    private data class PendingEphemeralBatch(
+        val jobId: String,
+        val messageId: String,
+        val aspectRatio: String,
+        val resultDeferred: CompletableDeferred<Intent>,
+        val onProgress: (step: Int, totalSteps: Int, rgb: ByteArray?, w: Int, h: Int) -> Unit,
+    )
+
+    @Volatile
+    private var pendingEphemeralBatch: PendingEphemeralBatch? = null
+
+    @Volatile
+    private var activeLeaseJob: Job? = null
+
+    @Volatile
+    private var pinnedEditImageRef: String? = null
+
+    private val androidLeaseExecutor = object : HardwareLeaseExecutor {
+        // HarmonyEngineService (`:engine` FGS) atomically suspends Qwen4, checks post-suspend `/proc/meminfo`,
+        // runs `:image`, verifies PID death, and resumes Qwen4 — never abort on pre-suspend MemAvailable!
+        override val defersSuspendAndMemCheckToService: Boolean = true
+
+        override fun readThermalAndBattery() = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
+
+        override fun readMemAvailableMb(): Long = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
+
+        // Actual native suspend/resume & PID-death verification are owned by HarmonyEngineService (`:engine` FGS).
+        override suspend fun suspendEngine(isIncognito: Boolean): Boolean = true
+
+        override suspend fun awaitEphemeralWorkerDeath(workerProcessSuffix: String): Boolean = true
+
+        override suspend fun resumeEngine(isIncognito: Boolean): Boolean = true
+
+        override fun deleteMediaRef(mediaRef: String) {
+            MediaCache.resolveFullFile(appContext, mediaRef)?.let { runCatching { it.delete() } }
+        }
+
+        override suspend fun runLlmStage(
+            stage: com.harmony.qwen4.engine.AgentStage.LlmStage,
+            messages: List<WireChatMessage>,
+            blackboard: PipelineBlackboard,
+        ): String {
+            val st = _ui.value
+            if (st.endpointMode != EndpointMode.LOCAL_NPU) return ""
+            // After `:engine` resumes, wait briefly for loopback `/v1/health` if needed (no stale telemetry poll!)
+            val healthy = withTimeoutOrNull(4_000L) {
+                var ok = false
+                repeat(16) {
+                    if (api.fetchHealth(st.port, st.apiKey) != null) {
+                        ok = true
+                        return@repeat
+                    }
+                    delay(200L)
+                }
+                ok
+            } ?: false
+            if (!healthy) return ""
+
+            val sb = StringBuilder()
+            runCatching {
+                val endpoint = EndpointConfig(
+                    mode = EndpointMode.LOCAL_NPU,
+                    localPort = st.port,
+                    apiKey = st.apiKey,
+                )
+                api.streamChatCompletion(
+                    endpoint = endpoint,
+                    model = st.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                    messages = messages,
+                    reasoningEffort = "low",
+                    maxTokens = if (stage.role == com.harmony.qwen4.engine.LlmRole.HTML_DRAFTER) 2048 else 320,
+                    temperature = if (stage.requiresVision) 0.0 else 0.2,
+                    thinkingBudget = 0,
+                ).collect { ev ->
+                    if (ev is ChatStreamEvent.ContentDelta && ev.text.isNotEmpty()) {
+                        sb.append(ev.text)
+                    }
+                }
+            }
+            return sb.toString()
+        }
+
+        override suspend fun runEphemeralImageBatch(
+            jobs: List<ImageRenderJob>,
+            blackboard: PipelineBlackboard,
+            onSlotProgress: (slotIdx: Int, step: Int, totalSteps: Int, previewRgb: ByteArray?, w: Int, h: Int) -> Unit,
+        ): List<ImageRenderSlotResult> {
+            val pack = ImageModelCatalog.findInstalledOfficialPack(ImageModelCatalog.imageModelsDir(appContext))
+                ?: return listOf(ImageRenderSlotResult("slot_1", success = false, errorMsg = "Optional Image Pack not installed"))
+
+            val jobId = "lease_${blackboard.runId}_${UUID.randomUUID().toString().take(6)}"
+            val messageId = blackboard.extras["assistantMsgId"] as? String ?: ""
+            val outDir = if (blackboard.isIncognito) {
+                MediaCache.incognitoGenDir(appContext)
+            } else {
+                File(appContext.cacheDir, "image_staging").apply { mkdirs() }
+            }
+
+            val batchArr = JSONArray()
+            val preparedJobs = jobs.take(HardwareLeaseScheduler.MAX_BATCHED_IMAGE_SLOTS).mapIndexed { idx, j ->
+                val outPath = j.outPngPath.ifBlank { File(outDir, "${jobId}_${j.slotId}.png").absolutePath }
+                val seed = if (j.seed != 0L) j.seed else System.currentTimeMillis() + idx
+                batchArr.put(
+                    JSONObject().apply {
+                        put("slot_id", j.slotId)
+                        put("prompt", j.prompt)
+                        put("ref_image_path", j.refImagePath)
+                        put("out_png_path", outPath)
+                        put("width", j.width)
+                        put("height", j.height)
+                        put("steps", j.steps.coerceAtLeast(1))
+                        put("seed", seed)
+                    },
+                )
+                j.copy(outPngPath = outPath, seed = seed)
+            }
+            val firstJob = preparedJobs.first()
+            val deferred = CompletableDeferred<Intent>()
+
+            pendingEphemeralBatch = PendingEphemeralBatch(
+                jobId = jobId,
+                messageId = messageId,
+                aspectRatio = blackboard.aspectRatio,
+                resultDeferred = deferred,
+                onProgress = { step, total, rgb, w, h ->
+                    onSlotProgress(0, step, total, rgb, w, h)
+                },
+            )
+
+            val intent = HarmonyEngineService.buildRunImageGenerationIntent(
+                context = appContext,
+                jobId = jobId,
+                prompt = firstJob.prompt,
+                refImagePath = firstJob.refImagePath,
+                outPngPath = firstJob.outPngPath,
+                ditPath = pack.ditFile.absolutePath,
+                tePath = pack.teFile.absolutePath,
+                vaePath = pack.vaeFile.absolutePath,
+                modelLabel = pack.displayName,
+                width = firstJob.width,
+                height = firstJob.height,
+                steps = firstJob.steps,
+                seed = firstJob.seed,
+                requiredMb = pack.requiredRamMb,
+                isIncognito = blackboard.isIncognito,
+            ).apply {
+                putExtra(HarmonyEngineService.EXTRA_IMAGE_BATCH_JSON, batchArr.toString())
+            }
+
+            withContext(Dispatchers.Main) {
+                runCatching { ContextCompat.startForegroundService(appContext, intent) }
+                    .onFailure { err ->
+                        val failIntent = Intent().apply {
+                            putExtra(HarmonyEngineService.EXTRA_IMAGE_SUCCESS, false)
+                            putExtra(HarmonyEngineService.EXTRA_IMAGE_ERROR_MSG, "Could not start image engine: ${err.message}")
+                        }
+                        deferred.complete(failIntent)
+                    }
+            }
+
+            val resIntent = withTimeoutOrNull(185_000L) { deferred.await() }
+            pendingEphemeralBatch = null
+            if (resIntent == null) {
+                preparedJobs.forEach { runCatching { File(it.outPngPath).delete() } }
+                return listOf(ImageRenderSlotResult(firstJob.slotId, success = false, errorMsg = "Timed out waiting for image engine"))
+            }
+
+            val cancelled = resIntent.getBooleanExtra(HarmonyEngineService.EXTRA_IMAGE_CANCELLED, false)
+            val errMsg = resIntent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_ERROR_MSG).orEmpty()
+            val batchResultsJson = resIntent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_BATCH_RESULTS_JSON).orEmpty()
+            val slotResults = mutableListOf<ImageRenderSlotResult>()
+
+            if (batchResultsJson.isNotBlank()) {
+                runCatching {
+                    val arr = JSONArray(batchResultsJson)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val sid = o.optString("slot_id", "slot_${i + 1}")
+                        val ok = o.optBoolean("success", false)
+                        val path = o.optString("out_png_path")
+                        val err = o.optString("error_msg", errMsg)
+                        slotResults += materializeSlotResult(sid, ok, path, err, cancelled, blackboard.isIncognito, pack.displayName)
+                    }
+                }
+            }
+            if (slotResults.isEmpty()) {
+                val ok = resIntent.getBooleanExtra(HarmonyEngineService.EXTRA_IMAGE_SUCCESS, false)
+                val path = resIntent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_OUT_PATH).orEmpty()
+                slotResults += materializeSlotResult(firstJob.slotId, ok, path, errMsg, cancelled, blackboard.isIncognito, pack.displayName)
+            }
+            return slotResults
+        }
+
+        override fun cancelActiveNativeWork(runId: Long) {
+            runCatching {
+                appContext.startService(HarmonyEngineService.buildCancelImageGenerationIntent(appContext))
+            }
+            pendingEphemeralBatch?.resultDeferred?.complete(
+                Intent().apply {
+                    putExtra(HarmonyEngineService.EXTRA_IMAGE_SUCCESS, false)
+                    putExtra(HarmonyEngineService.EXTRA_IMAGE_CANCELLED, true)
+                    putExtra(HarmonyEngineService.EXTRA_IMAGE_ERROR_MSG, "Cancelled")
+                },
+            )
+            pendingEphemeralBatch = null
+        }
+    }
+
+    val leaseScheduler: HardwareLeaseScheduler = HardwareLeaseScheduler(androidLeaseExecutor)
+
+    private suspend fun materializeSlotResult(
+        slotId: String,
+        ok: Boolean,
+        outPath: String,
+        errMsg: String,
+        cancelled: Boolean,
+        isIncognito: Boolean,
+        modelLabel: String,
+    ): ImageRenderSlotResult {
+        if (!ok || outPath.isBlank() || !File(outPath).isFile) {
+            if (outPath.isNotBlank()) runCatching { File(outPath).delete() }
+            return ImageRenderSlotResult(slotId, success = false, errorMsg = errMsg, cancelled = cancelled)
+        }
+        val rawPng = runCatching { File(outPath).readBytes() }.getOrNull()
+        runCatching { File(outPath).delete() }
+        if (rawPng == null || rawPng.isEmpty()) {
+            return ImageRenderSlotResult(slotId, success = false, errorMsg = "Generated PNG file was empty")
+        }
+        val savedRef = MediaCache.saveGeneratedPng(
+            context = appContext,
+            rawPngBytes = rawPng,
+            isIncognito = isIncognito,
+            modelLabel = modelLabel,
+        ) ?: return ImageRenderSlotResult(slotId, success = false, errorMsg = "Could not store generated PNG")
+        val resolvedPath = MediaCache.resolveFullFile(appContext, savedRef)?.absolutePath.orEmpty()
+        return ImageRenderSlotResult(
+            slotId = slotId,
+            success = true,
+            outPngPath = resolvedPath,
+            savedMediaRef = savedRef,
+            pngBytes = rawPng,
+        )
+    }
+
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -496,11 +762,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                 }
+                HarmonyEngineService.ACTION_IMAGE_GEN_PROGRESS_BROADCAST -> {
+                    handleImageProgressBroadcast(intent)
+                }
+                HarmonyEngineService.ACTION_IMAGE_GEN_RESULT_BROADCAST -> {
+                    handleImageResultBroadcast(intent)
+                }
             }
         }
     }
 
     init {
+        // Cold-start Incognito zero-disk sweep: wipe orphaned generated PNGs + any stale suspend .q4state
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { MediaCache.clearIncognitoImageCache(appContext) }
+            runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
+        }
         registerEngineReceiver()
         checkLmkdSelfHeal()
         loadInitialChatHistory()
@@ -515,6 +792,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val filter = IntentFilter().apply {
             addAction(HarmonyEngineService.ACTION_ENGINE_STATE_BROADCAST)
             addAction(HarmonyEngineService.ACTION_PROBE_RESULT_BROADCAST)
+            addAction(HarmonyEngineService.ACTION_IMAGE_GEN_PROGRESS_BROADCAST)
+            addAction(HarmonyEngineService.ACTION_IMAGE_GEN_RESULT_BROADCAST)
         }
         ContextCompat.registerReceiver(
             appContext,
@@ -1316,7 +1595,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { historyStore.clearAllConversations() }
             runCatching { memoryRepo.clearAll() }
             incognitoDocIndex.clearAllDocumentChunks()
+            pinnedEditImageRef = null
             runCatching { MediaCache.clearExportCache(appContext) }
+            runCatching { MediaCache.clearIncognitoImageCache(appContext) }
+            runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
             runCatching { MediaCache.pruneUnusedMedia(appContext, emptySet()) }
             runCatching { MediaCache.clearMemoryCache() }
             _ui.update {
@@ -1369,7 +1651,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         incognitoDocIndex.clearAllDocumentChunks()
-        viewModelScope.launch(Dispatchers.IO) { runCatching { MediaCache.clearExportCache(appContext) } }
+        pinnedEditImageRef = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { MediaCache.clearExportCache(appContext) }
+            runCatching { MediaCache.clearIncognitoImageCache(appContext) }
+            runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
+        }
         _ui.update {
             it.copy(
                 isIncognito = next,
@@ -2624,6 +2911,72 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        // Unified conversational image & research-artifact detection (silo removed — works across agent modes!)
+        val latestGenRef = pinnedEditImageRef
+            ?: state.messages.lastOrNull { it.generatedImageRefs.isNotEmpty() && !it.redacted }?.generatedImageRefs?.lastOrNull()
+        val imgIntent = if (!voiceMode) {
+            ImageOrchestrator.detectUserImageIntent(
+                prompt = prompt,
+                hasAttachedPhoto = atts.isNotEmpty() || !pinnedEditImageRef.isNullOrBlank(),
+                latestGeneratedImageRef = latestGenRef,
+            )
+        } else {
+            null
+        }
+        if (imgIntent != null) {
+            val isArUi = resolveIsArabic(state.appLanguage)
+            val imgSafety = ContentSafetyFilter.evaluateImageRequest(
+                rawUserPrompt = prompt,
+                isPhotoEdit = imgIntent.isEdit,
+                isArabicUi = isArUi,
+            )
+            if (!imgSafety.allowed) {
+                val safeRefusal = ChatMessage(
+                    seq = nextSeq + 1,
+                    role = "assistant",
+                    content = imgSafety.refusalMessage,
+                    hasAnswerStarted = true,
+                )
+                val updatedHistory = state.messages + userMsg + safeRefusal
+                _ui.update {
+                    it.copy(
+                        activeConversationId = convId,
+                        activeConversationTitle = convTitle,
+                        activeMemorySnapshot = sessionMemorySnapshot,
+                        messages = updatedHistory,
+                        totalMessagesCount = maxOf(it.totalMessagesCount + 2, updatedHistory.size),
+                        composerText = if (clearComposer) "" else it.composerText,
+                        composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
+                        pendingAttachments = if (explicitAttachments == null) emptyList() else it.pendingAttachments,
+                        pendingDocuments = if (explicitAttachments == null) emptyList() else it.pendingDocuments,
+                        singleLinkUrlToRead = null,
+                        isGenerating = false,
+                    )
+                }
+                persistIncrementalTurn(convId, convTitle, listOf(userMsg, safeRefusal), updatedHistory, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
+                return
+            }
+
+            val refMediaRef = imgIntent.referenceMediaRef ?: pinnedEditImageRef
+            pinnedEditImageRef = null
+            startConversationalImageGeneration(
+                convId = convId,
+                convTitle = convTitle,
+                sessionMemorySnapshot = sessionMemorySnapshot,
+                snapshotToPersist = snapshotToPersist,
+                priorMessages = state.messages,
+                userMsg = userMsg,
+                rawPrompt = prompt,
+                aspectRatio = imgIntent.aspectRatio,
+                referenceMediaRef = refMediaRef,
+                isPhotoEdit = imgIntent.isEdit,
+                isIncognito = incognito,
+                clearComposer = clearComposer,
+                clearPendingAttachments = explicitAttachments == null,
+            )
+            return
+        }
+
         val assistantMsg = ChatMessage(seq = nextSeq + 1, role = "assistant")
         val updatedHistory = state.messages + userMsg + assistantMsg
 
@@ -3469,6 +3822,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun flagAssistantMessage(messageId: String, category: String, note: String, redactLocally: Boolean) {
         val target = _ui.value.messages.firstOrNull { it.id == messageId } ?: return
+        if (target.generatedImageRefs.isNotEmpty()) {
+            flagGeneratedImage(messageId, category, note, redactLocally)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             FlagReportStore.saveReport(
                 storeFile = flagStoreFile,
@@ -3496,7 +3853,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             val flaggedMsg = _ui.value.messages.firstOrNull { it.id == messageId }
-            if (flaggedMsg != null) {
+            if (flaggedMsg != null && !_ui.value.isIncognito) {
                 persistIncrementalTurn(
                     _ui.value.activeConversationId,
                     _ui.value.activeConversationTitle,
@@ -3505,6 +3862,338 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+    }
+
+    fun flagGeneratedImage(messageId: String, category: String, note: String, redactLocally: Boolean) {
+        val target = _ui.value.messages.firstOrNull { it.id == messageId } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val fingerprint = target.generatedImageRefs.joinToString(",")
+                .ifBlank { target.content }
+            FlagReportStore.saveImageReport(
+                storeFile = flagStoreFile,
+                category = category,
+                note = note,
+                imageRefOrPromptFingerprint = fingerprint,
+                modelProfile = "flux2-klein-4b",
+                redactLocally = redactLocally,
+            )
+            val total = FlagReportStore.listReports(flagStoreFile).size
+            _ui.update { cur ->
+                cur.copy(
+                    flagCount = total,
+                    messages = cur.messages.map { m ->
+                        if (m.id == messageId) {
+                            m.copy(
+                                flagged = true,
+                                redacted = redactLocally,
+                                flagCategory = category,
+                                generatedImageRefs = if (redactLocally) emptyList() else m.generatedImageRefs,
+                            )
+                        } else {
+                            m
+                        }
+                    },
+                )
+            }
+            val flaggedMsg = _ui.value.messages.firstOrNull { it.id == messageId }
+            if (flaggedMsg != null && !_ui.value.isIncognito) {
+                persistIncrementalTurn(
+                    _ui.value.activeConversationId,
+                    _ui.value.activeConversationTitle,
+                    listOf(flaggedMsg),
+                    _ui.value.messages,
+                )
+            }
+        }
+    }
+
+    fun pinGeneratedImageForEdit(mediaRef: String) {
+        pinnedEditImageRef = mediaRef
+    }
+
+    fun cancelImageGeneration() {
+        leaseScheduler.cancelActiveRun()
+        activeLeaseJob?.cancel()
+        activeLeaseJob = null
+        val pending = pendingEphemeralBatch
+        pendingEphemeralBatch = null
+        if (pending != null) {
+            updateAssistantMessage(pending.messageId) { m ->
+                m.copy(
+                    imageGenState = null,
+                    content = m.content.ifBlank { "Image generation cancelled." },
+                    hasAnswerStarted = true,
+                )
+            }
+        }
+        _ui.update { it.copy(isGenerating = false) }
+    }
+
+    /**
+     * Executes conversational image generation / self-healing strictly via ONE unified
+     * [HardwareLeaseScheduler.run] call (`#1074`/`#1076`), eliminating recursive retry restarts
+     * and publishing unified `agentSteps` + live shimmer progress.
+     */
+    private fun startConversationalImageGeneration(
+        convId: String,
+        convTitle: String,
+        sessionMemorySnapshot: String,
+        snapshotToPersist: String?,
+        priorMessages: List<ChatMessage>,
+        userMsg: ChatMessage,
+        rawPrompt: String,
+        aspectRatio: String,
+        referenceMediaRef: String?,
+        isPhotoEdit: Boolean,
+        isIncognito: Boolean,
+        clearComposer: Boolean,
+        clearPendingAttachments: Boolean,
+    ) {
+        val isArUi = resolveIsArabic(_ui.value.appLanguage)
+        val strings = stringsForLanguage(isArUi)
+        val runId = leaseScheduler.nextRunId()
+        val jobId = "lease_$runId"
+        val assistantMsgId = UUID.randomUUID().toString()
+
+        val installedPack = ImageModelCatalog.findInstalledOfficialPack(ImageModelCatalog.imageModelsDir(appContext))
+        if (installedPack == null) {
+            val packPromptMsg = ChatMessage(
+                id = assistantMsgId,
+                seq = userMsg.seq + 1,
+                role = "assistant",
+                content = "",
+                hasAnswerStarted = true,
+                imageGenState = ImageGenerationUiState(
+                    jobId = jobId,
+                    phase = ImageGenPhase.NEEDS_PACK,
+                    aspectRatio = aspectRatio,
+                ),
+            )
+            val updated = priorMessages + userMsg + packPromptMsg
+            _ui.update {
+                it.copy(
+                    activeConversationId = convId,
+                    activeConversationTitle = convTitle,
+                    activeMemorySnapshot = sessionMemorySnapshot,
+                    messages = updated,
+                    totalMessagesCount = maxOf(it.totalMessagesCount + 2, updated.size),
+                    composerText = if (clearComposer) "" else it.composerText,
+                    composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
+                    pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
+                    isGenerating = false,
+                )
+            }
+            persistIncrementalTurn(convId, convTitle, listOf(userMsg, packPromptMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
+            return
+        }
+
+        val initialGenUi = ImageGenerationUiState(
+            jobId = jobId,
+            phase = if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running) {
+                ImageGenPhase.DRAFTING_SCENE
+            } else {
+                ImageGenPhase.PREPARING_ENGINE
+            },
+            step = 0,
+            totalSteps = installedPack.defaultSteps,
+            aspectRatio = aspectRatio,
+        )
+        val assistantMsg = ChatMessage(
+            id = assistantMsgId,
+            seq = userMsg.seq + 1,
+            role = "assistant",
+            generatedImageAspect = aspectRatio,
+            imageGenState = initialGenUi,
+        )
+        val updated = priorMessages + userMsg + assistantMsg
+        _ui.update {
+            it.copy(
+                activeConversationId = convId,
+                activeConversationTitle = convTitle,
+                activeMemorySnapshot = sessionMemorySnapshot,
+                messages = updated,
+                totalMessagesCount = maxOf(it.totalMessagesCount + 2, updated.size),
+                composerText = if (clearComposer) "" else it.composerText,
+                composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
+                pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
+                isGenerating = true,
+            )
+        }
+        persistIncrementalTurn(convId, convTitle, listOf(userMsg, assistantMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
+
+        val refPath = referenceMediaRef?.let { MediaCache.resolveFullFile(appContext, it)?.absolutePath }.orEmpty()
+        val blackboard = PipelineBlackboard(
+            runId = runId,
+            userPrompt = rawPrompt,
+            isIncognito = isIncognito,
+            isArabicUi = isArUi,
+            aspectRatio = aspectRatio,
+            isPhotoEdit = isPhotoEdit,
+            referenceMediaRef = referenceMediaRef,
+            referenceImagePath = refPath,
+        ).apply {
+            expectedArabicText = ImageOrchestrator.extractRequestedArabicText(userPrompt).orEmpty()
+            extras["assistantMsgId"] = assistantMsgId
+        }
+
+        val stages = ImageOrchestrator.buildImageStudioPipeline(
+            defaultSteps = installedPack.defaultSteps,
+            requiredMemMb = installedPack.requiredRamMb,
+            includePromptDrafting = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
+            readThermalPolicy = {
+                ImageOrchestrator.evaluateThermalAndBatteryPolicy(
+                    snapshot = ImageOrchestrator.readThermalAndBatterySnapshot(appContext),
+                    retriesUsed = blackboard.retriesUsed,
+                )
+            },
+            resolveCritiqueAttachment = { bb ->
+                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline emptyList()
+                val f = MediaCache.resolveFullFile(appContext, ref)
+                if (f != null && f.isFile) {
+                    val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
+                    listOf(MediaAttachment(MediaAttachment.Kind.IMAGE, "Generated image", listOf("data:image/png;base64,$b64")))
+                } else {
+                    emptyList()
+                }
+            },
+            compositeArabicText = { bb, targetArabic ->
+                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
+                val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
+                ArabicTextOverlayCompositor.compositeFileInPlace(
+                    context = appContext,
+                    pngFile = f,
+                    arabicText = targetArabic,
+                    userPrompt = bb.userPrompt,
+                    modelLabel = installedPack.displayName,
+                )
+            },
+        )
+
+        activeLeaseJob?.cancel()
+        activeLeaseJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val runResult = leaseScheduler.run(
+                    stages = stages,
+                    blackboard = blackboard,
+                    onStepsUpdated = { stepList ->
+                        updateAssistantMessage(assistantMsgId) { m ->
+                            m.copy(agentSteps = stepList)
+                        }
+                    },
+                )
+
+                val finalRefs = blackboard.generatedImageRefs.toList()
+                if (runResult.success && finalRefs.isNotEmpty()) {
+                    updateAssistantMessage(assistantMsgId) { m ->
+                        m.copy(
+                            imageGenState = null,
+                            generatedImageRefs = finalRefs,
+                            generatedImageAspect = blackboard.aspectRatio,
+                            agentSteps = runResult.steps,
+                            hasAnswerStarted = true,
+                        )
+                    }
+                    val finalMsg = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
+                    if (finalMsg != null && !isIncognito) {
+                        persistIncrementalTurn(convId, convTitle, listOf(finalMsg), _ui.value.messages)
+                    }
+                } else {
+                    // Belt-and-suspenders cleanup of all tracked PNGs / media refs on abort/BlockUnsafe/cancel
+                    blackboard.purgeTrackedFiles(
+                        deleteMediaRef = { ref ->
+                            MediaCache.resolveFullFile(appContext, ref)?.let { runCatching { it.delete() } }
+                        },
+                    )
+                    val messageText = when {
+                        runResult.cancelled -> "Image generation cancelled."
+                        runResult.deferredThermal -> strings.imageGen.thermalCooldownNotice
+                        runResult.abortedPhase == ImageGenPhase.BLOCKED_SAFETY ->
+                            runResult.errorMessage.ifBlank { strings.imageGen.safetyBlockedOutputNotice }
+                        runResult.errorMessage.isNotBlank() -> runResult.errorMessage
+                        else -> "Could not generate image."
+                    }
+                    updateAssistantMessage(assistantMsgId) { m ->
+                        m.copy(
+                            imageGenState = null,
+                            generatedImageRefs = emptyList(),
+                            agentSteps = runResult.steps,
+                            content = messageText,
+                            hasAnswerStarted = true,
+                        )
+                    }
+                }
+            } finally {
+                blackboard.clearSensitiveData()
+                _ui.update { it.copy(isGenerating = false) }
+            }
+        }
+    }
+
+    private fun handleImageProgressBroadcast(intent: Intent) {
+        val jobId = intent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_JOB_ID).orEmpty()
+        val pending = pendingEphemeralBatch ?: return
+        if (jobId != pending.jobId) return
+
+        val phaseWire = intent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_PHASE).orEmpty()
+        val step = intent.getIntExtra(HarmonyEngineService.EXTRA_IMAGE_STEP, 0)
+        val total = intent.getIntExtra(HarmonyEngineService.EXTRA_IMAGE_TOTAL_STEPS, 4).coerceAtLeast(1)
+        val rgb = intent.getByteArrayExtra(HarmonyEngineService.EXTRA_IMAGE_PREVIEW_RGB)
+        val pw = intent.getIntExtra(HarmonyEngineService.EXTRA_IMAGE_PREVIEW_WIDTH, 0)
+        val ph = intent.getIntExtra(HarmonyEngineService.EXTRA_IMAGE_PREVIEW_HEIGHT, 0)
+
+        pending.onProgress(step, total, rgb, pw, ph)
+
+        val previewBmp: Bitmap? = if (rgb != null && pw > 0 && ph > 0 && rgb.size >= pw * ph * 3) {
+            runCatching { decodeRgbPreviewBitmap(rgb, pw, ph) }.getOrNull()
+        } else {
+            null
+        }
+
+        val uiPhase = when (phaseWire) {
+            ImageHandoffPhase.SUSPENDING_ENGINE.wire,
+            ImageHandoffPhase.PHASE_SUSPENDED.wire,
+            ImageHandoffPhase.CHECKING_MEMORY.wire,
+            -> ImageGenPhase.PREPARING_ENGINE
+            ImageHandoffPhase.RUNNING_IMAGE.wire -> ImageGenPhase.CREATING_IMAGE
+            ImageHandoffPhase.RESUMING_ENGINE.wire -> ImageGenPhase.REVIEWING_DETAILS
+            else -> ImageGenPhase.CREATING_IMAGE
+        }
+
+        if (pending.messageId.isNotBlank()) {
+            updateAssistantMessage(pending.messageId) { m ->
+                val prev = m.imageGenState
+                m.copy(
+                    imageGenState = ImageGenerationUiState(
+                        jobId = jobId,
+                        phase = uiPhase,
+                        step = step,
+                        totalSteps = total,
+                        aspectRatio = pending.aspectRatio,
+                        previewBitmap = previewBmp ?: prev?.previewBitmap,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun handleImageResultBroadcast(intent: Intent) {
+        val jobId = intent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_JOB_ID).orEmpty()
+        val pending = pendingEphemeralBatch ?: return
+        if (jobId != pending.jobId) return
+        pending.resultDeferred.complete(intent)
+    }
+
+    private fun decodeRgbPreviewBitmap(rgb: ByteArray, width: Int, height: Int): Bitmap {
+        val pixels = IntArray(width * height)
+        var j = 0
+        for (i in pixels.indices) {
+            val r = rgb[j].toInt() and 0xFF
+            val g = rgb[j + 1].toInt() and 0xFF
+            val b = rgb[j + 2].toInt() and 0xFF
+            pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            j += 3
+        }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
     fun startEngine() {
@@ -3571,6 +4260,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 selEngram = ModelRepository.resolvePairedLocalArtifacts(files, sel, "").engram?.file?.name.orEmpty()
                 if (selEngram.isNotBlank()) prefs.selectedEngramFile = selEngram
             }
+            val installedImgPackName = runCatching {
+                ImageModelCatalog.findInstalledOfficialPack(ImageModelCatalog.imageModelsDir(appContext))?.displayName
+            }.getOrNull()
             _ui.update { cur ->
                 withDerivedEngineState(
                     cur.copy(
@@ -3581,6 +4273,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         stateCacheSummary = stSummary,
                         selectedModelFile = sel,
                         selectedEngramFile = selEngram,
+                        installedImagePackName = installedImgPackName,
                     ),
                 )
             }
@@ -3676,7 +4369,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startOneTapOnboardingDownload(preferMaxQuality: Boolean? = null) {
+    fun setOnboardingIncludeImagePack(include: Boolean) {
+        _ui.update { it.copy(onboardingIncludeImagePack = include) }
+    }
+
+    fun startOneTapOnboardingDownload(
+        preferMaxQuality: Boolean? = null,
+        includeImagePack: Boolean? = null,
+    ) {
         val cur = _ui.value
         val chosenEngram = when {
             preferMaxQuality == true -> EngramChoice.I8_MAX
@@ -3684,12 +4384,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             cur.onboardingEngram == EngramChoice.I8_MAX -> EngramChoice.I8_MAX
             else -> EngramChoice.Q4_FAST
         }
+        val wantImagePack = includeImagePack ?: cur.onboardingIncludeImagePack
         // Always include Core Trunk + Tokenizer + chosen 10 GB / 20 GB Engram + Vision + DFlash2 by default!
-        val bundle = ModelCatalog.defaultBundleArtifacts(
+        val coreBundle = ModelCatalog.defaultBundleArtifacts(
             engramChoice = chosenEngram,
             catalog = cur.catalog,
         )
-        if (bundle.isEmpty()) return
+        if (coreBundle.isEmpty()) return
+        val optionalImageArts = if (wantImagePack) {
+            ImageModelCatalog.catalogArtifactsForPack(ImageModelCatalog.defaultOfficialPack(), cur.catalog)
+        } else {
+            emptyList()
+        }
+        val bundle = coreBundle + optionalImageArts
         val chosenEngramFilename = ModelCatalog.engramFilenameFor(chosenEngram)
         prefs.selectedEngramFile = chosenEngramFilename
         prefs.disclaimerAccepted = true
@@ -3701,6 +4408,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     onboardingEngram = chosenEngram,
                     onboardingIncludeDflash2 = true,
                     onboardingIncludeVision = true,
+                    onboardingIncludeImagePack = wantImagePack,
                     selectedEngramFile = chosenEngramFilename,
                     disclaimerAccepted = true,
                 )
@@ -3711,22 +4419,71 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         for (art in pending) {
             repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
         }
+        val imgPendingNotice = if (wantImagePack && optionalImageArts.isEmpty()) {
+            val isAr = resolveIsArabic(cur.appLanguage)
+            stringsForLanguage(isAr).imageGen.modelsImageStudioPendingNotice
+        } else {
+            cur.manifestNotice
+        }
         _ui.update {
             it.copy(
                 onboardingEngram = chosenEngram,
                 onboardingIncludeDflash2 = true,
                 onboardingIncludeVision = true,
+                onboardingIncludeImagePack = wantImagePack,
                 selectedEngramFile = chosenEngramFilename,
                 disclaimerAccepted = true,
                 onboardingBundleFiles = bundle.map { b -> b.filename },
                 onboardingAutoStartPending = true,
+                manifestNotice = imgPendingNotice,
                 engineStatusBanner = "Downloading ${pending.size} files via 8-stream parallel HTTPS (UIDT)…",
             )
         }
     }
 
-    fun startRecommendedDownload(preferMaxQuality: Boolean = false) {
-        startOneTapOnboardingDownload(preferMaxQuality = preferMaxQuality)
+    fun startRecommendedDownload(
+        preferMaxQuality: Boolean = false,
+        includeImagePack: Boolean = false,
+    ) {
+        startOneTapOnboardingDownload(
+            preferMaxQuality = preferMaxQuality,
+            includeImagePack = includeImagePack,
+        )
+    }
+
+    /**
+     * One-tap optional download for Harmony Image Studio (strictly Play-legal commercial pack).
+     */
+    fun startOptionalImagePackDownload(
+        pack: ImageModelPack = ImageModelCatalog.defaultOfficialPack(),
+    ): String {
+        val cur = _ui.value
+        val isAr = resolveIsArabic(cur.appLanguage)
+        val ig = stringsForLanguage(isAr).imageGen
+        if (!ImageModelCatalog.isEligibleForOfficialDownload(pack)) {
+            return "Selected image pack is not eligible for official download."
+        }
+        val arts = ImageModelCatalog.catalogArtifactsForPack(pack, cur.catalog)
+        if (arts.isEmpty()) {
+            refreshRemoteManifest()
+            _ui.update { it.copy(manifestNotice = ig.modelsImageStudioPendingNotice) }
+            return ig.modelsImageStudioPendingNotice
+        }
+        val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
+        val pending = arts.filter { it.filename !in installedNames }
+        if (pending.isEmpty()) {
+            refreshLocalModels()
+            return ig.modelsImageStudioInstalledBadge
+        }
+        pending.forEach { art ->
+            repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
+        }
+        val sizeGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+        return if (isAr) {
+            "جارٍ تنزيل ${ig.onboardingImagePackTitle} (+$sizeGb)…"
+        } else {
+            "Downloading ${ig.onboardingImagePackTitle} (+$sizeGb)…"
+        }
     }
 
     fun selectActiveEngram(filename: String) {

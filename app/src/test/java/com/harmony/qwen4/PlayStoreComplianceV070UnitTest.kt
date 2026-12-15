@@ -185,7 +185,7 @@ class PlayStoreComplianceV070UnitTest {
 
         val gradle = resolveAppFile("build.gradle.kts").readText()
         assertTrue(Regex("versionCode\\s*=\\s*([7-9]|[1-9]\\d+)").containsMatchIn(gradle))
-        assertTrue(Regex("versionName\\s*=\\s*\"0\\.([7-9]|[1-9]\\d+)\\.[0-9]+\"").containsMatchIn(gradle))
+        assertTrue(Regex("versionName\\s*=\\s*\"(0\\.([7-9]|[1-9]\\d+)|[1-9]\\d*\\.\\d+)\\.[0-9]+\"").containsMatchIn(gradle))
         assertTrue(gradle.contains("debugSymbolLevel = \"SYMBOL_TABLE\""))
     }
 

@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.service
+
+import android.app.Service
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.Process
+import android.os.SystemClock
+import com.harmony.qwen4.data.PngProvenanceWriter
+import com.harmony.qwen4.engine.DspSkelExtractor
+import com.harmony.qwen4.models.HarmonyBinaryValidator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Ephemeral `android:process=":image"` bound Service (`exported="false"`).
+ *
+ * Lifecycle invariant (Android 15/16 zero-`lmkd` Single-Accelerator Lease):
+ * - Bound ONLY by `HarmonyEngineService` (`:engine`, the sole FGS lease holder) via
+ *   `BIND_AUTO_CREATE or BIND_IMPORTANT` strictly AFTER `:engine` suspends and releases VTCM/Vulkan/DMA-BUF.
+ * - Executes one image generation job, injects CRC32-verified IPTC `trainedAlgorithmicMedia` XMP
+ *   provenance into the output PNG, calls `nativeImageClose()`, sends `MSG_RESULT`, and immediately
+ *   invokes `Process.killProcess(Process.myPid())` so Linux reclaims 100% of Scudo heap, Vulkan KGSL
+ *   VRAM, FastRPC DMA-BUF, and Hexagon VTCM in `< 50 ms`.
+ */
+class HarmonyImageService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cancelled = AtomicBoolean(false)
+    private val killingSelf = AtomicBoolean(false)
+    private var activeJob: Job? = null
+
+    private val incomingHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            when (msg.what) {
+                MSG_GENERATE -> {
+                    val data = msg.data ?: Bundle.EMPTY
+                    val replyTo = msg.replyTo
+                    startGeneration(data, replyTo)
+                }
+                MSG_CANCEL -> {
+                    cancelled.set(true)
+                    HarmonyImageNative.safeImageCancel()
+                }
+                else -> super.handleMessage(msg)
+            }
+        }
+    }
+
+    private val messenger = Messenger(incomingHandler)
+
+    override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        cancelled.set(true)
+        HarmonyImageNative.safeImageCancel()
+        scheduleSelfKill(delayMs = 50L)
+        return false
+    }
+
+    override fun onDestroy() {
+        cancelled.set(true)
+        activeJob?.cancel()
+        HarmonyImageNative.safeImageClose()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startGeneration(args: Bundle, replyTo: Messenger?) {
+        activeJob?.cancel()
+        cancelled.set(false)
+        activeJob = scope.launch {
+            val t0 = SystemClock.elapsedRealtime()
+            var opened = false
+            try {
+                val ditPath = args.getString(KEY_DIT_PATH).orEmpty()
+                val tePath = args.getString(KEY_TE_PATH).orEmpty()
+                val vaePath = args.getString(KEY_VAE_PATH).orEmpty()
+                val prompt = args.getString(KEY_PROMPT).orEmpty()
+                val refImagePath = args.getString(KEY_REF_IMAGE_PATH).orEmpty()
+                val outPngPath = args.getString(KEY_OUT_PNG_PATH).orEmpty()
+                val batchJson = args.getString(KEY_BATCH_JSON).orEmpty()
+                val modelLabel = args.getString(KEY_MODEL_LABEL).orEmpty().ifBlank { "Harmony Image Studio" }
+                val width = args.getInt(KEY_WIDTH, 1024).coerceIn(256, 1536)
+                val height = args.getInt(KEY_HEIGHT, 1024).coerceIn(256, 1536)
+                val steps = args.getInt(KEY_STEPS, 4).coerceIn(1, 32)
+                val seed = args.getLong(KEY_SEED, System.currentTimeMillis())
+
+                data class SlotSpec(
+                    val slotId: String,
+                    val prompt: String,
+                    val refPath: String,
+                    val outPath: String,
+                    val width: Int,
+                    val height: Int,
+                    val steps: Int,
+                    val seed: Long,
+                )
+
+                val slots: List<SlotSpec> = if (batchJson.isNotBlank()) {
+                    runCatching {
+                        val arr = JSONArray(batchJson)
+                        buildList {
+                            for (i in 0 until arr.length().coerceAtMost(MAX_BATCH_SLOTS)) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                val outP = o.optString("out_png_path").trim()
+                                if (outP.isBlank()) continue
+                                add(
+                                    SlotSpec(
+                                        slotId = o.optString("slot_id", "slot_${i + 1}"),
+                                        prompt = o.optString("prompt"),
+                                        refPath = o.optString("ref_image_path"),
+                                        outPath = outP,
+                                        width = o.optInt("width", width).coerceIn(256, 1536),
+                                        height = o.optInt("height", height).coerceIn(256, 1536),
+                                        steps = o.optInt("steps", steps).coerceIn(1, 32),
+                                        seed = o.optLong("seed", seed + i),
+                                    ),
+                                )
+                            }
+                        }
+                    }.getOrDefault(emptyList())
+                } else if (outPngPath.isNotBlank()) {
+                    listOf(SlotSpec("slot_1", prompt, refImagePath, outPngPath, width, height, steps, seed))
+                } else {
+                    emptyList()
+                }
+
+                if (slots.isEmpty()) {
+                    sendResult(replyTo, success = false, outPngPath = "", errorMsg = "Missing output PNG path", elapsedMs = 0L)
+                    return@launch
+                }
+
+                // Fail-closed Q4IM header & engine-lock check on every pack file before touching native memory
+                val packPaths = listOf(ditPath, tePath, vaePath).filter { it.isNotBlank() }
+                if (packPaths.isEmpty()) {
+                    sendResult(
+                        replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = "Optional Image Pack is not installed yet. Download FLUX.2-klein-4B (Apache-2.0) in Models.",
+                        elapsedMs = 0L,
+                    )
+                    return@launch
+                }
+                for (path in packPaths) {
+                    val f = File(path)
+                    val check = HarmonyBinaryValidator.validateQ4ImgFile(f, requireCommercialLicense = false)
+                    if (!check.valid) {
+                        sendResult(
+                            replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = check.errorMessage.ifBlank { "Invalid image pack: ${f.name}" },
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        )
+                        return@launch
+                    }
+                }
+
+                val skel = DspSkelExtractor.extractImageSkelIfNeeded(this@HarmonyImageService)
+                val dspDir = if (skel.skelPresent) skel.dspDirPath else ""
+                val openRc = HarmonyImageNative.safeImageOpen(
+                    ditPath = ditPath,
+                    tePath = tePath,
+                    vaePath = vaePath,
+                    dspLibDir = dspDir,
+                )
+                if (openRc != 0) {
+                    val err = HarmonyImageNative.nativeLoadError?.takeIf { it.isNotBlank() }
+                        ?: "Image engine native backend unavailable (rc=$openRc)"
+                    sendResult(
+                        replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = err,
+                        elapsedMs = SystemClock.elapsedRealtime() - t0,
+                    )
+                    return@launch
+                }
+                opened = true
+
+                val outResults = JSONArray()
+                var firstOutPath = ""
+                var anySuccess = false
+                var lastErr = ""
+
+                for ((slotIdx, slot) in slots.withIndex()) {
+                    if (cancelled.get()) break
+                    val outFile = File(slot.outPath)
+                    outFile.parentFile?.mkdirs()
+
+                    val genRc = HarmonyImageNative.safeImageGenerate(
+                        prompt = slot.prompt,
+                        refImagePath = slot.refPath,
+                        width = slot.width,
+                        height = slot.height,
+                        steps = slot.steps,
+                        seed = slot.seed,
+                        outPngPath = outFile.absolutePath,
+                        callback = HarmonyImageNative.ImageProgressCallback { step, total, rgbBytes, pw, ph ->
+                            sendProgress(
+                                replyTo = replyTo,
+                                step = slotIdx * slot.steps + step,
+                                totalSteps = (slots.size * total.coerceAtLeast(1)).coerceAtLeast(1),
+                                previewRgbBytes = rgbBytes,
+                                previewWidth = pw,
+                                previewHeight = ph,
+                            )
+                            !cancelled.get()
+                        },
+                    )
+
+                    if (cancelled.get()) {
+                        runCatching { outFile.delete() }
+                        break
+                    }
+
+                    val okSlot = genRc == 0 && outFile.isFile && outFile.length() > 8L &&
+                        PngProvenanceWriter.injectTrainedAlgorithmicMediaInPlace(
+                            pngFile = outFile,
+                            modelLabel = modelLabel,
+                        )
+                    if (!okSlot) {
+                        runCatching { outFile.delete() }
+                        lastErr = HarmonyImageNative.nativeLoadError?.takeIf { it.isNotBlank() }
+                            ?: "Image generation failed for ${slot.slotId} (rc=$genRc)"
+                        outResults.put(
+                            JSONObject().apply {
+                                put("slot_id", slot.slotId)
+                                put("success", false)
+                                put("error_msg", lastErr)
+                            },
+                        )
+                    } else {
+                        anySuccess = true
+                        if (firstOutPath.isBlank()) firstOutPath = outFile.absolutePath
+                        outResults.put(
+                            JSONObject().apply {
+                                put("slot_id", slot.slotId)
+                                put("success", true)
+                                put("out_png_path", outFile.absolutePath)
+                            },
+                        )
+                    }
+                }
+
+                val elapsed = SystemClock.elapsedRealtime() - t0
+                if (cancelled.get()) {
+                    sendResult(
+                        replyTo = replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = "Cancelled",
+                        elapsedMs = elapsed,
+                        cancelled = true,
+                        batchResultsJson = outResults.toString(),
+                    )
+                    return@launch
+                }
+
+                sendResult(
+                    replyTo = replyTo,
+                    success = anySuccess,
+                    outPngPath = firstOutPath,
+                    errorMsg = if (anySuccess) "" else lastErr.ifBlank { "Image generation failed" },
+                    elapsedMs = elapsed,
+                    batchResultsJson = outResults.toString(),
+                )
+            } catch (t: Throwable) {
+                sendResult(
+                    replyTo = replyTo,
+                    success = false,
+                    outPngPath = "",
+                    errorMsg = t.message ?: "Unexpected image service error",
+                    elapsedMs = SystemClock.elapsedRealtime() - t0,
+                )
+            } finally {
+                if (opened) {
+                    HarmonyImageNative.safeImageClose()
+                }
+                // Ephemeral :image process termination: guarantee 100% OS reclamation of Scudo/Vulkan/DMA-BUF/VTCM
+                scheduleSelfKill(delayMs = 75L)
+            }
+        }
+    }
+
+    private fun sendProgress(
+        replyTo: Messenger?,
+        step: Int,
+        totalSteps: Int,
+        previewRgbBytes: ByteArray?,
+        previewWidth: Int,
+        previewHeight: Int,
+    ) {
+        val target = replyTo ?: return
+        val msg = Message.obtain(null, MSG_PROGRESS).apply {
+            data = Bundle().apply {
+                putInt(KEY_STEP, step)
+                putInt(KEY_TOTAL_STEPS, totalSteps)
+                if (previewRgbBytes != null && previewRgbBytes.size <= MAX_PREVIEW_IPC_BYTES) {
+                    putByteArray(KEY_PREVIEW_RGB, previewRgbBytes)
+                    putInt(KEY_PREVIEW_WIDTH, previewWidth)
+                    putInt(KEY_PREVIEW_HEIGHT, previewHeight)
+                }
+            }
+        }
+        runCatching { target.send(msg) }
+    }
+
+    private fun sendResult(
+        replyTo: Messenger?,
+        success: Boolean,
+        outPngPath: String,
+        errorMsg: String,
+        elapsedMs: Long,
+        cancelled: Boolean = false,
+        batchResultsJson: String = "",
+    ) {
+        val target = replyTo ?: return
+        val msg = Message.obtain(null, MSG_RESULT).apply {
+            data = Bundle().apply {
+                putBoolean(KEY_SUCCESS, success)
+                putBoolean(KEY_CANCELLED, cancelled)
+                putString(KEY_OUT_PNG_PATH, outPngPath)
+                if (batchResultsJson.isNotBlank()) {
+                    putString(KEY_BATCH_RESULTS_JSON, batchResultsJson)
+                }
+                putString(KEY_ERROR_MSG, errorMsg)
+                putLong(KEY_ELAPSED_MS, elapsedMs)
+            }
+        }
+        runCatching { target.send(msg) }
+    }
+
+    private fun scheduleSelfKill(delayMs: Long) {
+        if (!killingSelf.compareAndSet(false, true)) return
+        scope.launch {
+            delay(delayMs)
+            runCatching { stopSelf() }
+            Process.killProcess(Process.myPid())
+        }
+    }
+
+    companion object {
+        const val MSG_GENERATE = 101
+        const val MSG_CANCEL = 102
+        const val MSG_PROGRESS = 201
+        const val MSG_RESULT = 202
+
+        private const val MAX_PREVIEW_IPC_BYTES = 196_608 // Keep Binder transaction safely tiny
+        const val MAX_BATCH_SLOTS = 2
+
+        const val KEY_DIT_PATH = "dit_path"
+        const val KEY_TE_PATH = "te_path"
+        const val KEY_VAE_PATH = "vae_path"
+        const val KEY_PROMPT = "prompt"
+        const val KEY_REF_IMAGE_PATH = "ref_image_path"
+        const val KEY_OUT_PNG_PATH = "out_png_path"
+        const val KEY_BATCH_JSON = "batch_json"
+        const val KEY_BATCH_RESULTS_JSON = "batch_results_json"
+        const val KEY_MODEL_LABEL = "model_label"
+        const val KEY_WIDTH = "width"
+        const val KEY_HEIGHT = "height"
+        const val KEY_STEPS = "steps"
+        const val KEY_SEED = "seed"
+        const val KEY_STEP = "step"
+        const val KEY_TOTAL_STEPS = "total_steps"
+        const val KEY_PREVIEW_RGB = "preview_rgb"
+        const val KEY_PREVIEW_WIDTH = "preview_width"
+        const val KEY_PREVIEW_HEIGHT = "preview_height"
+        const val KEY_SUCCESS = "success"
+        const val KEY_CANCELLED = "cancelled"
+        const val KEY_ERROR_MSG = "error_msg"
+        const val KEY_ELAPSED_MS = "elapsed_ms"
+    }
+}

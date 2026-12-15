@@ -24,6 +24,15 @@ object FlagReportStore {
         "Other",
     )
 
+    val IMAGE_CATEGORIES: List<String> = listOf(
+        "Explicit or inappropriate imagery",
+        "Deceptive or impersonation",
+        "Harmful or unsafe imagery",
+        "Visual distortion or defect",
+        "Privacy / sensitive data concern",
+        "Other",
+    )
+
     data class FlagReport(
         val id: String,
         val timestampMs: Long,
@@ -70,6 +79,24 @@ object FlagReportStore {
         storeFile.writeText(arr.toString(2))
         return report
     }
+
+    fun saveImageReport(
+        storeFile: File,
+        category: String,
+        note: String,
+        imageRefOrPromptFingerprint: String,
+        modelProfile: String,
+        redactLocally: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): FlagReport = saveReport(
+        storeFile = storeFile,
+        category = category,
+        note = note,
+        assistantOutput = "image:${imageRefOrPromptFingerprint}",
+        modelProfile = modelProfile.ifBlank { "flux2-klein-4b" },
+        redactLocally = redactLocally,
+        nowMs = nowMs,
+    )
 
     fun listReports(storeFile: File): List<FlagReport> {
         val arr = readArray(storeFile)

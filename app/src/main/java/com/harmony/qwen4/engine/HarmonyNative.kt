@@ -73,6 +73,23 @@ object HarmonyNative {
     @JvmStatic
     external fun nativeProbeNpuFastRpc(dspLibDir: String): String
 
+    // Additive Phase A (v1.0+) Single-Accelerator Lease hooks — gracefully detected via UnsatisfiedLinkError
+    @JvmStatic
+    external fun nativeSuspendEngine(statePath: String, timeoutMs: Int): Int
+
+    @JvmStatic
+    external fun nativeResumeEngine(statePath: String): Int
+
+    @JvmStatic
+    external fun nativeIsSuspended(): Boolean
+
+    @Volatile
+    private var suspendResumeKnownUnsupported: Boolean = false
+
+    const val RC_SUSPEND_UNSUPPORTED: Int = -1003
+
+    fun isSuspendResumeSupported(): Boolean = isNativeLoaded && !suspendResumeKnownUnsupported
+
     fun safeStartServer(
         modelPath: String,
         engramPath: String,
@@ -197,6 +214,53 @@ object HarmonyNative {
         } catch (t: Throwable) {
             val err = (t.message ?: "fastrpc probe error").replace("\"", "'")
             """{"ok":false,"stage":"exception","rc":-1,"rc_hex":"0xffffffff","reason":"$err","has_cdsprpc":false,"dsp_device_present":false,"dsp_skel_found":false,"unsigned_pd_ok":false,"ping_ok":false,"vtcm_mb":0.0,"dma40_ok":false}"""
+        }
+    }
+
+    /**
+     * Suspends the live Qwen4 engine atomically, spilling `.q4state` v2 to [statePath] and
+     * releasing all FastRPC/DMA-BUF/Vulkan/VTCM allocations while keeping `:engine` alive.
+     * Returns `0` on success, [RC_SUSPEND_UNSUPPORTED] if linked against a pre-Phase-A `.so`.
+     */
+    fun safeSuspendEngine(statePath: String, timeoutMs: Int = 8_000): Int {
+        if (!isNativeLoaded) return -1001
+        if (suspendResumeKnownUnsupported) return RC_SUSPEND_UNSUPPORTED
+        return try {
+            nativeSuspendEngine(statePath, timeoutMs)
+        } catch (_: UnsatisfiedLinkError) {
+            suspendResumeKnownUnsupported = true
+            RC_SUSPEND_UNSUPPORTED
+        } catch (_: Throwable) {
+            -2
+        }
+    }
+
+    /**
+     * Resumes a suspended Qwen4 engine and restores `.q4state` v2 (`0` = state restored,
+     * `1` = cold resume without state file, [RC_SUSPEND_UNSUPPORTED] on pre-Phase-A `.so`).
+     */
+    fun safeResumeEngine(statePath: String): Int {
+        if (!isNativeLoaded) return -1001
+        if (suspendResumeKnownUnsupported) return RC_SUSPEND_UNSUPPORTED
+        return try {
+            nativeResumeEngine(statePath)
+        } catch (_: UnsatisfiedLinkError) {
+            suspendResumeKnownUnsupported = true
+            RC_SUSPEND_UNSUPPORTED
+        } catch (_: Throwable) {
+            -2
+        }
+    }
+
+    fun safeIsSuspended(): Boolean {
+        if (!isNativeLoaded || suspendResumeKnownUnsupported) return false
+        return try {
+            nativeIsSuspended()
+        } catch (_: UnsatisfiedLinkError) {
+            suspendResumeKnownUnsupported = true
+            false
+        } catch (_: Throwable) {
+            false
         }
     }
 }

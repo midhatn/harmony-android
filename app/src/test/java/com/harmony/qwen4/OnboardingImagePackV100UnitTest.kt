@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4
+
+import com.harmony.qwen4.data.NetworkMonitor
+import com.harmony.qwen4.data.NetworkStatus
+import com.harmony.qwen4.data.OfflineTtsController
+import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.ImageModelCatalog
+import com.harmony.qwen4.models.ImageModelPack
+import com.harmony.qwen4.models.ModelArtifact
+import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.ui.ArabicStrings
+import com.harmony.qwen4.ui.EnglishStrings
+import com.harmony.qwen4.ui.HarmonyUiState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class OnboardingImagePackV100UnitTest {
+
+    private fun resolveAppFile(relativePath: String): File {
+        val direct = File(relativePath)
+        if (direct.exists()) return direct
+        val fromRoot = File("app", relativePath)
+        if (fromRoot.exists()) return fromRoot
+        throw AssertionError("Could not locate $relativePath from cwd=${File(".").absolutePath}")
+    }
+
+    @Test
+    fun defaultOnboardingSelectsOnlyQwen4WithOptionalImagePackUnchecked() {
+        val initial = HarmonyUiState()
+        assertFalse(
+            "Harmony Image Studio optional pack MUST be unchecked by default on first launch",
+            initial.onboardingIncludeImagePack,
+        )
+        assertEquals(EngramChoice.Q4_FAST, initial.onboardingEngram)
+        assertTrue(initial.onboardingIncludeVision)
+        assertTrue(initial.onboardingIncludeDflash2)
+
+        val coreBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
+        assertEquals(5, coreBundle.size)
+        assertTrue("Default Qwen4 bundle must never bundle IMAGE_PACK automatically", coreBundle.none { it.role == ModelRole.IMAGE_PACK })
+
+        val qwenBytes = coreBundle.sumOf { it.sizeBytes }
+        val plan = ImageModelCatalog.computeOnboardingDownloadPlan(
+            qwen4BundleBytes = qwenBytes,
+            includeImagePack = false,
+        )
+        assertFalse(plan.includeImagePack)
+        assertEquals(qwenBytes, plan.qwen4Bytes)
+        assertEquals(0L, plan.imagePackBytes)
+        assertEquals(qwenBytes, plan.totalBytes)
+        assertEquals("~21 GB", plan.totalSizeLabel)
+        assertTrue(plan.requiresWifiWarningOnCellular)
+        assertTrue(NetworkMonitor.shouldConfirmMobileDataDownload(NetworkStatus.CELLULAR_OR_METERED, plan.totalBytes))
+
+        val enCta = EnglishStrings.imageGen.onboardingDownloadCta(
+            isArabic = false,
+            includeImagePack = false,
+            totalSizeLabel = plan.totalSizeLabel,
+            default21GbCta = EnglishStrings.downloadAndStart21GbCta,
+        )
+        val arCta = ArabicStrings.imageGen.onboardingDownloadCta(
+            isArabic = true,
+            includeImagePack = false,
+            totalSizeLabel = plan.totalSizeLabel,
+            default21GbCta = ArabicStrings.downloadAndStart21GbCta,
+        )
+        assertEquals("Download Qwen4 (~21 GB)", enCta)
+        assertEquals("تحميل Qwen4 (~21 GB)", arCta)
+    }
+
+    @Test
+    fun togglingOptionalImagePackDynamicallyUpdatesTotalGbCtaAndWifiThreshold() {
+        val coreBytes = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).sumOf { it.sizeBytes }
+        val defaultPack = ImageModelCatalog.defaultOfficialPack()
+        val expectedDelta = "+${ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes)}"
+        val expectedCombined = "~${ImageModelCatalog.formatPackSizeGb(coreBytes + defaultPack.totalDiskBytes)}"
+
+        val planOn = ImageModelCatalog.computeOnboardingDownloadPlan(
+            qwen4BundleBytes = coreBytes,
+            includeImagePack = true,
+            imagePack = defaultPack,
+        )
+        assertTrue(planOn.includeImagePack)
+        assertEquals(defaultPack.totalDiskBytes, planOn.imagePackBytes)
+        assertEquals(coreBytes + defaultPack.totalDiskBytes, planOn.totalBytes)
+        assertEquals(expectedDelta, planOn.imagePackDeltaLabel)
+        assertEquals(expectedCombined, planOn.totalSizeLabel)
+        assertTrue(planOn.requiresWifiWarningOnCellular)
+        assertTrue(NetworkMonitor.shouldConfirmMobileDataDownload(NetworkStatus.CELLULAR_OR_METERED, defaultPack.totalDiskBytes))
+        assertTrue(NetworkMonitor.shouldConfirmMobileDataDownload(NetworkStatus.CELLULAR_OR_METERED, planOn.totalBytes))
+
+        val enCtaOn = EnglishStrings.imageGen.onboardingDownloadCta(
+            isArabic = false,
+            includeImagePack = true,
+            totalSizeLabel = planOn.totalSizeLabel,
+            default21GbCta = EnglishStrings.downloadAndStart21GbCta,
+        )
+        val arCtaOn = ArabicStrings.imageGen.onboardingDownloadCta(
+            isArabic = true,
+            includeImagePack = true,
+            totalSizeLabel = planOn.totalSizeLabel,
+            default21GbCta = ArabicStrings.downloadAndStart21GbCta,
+        )
+        assertEquals("Download Qwen4 + Image Studio ($expectedCombined)", enCtaOn)
+        assertEquals("تحميل Qwen4 + استوديو الصور ($expectedCombined)", arCtaOn)
+
+        // Prove sizing is strictly dynamic (not hardcoded) using a custom-sized pack (12.0 GB)
+        val customPack = defaultPack.copy(
+            id = "custom_test_pack",
+            totalDiskBytes = 12L * 1024L * 1024L * 1024L,
+        )
+        val customPlan = ImageModelCatalog.computeOnboardingDownloadPlan(
+            qwen4BundleBytes = 21L * 1024L * 1024L * 1024L,
+            includeImagePack = true,
+            imagePack = customPack,
+        )
+        assertEquals("+12.0 GB", customPlan.imagePackDeltaLabel)
+        assertEquals("~33.0 GB", customPlan.totalSizeLabel)
+        assertTrue(customPlan.requiresWifiWarningOnCellular)
+
+        // Even standalone image pack (when Qwen4 is already installed = 0 pending bytes) enforces Wi-Fi warning
+        val standaloneImgPlan = ImageModelCatalog.computeOnboardingDownloadPlan(
+            qwen4BundleBytes = 0L,
+            includeImagePack = true,
+            imagePack = defaultPack,
+        )
+        assertTrue(standaloneImgPlan.requiresWifiWarningOnCellular)
+        assertEquals(defaultPack.totalDiskBytes, standaloneImgPlan.totalBytes)
+    }
+
+    @Test
+    fun bilingualEnglishAndArabicRtlOnboardingAndModelsStringsAreCompleteAndWired() {
+        val enIg = EnglishStrings.imageGen
+        val arIg = ArabicStrings.imageGen
+
+        assertEquals("Harmony Image Studio", enIg.onboardingImagePackTitle)
+        assertEquals("Optional", enIg.onboardingImagePackBadge)
+        assertEquals(
+            "Optional extra download — skip now and add anytime later after trying Qwen4!",
+            enIg.onboardingImagePackSubtitle,
+        )
+        assertTrue(enIg.onboardingImagePackSelectedHint.isNotBlank())
+        assertTrue(enIg.modelsImageStudioSectionTitle.contains("Harmony Image Studio"))
+
+        assertEquals("استوديو صور هارموني", arIg.onboardingImagePackTitle)
+        assertEquals("اختياري", arIg.onboardingImagePackBadge)
+        assertEquals(
+            "تنزيل إضافي اختياري — يمكنك تخطيه الآن وإضافته لاحقاً بعد تجربة Qwen4!",
+            arIg.onboardingImagePackSubtitle,
+        )
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.onboardingImagePackTitle))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.onboardingImagePackSubtitle))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.onboardingImagePackSelectedHint))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.modelsImageStudioSectionTitle))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.modelsImageStudioInstallBtnPrefix))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.modelsImageStudioInstalledBadge))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.modelsImageStudioPendingNotice))
+
+        // Verify dynamic EN & AR network notices embed the exact combined size
+        for (status in NetworkStatus.entries) {
+            val enNet = enIg.onboardingNetworkNotice(isArabic = false, status = status, totalSizeLabel = "~29.0 GB")
+            val arNet = arIg.onboardingNetworkNotice(isArabic = true, status = status, totalSizeLabel = "~29.0 GB")
+            assertTrue(enNet.contains("~29.0 GB"))
+            assertTrue(enNet.contains("Wi-Fi"))
+            assertTrue(arNet.contains("~29.0 GB"))
+            assertTrue(OfflineTtsController.containsArabicScript(arNet))
+        }
+        assertTrue(enIg.installPackWifiHintFor(false, "7.1 GB").contains("7.1 GB"))
+        assertTrue(arIg.installPackWifiHintFor(true, "7.1 GB").contains("7.1 GB"))
+        assertTrue(OfflineTtsController.containsArabicScript(arIg.installPackWifiHintFor(true, "7.1 GB")))
+
+        // Verify live wiring across HarmonyApp, ModelsScreen, and ImageGenComponents
+        val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
+        assertTrue(appSrc.contains("ImageModelCatalog.computeOnboardingDownloadPlan("))
+        assertTrue(appSrc.contains("onboardingIncludeImagePack"))
+        assertTrue(appSrc.contains("setOnboardingIncludeImagePack("))
+        assertTrue(appSrc.contains("onboardingImagePackSubtitle"))
+        assertTrue(appSrc.contains("onboardingDownloadCta("))
+
+        val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
+        assertTrue(modelsSrc.contains("modelsImageStudioSectionTitle"))
+        assertTrue(modelsSrc.contains("startOptionalImagePackDownload("))
+        assertTrue(modelsSrc.contains("NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, defaultImagePack.totalDiskBytes)"))
+
+        val componentsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt").readText()
+        assertTrue(componentsSrc.contains("ImageModelCatalog.defaultOfficialPack()"))
+        assertTrue(componentsSrc.contains("installPackWifiHintFor("))
+    }
+
+    @Test
+    fun catalogArtifactsForPackEnforcesCommercialGuardAndVerifiedSha256() {
+        val pack = ImageModelCatalog.defaultOfficialPack()
+        val validSha = "a".repeat(64)
+        val catalog = listOf(
+            ModelArtifact(
+                id = "img_dit",
+                name = "DiT",
+                filename = pack.ditFilename,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = 4_000_000_000L,
+                sha256 = validSha,
+                description = "DiT",
+            ),
+            ModelArtifact(
+                id = "img_te_unverified",
+                name = "TE Unverified",
+                filename = pack.teFilename,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = 3_000_000_000L,
+                sha256 = "", // missing SHA-256 -> must be excluded!
+                description = "TE",
+            ),
+        )
+        val resolved = ImageModelCatalog.catalogArtifactsForPack(pack, catalog)
+        assertEquals(1, resolved.size)
+        assertEquals(pack.ditFilename, resolved.first().filename)
+
+        val nonCommercialPack = ImageModelPack(
+            id = "nc_pack",
+            displayName = "Non-Commercial Research Pack",
+            licenseSpdx = "FLUX-1-Dev-NC",
+            commercialAllowed = false,
+            isDefault = false,
+            defaultSteps = 4,
+            peakStageRamMb = 5_000L,
+            totalDiskBytes = 7_000_000_000L,
+            ditFilename = pack.ditFilename,
+            teFilename = pack.teFilename,
+            vaeFilename = pack.vaeFilename,
+            description = "Non-commercial",
+        )
+        assertTrue(
+            "Commercial License Guard MUST block non-commercial packs from official downloads",
+            ImageModelCatalog.catalogArtifactsForPack(nonCommercialPack, catalog).isEmpty(),
+        )
+    }
+}

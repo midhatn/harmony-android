@@ -24,9 +24,14 @@ object DspSkelExtractor {
     const val ASSET_PATH_V79 = "hexagon/v79/libq4_dsp_skel.so"
     const val ASSET_PATH_LEGACY = "hexagon/libq4_dsp_skel.so"
 
+    const val IMG_ASSET_PATH_V81 = "hexagon/v81/libq4_img_skel.so"
+    const val IMG_ASSET_PATH_V79 = "hexagon/v79/libq4_img_skel.so"
+
     const val OUTPUT_DIR_NAME = "hexagon-dsp"
     const val SKEL_FILE_NAME = "libq4_dsp_skel.so"
+    const val IMG_SKEL_FILE_NAME = "libq4_img_skel.so"
     private const val STAMP_FILE_NAME = "skel.sha256"
+    private const val IMG_STAMP_FILE_NAME = "img_skel.sha256"
 
     enum class SupportTier(val wire: String) {
         VERIFIED_SM8850("VERIFIED_SM8850"),
@@ -164,12 +169,44 @@ object DspSkelExtractor {
         )
     }
 
-    fun extractIfNeeded(context: Context, socOverride: SocProfile? = null): ExtractResult {
+    fun extractIfNeeded(context: Context, socOverride: SocProfile? = null): ExtractResult =
+        extractSkelAsset(
+            context = context,
+            socOverride = socOverride,
+            skelFileName = SKEL_FILE_NAME,
+            stampFileName = STAMP_FILE_NAME,
+            v81Candidates = listOf(ASSET_PATH_V81, ASSET_PATH_LEGACY),
+            v79Candidates = listOf(ASSET_PATH_V79),
+        )
+
+    /**
+     * Atomically extracts the arch-matched bare-metal Image DSP skeleton (`assets/hexagon/<v81|v79>/libq4_img_skel.so`)
+     * into `context.filesDir/hexagon-dsp/libq4_img_skel.so` (mode 0644) with its own `img_skel.sha256` stamp.
+     * Strictly fails closed on unsupported SoCs and NEVER falls back to `v81` on `v79`.
+     */
+    fun extractImageSkelIfNeeded(context: Context, socOverride: SocProfile? = null): ExtractResult =
+        extractSkelAsset(
+            context = context,
+            socOverride = socOverride,
+            skelFileName = IMG_SKEL_FILE_NAME,
+            stampFileName = IMG_STAMP_FILE_NAME,
+            v81Candidates = listOf(IMG_ASSET_PATH_V81),
+            v79Candidates = listOf(IMG_ASSET_PATH_V79),
+        )
+
+    private fun extractSkelAsset(
+        context: Context,
+        socOverride: SocProfile?,
+        skelFileName: String,
+        stampFileName: String,
+        v81Candidates: List<String>,
+        v79Candidates: List<String>,
+    ): ExtractResult {
         val soc = socOverride ?: detectDeviceSocProfile()
         val outDir = File(context.filesDir, OUTPUT_DIR_NAME)
-        val outFile = File(outDir, SKEL_FILE_NAME)
-        val stampFile = File(outDir, STAMP_FILE_NAME)
-        val tmpFile = File(outDir, "$SKEL_FILE_NAME.tmp")
+        val outFile = File(outDir, skelFileName)
+        val stampFile = File(outDir, stampFileName)
+        val tmpFile = File(outDir, "$skelFileName.tmp")
 
         if (!outDir.exists() && !outDir.mkdirs()) {
             return ExtractResult(
@@ -200,9 +237,9 @@ object DspSkelExtractor {
         }
 
         val assetCandidates = when (targetArch) {
-            "v81" -> listOf(ASSET_PATH_V81, ASSET_PATH_LEGACY)
+            "v81" -> v81Candidates
             // Strict safety rule: NEVER fall back to v81 or legacy v81 ELF on SM8750 (v79)!
-            "v79" -> listOf(ASSET_PATH_V79)
+            "v79" -> v79Candidates
             else -> emptyList()
         }
 

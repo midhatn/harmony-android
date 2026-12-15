@@ -10,10 +10,16 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
@@ -23,6 +29,8 @@ import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.service.HarmonyImageService
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +39,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -57,6 +66,16 @@ class HarmonyEngineService : Service() {
     private var monitorJob: Job? = null
     private var startJob: Job? = null
     private var probeJob: Job? = null
+    private var imageHandoffJob: Job? = null
+
+    @Volatile
+    private var lastStartConfig: StartConfig? = null
+
+    @Volatile
+    private var imageHandoffInProgress: Boolean = false
+
+    @Volatile
+    private var activeImageServiceMessenger: Messenger? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastWakeLockAcquireElapsedMs: Long = 0L
@@ -108,8 +127,21 @@ class HarmonyEngineService : Service() {
                 runIsolatedFastRpcProbe()
                 return START_NOT_STICKY
             }
+            ACTION_RUN_IMAGE_GENERATION,
+            ACTION_RUN_EPHEMERAL_STAGE,
+            -> {
+                runEphemeralStageJob(intent)
+                return START_NOT_STICKY
+            }
+            ACTION_CANCEL_IMAGE_GENERATION,
+            ACTION_CANCEL_EPHEMERAL_STAGE,
+            -> {
+                cancelActiveImageHandoff()
+                return START_NOT_STICKY
+            }
             ACTION_START, null -> {
                 val cfg = StartConfig.fromIntent(intent, this)
+                lastStartConfig = cfg
                 activePort = cfg.port
                 activeBindHost = cfg.bindHost
                 activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
@@ -278,6 +310,11 @@ class HarmonyEngineService : Service() {
             var lastTotalReqs = -1L
 
             while (isActive) {
+                if (imageHandoffInProgress) {
+                    syncPowerLocks(busy = true, lanMode = false)
+                    delay(BUSY_POLL_INTERVAL_MS)
+                    continue
+                }
                 val busy: Boolean
                 if (attachedExternal) {
                     val h = probeLoopbackHealth(activePort)
@@ -446,6 +483,338 @@ class HarmonyEngineService : Service() {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun cancelActiveImageHandoff() {
+        val remote = activeImageServiceMessenger
+        if (remote != null) {
+            runCatching { remote.send(Message.obtain(null, HarmonyImageService.MSG_CANCEL)) }
+        }
+        imageHandoffJob?.cancel()
+    }
+
+    /**
+     * Unified Single-Accelerator Lease orchestrator hosted inside `:engine` (the SOLE FGS lease holder):
+     * 1. Suspend `:engine`: passes `statePath = ""` in Incognito (`0 B` UFS flash spill!), or
+     *    `<cacheDir>/handoff_suspend.q4state` in normal mode -> emits `PHASE_SUSPENDED`
+     * 2. Verify physical `/proc/meminfo` `MemAvailable >= requiredImageMb + 768 MiB`
+     * 3. Bind ephemeral worker (`:image` or pluggable `ComponentName`) via `BIND_AUTO_CREATE | BIND_IMPORTANT`
+     *    + `Binder.linkToDeath`, supporting `1..2` batched slots in ONE worker lifetime
+     * 4. Forward live step progress & `< 5 ms` preview frames while updating the FGS notification
+     * 5. Unbind & await PID death (`DeathRecipient` + `ActivityManager.runningAppProcesses` + `MemAvailable` rebound)
+     * 6. `nativeResumeEngine()` with `250 ms × 3` VTCM-busy linear backoff before clean cold fallback
+     */
+    private fun runEphemeralStageJob(intent: Intent) {
+        val jobId = intent.getStringExtra(EXTRA_IMAGE_JOB_ID).orEmpty()
+        val prompt = intent.getStringExtra(EXTRA_IMAGE_PROMPT).orEmpty()
+        val refImagePath = intent.getStringExtra(EXTRA_IMAGE_REF_PATH).orEmpty()
+        val outPngPath = intent.getStringExtra(EXTRA_IMAGE_OUT_PATH).orEmpty()
+        val batchJson = intent.getStringExtra(EXTRA_IMAGE_BATCH_JSON).orEmpty()
+        val ditPath = intent.getStringExtra(EXTRA_IMAGE_DIT_PATH).orEmpty()
+        val tePath = intent.getStringExtra(EXTRA_IMAGE_TE_PATH).orEmpty()
+        val vaePath = intent.getStringExtra(EXTRA_IMAGE_VAE_PATH).orEmpty()
+        val modelLabel = intent.getStringExtra(EXTRA_IMAGE_MODEL_LABEL).orEmpty().ifBlank { "FLUX.2-klein-4B" }
+        val width = intent.getIntExtra(EXTRA_IMAGE_WIDTH, 1024)
+        val height = intent.getIntExtra(EXTRA_IMAGE_HEIGHT, 1024)
+        val steps = intent.getIntExtra(EXTRA_IMAGE_STEPS, 4)
+        val seed = intent.getLongExtra(EXTRA_IMAGE_SEED, System.currentTimeMillis())
+        val requiredMb = intent.getLongExtra(EXTRA_IMAGE_REQUIRED_MB, ImageHandoffLeasePolicy.DEFAULT_FLUX2_REQUIRED_MB)
+        val isIncognito = intent.getBooleanExtra(EXTRA_IMAGE_IS_INCOGNITO, false)
+        val targetServiceClass = intent.getStringExtra(EXTRA_EPHEMERAL_SERVICE_CLASS)
+            ?.takeIf { it.isNotBlank() } ?: HarmonyImageService::class.java.name
+        val workerProcessSuffix = intent.getStringExtra(EXTRA_EPHEMERAL_PROCESS_SUFFIX)
+            ?.takeIf { it.isNotBlank() } ?: HardwareLeaseScheduler.IMAGE_WORKER_SUFFIX
+
+        if (imageHandoffInProgress) {
+            broadcastImageResult(jobId, success = false, outPngPath = "", errorMsg = "Another hardware-lease stage is already active")
+            return
+        }
+
+        enterForeground(
+            title = "Harmony Image Engine",
+            text = "Preparing image engine…",
+        )
+        imageHandoffInProgress = true
+
+        imageHandoffJob = scope.launch {
+            val lease = HardwareLeaseMachine()
+            lease.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+            // Strict zero-disk Incognito: statePath = "" skips .q4state UFS write completely!
+            val suspendStatePath = resolveSuspendStatePath(cacheDir, isIncognito)
+            val stateFile = suspendStatePath.takeIf { it.isNotBlank() }?.let { File(it) }
+            val hadLiveEngine = !attachedExternal && HarmonyNative.safeIsRunning()
+            var usedNativeSuspend = false
+            var boundConnection: ServiceConnection? = null
+            var resultSuccess = false
+            var resultCancelled = false
+            var resultPngPath = ""
+            var resultBatchJson = ""
+            var resultError = ""
+            var resultElapsedMs = 0L
+
+            try {
+                syncPowerLocks(busy = true, lanMode = false)
+
+                // Step 1: Suspend `:engine` cleanly if Qwen4 is currently running
+                if (hadLiveEngine) {
+                    lease.transitionTo(HardwareLeaseState.SUSPENDING)
+                    recordProcessBreadcrumb("phase=SUSPENDING;incog=$isIncognito")
+                    broadcastImageProgress(jobId, ImageHandoffPhase.SUSPENDING_ENGINE.wire, 0, steps)
+                    val sRc = HarmonyNative.safeSuspendEngine(suspendStatePath, 8_000)
+                    if (sRc == 0) {
+                        usedNativeSuspend = true
+                    } else if (sRc == HarmonyNative.RC_SUSPEND_UNSUPPORTED) {
+                        HarmonyNative.safeStopServer()
+                    } else {
+                        throw IllegalStateException("Could not suspend Qwen4 engine cleanly (rc=$sRc)")
+                    }
+                    recordProcessBreadcrumb("phase=PHASE_SUSPENDED")
+                    broadcastImageProgress(jobId, ImageHandoffPhase.PHASE_SUSPENDED.wire, 0, steps)
+                }
+
+                // Step 2: Verify physical MemAvailable >= requiredImageMb + 768 MiB
+                lease.transitionTo(HardwareLeaseState.VERIFYING_MEM_AVAIL)
+                val mem = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
+                val memDecision = ImageHandoffLeasePolicy.evaluateMemAvailable(
+                    memAvailMb = mem.memAvailMb,
+                    requiredImageMb = requiredMb,
+                )
+                if (!memDecision.allowed) {
+                    resultError = memDecision.reason
+                    lease.transitionTo(HardwareLeaseState.FAILED)
+                } else {
+                    // Step 3: Bind ephemeral worker (`:image` or pluggable service) via BIND_AUTO_CREATE | BIND_IMPORTANT
+                    lease.transitionTo(HardwareLeaseState.RUNNING_EPHEMERAL)
+                    recordProcessBreadcrumb("phase=RUNNING_EPHEMERAL;mem=${mem.memAvailMb}")
+                    broadcastImageProgress(jobId, ImageHandoffPhase.RUNNING_IMAGE.wire, 0, steps)
+                    updateNotificationIfChanged("Creating image…", "Step 0/$steps")
+
+                    val connected = CompletableDeferred<IBinder?>()
+                    val resultBundleDeferred = CompletableDeferred<Bundle?>()
+                    val remoteDied = CompletableDeferred<Unit>()
+                    val deathRecipient = IBinder.DeathRecipient { remoteDied.complete(Unit) }
+
+                    val replyHandler = object : Handler(Looper.getMainLooper()) {
+                        override fun handleMessage(msg: Message) {
+                            when (msg.what) {
+                                HarmonyImageService.MSG_PROGRESS -> {
+                                    val d = msg.data ?: return
+                                    val step = d.getInt(HarmonyImageService.KEY_STEP, 0)
+                                    val total = d.getInt(HarmonyImageService.KEY_TOTAL_STEPS, steps).coerceAtLeast(1)
+                                    val preview = d.getByteArray(HarmonyImageService.KEY_PREVIEW_RGB)
+                                    val pw = d.getInt(HarmonyImageService.KEY_PREVIEW_WIDTH, 0)
+                                    val ph = d.getInt(HarmonyImageService.KEY_PREVIEW_HEIGHT, 0)
+                                    updateNotificationIfChanged("Creating image…", "Step $step/$total")
+                                    broadcastImageProgress(
+                                        jobId = jobId,
+                                        phase = ImageHandoffPhase.RUNNING_IMAGE.wire,
+                                        step = step,
+                                        totalSteps = total,
+                                        previewRgb = preview,
+                                        previewWidth = pw,
+                                        previewHeight = ph,
+                                    )
+                                }
+                                HarmonyImageService.MSG_RESULT -> {
+                                    resultBundleDeferred.complete(msg.data)
+                                }
+                            }
+                        }
+                    }
+                    val replyMessenger = Messenger(replyHandler)
+
+                    val conn = object : ServiceConnection {
+                        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                            if (service != null) {
+                                runCatching { service.linkToDeath(deathRecipient, 0) }
+                            }
+                            connected.complete(service)
+                        }
+
+                        override fun onServiceDisconnected(name: ComponentName?) {
+                            remoteDied.complete(Unit)
+                            if (!resultBundleDeferred.isCompleted) {
+                                resultBundleDeferred.complete(null)
+                            }
+                        }
+                    }
+                    boundConnection = conn
+
+                    val bindIntent = Intent().setComponent(ComponentName(packageName, targetServiceClass))
+                    val boundOk = bindService(
+                        bindIntent,
+                        conn,
+                        Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+                    )
+                    if (!boundOk) {
+                        resultError = "Could not start ephemeral worker service ($targetServiceClass)"
+                    } else {
+                        val binder = withTimeoutOrNull(10_000L) { connected.await() }
+                        if (binder == null) {
+                            resultError = "Timed out connecting to ephemeral worker ($workerProcessSuffix)"
+                        } else {
+                            val remoteMessenger = Messenger(binder)
+                            activeImageServiceMessenger = remoteMessenger
+                            val req = Message.obtain(null, HarmonyImageService.MSG_GENERATE).apply {
+                                replyTo = replyMessenger
+                                data = Bundle().apply {
+                                    putString(HarmonyImageService.KEY_DIT_PATH, ditPath)
+                                    putString(HarmonyImageService.KEY_TE_PATH, tePath)
+                                    putString(HarmonyImageService.KEY_VAE_PATH, vaePath)
+                                    putString(HarmonyImageService.KEY_PROMPT, prompt)
+                                    putString(HarmonyImageService.KEY_REF_IMAGE_PATH, refImagePath)
+                                    putString(HarmonyImageService.KEY_OUT_PNG_PATH, outPngPath)
+                                    if (batchJson.isNotBlank()) {
+                                        putString(HarmonyImageService.KEY_BATCH_JSON, batchJson)
+                                    }
+                                    putString(HarmonyImageService.KEY_MODEL_LABEL, modelLabel)
+                                    putInt(HarmonyImageService.KEY_WIDTH, width)
+                                    putInt(HarmonyImageService.KEY_HEIGHT, height)
+                                    putInt(HarmonyImageService.KEY_STEPS, steps)
+                                    putLong(HarmonyImageService.KEY_SEED, seed)
+                                }
+                            }
+                            remoteMessenger.send(req)
+
+                            val resBundle = withTimeoutOrNull(180_000L) { resultBundleDeferred.await() }
+                            if (resBundle != null) {
+                                resultSuccess = resBundle.getBoolean(HarmonyImageService.KEY_SUCCESS, false)
+                                resultCancelled = resBundle.getBoolean(HarmonyImageService.KEY_CANCELLED, false)
+                                resultPngPath = resBundle.getString(HarmonyImageService.KEY_OUT_PNG_PATH).orEmpty()
+                                resultBatchJson = resBundle.getString(HarmonyImageService.KEY_BATCH_RESULTS_JSON).orEmpty()
+                                resultError = resBundle.getString(HarmonyImageService.KEY_ERROR_MSG).orEmpty()
+                                resultElapsedMs = resBundle.getLong(HarmonyImageService.KEY_ELAPSED_MS, 0L)
+                            } else {
+                                resultError = "Ephemeral worker ($workerProcessSuffix) interrupted or exited unexpectedly"
+                            }
+
+                            // Step 5: Unbind & verify ephemeral PID exit before resuming `:engine`
+                            lease.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
+                            activeImageServiceMessenger = null
+                            runCatching { unbindService(conn) }
+                            boundConnection = null
+                            val diedViaBinder = withTimeoutOrNull(PID_DEATH_BINDER_TIMEOUT_MS) { remoteDied.await() } != null
+                            runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                            if (!diedViaBinder) {
+                                awaitWorkerProcessExit(workerProcessSuffix)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                resultSuccess = false
+                resultError = t.message ?: "Ephemeral hardware-lease stage failed"
+            } finally {
+                activeImageServiceMessenger = null
+                boundConnection?.let { c -> runCatching { unbindService(c) } }
+
+                // Step 6: Deterministically resume `:engine` with 250 ms x 3 VTCM-busy linear backoff
+                if (hadLiveEngine) {
+                    lease.transitionTo(HardwareLeaseState.RESUMING)
+                    recordProcessBreadcrumb("phase=RESUMING_ENGINE")
+                    broadcastImageProgress(jobId, ImageHandoffPhase.RESUMING_ENGINE.wire, steps, steps)
+                    updateNotificationIfChanged("Resuming Qwen4…", "Restoring conversation state…")
+                    if (usedNativeSuspend) {
+                        var resumed = false
+                        for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
+                            val rRc = HarmonyNative.safeResumeEngine(suspendStatePath)
+                            if (rRc >= 0) {
+                                resumed = true
+                                break
+                            }
+                            delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
+                        }
+                        if (!resumed) {
+                            lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                        }
+                    } else {
+                        lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                    }
+                }
+                if (stateFile != null && stateFile.exists()) {
+                    runCatching { stateFile.delete() }
+                }
+                if (isIncognito) {
+                    clearOrphanedSuspendState(cacheDir)
+                }
+                lease.resetToIdle()
+                imageHandoffInProgress = false
+                broadcastImageResult(
+                    jobId = jobId,
+                    success = resultSuccess,
+                    cancelled = resultCancelled,
+                    outPngPath = resultPngPath,
+                    batchResultsJson = resultBatchJson,
+                    errorMsg = resultError,
+                    elapsedMs = resultElapsedMs,
+                )
+                if (!hadLiveEngine && !HarmonyNative.safeIsRunning() && !attachedExternal) {
+                    releaseWakeLock()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitWorkerProcessExit(workerProcessSuffix: String) {
+        val targetProcName = "$packageName$workerProcessSuffix"
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        repeat(PID_EXIT_POLL_ATTEMPTS) {
+            val stillRunning = runCatching {
+                am?.runningAppProcesses?.any { it.processName == targetProcName } == true
+            }.getOrDefault(false)
+            if (!stillRunning) return
+            delay(PID_EXIT_POLL_INTERVAL_MS)
+        }
+    }
+
+    private fun broadcastImageProgress(
+        jobId: String,
+        phase: String,
+        step: Int,
+        totalSteps: Int,
+        previewRgb: ByteArray? = null,
+        previewWidth: Int = 0,
+        previewHeight: Int = 0,
+    ) {
+        val b = Intent(ACTION_IMAGE_GEN_PROGRESS_BROADCAST).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_IMAGE_JOB_ID, jobId)
+            putExtra(EXTRA_IMAGE_PHASE, phase)
+            putExtra(EXTRA_IMAGE_STEP, step)
+            putExtra(EXTRA_IMAGE_TOTAL_STEPS, totalSteps)
+            if (previewRgb != null) {
+                putExtra(EXTRA_IMAGE_PREVIEW_RGB, previewRgb)
+                putExtra(EXTRA_IMAGE_PREVIEW_WIDTH, previewWidth)
+                putExtra(EXTRA_IMAGE_PREVIEW_HEIGHT, previewHeight)
+            }
+        }
+        sendBroadcast(b)
+    }
+
+    private fun broadcastImageResult(
+        jobId: String,
+        success: Boolean,
+        outPngPath: String,
+        errorMsg: String,
+        cancelled: Boolean = false,
+        elapsedMs: Long = 0L,
+        batchResultsJson: String = "",
+    ) {
+        val b = Intent(ACTION_IMAGE_GEN_RESULT_BROADCAST).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_IMAGE_JOB_ID, jobId)
+            putExtra(EXTRA_IMAGE_SUCCESS, success)
+            putExtra(EXTRA_IMAGE_CANCELLED, cancelled)
+            putExtra(EXTRA_IMAGE_OUT_PATH, outPngPath)
+            if (batchResultsJson.isNotBlank()) {
+                putExtra(EXTRA_IMAGE_BATCH_RESULTS_JSON, batchResultsJson)
+            }
+            putExtra(EXTRA_IMAGE_ERROR_MSG, errorMsg)
+            putExtra(EXTRA_IMAGE_ELAPSED_MS, elapsedMs)
+        }
+        sendBroadcast(b)
     }
 
     private fun stopEngineAndSelf() {
@@ -674,8 +1043,72 @@ class HarmonyEngineService : Service() {
         const val ACTION_START = "com.harmony.qwen4.action.START_ENGINE"
         const val ACTION_STOP = "com.harmony.qwen4.action.STOP_ENGINE"
         const val ACTION_PROBE = "com.harmony.qwen4.action.PROBE_NPU"
+        const val ACTION_RUN_IMAGE_GENERATION = "com.harmony.qwen4.action.RUN_IMAGE_GENERATION"
+        const val ACTION_CANCEL_IMAGE_GENERATION = "com.harmony.qwen4.action.CANCEL_IMAGE_GENERATION"
+        const val ACTION_RUN_EPHEMERAL_STAGE = "com.harmony.qwen4.action.RUN_EPHEMERAL_STAGE"
+        const val ACTION_CANCEL_EPHEMERAL_STAGE = "com.harmony.qwen4.action.CANCEL_EPHEMERAL_STAGE"
         const val ACTION_ENGINE_STATE_BROADCAST = "com.harmony.qwen4.action.ENGINE_STATE"
         const val ACTION_PROBE_RESULT_BROADCAST = "com.harmony.qwen4.action.PROBE_RESULT"
+        const val ACTION_IMAGE_GEN_PROGRESS_BROADCAST = "com.harmony.qwen4.action.IMAGE_GEN_PROGRESS"
+        const val ACTION_IMAGE_GEN_RESULT_BROADCAST = "com.harmony.qwen4.action.IMAGE_GEN_RESULT"
+
+        const val SUSPEND_STATE_FILENAME = "handoff_suspend.q4state"
+        private const val PID_DEATH_BINDER_TIMEOUT_MS = 2_500L
+        private const val PID_EXIT_POLL_INTERVAL_MS = 250L
+        private const val PID_EXIT_POLL_ATTEMPTS = 8
+        private const val VTCM_RESUME_BACKOFF_STEP_MS = 250L
+        private const val VTCM_RESUME_MAX_ATTEMPTS = 3
+
+        /**
+         * Resolves the `.q4state` spill path for `nativeSuspendEngine` / `nativeResumeEngine`.
+         * Strictly returns `""` in Temporary / Incognito mode so ZERO bytes of Incognito KV/GDN
+         * state are ever written to UFS flash (`#1074` / `#1076`).
+         */
+        fun resolveSuspendStatePath(cacheDir: File, isIncognito: Boolean): String =
+            if (isIncognito) "" else File(cacheDir, SUSPEND_STATE_FILENAME).absolutePath
+
+        /**
+         * Removes any orphaned `handoff_suspend.q4state` (and `.tmp*` siblings) from [cacheDir].
+         */
+        fun clearOrphanedSuspendState(cacheDir: File): Int {
+            var removed = 0
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith(SUSPEND_STATE_FILENAME)) {
+                    if (runCatching { f.delete() }.getOrDefault(false)) removed++
+                }
+            }
+            return removed
+        }
+
+        const val EXTRA_EPHEMERAL_SERVICE_CLASS = "extra_ephemeral_service_class"
+        const val EXTRA_EPHEMERAL_PROCESS_SUFFIX = "extra_ephemeral_process_suffix"
+        const val EXTRA_IMAGE_BATCH_JSON = "extra_image_batch_json"
+        const val EXTRA_IMAGE_BATCH_RESULTS_JSON = "extra_image_batch_results_json"
+
+        const val EXTRA_IMAGE_JOB_ID = "extra_image_job_id"
+        const val EXTRA_IMAGE_PROMPT = "extra_image_prompt"
+        const val EXTRA_IMAGE_REF_PATH = "extra_image_ref_path"
+        const val EXTRA_IMAGE_OUT_PATH = "extra_image_out_path"
+        const val EXTRA_IMAGE_DIT_PATH = "extra_image_dit_path"
+        const val EXTRA_IMAGE_TE_PATH = "extra_image_te_path"
+        const val EXTRA_IMAGE_VAE_PATH = "extra_image_vae_path"
+        const val EXTRA_IMAGE_MODEL_LABEL = "extra_image_model_label"
+        const val EXTRA_IMAGE_WIDTH = "extra_image_width"
+        const val EXTRA_IMAGE_HEIGHT = "extra_image_height"
+        const val EXTRA_IMAGE_STEPS = "extra_image_steps"
+        const val EXTRA_IMAGE_SEED = "extra_image_seed"
+        const val EXTRA_IMAGE_REQUIRED_MB = "extra_image_required_mb"
+        const val EXTRA_IMAGE_IS_INCOGNITO = "extra_image_is_incognito"
+        const val EXTRA_IMAGE_PHASE = "extra_image_phase"
+        const val EXTRA_IMAGE_STEP = "extra_image_step"
+        const val EXTRA_IMAGE_TOTAL_STEPS = "extra_image_total_steps"
+        const val EXTRA_IMAGE_PREVIEW_RGB = "extra_image_preview_rgb"
+        const val EXTRA_IMAGE_PREVIEW_WIDTH = "extra_image_preview_width"
+        const val EXTRA_IMAGE_PREVIEW_HEIGHT = "extra_image_preview_height"
+        const val EXTRA_IMAGE_SUCCESS = "extra_image_success"
+        const val EXTRA_IMAGE_CANCELLED = "extra_image_cancelled"
+        const val EXTRA_IMAGE_ERROR_MSG = "extra_image_error_msg"
+        const val EXTRA_IMAGE_ELAPSED_MS = "extra_image_elapsed_ms"
 
         const val EXTRA_MODEL_PATH = "extra_model_path"
         const val EXTRA_ENGRAM_PATH = "extra_engram_path"
@@ -831,5 +1264,44 @@ class HarmonyEngineService : Service() {
                 action = ACTION_PROBE
             }
         }
+
+        fun buildRunImageGenerationIntent(
+            context: Context,
+            jobId: String,
+            prompt: String,
+            refImagePath: String,
+            outPngPath: String,
+            ditPath: String,
+            tePath: String,
+            vaePath: String,
+            modelLabel: String,
+            width: Int,
+            height: Int,
+            steps: Int,
+            seed: Long,
+            requiredMb: Long,
+            isIncognito: Boolean,
+        ): Intent = Intent(context, HarmonyEngineService::class.java).apply {
+            action = ACTION_RUN_IMAGE_GENERATION
+            putExtra(EXTRA_IMAGE_JOB_ID, jobId)
+            putExtra(EXTRA_IMAGE_PROMPT, prompt)
+            putExtra(EXTRA_IMAGE_REF_PATH, refImagePath)
+            putExtra(EXTRA_IMAGE_OUT_PATH, outPngPath)
+            putExtra(EXTRA_IMAGE_DIT_PATH, ditPath)
+            putExtra(EXTRA_IMAGE_TE_PATH, tePath)
+            putExtra(EXTRA_IMAGE_VAE_PATH, vaePath)
+            putExtra(EXTRA_IMAGE_MODEL_LABEL, modelLabel)
+            putExtra(EXTRA_IMAGE_WIDTH, width)
+            putExtra(EXTRA_IMAGE_HEIGHT, height)
+            putExtra(EXTRA_IMAGE_STEPS, steps)
+            putExtra(EXTRA_IMAGE_SEED, seed)
+            putExtra(EXTRA_IMAGE_REQUIRED_MB, requiredMb)
+            putExtra(EXTRA_IMAGE_IS_INCOGNITO, isIncognito)
+        }
+
+        fun buildCancelImageGenerationIntent(context: Context): Intent =
+            Intent(context, HarmonyEngineService::class.java).apply {
+                action = ACTION_CANCEL_IMAGE_GENERATION
+            }
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
@@ -72,6 +73,8 @@ import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.rememberLiveNetworkStatus
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.HarmonyBinaryValidator
+import com.harmony.qwen4.models.ImageModelCatalog
+import com.harmony.qwen4.models.ImageModelPack
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
@@ -91,6 +94,8 @@ fun ModelsScreen(
     var showMobileDataDownloadConfirm by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataArtifactId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingMobileDataCoreBundle by rememberSaveable { mutableStateOf(false) }
+    var pendingMobileDataImageStudio by rememberSaveable { mutableStateOf(false) }
+    var pendingMobileDataImagePackId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~21 GB") }
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
@@ -110,6 +115,42 @@ fun ModelsScreen(
             onRequestNotifications()
             vm.startArtifactDownload(art)
             onToast("Downloading ${friendlyArtifactTitle(art)}…")
+        }
+    }
+
+    val defaultImagePack = remember { ImageModelCatalog.defaultOfficialPack() }
+    val defaultImagePackGb = remember(defaultImagePack) { ImageModelCatalog.formatPackSizeGb(defaultImagePack.totalDiskBytes) }
+
+    val requestImagePackDownload: (ImageModelPack) -> Unit = { pack ->
+        val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+        if (networkStatus == NetworkStatus.OFFLINE) {
+            onToast(strings.offlineDownloadBlockedToast)
+        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, pack.totalDiskBytes)) {
+            pendingMobileDataArtifactId = null
+            pendingMobileDataCoreBundle = false
+            pendingMobileDataImageStudio = true
+            pendingMobileDataImagePackId = pack.id
+            pendingMobileDataSizeLabel = "~$packGb"
+            showMobileDataDownloadConfirm = true
+        } else {
+            onRequestNotifications()
+            onToast(vm.startOptionalImagePackDownload(pack))
+        }
+    }
+
+    val requestImageStudioDownload: () -> Unit = {
+        if (networkStatus == NetworkStatus.OFFLINE) {
+            onToast(strings.offlineDownloadBlockedToast)
+        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, defaultImagePack.totalDiskBytes)) {
+            pendingMobileDataArtifactId = null
+            pendingMobileDataCoreBundle = false
+            pendingMobileDataImageStudio = true
+            pendingMobileDataImagePackId = defaultImagePack.id
+            pendingMobileDataSizeLabel = "~$defaultImagePackGb"
+            showMobileDataDownloadConfirm = true
+        } else {
+            onRequestNotifications()
+            onToast(vm.startOptionalImagePackDownload(defaultImagePack))
         }
     }
 
@@ -347,6 +388,129 @@ fun ModelsScreen(
                         onToast("Removed $label (${formatBytes(file.length())} reclaimed)")
                     },
                 )
+            }
+
+            // 1C. Optional 1-Tap Harmony Image Studio Add-On Card (exact dynamic GB size + Wi-Fi notice)
+            item {
+                val ig = strings.imageGen
+                val installedName = state.installedImagePackName
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = ig.modelsImageStudioSectionTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                color = if (installedName != null) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = if (installedName != null) {
+                                        ig.modelsImageStudioInstalledBadge
+                                    } else {
+                                        "+$defaultImagePackGb"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (installedName != null) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (installedName != null) {
+                                "$installedName · ${defaultImagePack.licenseSpdx}"
+                            } else {
+                                ig.onboardingImagePackSubtitle
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (installedName == null) {
+                            Text(
+                                text = ig.installPackWifiHintFor(strings.isArabic, defaultImagePackGb),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Button(
+                                    onClick = requestImageStudioDownload,
+                                    shape = RoundedCornerShape(24.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("${ig.modelsImageStudioInstallBtnPrefix} (+$defaultImagePackGb)")
+                                }
+                            }
+                        }
+
+                        // Optional Pro Photo-Edit (FireRed-Image-Edit-1.1) & Compact/Fast (FLUX.2-klein-4B) add-ons
+                        val secondaryPacks = ImageModelCatalog.officialPacks.filter { !it.isDefault }
+                        if (secondaryPacks.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            secondaryPacks.forEach { pack ->
+                                val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = pack.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${pack.licenseSpdx} · +$packGb · ${pack.tierBadge}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { requestImagePackDownload(pack) },
+                                        shape = RoundedCornerShape(20.dp),
+                                    ) {
+                                        Text("+$packGb", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Graceful V4 -> V5-A Upgrade Banner (shown only when V4 installed without V5-A)
@@ -653,18 +817,28 @@ fun ModelsScreen(
                 showMobileDataDownloadConfirm = false
                 pendingMobileDataArtifactId = null
                 pendingMobileDataCoreBundle = false
+                pendingMobileDataImageStudio = false
+                pendingMobileDataImagePackId = null
             },
             onDownloadOnMobileData = {
                 val artId = pendingMobileDataArtifactId
                 val runCore = pendingMobileDataCoreBundle
+                val runImgStudio = pendingMobileDataImageStudio
+                val targetPackId = pendingMobileDataImagePackId
                 showMobileDataDownloadConfirm = false
                 pendingMobileDataArtifactId = null
                 pendingMobileDataCoreBundle = false
+                pendingMobileDataImageStudio = false
+                pendingMobileDataImagePackId = null
                 vm.setWifiOnlyDownloads(false)
                 onRequestNotifications()
                 if (runCore) {
                     vm.startRecommendedDownload(preferMaxQuality = false)
                     onToast("Downloading Qwen4 offline bundle…")
+                } else if (runImgStudio) {
+                    val chosenPack = ImageModelCatalog.officialPacks.firstOrNull { it.id == targetPackId }
+                        ?: defaultImagePack
+                    onToast(vm.startOptionalImagePackDownload(chosenPack))
                 } else if (artId != null) {
                     state.catalog.firstOrNull { it.id == artId }?.let { art ->
                         vm.startArtifactDownload(art)

@@ -32,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
@@ -95,6 +96,7 @@ import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.rememberLiveNetworkStatus
 import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.launch
@@ -478,10 +480,19 @@ fun FirstTimeModelSetupContent(
             catalog = state.catalog,
         )
     }
+    val defaultImagePack = remember { ImageModelCatalog.defaultOfficialPack() }
     val installedByName = remember(state.localFiles) {
         state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
     }
-    val requiredBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
+    val requiredCoreBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
+    val onboardingPlan = remember(requiredCoreBytes, state.onboardingIncludeImagePack, defaultImagePack) {
+        ImageModelCatalog.computeOnboardingDownloadPlan(
+            qwen4BundleBytes = requiredCoreBytes,
+            includeImagePack = state.onboardingIncludeImagePack,
+            imagePack = defaultImagePack,
+        )
+    }
+    val requiredBytes = onboardingPlan.totalBytes
     val freeBytes = state.storageSummary.freeBytes
     val enoughSpace = state.storageSummary.hasRoomFor(requiredBytes)
 
@@ -511,12 +522,19 @@ fun FirstTimeModelSetupContent(
     val triggerRecommendedDownload: () -> Unit = {
         if (networkStatus == NetworkStatus.OFFLINE) {
             onToast(strings.offlineDownloadBlockedToast)
-        } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
+        } else if (
+            onboardingPlan.requiresWifiWarningOnCellular &&
+            (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered())
+        ) {
             pendingDownloadAfterCellular = true
             showCellularConfirm = true
         } else {
             onRequestNotifications()
-            vm.startRecommendedDownload(preferMaxQuality = false)
+            if (state.onboardingIncludeImagePack) {
+                vm.startRecommendedDownload(preferMaxQuality = false, includeImagePack = true)
+            } else {
+                vm.startRecommendedDownload(preferMaxQuality = false)
+            }
         }
     }
 
@@ -574,6 +592,89 @@ fun FirstTimeModelSetupContent(
             }
         }
 
+        // Optional Add-On Card (UNCHECKED by default) — Harmony Image Studio (+X.X GB dynamic from ImageModelCatalog)
+        if (!isInsufficientRam && !isDownloading) {
+            val ig = strings.imageGen
+            Surface(
+                color = if (state.onboardingIncludeImagePack) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.onboardingIncludeImagePack) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = ig.onboardingImagePackTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = "${ig.onboardingImagePackBadge} · ${onboardingPlan.imagePackDeltaLabel}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (state.onboardingIncludeImagePack) {
+                                ig.onboardingImagePackSelectedHint
+                            } else {
+                                ig.onboardingImagePackSubtitle
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = state.onboardingIncludeImagePack,
+                        onCheckedChange = { vm.setOnboardingIncludeImagePack(it) },
+                    )
+                }
+            }
+        }
+
         // Pre-download hardware compatibility notice (zero friction on TIER1_READY!)
         if (isInsufficientRam && !isDownloading) {
             HardwareCompatibilityNoticeCard(
@@ -596,28 +697,41 @@ fun FirstTimeModelSetupContent(
         }
 
         if (!isInsufficientRam || isDownloading) {
-            // Always-visible live ~21 GB Wi-Fi / Mobile Data / Offline awareness banner
+            // Always-visible live dynamic Wi-Fi / Mobile Data / Offline awareness banner (~21 GB or ~21 + X.X GB)
+            val dynamicNetText = if (state.onboardingIncludeImagePack) {
+                strings.imageGen.onboardingNetworkNotice(
+                    isArabic = strings.isArabic,
+                    status = networkStatus,
+                    totalSizeLabel = onboardingPlan.totalSizeLabel,
+                )
+            } else {
+                when (networkStatus) {
+                    NetworkStatus.WIFI_UNMETERED -> strings.networkWifiConnected21Gb
+                    NetworkStatus.CELLULAR_OR_METERED -> strings.networkCellularWarning21Gb
+                    NetworkStatus.OFFLINE -> strings.networkOfflineNotice21Gb
+                }
+            }
             val (netBg, netBorder, netIcon, netTint, netText) = when (networkStatus) {
                 NetworkStatus.WIFI_UNMETERED -> Quintuple(
                     MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                     MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
                     Icons.Default.Wifi,
                     Color(0xFF10B981),
-                    strings.networkWifiConnected21Gb,
+                    dynamicNetText,
                 )
                 NetworkStatus.CELLULAR_OR_METERED -> Quintuple(
                     Color(0xFFF59E0B).copy(alpha = 0.14f),
                     Color(0xFFF59E0B).copy(alpha = 0.55f),
                     Icons.Default.Warning,
                     Color(0xFFD97706),
-                    strings.networkCellularWarning21Gb,
+                    dynamicNetText,
                 )
                 NetworkStatus.OFFLINE -> Quintuple(
                     MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
                     MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
                     Icons.Default.WifiOff,
                     MaterialTheme.colorScheme.error,
-                    strings.networkOfflineNotice21Gb,
+                    dynamicNetText,
                 )
             }
             Surface(
@@ -848,10 +962,20 @@ fun FirstTimeModelSetupContent(
                     .fillMaxWidth()
                     .heightIn(min = 52.dp),
             ) {
+                val primaryCtaLabel = if (state.onboardingIncludeImagePack) {
+                    strings.imageGen.onboardingDownloadCta(
+                        isArabic = strings.isArabic,
+                        includeImagePack = true,
+                        totalSizeLabel = onboardingPlan.totalSizeLabel,
+                        default21GbCta = strings.downloadAndStart21GbCta,
+                    )
+                } else {
+                    strings.downloadAndStart21GbCta
+                }
                 Icon(Icons.Default.CloudDownload, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = strings.downloadAndStart21GbCta,
+                    text = primaryCtaLabel,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -921,13 +1045,7 @@ fun FirstTimeModelSetupContent(
     }
 
     if (showCellularConfirm) {
-        val approxLabel = if (installedByName.isEmpty() || requiredBytes >= 20L * 1024L * 1024L * 1024L) {
-            "~21 GB"
-        } else if (requiredBytes > 0L) {
-            NetworkMonitor.formatApproximateDownloadSize(requiredBytes)
-        } else {
-            "~21 GB"
-        }
+        val approxLabel = onboardingPlan.totalSizeLabel
         MobileDataDownloadDialog(
             sizeLabel = approxLabel,
             onWaitForWifi = {
@@ -940,7 +1058,11 @@ fun FirstTimeModelSetupContent(
                 if (pendingDownloadAfterCellular) {
                     pendingDownloadAfterCellular = false
                     onRequestNotifications()
-                    vm.startRecommendedDownload(preferMaxQuality = false)
+                    if (state.onboardingIncludeImagePack) {
+                        vm.startRecommendedDownload(preferMaxQuality = false, includeImagePack = true)
+                    } else {
+                        vm.startRecommendedDownload(preferMaxQuality = false)
+                    }
                 }
             },
         )

@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import com.harmony.qwen4.engine.AgentStage
+import com.harmony.qwen4.engine.HardwareLeaseScheduler
+import com.harmony.qwen4.engine.ImageHandoffLeasePolicy
+import com.harmony.qwen4.engine.ImageRenderJob
+import com.harmony.qwen4.engine.LlmRole
+import com.harmony.qwen4.engine.PipelineBlackboard
+import com.harmony.qwen4.engine.StageDirective
+import com.harmony.qwen4.ui.HtmlArtifactImageBinder
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -712,5 +722,347 @@ object SerialAgentRunner {
             summaryLabel = summary,
             activeProvider = source?.provider.orEmpty(),
         )
+    }
+
+    // ---- Unified HardwareLeaseScheduler Pipeline Factories (#1074 / #1076) ----
+
+    /**
+     * Expresses [AgentMode.WEB_SEARCH] as composable [AgentStage]s (`NetworkCpuStage -> LlmStage`)
+     * running on [HardwareLeaseScheduler] with zero NPU handoff overhead.
+     */
+    fun buildWebSearchPipeline(
+        baseDirective: String = "",
+        searchSources: suspend (query: String) -> List<WebSource>,
+    ): List<AgentStage> = listOf(
+        AgentStage.NetworkCpuStage(
+            stageId = "web_search_fetch",
+            stepTitleEn = "Searching the web…",
+            stepTitleAr = "جاري البحث في الويب…",
+            execute = { bb, sink ->
+                sink.onProgress(bb.userPrompt.take(72), 0.35f, null)
+                bb.sources = searchSources(bb.userPrompt)
+                sink.onProgress("${bb.sources.size} sources", 1.0f, null)
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.LlmStage(
+            stageId = "web_search_synth",
+            stepTitleEn = "Synthesizing cited answer…",
+            stepTitleAr = "جاري صياغة الإجابة مع المصادر…",
+            role = LlmRole.BUILDER,
+            buildMessages = { bb ->
+                buildGroundedResearchMessages(
+                    userPrompt = bb.userPrompt,
+                    sources = bb.sources,
+                    baseDirective = baseDirective,
+                    isDeepResearch = false,
+                )
+            },
+            onComplete = { bb, out ->
+                bb.finalReplyContent = out
+                StageDirective.Continue
+            },
+        ),
+    )
+
+    /**
+     * Expresses [AgentMode.DEEP_RESEARCH] as composable [AgentStage]s (`PLANNER -> WEB_RESEARCH -> BUILDER`).
+     */
+    fun buildDeepResearchPipeline(
+        baseDirective: String = "",
+        searchQueries: suspend (List<String>) -> List<WebSource>,
+    ): List<AgentStage> = listOf(
+        AgentStage.LlmStage(
+            stageId = "deep_research_planner",
+            stepTitleEn = "Planning research queries…",
+            stepTitleAr = "جاري تخطيط استعلامات البحث…",
+            role = LlmRole.PLANNER,
+            buildMessages = { bb ->
+                listOf(
+                    WireChatMessage(role = "system", content = SHARED_AGENT_PREFIX),
+                    WireChatMessage(
+                        role = "user",
+                        content = "Output 2–3 concise web search queries (one per line) to thoroughly research:\n${bb.userPrompt}",
+                    ),
+                )
+            },
+            onComplete = { bb, out ->
+                bb.planText = out
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.NetworkCpuStage(
+            stageId = "deep_research_fetch",
+            stepTitleEn = "Gathering live web sources…",
+            stepTitleAr = "جاري جمع المصادر الحية…",
+            execute = { bb, sink ->
+                val queries = parseSubQueriesFromPlan(bb.planText, bb.userPrompt, maxQueries = 3)
+                sink.onProgress(queries.joinToString(" · ").take(80), 0.4f, null)
+                bb.sources = searchQueries(queries)
+                sink.onProgress("${bb.sources.size} sources", 1.0f, null)
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.LlmStage(
+            stageId = "deep_research_brief",
+            stepTitleEn = "Writing cited research brief…",
+            stepTitleAr = "جاري كتابة تقرير البحث…",
+            role = LlmRole.BUILDER,
+            buildMessages = { bb ->
+                buildGroundedResearchMessages(
+                    userPrompt = bb.userPrompt,
+                    sources = bb.sources,
+                    baseDirective = baseDirective,
+                    isDeepResearch = true,
+                )
+            },
+            onComplete = { bb, out ->
+                bb.finalReplyContent = out
+                StageDirective.Continue
+            },
+        ),
+    )
+
+    /**
+     * Expresses [AgentMode.SERIAL_TEAM] (`Planner -> Builder -> Independent Critic`) as composable
+     * [AgentStage]s preserving byte-identical sticky L0 + `[Web Evidence]` for `Q4PC` prefix reuse.
+     */
+    fun buildSerialTeamPipeline(
+        baseDirective: String = "",
+        groundingSources: List<WebSource> = emptyList(),
+    ): List<AgentStage> = listOf(
+        AgentStage.LlmStage(
+            stageId = "team_planner",
+            stepTitleEn = "Planner outlining approach…",
+            stepTitleAr = "المخطط يضع خطة العمل…",
+            role = LlmRole.PLANNER,
+            buildMessages = { bb ->
+                val prompts = buildSerialTeamPrompts(bb.userPrompt, baseDirective, groundingSources.ifEmpty { bb.sources })
+                bb.stickySystemPrompt = prompts.stickySystemPrompt
+                prompts.plannerMessages
+            },
+            onComplete = { bb, out ->
+                bb.planText = out
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.LlmStage(
+            stageId = "team_builder",
+            stepTitleEn = "Builder drafting solution…",
+            stepTitleAr = "البنّاء يصيغ الحل…",
+            role = LlmRole.BUILDER,
+            buildMessages = { bb ->
+                val prompts = buildSerialTeamPrompts(bb.userPrompt, baseDirective, groundingSources.ifEmpty { bb.sources })
+                prompts.builderMessages(bb.planText)
+            },
+            onComplete = { bb, out ->
+                bb.builderDraft = out
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.LlmStage(
+            stageId = "team_critic",
+            stepTitleEn = "Critic auditing & polishing…",
+            stepTitleAr = "المدقق يراجع ويصقل الرد…",
+            role = LlmRole.CRITIC_TEXT,
+            buildMessages = { bb ->
+                val prompts = buildSerialTeamPrompts(bb.userPrompt, baseDirective, groundingSources.ifEmpty { bb.sources })
+                prompts.criticMessages(bb.planText, bb.builderDraft)
+            },
+            onComplete = { bb, out ->
+                bb.finalReplyContent = out
+                StageDirective.Continue
+            },
+        ),
+    )
+
+    /**
+     * Pipeline B (`#1074`): **Research -> HTML Drafter -> Batched 1..2 Image Single Lease -> ViT Safety -> HTML Inline Binder**.
+     * Produces a self-contained, WhatsApp-shareable HTML5 artifact with inlined `data:image/png;base64,...`
+     * illustrations compatible with existing `STRICT_OFFLINE_CSP` (`img-src data: blob:;`).
+     */
+    fun buildIllustratedArtifactPipeline(
+        baseDirective: String = "",
+        defaultSteps: Int = 4,
+        requiredMemMb: Long = ImageHandoffLeasePolicy.DEFAULT_FLUX2_REQUIRED_MB,
+        searchQueries: suspend (List<String>) -> List<WebSource>,
+        resolveSlotBytes: (PipelineBlackboard, String) -> ByteArray? = { bb, slotId -> bb.renderedSlots[slotId]?.pngBytes },
+    ): List<AgentStage> = listOf(
+        AgentStage.LlmStage(
+            stageId = "artifact_planner",
+            stepTitleEn = "Planning research & illustrations…",
+            stepTitleAr = "جاري تخطيط البحث والرسوم…",
+            role = LlmRole.PLANNER,
+            buildMessages = { bb ->
+                listOf(
+                    WireChatMessage(role = "system", content = SHARED_AGENT_PREFIX),
+                    WireChatMessage(
+                        role = "user",
+                        content = "List 1–3 concise web search queries (one per line) to gather facts for an illustrated webpage about:\n${bb.userPrompt}",
+                    ),
+                )
+            },
+            onComplete = { bb, out ->
+                bb.planText = out
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.NetworkCpuStage(
+            stageId = "artifact_research",
+            stepTitleEn = "Gathering live sources…",
+            stepTitleAr = "جاري جمع المصادر…",
+            execute = { bb, sink ->
+                val queries = parseSubQueriesFromPlan(bb.planText, bb.userPrompt, maxQueries = 3)
+                bb.sources = searchQueries(queries)
+                sink.onProgress("${bb.sources.size} sources", 1.0f, null)
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.LlmStage(
+            stageId = "artifact_html_drafter",
+            stepTitleEn = "Drafting interactive HTML & image slots…",
+            stepTitleAr = "جاري تصميم الصفحة وتحديد مواضع الصور…",
+            role = LlmRole.HTML_DRAFTER,
+            buildMessages = { bb ->
+                val evidence = formatWebEvidenceBlock(bb.sources)
+                listOf(
+                    WireChatMessage(role = "system", content = SHARED_AGENT_PREFIX),
+                    WireChatMessage(
+                        role = "user",
+                        content = buildString {
+                            appendLine("Create a clean, self-contained HTML5 document for: ${bb.userPrompt}")
+                            if (evidence.isNotBlank()) {
+                                appendLine()
+                                appendLine(evidence)
+                            }
+                            if (baseDirective.isNotBlank()) {
+                                appendLine()
+                                appendLine(baseDirective.trim())
+                            }
+                            appendLine()
+                            appendLine("Place up to 2 illustration slots using <img data-harmony-slot=\"slot_1\" alt=\"...\"> and <img data-harmony-slot=\"slot_2\" alt=\"...\">.")
+                            appendLine("Also append a JSON block describing the slots: ```json {\"image_slots\":[{\"slot_id\":\"slot_1\",\"prompt\":\"...\",\"aspect_ratio\":\"16:9\"}]} ```")
+                        },
+                    ),
+                )
+            },
+            onComplete = { bb, out ->
+                bb.draftedHtml = extractHtmlFromDraft(out)
+                val parsedSlots = parseIllustrationSlots(out, defaultSteps = defaultSteps)
+                // Screen every planned slot prompt with Play Store bilingual safety filter before `:image`!
+                bb.plannedImageSlots.clear()
+                for (slot in parsedSlots.take(HardwareLeaseScheduler.MAX_BATCHED_IMAGE_SLOTS)) {
+                    val safety = ContentSafetyFilter.evaluateImageRequest(
+                        rawUserPrompt = bb.userPrompt,
+                        rewrittenPrompt = slot.prompt,
+                        isPhotoEdit = false,
+                        isArabicUi = bb.isArabicUi,
+                    )
+                    if (safety.allowed) {
+                        bb.plannedImageSlots += slot
+                    }
+                }
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.ImageT2iStage(
+            stageId = "artifact_batched_images",
+            stepTitleEn = "Creating illustrations locally…",
+            stepTitleAr = "جاري إنشاء الصور التوضيحية محلياً…",
+            requiredMemMb = requiredMemMb,
+            slotsProvider = { bb -> bb.plannedImageSlots.take(HardwareLeaseScheduler.MAX_BATCHED_IMAGE_SLOTS) },
+            onBatchComplete = { bb, results ->
+                results.filter { it.success }.forEach { res ->
+                    bb.renderedSlots[res.slotId] = res
+                    if (res.savedMediaRef.isNotBlank()) bb.generatedImageRefs += res.savedMediaRef
+                }
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.LlmStage(
+            stageId = "artifact_vit_safety",
+            stepTitleEn = "Screening illustrations locally…",
+            stepTitleAr = "جاري فحص أمان الصور محلياً…",
+            role = LlmRole.VIT_ANATOMY_CRITIC,
+            requiresVision = true,
+            optionalSkippable = false,
+            buildMessages = { bb ->
+                listOf(
+                    WireChatMessage(
+                        role = "user",
+                        content = ImageOrchestrator.buildAnatomyVitCritiquePrompt(bb.userPrompt, isPhotoEdit = false),
+                    ),
+                )
+            },
+            onComplete = { bb, out ->
+                val critique = ImageOrchestrator.parseVitCritiqueJson(out)
+                if (critique != null && !critique.safetyOk) {
+                    // Drop unsafe generated slots so HtmlArtifactImageBinder renders clean CSS fallback instead
+                    bb.renderedSlots.clear()
+                    bb.generatedImageRefs.clear()
+                }
+                StageDirective.Continue
+            },
+        ),
+        AgentStage.NetworkCpuStage(
+            stageId = "artifact_html_binder",
+            stepTitleEn = "Embedding images into shareable HTML…",
+            stepTitleAr = "جاري تضمين الصور في صفحة HTML قابلة للمشاركة…",
+            suspendEngineIfLowMemMb = 0L,
+            execute = { bb, sink ->
+                val slotMap = linkedMapOf<String, ByteArray>()
+                for (slot in bb.plannedImageSlots) {
+                    val bytes = resolveSlotBytes(bb, slot.slotId)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        slotMap[slot.slotId] = bytes
+                    }
+                }
+                val bound = HtmlArtifactImageBinder.inlineSlots(bb.draftedHtml, slotMap)
+                bb.finalHtmlWithInlineImages = bound.html
+                bb.finalReplyContent = "```html\n${bound.html}\n```"
+                sink.onProgress("${bound.inlinedCount} embedded", 1.0f, null)
+                StageDirective.Continue
+            },
+        ),
+    )
+
+    internal fun parseIllustrationSlots(
+        rawDraft: String,
+        defaultSteps: Int = 4,
+    ): List<ImageRenderJob> {
+        val jsonBlock = Regex("```json\\s*(\\{[\\s\\S]*?\\})\\s*```", RegexOption.IGNORE_CASE)
+            .find(rawDraft)?.groupValues?.getOrNull(1)
+            ?: return emptyList()
+        return runCatching {
+            val obj = JSONObject(jsonBlock)
+            val arr: JSONArray = obj.optJSONArray("image_slots") ?: return@runCatching emptyList()
+            buildList {
+                for (i in 0 until arr.length().coerceAtMost(HardwareLeaseScheduler.MAX_BATCHED_IMAGE_SLOTS)) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val slotId = item.optString("slot_id", "slot_${i + 1}").trim().ifBlank { "slot_${i + 1}" }
+                    val prompt = item.optString("prompt", "").trim()
+                    if (prompt.isBlank()) continue
+                    val aspect = item.optString("aspect_ratio", "16:9").trim().ifBlank { "16:9" }
+                    val (w, h) = ImageOrchestrator.dimensionsForAspectRatio(aspect, baseRes = 768)
+                    add(
+                        ImageRenderJob(
+                            slotId = slotId,
+                            prompt = prompt,
+                            aspectRatio = aspect,
+                            width = w,
+                            height = h,
+                            steps = defaultSteps,
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun extractHtmlFromDraft(rawDraft: String): String {
+        val fenced = Regex("```html?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+            .find(rawDraft)?.groupValues?.getOrNull(1)?.trim()
+        if (!fenced.isNullOrBlank()) return fenced
+        return rawDraft.trim()
     }
 }
