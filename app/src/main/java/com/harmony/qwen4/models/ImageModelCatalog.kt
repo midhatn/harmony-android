@@ -28,6 +28,7 @@ data class ImageModelPack(
     val vaeFilename: String,
     val description: String,
     val tierBadge: String = "",
+    val tokenizerFilename: String = "",
 )
 
 data class ResolvedImagePackPaths(
@@ -63,7 +64,7 @@ object ImageModelCatalog {
 
     /**
      * #1 Play-Store-legal Default Image Studio Champion (`MIT`, `#1` OW T2I 1093 Elo, `#1` Human Anatomy 1062 Elo):
-     * Unified T2I + Edit (`FP8`/`W6` S3-DiT + `W4` BailingMoeV2 TE + `0.25 GB` WanVAE = `~15.5 GB`).
+     * Unified T2I + Edit (`FP8` S3-DiT + `W4` BailingMoeV2 TE + `0.25 GB` WanVAE + `12.2 MB` BPE tokenizer = `17,234,043,413 B` / `~16.1 GB`).
      */
     val MING_IMAGE_02_PACK = ImageModelPack(
         id = "ming_image_02_design_fp8",
@@ -73,12 +74,13 @@ object ImageModelCatalog {
         isDefault = true,
         defaultSteps = 12,
         peakStageRamMb = 5_200L, // Fits both 12 GB and 16 GB phones via streaming offload
-        totalDiskBytes = 16_642_998_272L, // 15.5 GB exact (FP8 DiT + W4 MoE TE + 0.25 GB WanVAE)
+        totalDiskBytes = 17_234_043_413L, // Exact: 6,175,780,864 + 10,791,755,776 + 254,296,064 + 12,210,709
         ditFilename = "ming_image_02_dit_fp8.q4img",
         teFilename = "ming_bailing_te_w4g64.q4img",
         vaeFilename = "qwen_wan_vae_bf16.q4img",
         description = "Unified text-to-image + editing champion (#1 human anatomy & photorealism, MIT, FP8 DiT + W4 MoE TE + shared 0.25 GB WanVAE).",
         tierBadge = "Default · #1 Quality",
+        tokenizerFilename = "mllm_tokenizer.json",
     )
 
     /**
@@ -217,7 +219,14 @@ object ImageModelCatalog {
         catalog: List<ModelArtifact>,
     ): List<ModelArtifact> {
         if (!isEligibleForOfficialDownload(pack)) return emptyList()
-        val wanted = setOf(pack.ditFilename, pack.teFilename, pack.vaeFilename)
+        val wanted = buildSet {
+            add(pack.ditFilename)
+            add(pack.teFilename)
+            add(pack.vaeFilename)
+            if (pack.tokenizerFilename.isNotBlank()) {
+                add(pack.tokenizerFilename)
+            }
+        }
         return catalog.filter { art ->
             art.role == ModelRole.IMAGE_PACK &&
                 art.filename in wanted &&

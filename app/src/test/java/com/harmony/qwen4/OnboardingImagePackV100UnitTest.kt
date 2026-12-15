@@ -202,23 +202,37 @@ class OnboardingImagePackV100UnitTest {
                 name = "DiT",
                 filename = pack.ditFilename,
                 role = ModelRole.IMAGE_PACK,
-                sizeBytes = 4_000_000_000L,
+                sizeBytes = 6_175_780_864L,
                 sha256 = validSha,
                 description = "DiT",
+            ),
+            ModelArtifact(
+                id = "img_tok",
+                name = "Ming Tokenizer",
+                filename = pack.tokenizerFilename,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = 12_210_709L,
+                sha256 = "e7ff01708d504f7bf4dbf7f5815adde57bab9a40e7f563ab6ad1acace4464917",
+                description = "Ming BailingMoeV2 ByteLevel BPE Tokenizer",
             ),
             ModelArtifact(
                 id = "img_te_unverified",
                 name = "TE Unverified",
                 filename = pack.teFilename,
                 role = ModelRole.IMAGE_PACK,
-                sizeBytes = 3_000_000_000L,
+                sizeBytes = 10_791_755_776L,
                 sha256 = "", // missing SHA-256 -> must be excluded!
                 description = "TE",
             ),
         )
         val resolved = ImageModelCatalog.catalogArtifactsForPack(pack, catalog)
-        assertEquals(1, resolved.size)
-        assertEquals(pack.ditFilename, resolved.first().filename)
+        assertEquals(2, resolved.size)
+        assertEquals(setOf(pack.ditFilename, "mllm_tokenizer.json"), resolved.map { it.filename }.toSet())
+
+        // Verify IMAGE_PACK downloads route into models/image/ so Engine v1.5.0 probe_sibling_tokenizer finds mllm_tokenizer.json
+        val workerSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt").readText()
+        assertTrue(workerSrc.contains("ImageModelCatalog.IMAGE_MODELS_SUBDIR"))
+        assertTrue(workerSrc.contains("ImageModelCatalog.imageModelsDir(context)"))
 
         val nonCommercialPack = ImageModelPack(
             id = "nc_pack",

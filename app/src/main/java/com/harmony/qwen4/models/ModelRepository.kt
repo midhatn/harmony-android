@@ -105,7 +105,11 @@ class ModelRepository(private val context: Context) {
     }
 
     fun listLocalFiles(extraExternalDir: String = ""): List<LocalModelFile> {
+        val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
         val dirs = mutableListOf(modelsDir)
+        if (imageDir.isDirectory && imageDir.canRead()) {
+            dirs += imageDir
+        }
         if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
             val ext = File(extraExternalDir)
             if (ext.isDirectory && ext.canRead()) {
@@ -115,6 +119,7 @@ class ModelRepository(private val context: Context) {
         val out = mutableListOf<LocalModelFile>()
         val seen = mutableSetOf<String>()
         for (dir in dirs) {
+            val isImageSubdir = dir.absolutePath == imageDir.absolutePath
             val entries = dir.listFiles() ?: continue
             for (f in entries) {
                 if (!f.isFile) continue
@@ -128,7 +133,11 @@ class ModelRepository(private val context: Context) {
                 }
                 val isPart = f.name.endsWith(".part")
                 val logicalName = if (isPart) f.name.removeSuffix(".part") else f.name
-                val role = ModelRole.fromWire("", logicalName)
+                val role = if (isImageSubdir && logicalName.equals("mllm_tokenizer.json", ignoreCase = true)) {
+                    ModelRole.IMAGE_PACK
+                } else {
+                    ModelRole.fromWire("", logicalName)
+                }
                 if (role == ModelRole.OTHER && !isPart) continue
                 if (seen.add(f.absolutePath)) {
                     out += LocalModelFile(

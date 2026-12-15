@@ -255,8 +255,8 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
     }
 
     @Test
-    fun updatedImageModelCatalogPromotesMing02DefaultFireRedProEditAndFlux2CompactWithDynamic36p5Gb() {
-        // Default optional Image Studio pack MUST be unchecked on first launch and resolve to Ming-Image-0.2-Design (~15.5 GB, MIT)
+    fun updatedImageModelCatalogPromotesMing02DefaultFireRedProEditAndFlux2CompactWithExactBytesAndTokenizer() {
+        // Default optional Image Studio pack MUST be unchecked on first launch and resolve to Ming-Image-0.2-Design (17,234,043,413 B, MIT)
         assertFalse(HarmonyUiState().onboardingIncludeImagePack)
 
         val defaultPack = ImageModelCatalog.defaultOfficialPack()
@@ -264,7 +264,9 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         assertEquals("MIT", defaultPack.licenseSpdx)
         assertTrue(defaultPack.commercialAllowed)
         assertTrue(defaultPack.isDefault)
-        assertEquals("15.5 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
+        assertEquals(17_234_043_413L, defaultPack.totalDiskBytes)
+        assertEquals("mllm_tokenizer.json", defaultPack.tokenizerFilename)
+        assertEquals("16.1 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
 
         // Pro Photo-Edit add-on: FireRed-Image-Edit-1.1 (+12.6 GB, Apache-2.0, shares WanVAE with Ming-0.2)
         val fireRed = ImageModelCatalog.FIRERED_EDIT_11_PACK
@@ -288,26 +290,31 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
             assertTrue(ImageModelCatalog.requiresWifiWarning(pack))
         }
 
-        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~36.5 GB (when 15.5 GB Ming-0.2 toggled ON)
+        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~37.1 GB (when 16.1 GB Ming-0.2 toggled ON)
         val qwen21GiB = 21L * 1024L * 1024L * 1024L
         val planOff = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = false)
         assertEquals("~21 GB", planOff.totalSizeLabel)
-        assertEquals("+15.5 GB", planOff.imagePackDeltaLabel)
+        assertEquals("+16.1 GB", planOff.imagePackDeltaLabel)
         assertEquals(0L, planOff.imagePackBytes)
 
         val planOn = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = true)
-        assertEquals("~36.5 GB", planOn.totalSizeLabel)
-        assertEquals("+15.5 GB", planOn.imagePackDeltaLabel)
+        assertEquals("~37.1 GB", planOn.totalSizeLabel)
+        assertEquals("+16.1 GB", planOn.imagePackDeltaLabel)
         assertEquals(defaultPack.totalDiskBytes, planOn.imagePackBytes)
         assertTrue(planOn.requiresWifiWarningOnCellular)
 
         assertEquals(
-            "Download Qwen4 + Image Studio (~36.5 GB)",
+            "Download Qwen4 + Image Studio (~37.1 GB)",
             EnglishStrings.imageGen.onboardingDownloadCta(false, true, planOn.totalSizeLabel, EnglishStrings.downloadAndStart21GbCta),
         )
         assertEquals(
-            "تحميل Qwen4 + استوديو الصور (~36.5 GB)",
+            "تحميل Qwen4 + استوديو الصور (~37.1 GB)",
             ArabicStrings.imageGen.onboardingDownloadCta(true, true, planOn.totalSizeLabel, ArabicStrings.downloadAndStart21GbCta),
         )
+
+        // Verify HarmonyImageService uses Harmony Image Studio error copy (not legacy FLUX.2-klein-4B)
+        val imgSvcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/service/HarmonyImageService.kt").readText()
+        assertTrue(imgSvcSrc.contains("Download Harmony Image Studio in Models."))
+        assertFalse(imgSvcSrc.contains("Download FLUX.2-klein-4B"))
     }
 }

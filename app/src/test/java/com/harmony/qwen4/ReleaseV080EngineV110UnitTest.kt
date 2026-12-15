@@ -26,20 +26,20 @@ class ReleaseV080EngineV110UnitTest {
     }
 
     @Test
-    fun appBuildGradlePinsVersionCode13AndVersionName100() {
+    fun appBuildGradlePinsVersionCode14AndVersionName101() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 13"))
-        assertTrue(gradle.contains("versionName = \"1.0.0\""))
+        assertTrue(gradle.contains("versionCode = 14"))
+        assertTrue(gradle.contains("versionName = \"1.0.1\""))
         assertTrue(gradle.contains("enableSplit = false"))
     }
 
     @Test
-    fun engineVersionManifestPinsExactEngineV140CommitReleaseUrlAndAllSixSoSha256s() {
+    fun engineVersionManifestPinsExactEngineV150CommitReleaseUrlAndAllSixSoSha256s() {
         val json = JSONObject(resolveRepoFile("ENGINE_VERSION.json").readText())
-        assertEquals("v1.4.0", json.getString("engine_release_tag"))
-        assertEquals("8b6c0540c577469cb0a0911e75b39683cdb337b5", json.getString("engine_commit"))
+        assertEquals("v1.5.0", json.getString("engine_release_tag"))
+        assertEquals("3859f3067e27da670a18e888ab6ee47ce03e9b32", json.getString("engine_commit"))
         assertEquals(
-            "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.4.0",
+            "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v1.5.0",
             json.getString("engine_release_url"),
         )
 
@@ -55,8 +55,8 @@ class ReleaseV080EngineV110UnitTest {
         val imgJni = arts.getJSONObject("img_jni_arm64")
         assertEquals("libharmony_image_engine.so", imgJni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_image_engine.so", imgJni.getString("stage_relpath"))
-        assertEquals(67064L, imgJni.getLong("size_bytes"))
-        assertEquals("093d4ad9342c6dc9323c836d1dc53954a0ee0f30b103366860c75733abb2b214", imgJni.getString("sha256"))
+        assertEquals(149176L, imgJni.getLong("size_bytes"))
+        assertEquals("6ba133915b942af1b71b093af868993ecde618a98200c5dc9ff115dc97bd2dfe", imgJni.getString("sha256"))
         assertTrue(imgJni.getBoolean("required"))
 
         val v81 = arts.getJSONObject("dsp_v81")
@@ -75,15 +75,15 @@ class ReleaseV080EngineV110UnitTest {
         val imgV81 = arts.getJSONObject("img_dsp_v81")
         assertEquals("libq4_img_skel.so", imgV81.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v81/libq4_img_skel.so", imgV81.getString("stage_relpath"))
-        assertEquals(364344L, imgV81.getLong("size_bytes"))
-        assertEquals("f8f2442975cedba58d1274d9eb143b239d8b4719daad2941bd612aa2f7742558", imgV81.getString("sha256"))
+        assertEquals(373560L, imgV81.getLong("size_bytes"))
+        assertEquals("aea05884ed013ff155fb2523c62520ef0ac7851a6c00f112d64235869d8d1d8a", imgV81.getString("sha256"))
         assertTrue(imgV81.getBoolean("required"))
 
         val imgV79 = arts.getJSONObject("img_dsp_v79")
         assertEquals("libq4_img_skel_v79.so", imgV79.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v79/libq4_img_skel.so", imgV79.getString("stage_relpath"))
-        assertEquals(364312L, imgV79.getLong("size_bytes"))
-        assertEquals("ffa6e392779e254701a232652724d40413ef6ff665e99a95f4e04bc5e5bb88ec", imgV79.getString("sha256"))
+        assertEquals(373528L, imgV79.getLong("size_bytes"))
+        assertEquals("fdcb0c566ee236c48c40785ad1b73277b9b8ef821870eb43a4eea748bad98368", imgV79.getString("sha256"))
 
         val cli = json.getJSONObject("cli_reference")
         assertEquals("q4-npu", cli.getString("filename"))
@@ -92,8 +92,8 @@ class ReleaseV080EngineV110UnitTest {
 
         val imgCli = json.getJSONObject("img_cli_reference")
         assertEquals("q4-img", imgCli.getString("filename"))
-        assertEquals(66408L, imgCli.getLong("size_bytes"))
-        assertEquals("d8d9372364bc891dee5512efeb87c29ed5a414ee934166bf3b6fe7563a6494b7", imgCli.getString("sha256"))
+        assertEquals(154448L, imgCli.getLong("size_bytes"))
+        assertEquals("c7a6fa9debedf15f548412203d945b19ed11f93ff3ff01ef34b380ebf65936c3", imgCli.getString("sha256"))
 
         // Confirm HarmonyImageService extracts arch-matched libq4_img_skel.so via DspSkelExtractor
         val imgSvcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/service/HarmonyImageService.kt").readText()

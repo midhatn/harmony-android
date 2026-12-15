@@ -211,13 +211,21 @@ class ModelDownloadWorker(
 
         fun notifIdFor(filename: String): Int = (filename.hashCode() and 0x7FFF) + 5200
 
-        fun buildInputData(artifact: ModelArtifact): Data = workDataOf(
-            KEY_URL to artifact.downloadUrl,
-            KEY_MIRRORS to artifact.mirrors.toTypedArray(),
-            KEY_FILENAME to artifact.filename,
-            KEY_SIZE_BYTES to artifact.sizeBytes,
-            KEY_SHA256 to artifact.sha256,
-        )
+        fun buildInputData(artifact: ModelArtifact): Data {
+            val destSubdir = if (artifact.role == ModelRole.IMAGE_PACK) {
+                ImageModelCatalog.IMAGE_MODELS_SUBDIR
+            } else {
+                ""
+            }
+            return workDataOf(
+                KEY_URL to artifact.downloadUrl,
+                KEY_MIRRORS to artifact.mirrors.toTypedArray(),
+                KEY_FILENAME to artifact.filename,
+                KEY_SIZE_BYTES to artifact.sizeBytes,
+                KEY_SHA256 to artifact.sha256,
+                KEY_DEST_SUBDIR to destSubdir,
+            )
+        }
 
         fun buildCustomInputData(
             url: String,
@@ -237,9 +245,13 @@ class ModelDownloadWorker(
         /**
          * Strictly confines download destinations inside app-private storage:
          *  - Official catalog: `noBackupFilesDir/models/`
+         *  - Official Image Studio packs (`IMAGE_PACK`): `noBackupFilesDir/models/image/`
          *  - BYOM custom profile: `filesDir/custom_models/<sanitizedProfileId>/`
          */
         fun resolveConfinedDestDir(context: Context, customProfileSubdir: String): File {
+            if (customProfileSubdir == ImageModelCatalog.IMAGE_MODELS_SUBDIR) {
+                return ImageModelCatalog.imageModelsDir(context)
+            }
             val safeId = CustomModelProfile.sanitizeProfileId(customProfileSubdir)
             return if (safeId.isNotBlank()) {
                 File(File(context.filesDir, "custom_models"), safeId).apply { mkdirs() }
@@ -530,6 +542,9 @@ class ModelTransferJobService : JobService() {
                     putString(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
                     putLong(ModelDownloadWorker.KEY_SIZE_BYTES, artifact.sizeBytes)
                     putString(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
+                    if (artifact.role == ModelRole.IMAGE_PACK) {
+                        putString(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+                    }
                 }
                 val netReqBuilder = NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

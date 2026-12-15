@@ -42,11 +42,15 @@ object HarmonyBinaryValidator {
     const val Q4IMG_ARCH_FLUX2_KLEIN_4B: Int = 1
     const val Q4IMG_ARCH_Z_IMAGE_TURBO: Int = 2
     const val Q4IMG_ARCH_QWEN_IMAGE_21: Int = 3
+    const val Q4IMG_ARCH_MING_IMAGE_02: Int = 4
+    const val Q4IMG_ARCH_FIRERED_EDIT_11: Int = 5
     const val Q4IMG_ARCH_QWEN3_4B_TE: Int = 10
     const val Q4IMG_ARCH_QWEN3_VL_8B_TE: Int = 11
+    const val Q4IMG_ARCH_MING_BAILING_TE: Int = 12
     const val Q4IMG_ARCH_VAE_FLUX2: Int = 20
     const val Q4IMG_ARCH_VAE_FLUX1: Int = 21
     const val Q4IMG_ARCH_VAE_QWEN21_RGBA: Int = 22
+    const val Q4IMG_ARCH_VAE_QWEN_WAN: Int = 23
     const val Q4IMG_COMP_DIT: Int = 1
     const val Q4IMG_COMP_TE: Int = 2
     const val Q4IMG_COMP_VAE: Int = 3
@@ -115,11 +119,15 @@ object HarmonyBinaryValidator {
         Q4IMG_ARCH_FLUX2_KLEIN_4B -> "FLUX.2-klein-4B"
         Q4IMG_ARCH_Z_IMAGE_TURBO -> "Z-Image-Turbo"
         Q4IMG_ARCH_QWEN_IMAGE_21 -> "Qwen-Image-2.1 (BYOM)"
+        Q4IMG_ARCH_MING_IMAGE_02 -> "Ming-Image-0.2-Design"
+        Q4IMG_ARCH_FIRERED_EDIT_11 -> "FireRed-Image-Edit-1.1"
         Q4IMG_ARCH_QWEN3_4B_TE -> "Qwen3-4B Text Encoder"
         Q4IMG_ARCH_QWEN3_VL_8B_TE -> "Qwen3-VL-8B TE (BYOM)"
+        Q4IMG_ARCH_MING_BAILING_TE -> "BailingMoeV2 Text Encoder"
         Q4IMG_ARCH_VAE_FLUX2 -> "AutoencoderKLFlux2 VAE"
         Q4IMG_ARCH_VAE_FLUX1 -> "FLUX.1 VAE"
         Q4IMG_ARCH_VAE_QWEN21_RGBA -> "Qwen2.1 RGBA VAE (BYOM)"
+        Q4IMG_ARCH_VAE_QWEN_WAN -> "WanVAE (BF16)"
         else -> "Custom Image Pack"
     }
 
@@ -419,11 +427,30 @@ object HarmonyBinaryValidator {
                     )
                 }
             }
-            ModelRole.IMAGE_PACK -> validateQ4ImgHeader(
-                headerBytes = headerBytes,
-                fileName = fileName,
-                requireCommercialLicense = false,
-            )
+            ModelRole.IMAGE_PACK -> {
+                if (fileName.endsWith(".json", ignoreCase = true)) {
+                    val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    if (trimmed.startsWith("{")) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.IMAGE_PACK,
+                            magicTag = "JSON",
+                            badgeLabel = "Image Tokenizer JSON",
+                        )
+                    } else {
+                        ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid image tokenizer JSON header in $fileName",
+                        )
+                    }
+                } else {
+                    validateQ4ImgHeader(
+                        headerBytes = headerBytes,
+                        fileName = fileName,
+                        requireCommercialLicense = false,
+                    )
+                }
+            }
             else -> ValidationResult(
                 valid = false,
                 errorMessage = "Unsupported custom model role: ${expectedRole.label}",

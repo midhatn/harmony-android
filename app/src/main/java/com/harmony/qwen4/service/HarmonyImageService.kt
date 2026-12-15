@@ -152,7 +152,7 @@ class HarmonyImageService : Service() {
                         replyTo,
                         success = false,
                         outPngPath = "",
-                        errorMsg = "Optional Image Pack is not installed yet. Download FLUX.2-klein-4B (Apache-2.0) in Models.",
+                        errorMsg = "Optional Image Pack is not installed yet. Download Harmony Image Studio in Models.",
                         elapsedMs = 0L,
                     )
                     return@launch
