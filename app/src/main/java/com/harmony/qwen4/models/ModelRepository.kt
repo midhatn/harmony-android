@@ -114,57 +114,17 @@ class ModelRepository(private val context: Context) {
     fun listLocalFiles(extraExternalDir: String = ""): List<LocalModelFile> {
         val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
         val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
-        val dirs = mutableListOf(modelsDir)
-        if (imageDir.isDirectory && imageDir.canRead()) {
-            dirs += imageDir
+        val extraDir = if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
+            File(extraExternalDir)
+        } else {
+            null
         }
-        if (audioDir.isDirectory && audioDir.canRead()) {
-            dirs += audioDir
-        }
-        if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
-            val ext = File(extraExternalDir)
-            if (ext.isDirectory && ext.canRead()) {
-                dirs += ext
-            }
-        }
-        val out = mutableListOf<LocalModelFile>()
-        val seen = mutableSetOf<String>()
-        for (dir in dirs) {
-            val isImageSubdir = dir.absolutePath == imageDir.absolutePath
-            val entries = dir.listFiles() ?: continue
-            for (f in entries) {
-                if (!f.isFile) continue
-                if (f.name.endsWith(".part.meta") ||
-                    f.name.endsWith(".import.tmp") ||
-                    f.name.endsWith(".tmp") ||
-                    f.name.endsWith(".q4kv", ignoreCase = true) ||
-                    f.name.startsWith(".harmony_kv_spill")
-                ) {
-                    continue
-                }
-                val isPart = f.name.endsWith(".part")
-                val logicalName = if (isPart) f.name.removeSuffix(".part") else f.name
-                val role = if (isImageSubdir && (
-                        logicalName.equals("mllm_tokenizer.json", ignoreCase = true) ||
-                            logicalName.equals("flux2_qwen3_tokenizer.json", ignoreCase = true)
-                    )
-                ) {
-                    ModelRole.IMAGE_PACK
-                } else {
-                    ModelRole.fromWire("", logicalName)
-                }
-                if (role == ModelRole.OTHER && !isPart) continue
-                if (seen.add(f.absolutePath)) {
-                    out += LocalModelFile(
-                        file = f,
-                        role = role,
-                        sizeBytes = f.length(),
-                        isPartial = isPart,
-                    )
-                }
-            }
-        }
-        return out.sortedBy { it.file.name.lowercase() }
+        return scanLocalModelFiles(
+            modelsRootDir = modelsDir,
+            imageSubdir = imageDir,
+            audioSubdir = audioDir,
+            extraExternalDir = extraDir,
+        )
     }
 
     fun listOrphanTempFiles(activeFilenames: Set<String> = emptySet()): List<File> {
@@ -201,13 +161,23 @@ class ModelRepository(private val context: Context) {
 
     /**
      * Queries true allocatable space via Android `StorageManager.getAllocatableBytes(uuid)`
-     * (accounting for reclaimable OS caches), falling back cleanly to `StatFs`.
+     * (accounting for reclaimable OS caches), falling back cleanly to `StatFs`, while summing
+     * true downloaded bytes across `models/`, `models/image/`, and `models/audio/` (never
+     * overcounting sparse pre-allocated `.part` files).
      */
     fun getStorageSummary(activeFilenames: Set<String> = emptySet()): StorageSummary {
         val dir = modelsDir
-        val used = dir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+        val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+        val used = computeModelStorageUsedBytes(dir, imageDir, audioDir)
         val orphans = listOrphanTempFiles(activeFilenames)
-        val orphanBytes = orphans.sumOf { it.length() }
+        val orphanBytes = orphans.sumOf { f ->
+            if (f.name.endsWith(".part")) {
+                ResumableHttpDownloader.estimateDownloadedBytes(f)
+            } else {
+                f.length().coerceAtLeast(0L)
+            }
+        }
 
         var allocatable = -1L
         runCatching {
@@ -822,6 +792,108 @@ class ModelRepository(private val context: Context) {
         const val WORK_TAG_MODEL_DL = "harmony_model_download"
         const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
         private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
+
+        /**
+         * Scans `models/`, `models/image/`, `models/audio/` (plus optional sideload external dir)
+         * and uses [ResumableHttpDownloader.estimateDownloadedBytes] for `.part` files so sparse
+         * pre-allocated files never report phantom multi-GB progress.
+         */
+        fun scanLocalModelFiles(
+            modelsRootDir: File,
+            imageSubdir: File = File(modelsRootDir, "image"),
+            audioSubdir: File = File(modelsRootDir, "audio"),
+            extraExternalDir: File? = null,
+        ): List<LocalModelFile> {
+            val dirs = mutableListOf<File>()
+            if (modelsRootDir.isDirectory && modelsRootDir.canRead()) dirs += modelsRootDir
+            if (imageSubdir.isDirectory && imageSubdir.canRead()) dirs += imageSubdir
+            if (audioSubdir.isDirectory && audioSubdir.canRead()) dirs += audioSubdir
+            if (extraExternalDir != null && extraExternalDir.isDirectory && extraExternalDir.canRead()) {
+                dirs += extraExternalDir
+            }
+            val out = mutableListOf<LocalModelFile>()
+            val seen = mutableSetOf<String>()
+            for (dir in dirs) {
+                val isImageSubdir = dir.absolutePath == imageSubdir.absolutePath
+                val entries = dir.listFiles() ?: continue
+                for (f in entries) {
+                    if (!f.isFile) continue
+                    if (f.name.endsWith(".part.meta") ||
+                        f.name.endsWith(".import.tmp") ||
+                        f.name.endsWith(".tmp") ||
+                        f.name.endsWith(".q4kv", ignoreCase = true) ||
+                        f.name.startsWith(".harmony_kv_spill")
+                    ) {
+                        continue
+                    }
+                    val isPart = f.name.endsWith(".part")
+                    val logicalName = if (isPart) f.name.removeSuffix(".part") else f.name
+                    val role = if (isImageSubdir && (
+                            logicalName.equals("mllm_tokenizer.json", ignoreCase = true) ||
+                                logicalName.equals("flux2_qwen3_tokenizer.json", ignoreCase = true)
+                        )
+                    ) {
+                        ModelRole.IMAGE_PACK
+                    } else {
+                        ModelRole.fromWire("", logicalName)
+                    }
+                    if (role == ModelRole.OTHER && !isPart) continue
+                    if (seen.add(f.absolutePath)) {
+                        val effectiveBytes = if (isPart) {
+                            ResumableHttpDownloader.estimateDownloadedBytes(f)
+                        } else {
+                            f.length().coerceAtLeast(0L)
+                        }
+                        out += LocalModelFile(
+                            file = f,
+                            role = role,
+                            sizeBytes = effectiveBytes,
+                            isPartial = isPart,
+                        )
+                    }
+                }
+            }
+            return out.sortedBy { it.file.name.lowercase() }
+        }
+
+        /**
+         * Sums actual downloaded bytes across `models/`, `models/image/`, and `models/audio/`:
+         * uses [ResumableHttpDownloader.estimateDownloadedBytes] for `.part` files (preventing
+         * sparse pre-allocated logical lengths from inflating reported storage usage) and skips
+         * `.part.meta` / `.tmp` / `.import.tmp` metadata files.
+         */
+        fun computeModelStorageUsedBytes(
+            modelsRootDir: File,
+            imageSubdir: File = File(modelsRootDir, "image"),
+            audioSubdir: File = File(modelsRootDir, "audio"),
+        ): Long {
+            val dirs = linkedSetOf<File>()
+            if (modelsRootDir.isDirectory && modelsRootDir.canRead()) dirs += modelsRootDir
+            if (imageSubdir.isDirectory && imageSubdir.canRead()) dirs += imageSubdir
+            if (audioSubdir.isDirectory && audioSubdir.canRead()) dirs += audioSubdir
+            val seen = HashSet<String>()
+            var total = 0L
+            for (dir in dirs) {
+                val entries = dir.listFiles() ?: continue
+                for (f in entries) {
+                    if (!f.isFile) continue
+                    val name = f.name
+                    if (name.endsWith(".part.meta") ||
+                        name.endsWith(".import.tmp") ||
+                        name.endsWith(".tmp")
+                    ) {
+                        continue
+                    }
+                    if (!seen.add(f.absolutePath)) continue
+                    total += if (name.endsWith(".part")) {
+                        ResumableHttpDownloader.estimateDownloadedBytes(f)
+                    } else {
+                        f.length().coerceAtLeast(0L)
+                    }
+                }
+            }
+            return total
+        }
 
         /**
          * Separator-bounded canonical path containment check preventing sibling-prefix escapes

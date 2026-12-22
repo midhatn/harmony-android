@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import android.app.job.JobService
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.mcp.HarmonyMcpToolHost
@@ -17,6 +18,7 @@ import com.harmony.qwen4.mcp.McpToolCallResult
 import com.harmony.qwen4.mcp.StaticBearerMcpProvider
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.AudioModelKind
+import com.harmony.qwen4.models.DownloadNotificationRateLimiter
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelArtifact
@@ -25,10 +27,17 @@ import com.harmony.qwen4.models.ModelDownloadWorker
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.ModelTransferJobService
+import com.harmony.qwen4.models.ResumableHttpDownloader
+import com.harmony.qwen4.models.StoragePreflight
 import com.harmony.qwen4.ui.ArtifactExtractor
 import com.harmony.qwen4.ui.StudioWebViewSandbox
 import com.harmony.qwen4.ui.WebArtifact
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -51,6 +60,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -894,5 +904,190 @@ class QaSecurityHardeningUnitTest {
         assertFalse("Non-hex 64-char hash MUST fail closed", ModelRepository.verifyFileSha256Sync(payloadFile, "z".repeat(64)).first)
         assertFalse("Mismatched 64-hex hash MUST fail closed", ModelRepository.verifyFileSha256Sync(payloadFile, "0".repeat(64)).first)
         assertFalse("Missing file MUST fail closed", ModelRepository.verifyFileSha256Sync(File(dlDir, "nonexistent.bin"), expectedSha).first)
+    }
+
+    // ---- 9. Live QA #26: Sparse .part Accounting, Storage Subdirs, Notification Rate Limit & UIDT Semaphore(2) ----
+
+    @Test
+    fun qa26SparsePartEstimateAndStorageAccountingAcrossModelsImageAndAudioSubdirs() {
+        val dir = tempFolder.newFolder("sparse_accounting")
+        val imageDir = File(dir, "image").apply { mkdirs() }
+        val audioDir = File(dir, "audio").apply { mkdirs() }
+
+        // 1. 5.8 GB logical ChunkMeta with 1 of 10 chunks completed -> MUST report 580 MB, NEVER 5.8 GB!
+        val bigPart = File(dir, "ming_image_02_dit_fp8.q4img.part").apply { writeBytes(ByteArray(16)) }
+        ResumableHttpDownloader.ChunkMeta.save(
+            File("${bigPart.absolutePath}.meta"),
+            ResumableHttpDownloader.ChunkMeta(
+                totalBytes = 5_800_000_000L,
+                chunkSize = 580_000_000L,
+                completedChunks = setOf(0),
+            ),
+        )
+        assertEquals(580_000_000L, ResumableHttpDownloader.estimateDownloadedBytes(bigPart))
+
+        // 2. Real RandomAccessFile.setLength pre-allocated sparse file (655,360 B across 10 x 65,536 B chunks, 1 done)
+        val sparsePart = File(dir, "engram_page4k_q4.q4e2.part")
+        RandomAccessFile(sparsePart, "rw").use { it.setLength(10L * 65_536L) }
+        ResumableHttpDownloader.ChunkMeta.save(
+            File("${sparsePart.absolutePath}.meta"),
+            ResumableHttpDownloader.ChunkMeta(
+                totalBytes = 10L * 65_536L,
+                chunkSize = 65_536L,
+                completedChunks = setOf(2),
+            ),
+        )
+        assertEquals(655_360L, sparsePart.length())
+        assertEquals(
+            "Sparse pre-allocated .part MUST report only completed chunk bytes, not logical setLength()",
+            65_536L,
+            ResumableHttpDownloader.estimateDownloadedBytes(sparsePart),
+        )
+
+        // 3. Remainder final chunk calculation (100,000 B total / 32,768 B chunks -> chunk 3 = 1,696 B)
+        val remPart = File(dir, "rem.q4rm.part").apply { writeBytes(ByteArray(8)) }
+        ResumableHttpDownloader.ChunkMeta.save(
+            File("${remPart.absolutePath}.meta"),
+            ResumableHttpDownloader.ChunkMeta(totalBytes = 100_000L, chunkSize = 32_768L, completedChunks = setOf(3)),
+        )
+        assertEquals(1_696L, ResumableHttpDownloader.estimateDownloadedBytes(remPart))
+
+        // 4. Single-stream .part without .part.meta falls back cleanly to file.length()
+        val singleStreamPart = File(dir, "tokenizer.q4t.part").apply { writeBytes(ByteArray(12_345)) }
+        assertEquals(12_345L, ResumableHttpDownloader.estimateDownloadedBytes(singleStreamPart))
+        assertEquals(0L, ResumableHttpDownloader.estimateDownloadedBytes(File(dir, "missing.part")))
+
+        // 5. computeModelStorageUsedBytes & scanLocalModelFiles include models/, models/image/, models/audio/
+        //    without overcounting sparse .part files and while skipping .part.meta / .tmp
+        val sumDir = tempFolder.newFolder("storage_summary_root")
+        val sumImg = File(sumDir, "image").apply { mkdirs() }
+        val sumAud = File(sumDir, "audio").apply { mkdirs() }
+        File(sumDir, "trunk.q4rm").writeBytes(ByteArray(4_096))
+        val sumSparse = File(sumDir, "engram.q4e2.part")
+        RandomAccessFile(sumSparse, "rw").use { it.setLength(10L * 65_536L) }
+        ResumableHttpDownloader.ChunkMeta.save(
+            File("${sumSparse.absolutePath}.meta"),
+            ResumableHttpDownloader.ChunkMeta(totalBytes = 10L * 65_536L, chunkSize = 65_536L, completedChunks = setOf(0)),
+        )
+        File(sumImg, "ming.q4img").writeBytes(ByteArray(8_192))
+        File(sumImg, "ming.q4img.json").writeBytes(ByteArray(128))
+        File(sumAud, "cohere.q4aud").writeBytes(ByteArray(2_048))
+        File(sumDir, "stale.tmp").writeBytes(ByteArray(99_999))
+
+        val expectedUsed = 4_096L + 65_536L + 8_192L + 128L + 2_048L
+        assertEquals(
+            "Storage summary must sum models + image + audio using completed chunk bytes for sparse .part files",
+            expectedUsed,
+            ModelRepository.computeModelStorageUsedBytes(sumDir, sumImg, sumAud),
+        )
+
+        val scanned = ModelRepository.scanLocalModelFiles(sumDir, sumImg, sumAud)
+        val partialEntry = scanned.firstOrNull { it.file.name == "engram.q4e2.part" }
+        assertNotNull(partialEntry)
+        assertTrue(partialEntry!!.isPartial)
+        assertEquals(
+            "listLocalFiles/scanLocalModelFiles must report actual completed chunk bytes for .part",
+            65_536L,
+            partialEntry.sizeBytes,
+        )
+        assertTrue(scanned.any { it.file.name == "ming.q4img" && it.sizeBytes == 8_192L })
+        assertTrue(scanned.any { it.file.name == "cohere.q4aud" && it.sizeBytes == 2_048L })
+    }
+
+    @Test
+    fun qa26NotificationRateLimiterSidecarAutoRemoveUidtSemaphoreCapAndDflash2StrictSha() = runBlocking {
+        // 1. Two-level notification rate limiter: >= 2000ms per-job AND >= 600ms process-wide global cap
+        val limiter = DownloadNotificationRateLimiter()
+        assertEquals(2_000L, limiter.minPerJobIntervalMs)
+        assertEquals(600L, limiter.minGlobalIntervalMs)
+
+        assertTrue("First emission for job 1 allowed", limiter.tryAcquire(1, nowMs = 1_000L))
+        assertFalse("Same job < 2000ms must be throttled", limiter.tryAcquire(1, nowMs = 2_000L))
+        assertFalse("Same job at 1999ms must be throttled", limiter.tryAcquire(1, nowMs = 2_999L))
+        assertTrue("Same job at >= 2000ms allowed", limiter.tryAcquire(1, nowMs = 3_000L))
+
+        // Global throttle across distinct jobs (< 600ms blocked!)
+        assertFalse("Different job < 600ms after global emit must be throttled", limiter.tryAcquire(2, nowMs = 3_300L))
+        assertFalse("Different job at 599ms after global emit must be throttled", limiter.tryAcquire(2, nowMs = 3_599L))
+        assertTrue("Different job at >= 600ms after global emit allowed", limiter.tryAcquire(2, nowMs = 3_600L))
+        assertFalse("Third job < 600ms after job 2 must be throttled", limiter.tryAcquire(3, nowMs = 4_000L))
+        assertTrue("Third job at >= 600ms after job 2 allowed", limiter.tryAcquire(3, nowMs = 4_200L))
+
+        // Clearing job resets per-job history
+        limiter.clearJob(1)
+        assertTrue(limiter.tryAcquire(1, nowMs = 4_800L))
+
+        // 2. Small/companion .json sidecars auto-remove completion notifications; model weights stay detached
+        for (jsonFile in listOf(
+            "lm_head_2bit_fwht128_v6b.q4sc.json",
+            "ming_bailing_te_w4g64.q4img.json",
+            "cohere_transcribe_2_2b_q4q8.q4aud.json",
+            "mllm_tokenizer.json",
+        )) {
+            assertTrue("Expected auto-remove for sidecar $jsonFile", ModelDownloadWorker.isAutoRemoveSidecarNotification(jsonFile, 1_024L))
+            assertEquals(
+                JobService.JOB_END_NOTIFICATION_POLICY_REMOVE,
+                ModelDownloadWorker.uidtEndNotificationPolicyFor(jsonFile, 1_024L),
+            )
+        }
+        for (weightFile in listOf(
+            ModelCatalog.V6B_TRUNK_FILENAME,
+            ModelCatalog.IMG_MING_DIT_FILENAME,
+            ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME,
+        )) {
+            assertFalse("Weight file $weightFile should keep completion notification", ModelDownloadWorker.isAutoRemoveSidecarNotification(weightFile, 100_000_000L))
+            assertEquals(
+                JobService.JOB_END_NOTIFICATION_POLICY_DETACH,
+                ModelDownloadWorker.uidtEndNotificationPolicyFor(weightFile, 100_000_000L),
+            )
+        }
+
+        // 3. Clean consumer copy replaces raw "native F2FS storage"
+        assertEquals("Verified and ready offline", ModelDownloadWorker.DOWNLOAD_DONE_CONTENT_TEXT)
+        val workerSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt").readText()
+        assertFalse("Notification copy must not expose 'native F2FS storage'", workerSrc.contains("native F2FS storage"))
+        val uidtBody = workerSrc.substringAfter("class ModelTransferJobService")
+        assertTrue("ModelTransferJobService must gate concurrency with transferSemaphore.withPermit", uidtBody.contains("transferSemaphore.withPermit"))
+        assertTrue("ModelTransferJobService must use notificationRateLimiter", uidtBody.contains("notificationRateLimiter.tryAcquire"))
+        assertTrue("ModelTransferJobService must enforce StoragePreflight.verifySupplementalArtifactStrict", uidtBody.contains("StoragePreflight.verifySupplementalArtifactStrict"))
+
+        // 4. Concurrency cap Semaphore(2) strictly bounds peak simultaneous active transfers to 2 & handles cancellation cleanly
+        assertEquals(2, ModelTransferJobService.MAX_CONCURRENT_TRANSFERS)
+        assertEquals(2, ModelTransferJobService.transferSemaphore.availablePermits)
+        val activeNow = AtomicInteger(0)
+        val peakActive = AtomicInteger(0)
+        val tasks = (1..6).map {
+            launch(Dispatchers.Default) {
+                ModelTransferJobService.transferSemaphore.withPermit {
+                    val cur = activeNow.incrementAndGet()
+                    peakActive.updateAndGet { prev -> maxOf(prev, cur) }
+                    delay(25L)
+                    activeNow.decrementAndGet()
+                }
+            }
+        }
+        tasks.joinAll()
+        assertTrue("Peak active concurrent UIDT transfers MUST NOT exceed 2, got ${peakActive.get()}", peakActive.get() in 1..2)
+        assertEquals("All semaphore permits must be cleanly released", 2, ModelTransferJobService.transferSemaphore.availablePermits)
+
+        // 5. DFlash2 strict supplemental SHA-256 gate fails closed with delete on mismatch
+        val shaFail = StoragePreflight.verifySupplementalArtifactStrict(
+            filename = ModelCatalog.V6B_DFLASH2_FILENAME,
+            role = ModelRole.DFLASH2,
+            expectedSha256 = ModelCatalog.V6B_DFLASH2_SHA256,
+            actualSha256 = "0".repeat(64),
+            requirePinnedHash = true,
+        )
+        assertFalse(shaFail.ok)
+        assertTrue(shaFail.mustDeleteCorruptFile)
+
+        val shaPass = StoragePreflight.verifySupplementalArtifactStrict(
+            filename = ModelCatalog.V6B_DFLASH2_FILENAME,
+            role = ModelRole.DFLASH2,
+            expectedSha256 = ModelCatalog.V6B_DFLASH2_SHA256,
+            actualSha256 = ModelCatalog.V6B_DFLASH2_SHA256,
+            requirePinnedHash = true,
+        )
+        assertTrue(shaPass.ok)
     }
 }
