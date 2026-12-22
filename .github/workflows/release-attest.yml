@@ -167,6 +167,6 @@ jobs:
           PYEOF
 
       - name: Generate keyless Sigstore OIDC build provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: release-assets/*
