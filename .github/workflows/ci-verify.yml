@@ -241,6 +241,7 @@ jobs:
             lintVitalPlayRelease \
             :app:processPlayReleaseMainManifest \
             --no-daemon \
+            --max-workers=1 \
             --console=plain
 
       - name: Verify FORBIDDEN_PERMS_COUNT=0 in merged Play manifest & summarize JUnit results
