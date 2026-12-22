@@ -4,11 +4,13 @@ package com.harmony.qwen4
 import android.os.PowerManager
 import com.harmony.qwen4.agent.AgentPriority
 import com.harmony.qwen4.agent.Qwen4PriorityArbiter
+import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AndroidFullDuplexAudioDriver
 import com.harmony.qwen4.data.BoundedEpochPcmQueue
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ImageGenPhase
 import com.harmony.qwen4.data.ImageOrchestrator
+import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.ThermalAndBatterySnapshot
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.AgentStage
@@ -604,5 +606,208 @@ class QaEnginePipelineHardeningUnitTest {
         val toggleIncogSection = vmSrc.substringAfter("fun toggleIncognitoChat()")
             .substringBefore("fun newChat()")
         assertTrue(toggleIncogSection.contains("activeArtifact = null"))
+        assertTrue(toggleIncogSection.contains("agentMode = AgentMode.OFF"))
+        assertTrue(toggleIncogSection.contains("singleLinkUrlToRead = null"))
+    }
+
+    // ---- 7. #26 Emulator Live QA Fixes: Incognito Web Block, Doc Preservation, Stale Banners, MIME Routing, Audio UX ----
+
+    @Test
+    fun incognitoHardBlocksOutboundWebResearchModesAndArmingGuardsAreWired() {
+        // Effective agent mode helper blocks WEB_SEARCH and DEEP_RESEARCH in Temporary Chat
+        assertEquals(
+            AgentMode.OFF,
+            HarmonyViewModel.resolveEffectiveAgentMode(AgentMode.WEB_SEARCH, isIncognito = true, voiceMode = false),
+        )
+        assertEquals(
+            AgentMode.OFF,
+            HarmonyViewModel.resolveEffectiveAgentMode(AgentMode.DEEP_RESEARCH, isIncognito = true, voiceMode = false),
+        )
+        // Offline SERIAL_TEAM remains allowed (with allowTeamWeb forced false at runtime)
+        assertEquals(
+            AgentMode.SERIAL_TEAM,
+            HarmonyViewModel.resolveEffectiveAgentMode(AgentMode.SERIAL_TEAM, isIncognito = true, voiceMode = false),
+        )
+        // Non-incognito modes pass through cleanly unless voiceMode is active
+        assertEquals(
+            AgentMode.WEB_SEARCH,
+            HarmonyViewModel.resolveEffectiveAgentMode(AgentMode.WEB_SEARCH, isIncognito = false, voiceMode = false),
+        )
+        assertEquals(
+            AgentMode.DEEP_RESEARCH,
+            HarmonyViewModel.resolveEffectiveAgentMode(AgentMode.DEEP_RESEARCH, isIncognito = false, voiceMode = false),
+        )
+        assertEquals(
+            AgentMode.OFF,
+            HarmonyViewModel.resolveEffectiveAgentMode(AgentMode.WEB_SEARCH, isIncognito = false, voiceMode = true),
+        )
+
+        // Source-level verification of Incognito web-research guards in HarmonyViewModel.kt
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val setAgentSection = vmSrc.substringAfter("fun setAgentMode(").substringBefore("fun setCustomSearchEndpoint(")
+        assertTrue(
+            "setAgentMode must block arming WEB_SEARCH/DEEP_RESEARCH while in Incognito",
+            setAgentSection.contains("cur.isIncognito") && setAgentSection.contains("Web search is disabled in Temporary Chat"),
+        )
+        val genSection = vmSrc.substringAfter("private fun launchAssistantGeneration(")
+            .substringBefore("fun abortGeneration(")
+        assertTrue(genSection.contains("val allowOutboundWeb = !voiceMode && !isIncognitoTurn"))
+        assertTrue(
+            "Serial team web grounding must be forced false in Incognito",
+            genSection.contains("val allowTeamWeb = !isIncognitoTurn && state.webResearchConsentAccepted && state.serialTeamWebEnabled"),
+        )
+    }
+
+    @Test
+    fun attachedLocalDocumentContextIsPreservedUnderArmedAgentModesAndSkipsGenericWebSearch() {
+        // Generic local document prompts with WEB_SEARCH armed skip DuckDuckGo
+        assertTrue(
+            HarmonyViewModel.shouldSkipWebSearchForAttachedDocuments(
+                agentMode = AgentMode.WEB_SEARCH,
+                hasAttachedDocuments = true,
+                rawUserPrompt = HarmonyViewModel.DEFAULT_DOC_PROMPT,
+            ),
+        )
+        assertTrue(
+            HarmonyViewModel.shouldSkipWebSearchForAttachedDocuments(
+                agentMode = AgentMode.WEB_SEARCH,
+                hasAttachedDocuments = true,
+                rawUserPrompt = HarmonyViewModel.QUICK_DOC_SUMMARIZE_PROMPT,
+            ),
+        )
+        assertTrue(
+            HarmonyViewModel.shouldSkipWebSearchForAttachedDocuments(
+                agentMode = AgentMode.WEB_SEARCH,
+                hasAttachedDocuments = true,
+                rawUserPrompt = "Summarize this document please.",
+            ),
+        )
+        // Explicit web-requiring prompts (or no attached docs) still run web search
+        assertFalse(
+            HarmonyViewModel.shouldSkipWebSearchForAttachedDocuments(
+                agentMode = AgentMode.WEB_SEARCH,
+                hasAttachedDocuments = true,
+                rawUserPrompt = "Compare these Q3 numbers against latest 2026 Saudi GDP forecast",
+            ),
+        )
+        assertFalse(
+            HarmonyViewModel.shouldSkipWebSearchForAttachedDocuments(
+                agentMode = AgentMode.WEB_SEARCH,
+                hasAttachedDocuments = false,
+                rawUserPrompt = HarmonyViewModel.DEFAULT_DOC_PROMPT,
+            ),
+        )
+
+        // Merging preserves <attached_file> and scanned page images when prepared.wireMessages replaces wire list
+        val docBlock = """<attached_file name="report.pdf" type="PDF" pages="3">Revenue rose 18% YoY.</attached_file>"""
+        val scannedImg = MediaAttachment(MediaAttachment.Kind.IMAGE, "report.pdf · p.1", listOf("data:image/jpeg;base64,AAAA"))
+        val prepared = listOf(
+            WireChatMessage(role = "system", content = "System agent directive"),
+            WireChatMessage(role = "user", content = "User question:\nCompare revenue\n\nRetrieved Web Sources:\n[1] Market"),
+        )
+        val merged = HarmonyViewModel.mergeAttachedDocumentContextIntoWireMessages(
+            preparedWireMessages = prepared,
+            attachedDocContext = docBlock,
+            userAttachments = listOf(scannedImg),
+        )
+        assertEquals(2, merged.size)
+        assertTrue("Attached file block MUST survive agent wire replacement", merged[1].content.contains(docBlock))
+        assertTrue("Web evidence MUST remain intact", merged[1].content.contains("Retrieved Web Sources:"))
+        assertEquals(1, merged[1].attachments.size)
+        assertEquals("report.pdf · p.1", merged[1].attachments[0].label)
+
+        // Idempotent: merging again does not duplicate <attached_file>
+        val mergedAgain = HarmonyViewModel.mergeAttachedDocumentContextIntoWireMessages(merged, docBlock)
+        assertEquals(merged[1].content, mergedAgain[1].content)
+    }
+
+    @Test
+    fun staleAttachmentErrorBannersClearOnSubsequentSuccessWhileKeepingEngineNotices() {
+        assertEquals(
+            "",
+            HarmonyViewModel.resolveBannerAfterAttachmentSuccess("Could not read file: Unsupported binary file \"photo.png\""),
+        )
+        assertEquals(
+            "",
+            HarmonyViewModel.resolveBannerAfterAttachmentSuccess("Image error: decode failed"),
+        )
+        assertEquals(
+            "",
+            HarmonyViewModel.resolveBannerAfterAttachmentSuccess("Camera error: missing file"),
+        )
+        assertEquals(
+            "",
+            HarmonyViewModel.resolveBannerAfterAttachmentSuccess("Video error: codec unsupported"),
+        )
+        assertEquals(
+            "Truncated at 2 MiB text limit.",
+            HarmonyViewModel.resolveBannerAfterAttachmentSuccess(
+                currentBanner = "Could not read file: unsupported format",
+                warningNote = "Truncated at 2 MiB text limit.",
+            ),
+        )
+        assertEquals(
+            "Loading Qwen4 weights…",
+            HarmonyViewModel.resolveBannerAfterAttachmentSuccess("Loading Qwen4 weights…"),
+        )
+    }
+
+    @Test
+    fun attachFileMimeAndExtensionClassifierRoutesImagesVideoAudioAndDocumentsCleanly() {
+        // Images by MIME or extension
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.IMAGE, HarmonyViewModel.classifyAttachmentUriRoute("image/png", "doc_12"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.IMAGE, HarmonyViewModel.classifyAttachmentUriRoute("application/octet-stream", "receipt.HEIC"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.IMAGE, HarmonyViewModel.classifyAttachmentUriRoute("", "photo.webp"))
+
+        // Videos by MIME or extension
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.VIDEO, HarmonyViewModel.classifyAttachmentUriRoute("video/mp4", "clip"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.VIDEO, HarmonyViewModel.classifyAttachmentUriRoute(null, "demo.mkv"))
+
+        // Audio by MIME or extension
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.AUDIO, HarmonyViewModel.classifyAttachmentUriRoute("audio/wav", "note"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.AUDIO, HarmonyViewModel.classifyAttachmentUriRoute("audio/mpeg", "memo.mp3"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.AUDIO, HarmonyViewModel.classifyAttachmentUriRoute("", "voice.m4a"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.AUDIO, HarmonyViewModel.classifyAttachmentUriRoute("", "recording.opus"))
+
+        // Documents remain on DocumentReader path
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.DOCUMENT, HarmonyViewModel.classifyAttachmentUriRoute("application/pdf", "contract.pdf"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.DOCUMENT, HarmonyViewModel.classifyAttachmentUriRoute("text/plain", "notes.md"))
+        assertEquals(HarmonyViewModel.AttachmentUriRoute.DOCUMENT, HarmonyViewModel.classifyAttachmentUriRoute("", "sheet.xlsx"))
+    }
+
+    @Test
+    fun voiceNoteFriendlyTranscriptionErrorAndAudioPackDownloadRefreshAreWired() {
+        // Raw native snake_case errors map to friendly guidance
+        val friendlyEn = HarmonyViewModel.formatFriendlyTranscriptionError("transcribe_failed", isArabic = false)
+        assertFalse("Must never leak raw snake_case code", friendlyEn.contains("transcribe_failed"))
+        assertTrue(friendlyEn.contains("16 kHz WAV"))
+        assertTrue(friendlyEn.contains("Models & Storage"))
+
+        val friendlyUnknownCode = HarmonyViewModel.formatFriendlyTranscriptionError("wav_decode_error", isArabic = false)
+        assertFalse(friendlyUnknownCode.contains("wav_decode_error"))
+        assertTrue(friendlyUnknownCode.contains("16 kHz WAV"))
+
+        val friendlyAr = HarmonyViewModel.formatFriendlyTranscriptionError("transcribe_failed", isArabic = true)
+        assertFalse(friendlyAr.contains("transcribe_failed"))
+        assertTrue(friendlyAr.contains("WAV"))
+
+        // Already-friendly messages pass through untouched
+        val packMissing = "Download the optional Cohere Transcribe 2.0 Nano Voice Ears pack (280.6 MiB, Apache-2.0) to transcribe voice notes offline."
+        assertEquals(packMissing, HarmonyViewModel.formatFriendlyTranscriptionError(packMissing, isArabic = false))
+
+        // Audio pack filename detector + ViewModel refresh wiring
+        assertTrue(HarmonyViewModel.isAudioPackFilename("audar_tts_v1_flash_neucodec_q8.q4aud"))
+        assertTrue(HarmonyViewModel.isAudioPackFilename("cohere_transcribe_2_nano_q4q8.q4aud"))
+        assertFalse(HarmonyViewModel.isAudioPackFilename("Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm"))
+
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val refreshSection = vmSrc.substringAfter("fun refreshLocalModels()").substringBefore("private fun syncReflexEngineWithLocalFiles(")
+        assertTrue(refreshSection.contains("offlineAudioOrchestrator.inspectPacks()"))
+        assertTrue(refreshSection.contains("audioTtsPackInstalled"))
+        assertTrue(refreshSection.contains("audioAsrPackInstalled"))
+
+        val dlCompleteSection = vmSrc.substringAfter("private suspend fun onDownloadCompletedRefresh()")
+            .substringBefore("fun isActiveNetworkMetered()")
+        assertTrue(dlCompleteSection.contains("refreshAudioPacksStatus()"))
     }
 }
