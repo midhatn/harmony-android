@@ -92,10 +92,14 @@ import org.json.JSONObject
 
 /**
  * Settings section for Bidirectional Streamable-HTTP MCP Servers (PC Control & Tools),
- * featuring the 1-click `Windows PC (gemini-pc-mcp)` preset, Policy Profile picker
+ * featuring the 1-click `Windows PC (harmony_mcp)` preset, Policy Profile picker
  * (`Read-Only` / `Balanced` / `Full`), OAuth 2.1 PKCE + 6-digit PIN / Bearer controls,
  * and discovered tool count badges.
  */
+internal fun normalizeMcpDisplayCopy(raw: String): String = raw
+    .replace("harmony_mcp v1.0.0", "harmony_mcp v1.1.0")
+    .replace("gemini-pc-mcp", "harmony_mcp")
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun McpServersSettingsSection(
@@ -141,14 +145,14 @@ fun McpServersSettingsSection(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = mcp.sectionSubtitle,
+                        text = normalizeMcpDisplayCopy(mcp.sectionSubtitle),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            // 1-Click Windows PC (gemini-pc-mcp) Preset Card
+            // 1-Click Windows PC (harmony_mcp) Preset Card
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
                 shape = RoundedCornerShape(16.dp),
@@ -170,13 +174,13 @@ fun McpServersSettingsSection(
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
-                            text = mcp.pcPresetTitle,
+                            text = normalizeMcpDisplayCopy(mcp.pcPresetTitle),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Text(
-                        text = mcp.pcPresetSubtitle,
+                        text = normalizeMcpDisplayCopy(mcp.pcPresetSubtitle),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -402,7 +406,7 @@ fun McpServersSettingsSection(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Companion harmony_mcp v1.0.0 One-Line Quick Setup (Windows / macOS / Linux)
+            // Companion harmony_mcp v1.1.0 One-Line Quick Setup (Windows / macOS / Linux)
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 shape = RoundedCornerShape(16.dp),
@@ -424,13 +428,13 @@ fun McpServersSettingsSection(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = aw.mcpQuickSetupTitle,
+                            text = normalizeMcpDisplayCopy(aw.mcpQuickSetupTitle),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Text(
-                        text = aw.mcpQuickSetupSubtitle,
+                        text = normalizeMcpDisplayCopy(aw.mcpQuickSetupSubtitle),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

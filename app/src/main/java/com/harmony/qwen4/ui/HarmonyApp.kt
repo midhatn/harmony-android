@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -125,8 +126,10 @@ fun shouldShowFirstTimeModelSetup(
     localFilesLoaded: Boolean,
     disclaimerAccepted: Boolean,
     onboardingDownloadActive: Boolean = false,
+    currentDestination: AppDestination = AppDestination.CHAT,
 ): Boolean {
-    if (onboardingDownloadActive) return true
+    if (currentDestination != AppDestination.CHAT) return false
+    if (onboardingDownloadActive && !onboardingDismissed) return true
     if (hasRequiredModelFiles || onboardingDismissed || engineRunning) return false
     if (endpointMode != EndpointMode.LOCAL_NPU) return false
     if (disclaimerAccepted && !localFilesLoaded) return false
@@ -174,6 +177,7 @@ fun HarmonyApp(
         localFilesLoaded = state.localFilesLoaded,
         disclaimerAccepted = state.disclaimerAccepted,
         onboardingDownloadActive = onboardingDownloadActive,
+        currentDestination = dest,
     )
 
     CompositionLocalProvider(
@@ -557,7 +561,9 @@ fun FirstTimeModelSetupContent(
     }
 
     Column(
-        modifier = modifier.padding(vertical = 12.dp),
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(top = 12.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

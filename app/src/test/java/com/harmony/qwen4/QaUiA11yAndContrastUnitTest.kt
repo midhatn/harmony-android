@@ -10,14 +10,23 @@ import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.ui.AmoledDarkPalette
+import com.harmony.qwen4.ui.AppDestination
+import com.harmony.qwen4.ui.ArabicStrings
+import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.LightPalette
 import com.harmony.qwen4.ui.buildInlineMarkdown
 import com.harmony.qwen4.ui.clampLightboxPanOffset
+import com.harmony.qwen4.ui.formatDownloadEta
+import com.harmony.qwen4.ui.formatKernelDiagnosticStatus
 import com.harmony.qwen4.ui.formatOnboardingDualSizeLabel
 import com.harmony.qwen4.ui.friendlyArtifactTitle
 import com.harmony.qwen4.ui.isApiHubPreviewDemo
+import com.harmony.qwen4.ui.normalizeMcpDisplayCopy
 import com.harmony.qwen4.ui.reconcileFullDuplexConsentBody
 import com.harmony.qwen4.ui.resolveEffectiveApiHubStatus
+import com.harmony.qwen4.ui.resolveLocalApiCardStatus
+import com.harmony.qwen4.ui.sanitizeMemoryPlaceholder
+import com.harmony.qwen4.ui.shouldShowFirstTimeModelSetup
 import com.harmony.qwen4.ui.socTierColor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -304,5 +313,127 @@ class QaUiA11yAndContrastUnitTest {
         val overlaySrc = resolveAppFile("src/sideload/java/com/harmony/app/cua/SideloadPearlCursorOverlay.kt").readText()
         assertTrue(overlaySrc.contains("Gravity.TOP or Gravity.LEFT"))
         assertFalse(overlaySrc.contains("Gravity.TOP or Gravity.START"))
+    }
+
+    @Test
+    fun issue26OnboardingGateEtaDiagnosticsPlaceholderTouchTargetsAndMcpCopyAreFixed() {
+        // 1. shouldShowFirstTimeModelSetup never ejects user back to onboarding once dismissed or on MODELS
+        assertFalse(
+            "Dismissed onboarding must not reopen when downloading core files from Models & Storage",
+            shouldShowFirstTimeModelSetup(
+                hasRequiredModelFiles = false,
+                onboardingDismissed = true,
+                endpointMode = EndpointMode.LOCAL_NPU,
+                engineRunning = false,
+                localFilesLoaded = true,
+                disclaimerAccepted = true,
+                onboardingDownloadActive = true,
+                currentDestination = AppDestination.CHAT,
+            ),
+        )
+        assertFalse(
+            "Active download initiated on MODELS destination must keep user in Models & Storage",
+            shouldShowFirstTimeModelSetup(
+                hasRequiredModelFiles = false,
+                onboardingDismissed = false,
+                endpointMode = EndpointMode.LOCAL_NPU,
+                engineRunning = false,
+                localFilesLoaded = true,
+                disclaimerAccepted = true,
+                onboardingDownloadActive = true,
+                currentDestination = AppDestination.MODELS,
+            ),
+        )
+        assertTrue(
+            "Fresh-install onboarding download on CHAT remains on setup screen while not dismissed",
+            shouldShowFirstTimeModelSetup(
+                hasRequiredModelFiles = true,
+                onboardingDismissed = false,
+                endpointMode = EndpointMode.LOCAL_NPU,
+                engineRunning = false,
+                localFilesLoaded = true,
+                disclaimerAccepted = true,
+                onboardingDownloadActive = true,
+                currentDestination = AppDestination.CHAT,
+            ),
+        )
+
+        // 2. Human-readable ETA formatting for >= 60 minutes (16287s = 4h 31m 27s)
+        assertEquals("4h 31m left", formatDownloadEta(16287L))
+        assertEquals("1h 0m left", formatDownloadEta(3600L))
+        assertEquals("59m 59s left", formatDownloadEta(3599L))
+        assertEquals("45s left", formatDownloadEta(45L))
+        assertEquals("", formatDownloadEta(-1L))
+
+        // 3. ApiIntegrationsScreen truthful Local API card status in Preview Demo & Custom HTTPS modes
+        val demoTel = EngineTelemetry(
+            running = true,
+            backend = "preview-demo",
+            modelLoaded = true,
+            modelProfile = "harmony-preview-demo",
+        )
+        val (demoRunning, demoStatus) = resolveLocalApiCardStatus(EndpointMode.DEMO_REPLAY, demoTel)
+        assertFalse(demoRunning)
+        assertEquals("Preview Demo (Local Server Stopped)", demoStatus)
+
+        val (customRunning, customStatus) = resolveLocalApiCardStatus(EndpointMode.CUSTOM_URL, demoTel)
+        assertFalse(customRunning)
+        assertEquals("Custom HTTPS (Local Server Stopped)", customStatus)
+
+        val liveNpuTel = EngineTelemetry(
+            running = true,
+            backend = "hexagon-v81",
+            modelLoaded = true,
+            modelProfile = "qwen4-35b-a3b",
+        )
+        val (liveRunning, liveStatus) = resolveLocalApiCardStatus(EndpointMode.LOCAL_NPU, liveNpuTel)
+        assertTrue(liveRunning)
+        assertTrue(liveStatus.startsWith("RUNNING • hexagon-v81"))
+
+        // 4. Zero U+20C1 tofu glyph in ApiIntegrationsScreen.kt & sanitized memory placeholders
+        val settingsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
+        assertFalse("ApiIntegrationsScreen.kt must not contain raw U+20C1 tofu character", settingsSrc.contains('\u20C1'))
+        val enPlaceholder = sanitizeMemoryPlaceholder(EnglishStrings.memoryContentPlaceholder)
+        val arPlaceholder = sanitizeMemoryPlaceholder(ArabicStrings.memoryContentPlaceholder)
+        assertFalse(enPlaceholder.contains('\u20C1'))
+        assertTrue(enPlaceholder.contains("SAR"))
+        assertFalse(arPlaceholder.contains('\u20C1'))
+
+        // 5. Truthful kernel diagnostics when i8mm is false
+        assertEquals(
+            "ARM64 NEON CPU Fallback (no i8mm)",
+            formatKernelDiagnosticStatus("ARM64 NEON / i8mm CPU Fallback", hasI8mm = false),
+        )
+        assertEquals(
+            "ARM64 NEON / i8mm CPU Fallback",
+            formatKernelDiagnosticStatus("ARM64 NEON / i8mm CPU Fallback", hasI8mm = true),
+        )
+
+        // 6. Spine-Tree & .q4state default copy + Two-Pass GPU Share chip consistency
+        assertFalse(settingsSrc.contains("K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: Off)"))
+        assertFalse(settingsSrc.contains("Opt-in 2 GiB SSD prefix tree cache"))
+        assertTrue(settingsSrc.contains("enabled = !state.twoPassPrefillEnabled || pct == 0"))
+
+        // 7. Chat message action buttons enforce >= 48dp minimum touch targets
+        val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
+        assertFalse("Assistant action buttons must not be cramped to 30.dp", chatSrc.contains("IconButton(onClick = onFlag, modifier = Modifier.size(30.dp))"))
+        assertFalse("Assistant copy action must not be cramped to 30.dp", chatSrc.contains("IconButton(onClick = { onCopy(msg.content) }, modifier = Modifier.size(30.dp))"))
+
+        // 8. MCP display copy updates v1.0.0 -> v1.1.0 and gemini-pc-mcp -> harmony_mcp
+        assertEquals(
+            "Companion harmony_mcp v1.1.0 Quick Setup",
+            normalizeMcpDisplayCopy(EnglishStrings.audioWorkflow.mcpQuickSetupTitle),
+        )
+        val normPresetSub = normalizeMcpDisplayCopy(EnglishStrings.mcp.pcPresetSubtitle)
+        assertFalse(normPresetSub.contains("gemini-pc-mcp"))
+        assertTrue(normPresetSub.contains("harmony_mcp"))
+        val mcpSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/McpServersSection.kt").readText()
+        assertTrue(mcpSrc.contains("harmony_mcp v1.1.0"))
+        assertTrue(mcpSrc.contains("normalizeMcpDisplayCopy("))
+
+        // 9. ModelsScreen wires live downloading progress on Image Studio pack card & formatDownloadEta
+        val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
+        assertTrue(modelsSrc.contains("formatDownloadEta("))
+        assertTrue(modelsSrc.contains("isPackDownloading"))
     }
 }

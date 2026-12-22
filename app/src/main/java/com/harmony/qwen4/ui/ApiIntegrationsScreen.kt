@@ -109,6 +109,7 @@ import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
+import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.models.ModelCatalog
@@ -1949,11 +1950,10 @@ fun ApiIntegrationsScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     WaraqaOcrPackChoice.entries.forEach { pack ->
                                         val isInstalled = pack == WaraqaOcrPackChoice.DAY_ONE_V1 || state.turathOcrPackInstalled
@@ -2187,7 +2187,7 @@ fun ApiIntegrationsScreen(
                                         text = if (state.telemetry.hasTreeStats) {
                                             "1–2 confidence-adaptive forks (+0 B DDR) · ${state.telemetry.formatTreeCompact()}"
                                         } else {
-                                            "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: Off)."
+                                            "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: On)."
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2241,7 +2241,7 @@ fun ApiIntegrationsScreen(
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            text = "Opt-in 2 GiB SSD prefix tree cache (<cache>/q4state); 0 B disk writes when Off (restart engine to apply).",
+                                            text = "2 GiB SSD prefix tree cache (<cache>/q4state, default: On); 0 B disk writes when Off (restart engine to apply).",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -2415,6 +2415,7 @@ fun ApiIntegrationsScreen(
 
                             // Vulkan 1.4 Prefill GPU Share
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val effectiveGpuShare = if (state.twoPassPrefillEnabled) 0 else state.prefillGpuShare
                                 Text(
                                     text = if (state.twoPassPrefillEnabled) {
                                         "Vulkan 1.4 Prefill GPU Share (0% · Two-Pass Solo NPU)"
@@ -2433,7 +2434,8 @@ fun ApiIntegrationsScreen(
                                     HarmonyPreferences.PREFILL_GPU_SHARE_PRESETS.forEach { pct ->
                                         val chipText = if (pct == 0) "0% (NPU)" else "$pct%"
                                         FilterChip(
-                                            selected = state.prefillGpuShare == pct,
+                                            selected = effectiveGpuShare == pct,
+                                            enabled = !state.twoPassPrefillEnabled || pct == 0,
                                             onClick = {
                                                 vm.setPrefillGpuShare(pct)
                                                 onToast("Vulkan prefill share: $chipText")
@@ -2444,7 +2446,8 @@ fun ApiIntegrationsScreen(
                                 }
                             }
 
-                            if (state.telemetry.running && !state.telemetry.attachedExternal) {
+                            val (realLocalEngineRunning, _) = resolveLocalApiCardStatus(state.endpointMode, state.telemetry)
+                            if (realLocalEngineRunning && !state.telemetry.attachedExternal) {
                                 OutlinedButton(
                                     onClick = {
                                         onRequestNotifications()
@@ -2479,13 +2482,11 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary,
                             )
+                            val (localApiRunning, localApiStatusLabel) = remember(state.endpointMode, state.telemetry) {
+                                resolveLocalApiCardStatus(state.endpointMode, state.telemetry)
+                            }
                             Text(
-                                text = if (state.telemetry.running) {
-                                    "RUNNING • ${state.telemetry.backend} • ${state.telemetry.modelProfile.ifBlank { "loaded" }}" +
-                                        if (state.telemetry.attachedExternal) " (attached)" else ""
-                                } else {
-                                    "STOPPED • Pin the Harmony API Quick Settings tile for 1-tap launch."
-                                },
+                                text = localApiStatusLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -2495,7 +2496,7 @@ fun ApiIntegrationsScreen(
                             ) {
                                 Button(
                                     onClick = {
-                                        if (state.telemetry.running) {
+                                        if (localApiRunning) {
                                             vm.stopEngine()
                                         } else {
                                             onRequestNotifications()
@@ -2504,11 +2505,11 @@ fun ApiIntegrationsScreen(
                                     },
                                 ) {
                                     Icon(
-                                        if (state.telemetry.running) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        if (localApiRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
                                         contentDescription = null,
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text(if (state.telemetry.running) "Stop & Unload" else "Start Local API")
+                                    Text(if (localApiRunning) "Stop & Unload" else "Start Local API")
                                 }
                                 OutlinedButton(
                                     onClick = { copyWithToast("Base URL", "http://127.0.0.1:${state.port}/v1") },
@@ -2815,7 +2816,7 @@ fun ApiIntegrationsScreen(
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
                                     Text(
-                                        text = "Kernel: ${state.engineCapabilities.fitqKernelStatus}",
+                                        text = "Kernel: ${formatKernelDiagnosticStatus(state.engineCapabilities.fitqKernelStatus, state.deviceProbe.hasI8mm)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -3042,7 +3043,7 @@ private fun AddEditMemoryDialog(
                 OutlinedTextField(
                     value = content,
                     onValueChange = { content = it.take(240) },
-                    placeholder = { Text(strings.memoryContentPlaceholder, fontSize = 13.sp) },
+                    placeholder = { Text(sanitizeMemoryPlaceholder(strings.memoryContentPlaceholder), fontSize = 13.sp) },
                     minLines = 2,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
@@ -3078,4 +3079,42 @@ private fun AddEditMemoryDialog(
             }
         },
     )
+}
+
+internal fun resolveLocalApiCardStatus(
+    endpointMode: EndpointMode,
+    telemetry: EngineTelemetry,
+): Pair<Boolean, String> {
+    val isPreview = isApiHubPreviewDemo(endpointMode, telemetry)
+    val hasLocalBackend = telemetry.backend.isNotBlank() &&
+        !telemetry.backend.equals("stopped", ignoreCase = true) &&
+        !telemetry.backend.contains("demo", ignoreCase = true) &&
+        !telemetry.backend.contains("remote", ignoreCase = true)
+    val isRealLocalRunning = telemetry.running &&
+        !isPreview &&
+        hasLocalBackend &&
+        (endpointMode == EndpointMode.LOCAL_NPU || telemetry.dspAvailable || telemetry.attachedExternal)
+    if (isRealLocalRunning) {
+        val attached = if (telemetry.attachedExternal) " (attached)" else ""
+        return true to "RUNNING • ${telemetry.backend} • ${telemetry.modelProfile.ifBlank { "loaded" }}$attached"
+    }
+    val label = when {
+        endpointMode == EndpointMode.CUSTOM_URL ->
+            "Custom HTTPS (Local Server Stopped)"
+        endpointMode == EndpointMode.DEMO_REPLAY || isPreview ->
+            "Preview Demo (Local Server Stopped)"
+        else ->
+            "STOPPED • Pin the Harmony API Quick Settings tile for 1-tap launch."
+    }
+    return false to label
+}
+
+internal fun sanitizeMemoryPlaceholder(raw: String): String =
+    raw.replace(" (\u20C1)", "").replace("(\u20C1)", "").replace("\u20C1", "SAR")
+
+internal fun formatKernelDiagnosticStatus(rawStatus: String, hasI8mm: Boolean): String {
+    if (!hasI8mm && rawStatus.contains("i8mm", ignoreCase = true) && rawStatus.contains("CPU Fallback", ignoreCase = true)) {
+        return "ARM64 NEON CPU Fallback (no i8mm)"
+    }
+    return rawStatus
 }

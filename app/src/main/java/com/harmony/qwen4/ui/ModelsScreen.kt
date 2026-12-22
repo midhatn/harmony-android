@@ -190,6 +190,9 @@ fun ModelsScreen(
     val installedByName = remember(state.localFiles) {
         state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
     }
+    val catalogByName = remember(state.catalog) {
+        state.catalog.associateBy { it.filename }
+    }
     val partialByName = remember(state.localFiles) {
         state.localFiles.filter { it.isPartial }.associateBy { it.file.name.removeSuffix(".part") }
     }
@@ -451,26 +454,34 @@ fun ModelsScreen(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.weight(1f),
                             )
+                            val defaultPackDownloading = installedName == null && listOf(
+                                defaultImagePack.ditFilename,
+                                defaultImagePack.teFilename,
+                                defaultImagePack.vaeFilename,
+                                defaultImagePack.tokenizerFilename,
+                            ).any { fn ->
+                                fn.isNotBlank() && state.downloads[fn]?.let { it.state == "RUNNING" || it.state == "ENQUEUED" } == true
+                            }
                             Surface(
-                                color = if (installedName != null) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
+                                color = when {
+                                    installedName != null -> MaterialTheme.colorScheme.secondaryContainer
+                                    defaultPackDownloading -> MaterialTheme.colorScheme.primaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
                                 },
                                 shape = RoundedCornerShape(999.dp),
                             ) {
                                 Text(
-                                    text = if (installedName != null) {
-                                        "${ig.modelsImageStudioInstalledBadge} · $activeLicense"
-                                    } else {
-                                        "+$defaultImagePackGb"
+                                    text = when {
+                                        installedName != null -> "${ig.modelsImageStudioInstalledBadge} · $activeLicense"
+                                        defaultPackDownloading -> if (strings.isArabic) "جارٍ التنزيل…" else "Downloading…"
+                                        else -> "+$defaultImagePackGb"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (installedName != null) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = when {
+                                        installedName != null -> MaterialTheme.colorScheme.onSecondaryContainer
+                                        defaultPackDownloading -> MaterialTheme.colorScheme.onPrimaryContainer
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     },
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
@@ -500,6 +511,36 @@ fun ModelsScreen(
                             val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
                             val tileTitle = ig.studioMaxModeTitle
                             val tileSubtitle = ig.studioMaxModeSubtitle
+                            val packFilenames = remember(pack) {
+                                listOf(
+                                    pack.ditFilename,
+                                    pack.teFilename,
+                                    pack.vaeFilename,
+                                    pack.tokenizerFilename,
+                                ).filter { it.isNotBlank() }
+                            }
+                            val activePackDownloads = packFilenames.mapNotNull { fn ->
+                                state.downloads[fn]?.takeIf { it.state == "RUNNING" || it.state == "ENQUEUED" }
+                            }
+                            val isPackDownloading = !isInstalled && activePackDownloads.isNotEmpty()
+                            val packTotalBytes = packFilenames.sumOf { fn -> catalogByName[fn]?.sizeBytes ?: 0L }
+                                .takeIf { it > 0L } ?: pack.totalDiskBytes.coerceAtLeast(1L)
+                            val packDoneBytes = packFilenames.sumOf { fn ->
+                                val inst = installedByName[fn]
+                                val dl = state.downloads[fn]
+                                when {
+                                    inst != null -> catalogByName[fn]?.sizeBytes ?: inst.sizeBytes
+                                    dl != null -> dl.bytesDone
+                                    else -> 0L
+                                }
+                            }
+                            val packFraction = (packDoneBytes.toDouble() / packTotalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+                            val packSpeedBps = activePackDownloads.sumOf { it.speedBps }
+                            val packEtaSec = if (packSpeedBps > 0L && packTotalBytes > packDoneBytes) {
+                                (packTotalBytes - packDoneBytes) / packSpeedBps
+                            } else {
+                                -1L
+                            }
                             Surface(
                                 color = if (isActive) {
                                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
@@ -576,6 +617,19 @@ fun ModelsScreen(
                                             ) {
                                                 Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
                                             }
+                                        } else if (isPackDownloading) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                shape = RoundedCornerShape(999.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (strings.isArabic) "جارٍ التنزيل…" else "Downloading…",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                )
+                                            }
                                         } else if (pack.isDefault && installedName == null) {
                                             Button(
                                                 onClick = requestImageStudioDownload,
@@ -597,6 +651,25 @@ fun ModelsScreen(
                                                 Text("+$packGb", style = MaterialTheme.typography.labelSmall)
                                             }
                                         }
+                                    }
+                                    if (isPackDownloading) {
+                                        LinearProgressIndicator(
+                                            progress = { packFraction },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        val speedMb = packSpeedBps / (1024.0 * 1024.0)
+                                        val etaText = formatDownloadEta(packEtaSec)
+                                        val etaSuffix = if (etaText.isNotEmpty()) " · $etaText" else ""
+                                        Text(
+                                            text = String.format(
+                                                "Downloading… %.0f%% · %.1f MB/s%s",
+                                                packFraction * 100f,
+                                                speedMb,
+                                                etaSuffix,
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
                                     }
                                     if (isInstalled) {
                                         Row(
@@ -1731,13 +1804,8 @@ private fun ModelArtifactCard(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val speedMb = downloadState.speedBps / (1024.0 * 1024.0)
-                val etaInfo = if (downloadState.etaSeconds >= 0L) {
-                    val m = downloadState.etaSeconds / 60L
-                    val s = downloadState.etaSeconds % 60L
-                    if (m > 0L) " · ${m}m ${s}s left" else " · ${s}s left"
-                } else {
-                    ""
-                }
+                val etaText = formatDownloadEta(downloadState.etaSeconds)
+                val etaInfo = if (etaText.isNotEmpty()) " · $etaText" else ""
                 Text(
                     text = String.format("%d%% · %.1f MB/s%s", downloadState.percent, speedMb, etaInfo),
                     style = MaterialTheme.typography.labelSmall,
@@ -1832,6 +1900,19 @@ private fun ModelArtifactCard(
                 }
             }
         }
+    }
+}
+
+internal fun formatDownloadEta(etaSeconds: Long): String {
+    if (etaSeconds < 0L) return ""
+    val totalMinutes = etaSeconds / 60L
+    val hours = totalMinutes / 60L
+    val minutes = totalMinutes % 60L
+    val seconds = etaSeconds % 60L
+    return when {
+        hours > 0L -> "${hours}h ${minutes}m left"
+        totalMinutes > 0L -> "${totalMinutes}m ${seconds}s left"
+        else -> "${seconds}s left"
     }
 }
 

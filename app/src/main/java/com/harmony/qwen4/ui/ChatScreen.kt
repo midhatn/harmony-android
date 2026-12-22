@@ -27,6 +27,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -3544,6 +3546,7 @@ private fun DrawerFooterNavRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChatMessageCard(
     msg: ChatMessage,
@@ -3946,74 +3949,96 @@ private fun ChatMessageCard(
             }
         }
 
-        // Low-opacity clean action row (Copy / Listen / Retry / Share / Flag + opt-in tok/s)
+        // Low-opacity clean action row (Copy / Listen / Retry / Branch / Share / Flag + opt-in tok/s)
+        // Each IconButton enforces >= 48dp touch target for WCAG 2.2 / Material 3 accessibility.
         if (!isStreaming && !msg.redacted) {
             val actionTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                verticalArrangement = Arrangement.Center,
             ) {
                 if (msg.content.isNotBlank()) {
-                    IconButton(onClick = { onCopy(msg.content) }, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = { onCopy(msg.content) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.ContentCopy,
                             contentDescription = "Copy",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    IconButton(onClick = onToggleSpeak, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = onToggleSpeak,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
                             contentDescription = if (isSpeaking) "Stop reading aloud" else "Read aloud",
                             tint = if (isSpeaking) MaterialTheme.colorScheme.primary else actionTint,
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
                 if (!isGeneratingAny) {
-                    IconButton(onClick = onRegenerate, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = onRegenerate,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.Refresh,
                             contentDescription = "Retry",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    IconButton(onClick = onFork, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = onFork,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.AutoMirrored.Filled.AltRoute,
                             contentDescription = "Branch conversation here",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
                 if (msg.content.isNotBlank()) {
-                    IconButton(onClick = { onShare(msg.content) }, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = { onShare(msg.content) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.Share,
                             contentDescription = "Share",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
-                IconButton(onClick = onFlag, modifier = Modifier.size(30.dp)) {
+                IconButton(
+                    onClick = onFlag,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
                     Icon(
                         Icons.Default.Flag,
                         contentDescription = "Flag output",
                         tint = if (msg.flagged) MaterialTheme.colorScheme.error else actionTint,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 if (showPerformanceStats && msg.tokPerSec != null) {
-                    Spacer(Modifier.weight(1f))
                     Text(
                         text = String.format("%.1f tok/s", msg.tokPerSec),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .padding(start = 6.dp),
                     )
                 }
             }
