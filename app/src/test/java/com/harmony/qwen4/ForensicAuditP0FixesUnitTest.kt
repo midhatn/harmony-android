@@ -481,30 +481,22 @@ class ForensicAuditP0FixesUnitTest {
         val noticeFile = resolveRepoFile("NOTICE")
         val noticeText = noticeFile.readText(Charsets.UTF_8)
         assertTrue("NOTICE must reference bundled AUDARAI_OPEN_LICENSE_1_0.txt", noticeText.contains("AUDARAI_OPEN_LICENSE_1_0.txt"))
-        assertTrue("NOTICE must cite pinned SILMA SHA-256", noticeText.contains("ab2b7ca20c1c9f87be7bc93207c020681da60b7f9ab040974967cfbd1430879a"))
 
-        assertEquals(186_738_368L, AudioModelCatalog.SILMA_TTS_V1_VOCOS_PACK.sizeBytes)
+        // Legacy SILMA retired from HF downloads; flagship Audar Q8 remains pinned
+        assertEquals(788_900_352L, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sizeBytes)
         assertEquals(
-            "ab2b7ca20c1c9f87be7bc93207c020681da60b7f9ab040974967cfbd1430879a",
-            AudioModelCatalog.SILMA_TTS_V1_VOCOS_PACK.expectedSha256,
+            "32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b",
+            AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.expectedSha256,
         )
+        assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
     }
 
     @Test
     fun gapB06V5aFallbackPinsAndLegacyMigrationToV6b() {
-        val v5Trunk = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V5A_TRUNK_FILENAME }
-        assertEquals(12_168_454_144L, v5Trunk.sizeBytes)
-        assertEquals("5aaeb1299e89eca57b4537d9789237ab33acf9e2293c5c57d77b31c021891b78", v5Trunk.sha256)
-
-        val v5Dflash = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME }
-        assertEquals(275_714_048L, v5Dflash.sizeBytes)
-        assertEquals("99adf805c12945775cf376a589a4c587dddbff50035f04d429432af01ec32566", v5Dflash.sha256)
-
-        val v5Swift = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V5A_OVERLAY_FILENAME }
-        assertEquals(784_688_768L, v5Swift.sizeBytes)
-        assertEquals("2a6dcc46880e7e3a9d8e8900664ca45ae50eb737016bd365020abb133d854615", v5Swift.sha256)
-        assertEquals(116_584L, v5Swift.companionSizeBytes)
-        assertEquals("4ea760e4ef98f01778e5295e25188ff01385b69c1eee381b382a161a10a052de", v5Swift.companionSha256)
+        // Legacy V5-A & V4 retired from HF download catalog; local-disk migration banner to V6-B stays active
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME })
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_OVERLAY_FILENAME })
 
         val dir = tempFolder.newFolder("mig_v6b")
         val fV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
@@ -603,7 +595,7 @@ class ForensicAuditP0FixesUnitTest {
         assertFalse(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME in names)
         assertFalse(ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME in names)
         assertFalse(ModelCatalog.ENGRAM_I8_FILENAME in names)
-        assertFalse(AudioModelCatalog.SILMA_TTS_V1_VOCOS_PACK.recommended)
+        assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
         assertTrue(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
         assertTrue(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
         assertTrue(com.harmony.qwen4.ui.HarmonyUiState().neuralVoiceTtsEnabled)

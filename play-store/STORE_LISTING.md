@@ -40,7 +40,7 @@ Turn your flagship phone into a private local AI server for desktop or on-device
 • Snap photos via system camera (zero CAMERA permission) or attach PDFs, Office docs, EPUBs, code, photos, and short videos. Run generated HTML/CSS/JS/SVG in a zero-network sandbox (connect-src 'none').
 
 ### Full-Duplex Bilingual Voice & Opt-In Web Research
-• 100% On-Device Barge-In: interrupt mid-sentence with hardware AEC/NS and our 12 GB-safe Voice Bundle — Cohere Transcribe 2.0 Nano (Apache-2.0, 280.6 MiB; 2B Pro optional) + Audar-TTS-V1-Flash & NeuCodec Q8 (AudarAI Open v1.0 / Apache-2.0, 752.4 MiB, Arabic MSA/dialects + EN, 6 synthetic voices; 178.1 MiB SILMA fallback) — unmapped on close for 0 MB idle RAM (foreground-only mic with disclosure; zero cloud uploads).
+• 100% On-Device Barge-In: interrupt mid-sentence with hardware AEC/NS and our 12 GB-safe Voice Bundle — Cohere Transcribe 2.0 Nano (Apache-2.0, 280.6 MiB; 2B Pro optional on 16 GB devices) + Audar-TTS-V1-Flash & NeuCodec Q8 (AudarAI Open v1.0 / Apache-2.0, 752.4 MiB, Arabic MSA/dialects + EN, 6 synthetic voices) — unmapped on close for 0 MB idle RAM (foreground-only mic with disclosure; zero cloud uploads).
 • Opt-In Web Search & Deep Research (off by default behind consent), Offline Creative Studio (Slide-to-PPTX, Picture-to-Code), SQLite FTS5 + LSC FusedSearch, Incognito Chats, EN/AR RTL UI, Flag & Hide, and 1-tap wipe.
 
 ### Hardware & Storage Requirements (All-In-One Day-1 Suite)
@@ -93,7 +93,7 @@ Turn your flagship phone into a private local AI server for desktop or on-device
 • التقط صوراً عبر كاميرا النظام (بدون صلاحية CAMERA) أو أرفق ملفات PDF وOffice وEPUB والأكواد والصور ومقاطع الفيديو، مع معاينة ويب معزولة تماماً عن الإنترنت (connect-src 'none').
 
 ### المحادثة الصوتية الكاملة ثنائية الاتجاه والبحث الاختياري
-• مقاطعة فورية محلية 100%: تحدّث بالعربية والإنجليزية وقاطع الرد مع إلغاء صدى عتادي (AEC) وحزمة الصوت الآمنة لذاكرة 12 GB: Cohere Transcribe 2.0 Nano (Apache-2.0، ‏280.6 MiB؛ وخيار 2B Pro) + Audar-TTS-V1-Flash & NeuCodec (AudarAI Open v1.0 / Apache-2.0، ‏752.4 MiB، فصحى ولهجات عربية وإنجليزي، 6 أصوات اصطناعية، وبديل SILMA بحجم 178.1 MiB) مع تحرير فوري للذاكرة (صلاحية الميكروفون في الواجهة الأمامية فقط دون رفع سحابي).
+• مقاطعة فورية محلية 100%: تحدّث بالعربية والإنجليزية وقاطع الرد مع إلغاء صدى عتادي (AEC) وحزمة الصوت الآمنة لذاكرة 12 GB: Cohere Transcribe 2.0 Nano (Apache-2.0، ‏280.6 MiB؛ وخيار 2B Pro لأجهزة 16 GB) + Audar-TTS-V1-Flash & NeuCodec (AudarAI Open v1.0 / Apache-2.0، ‏752.4 MiB، فصحى ولهجات عربية وإنجليزي، 6 أصوات اصطناعية) مع تحرير فوري للذاكرة (صلاحية الميكروفون في الواجهة الأمامية فقط دون رفع سحابي).
 • بحث الويب والبحث العميق اختياريان بعد موافقتك الصريحة، مع الاستوديو الإبداعي (PPTX وكود ويب)، بحث LSC المحلي، المحادثات المخفية، ومسح فوري للبيانات بلمسة واحدة.
 
 ### متطلبات العتاد ومساحة التخزين (حزمة اليوم الأول الشاملة)

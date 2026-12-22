@@ -814,13 +814,9 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals("727be93d81550aaf71cfe105a47d59406d9c56acc41b79c8ff3576a533fe3bd2", fitqFast.sha256)
         assertFalse("dflash2_v6b_fitq_t4_hmx20 must be optional (non-recommended)", fitqFast.recommended)
 
-        // Legacy V5-A & V4 drafters remain available as non-recommended for backward compatibility
-        val v5aLegacy = ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_v5a_unified" }
-        val v4Legacy = ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_drafter" }
-        assertNotNull(v5aLegacy)
-        assertNotNull(v4Legacy)
-        assertFalse(v5aLegacy!!.recommended)
-        assertFalse(v4Legacy!!.recommended)
+        // Legacy V5-A & V4 drafters retired from HF catalog (only V6-B drafters remain)
+        assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_v5a_unified" })
+        assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_drafter" })
 
         // Default onboarding bundle & V6-B trunk pairing pick unified W4Q8 drafter even if FITQ-t4 appears first
         val bundle = ModelCatalog.defaultBundleArtifacts()
@@ -831,7 +827,7 @@ class WaveV31Mcp04Aud02Img01UnitTest {
             ModelCatalog.V6B_DFLASH2_FILENAME,
             ModelCatalog.resolveDrafterForTrunk(
                 ModelCatalog.V6B_TRUNK_FILENAME,
-                listOf(fitqFast, unified, v5aLegacy, v4Legacy),
+                listOf(fitqFast, unified),
             )?.filename,
         )
 
@@ -895,8 +891,8 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertFalse(teVisArt.recommended)
         assertEquals(listOf(vitArt, teVisArt), ImageModelCatalog.proVisionArtifacts)
 
-        // 3. ModelCatalog (EG-B5 DFly2 Zero-KV Long-Context Q4DY Drafters + all 6 Pro entries)
-        val expectedSix = mapOf(
+        // 3. ModelCatalog (EG-B5 DFly2 Primary Shisuiki v2 + all 5 active Pro entries; experimental Aktor 5L retired)
+        val expectedFive = mapOf(
             "cohere_transcribe_2_2b_q4q8.q4aud" to Pair(
                 1_279_792_000L,
                 "11f683dd2189843aeeb5f0c9e5782bc9e47e8a2143d1e4c503a085cbefd1f48f",
@@ -917,14 +913,10 @@ class WaveV31Mcp04Aud02Img01UnitTest {
                 243_388_416L,
                 "9c66febede7efa425c576f40db797025a3fdbcb02688b2a3dee1e136e6e48ce6",
             ),
-            "dfly2_aktor_qsa_5l_w4.q4d" to Pair(
-                202_956_800L,
-                "0c92587da7c5167340854fdc42f3023f038498e5d6652220df15ca8fe427577c",
-            ),
         )
 
         val defaultBundleFilenames = ModelCatalog.defaultBundleArtifacts().map { it.filename }.toSet()
-        for ((fname, sizeAndSha) in expectedSix) {
+        for ((fname, sizeAndSha) in expectedFive) {
             val art = ModelCatalog.defaultArtifacts.firstOrNull { it.filename == fname }
             assertNotNull("Expected pinned Pro artifact $fname in ModelCatalog.defaultArtifacts", art)
             assertEquals("Exact byte size mismatch for $fname", sizeAndSha.first, art!!.sizeBytes)
@@ -934,6 +926,7 @@ class WaveV31Mcp04Aud02Img01UnitTest {
             assertFalse("Optional Pro pack $fname MUST stay recommended=false", art.recommended)
             assertFalse("Day-1 All-In-One core bundle MUST NOT silently pull optional Pro pack $fname", fname in defaultBundleFilenames)
         }
+        assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.filename == ModelCatalog.DFLY2_AKTOR_QSA_5L_FILENAME })
 
         // Default V6-B drafter stays dflash2_harmony_v6b_ac_swift_w4q8.q4d, while long-context resolver picks Shisuiki v2
         assertEquals(
@@ -944,11 +937,10 @@ class WaveV31Mcp04Aud02Img01UnitTest {
             ModelCatalog.DFLY2_SHISUIKI_V2_HC3_FILENAME,
             ModelCatalog.resolveLongContextDfly2Drafter(ModelCatalog.defaultArtifacts)?.filename,
         )
-        assertEquals(
-            ModelCatalog.DFLY2_AKTOR_QSA_5L_FILENAME,
+        assertNull(
             ModelCatalog.resolveLongContextDfly2Drafter(
                 ModelCatalog.defaultArtifacts.filterNot { it.filename == ModelCatalog.DFLY2_SHISUIKI_V2_HC3_FILENAME },
-            )?.filename,
+            ),
         )
     }
 
