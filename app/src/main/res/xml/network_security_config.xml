@@ -2,11 +2,13 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <network-security-config>
     <!--
-        Play-proven LAN/Tailscale connectivity pattern (Home Assistant / Jellyfin):
-        Android OS-level cleartext is enabled so local RFC1918 LAN and Tailscale MCP
-        endpoints (@pc/@mac/@server on :8765/mcp) can connect, while Harmony's mandatory
-        OkHttp Interceptor + 3-tier DNS guard hard-blocks ALL cleartext HTTP to public
-        internet hosts/IPs and disables silent redirects (followRedirects=false).
+        Default-deny cleartext HTTP across the entire app (OWASP MASVS-NETWORK / Play Data Safety).
+        Cleartext HTTP is permitted strictly for explicit loopback hosts (localhost / 127.0.0.1)
+        used by Harmony's on-device local :engine server (127.0.0.1:8080) and local MCP server.
     -->
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
 </network-security-config>

@@ -878,14 +878,16 @@ class McpStreamableHttpClient(
 
     /**
      * Era 1 (`2026-07-28`): non-fatal `server/discover` probe. Returns `(endpoint, protocolVersion)`
-     * ONLY when the server explicitly implements `server/discover` and returns a valid result.
+     * ONLY when the server explicitly implements `server/discover` and returns a valid same-origin
+     * endpoint. Fails closed with [McpProtocolException] if a server attempts to redirect RPCs (and
+     * `Authorization` / custom headers) to a cross-origin URL.
      */
     private suspend fun probeServerDiscover2026(
         endpointUrl: String,
         auth: McpAuthorizationProvider,
         customHeaders: Map<String, String>,
     ): Pair<String, String>? {
-        return runCatching {
+        val resultObj = runCatching {
             val id = requestIdSeq.getAndIncrement()
             val payload = JSONObject()
                 .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
@@ -897,12 +899,18 @@ class McpStreamableHttpClient(
             val res = executePost(endpointUrl, normalizeKey(endpointUrl), payload, authHeader, customHeaders, includeSession = false)
             if (res.code !in 200..299 || res.body.isBlank()) return@runCatching null
             val obj = McpStreamableParser.extractJsonRpcResponse(res.contentType, res.body, id)
-            val r = obj.optJSONObject("result") ?: return@runCatching null
-            val ep = r.optString("endpoint", "").trim().ifBlank { endpointUrl }
-            val pv = r.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_2026)
-                .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_2026 }
-            ep to pv
-        }.getOrNull()
+            obj.optJSONObject("result")
+        }.getOrNull() ?: return null
+
+        val rawEp = resultObj.optString("endpoint", "").trim()
+        val ep = if (rawEp.isBlank()) {
+            endpointUrl
+        } else {
+            resolveSameOriginEndpoint(endpointUrl, rawEp)
+        }
+        val pv = resultObj.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_2026)
+            .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_2026 }
+        return ep to pv
     }
 
     /**
@@ -960,8 +968,12 @@ class McpStreamableHttpClient(
                         dataLines.clear()
                         currentEvent = ""
                         if (evName == "endpoint" && payload.isNotEmpty()) {
-                            val resolved = resolveRelativeEndpoint(sseUrl, payload)
-                            endpointFuture.complete(resolved)
+                            try {
+                                val resolved = resolveRelativeEndpoint(sseUrl, payload)
+                                endpointFuture.complete(resolved)
+                            } catch (t: Throwable) {
+                                endpointFuture.completeExceptionally(t)
+                            }
                         } else if (payload.startsWith("{")) {
                             runCatching { JSONObject(payload) }.getOrNull()?.let { obj ->
                                 val idObj = obj.opt("id")
@@ -1061,12 +1073,8 @@ class McpStreamableHttpClient(
         )
     }
 
-    private fun resolveRelativeEndpoint(sseUrl: String, relativeOrAbs: String): String {
-        val raw = relativeOrAbs.trim()
-        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw
-        val base = sseUrl.toHttpUrlOrNull() ?: return raw
-        return base.resolve(raw)?.toString() ?: raw
-    }
+    private fun resolveRelativeEndpoint(sseUrl: String, relativeOrAbs: String): String =
+        resolveSameOriginEndpoint(sseUrl, relativeOrAbs)
 
     suspend fun ensureInitialized(
         endpointUrl: String,
@@ -1746,6 +1754,41 @@ class McpStreamableHttpClient(
         private const val MAX_PAGINATION_PAGES = 16
         private const val MAX_SSE_RECONNECTS = 2
         private val FORBIDDEN_CUSTOM_HEADERS = setOf("host", "content-length", "transfer-encoding", "connection")
+
+        /**
+         * Strict RFC 6454 same-origin check (identical scheme, canonical host, effective port,
+         * and zero embedded credentials) preventing cross-origin endpoint redirection / SSRF
+         * from leaking `Authorization` or custom MCP headers.
+         */
+        fun isSameOrigin(baseUrl: String, candidateUrl: String): Boolean {
+            val base = baseUrl.trim().toHttpUrlOrNull() ?: return false
+            val cand = candidateUrl.trim().toHttpUrlOrNull() ?: return false
+            if (cand.username.isNotEmpty() || cand.password.isNotEmpty()) return false
+            return base.scheme.equals(cand.scheme, ignoreCase = true) &&
+                base.host.equals(cand.host, ignoreCase = true) &&
+                base.port == cand.port
+        }
+
+        /**
+         * Resolves a relative or absolute MCP endpoint advertisement against [baseUrl] and
+         * fails closed with [McpProtocolException] if the resolved target crosses scheme, host,
+         * or effective port boundaries.
+         */
+        fun resolveSameOriginEndpoint(baseUrl: String, candidateEndpoint: String): String {
+            val base = baseUrl.trim().toHttpUrlOrNull()
+                ?: throw McpProtocolException("Invalid base MCP endpoint URL: $baseUrl")
+            val raw = candidateEndpoint.trim()
+            if (raw.isEmpty()) return base.toString()
+            val resolved = base.resolve(raw)
+                ?: throw McpProtocolException("Rejected invalid MCP endpoint '$raw' advertised by $baseUrl")
+            val resolvedStr = resolved.toString()
+            if (!isSameOrigin(base.toString(), resolvedStr)) {
+                throw McpProtocolException(
+                    "Blocked cross-origin MCP endpoint '$resolvedStr' (must match origin ${base.scheme}://${base.host}:${base.port})",
+                )
+            }
+            return resolvedStr
+        }
     }
 }
 

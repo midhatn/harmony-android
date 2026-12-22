@@ -14,6 +14,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,6 +25,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -72,12 +74,21 @@ data class EndpointConfig(
         fun validateCustomUrl(url: String): String? {
             val u = url.trim()
             if (u.isBlank()) return "Enter an HTTPS OpenAI-compatible base URL (e.g., https://api.example.com/v1)."
-            val okHttps = u.startsWith("https://")
-            val okLoopback = u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:")
-            if (!okHttps && !okLoopback) {
-                return "Custom endpoints must use HTTPS (cleartext HTTP is restricted to 127.0.0.1 / localhost)."
+            val parsed = u.toHttpUrlOrNull()
+                ?: return "Invalid endpoint URL format. Enter a valid HTTPS URL (e.g., https://api.example.com/v1)."
+            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+                return "Custom endpoint URL must not include embedded credentials (userinfo)."
             }
-            return null
+            if (parsed.scheme == "https") {
+                return null
+            }
+            if (parsed.scheme == "http") {
+                val host = parsed.host.lowercase(Locale.ROOT)
+                if (host == "127.0.0.1" || host == "localhost") {
+                    return null
+                }
+            }
+            return "Custom endpoints must use HTTPS (cleartext HTTP is restricted to 127.0.0.1 / localhost)."
         }
     }
 }
@@ -169,18 +180,21 @@ class HarmonyApiClient {
     private val shortClient = OkHttpClient.Builder()
         .connectTimeout(500, TimeUnit.MILLISECONDS)
         .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .followSslRedirects(false)
         .build()
 
     private val prewarmClient = OkHttpClient.Builder()
         .connectTimeout(500, TimeUnit.MILLISECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
-    private val streamClient = OkHttpClient.Builder()
+    internal val streamClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS) // Long-running SSE generation stream
         .writeTimeout(30, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
     suspend fun fetchHealth(port: Int, apiKey: String = ""): EngineTelemetry? = withContext(Dispatchers.IO) {

@@ -22,6 +22,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
+import com.harmony.qwen4.ocr.WaraqaAssetExtractor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -139,45 +143,47 @@ class ModelDownloadWorker(
         }
 
         if (result.success) {
-            if (expectedRoleWire.isNotBlank()) {
-                val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
-                // Strict supplemental SHA-256 gate: fail loudly if DFlash2 draft SHA verification fails
-                if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
-                    val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
-                        filename = filename,
-                        role = expectedRole,
-                        expectedSha256 = expectedSha,
-                        actualSha256 = result.sha256,
-                        requirePinnedHash = true,
-                    )
-                    if (!shaGate.ok) {
-                        if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
-                        cancelDownloadNotification(applicationContext, notifId)
-                        DownloadProgressBus.update(
-                            DownloadTransferStatus(
-                                filename = filename,
-                                state = "FAILED",
-                                error = shaGate.errorMessage,
-                                backend = "workmanager",
-                            ),
-                        )
-                        return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to shaGate.errorMessage))
-                    }
-                }
-                val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
-                if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
-                    runCatching { destFile.delete() }
+            val expectedRole = if (expectedRoleWire.isNotBlank()) {
+                ModelRole.fromWire(expectedRoleWire, filename)
+            } else {
+                ModelRole.fromWire("", filename)
+            }
+            // Strict supplemental SHA-256 gate: fail loudly if DFlash2 draft SHA verification fails
+            if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+                val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
+                    filename = filename,
+                    role = expectedRole,
+                    expectedSha256 = expectedSha,
+                    actualSha256 = result.sha256,
+                    requirePinnedHash = true,
+                )
+                if (!shaGate.ok) {
+                    if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
                     cancelDownloadNotification(applicationContext, notifId)
                     DownloadProgressBus.update(
                         DownloadTransferStatus(
                             filename = filename,
                             state = "FAILED",
-                            error = check.errorMessage,
+                            error = shaGate.errorMessage,
                             backend = "workmanager",
                         ),
                     )
-                    return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to check.errorMessage))
+                    return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to shaGate.errorMessage))
                 }
+            }
+            val check = validateDownloadedArtifact(destFile, expectedRole)
+            if (!check.valid) {
+                runCatching { destFile.delete() }
+                cancelDownloadNotification(applicationContext, notifId)
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "FAILED",
+                        error = check.errorMessage,
+                        backend = "workmanager",
+                    ),
+                )
+                return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to check.errorMessage))
             }
             DownloadProgressBus.update(
                 DownloadTransferStatus(
@@ -247,7 +253,184 @@ class ModelDownloadWorker(
                 KEY_SIZE_BYTES to artifact.sizeBytes,
                 KEY_SHA256 to artifact.sha256,
                 KEY_DEST_SUBDIR to destSubdir,
+                KEY_EXPECTED_ROLE to artifact.role.wire,
             )
+        }
+
+        /**
+         * Fail-closed post-download binary validator invoked by BOTH [ModelDownloadWorker] and
+         * [ModelTransferJobService] for official catalog downloads and BYOM downloads alike.
+         * Always enforces [HarmonyBinaryValidator] engine-binary lock (`\x7fELF`, `.so`, `.dex`, `.apk`)
+         * and container magic-byte checks across every [ModelRole] plus companion `.json` manifests.
+         */
+        fun validateDownloadedArtifact(
+            destFile: File,
+            expectedRole: ModelRole,
+        ): HarmonyBinaryValidator.ValidationResult {
+            val fileName = destFile.name
+            if (HarmonyBinaryValidator.isBlockedEngineFilename(fileName)) {
+                return HarmonyBinaryValidator.validateBytes(ByteArray(0), fileName, expectedRole)
+            }
+            if (!destFile.isFile || !destFile.canRead() || destFile.length() <= 0L) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Downloaded artifact is missing, unreadable, or empty: $fileName",
+                )
+            }
+            val prefix = runCatching {
+                val buf = ByteArray(128)
+                FileInputStream(destFile).use { fis ->
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = fis.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off == buf.size) buf else buf.copyOf(off)
+                }
+            }.getOrElse {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Failed reading header from $fileName: ${it.message}",
+                )
+            }
+            if (prefix.size < 4) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Downloaded artifact too small (< 4 bytes): $fileName",
+                )
+            }
+            val magic = ByteBuffer.wrap(prefix, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            if (magic == HarmonyBinaryValidator.MAGIC_ELF) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    magicTag = "ELF",
+                    errorMessage = HarmonyBinaryValidator.ENGINE_LOCK_ERROR,
+                    isBlockedEngineBinary = true,
+                )
+            }
+            // Companion manifest JSONs (e.g. .q4sc.json, .q4img.json, .q4aud.json, mllm_tokenizer.json)
+            if (fileName.endsWith(".json", ignoreCase = true)) {
+                val trimmed = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                return if (trimmed.startsWith("{")) {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = true,
+                        detectedRole = expectedRole,
+                        magicTag = "JSON",
+                        badgeLabel = "Companion Manifest JSON ($fileName)",
+                    )
+                } else {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = false,
+                        errorMessage = "Invalid JSON manifest header in $fileName",
+                    )
+                }
+            }
+            return when (expectedRole) {
+                ModelRole.TRUNK,
+                ModelRole.ENGRAM,
+                ModelRole.TOKENIZER,
+                ModelRole.DFLASH2,
+                ModelRole.VISION,
+                ModelRole.IMAGE_PACK,
+                -> HarmonyBinaryValidator.validateFile(destFile, expectedRole)
+
+                ModelRole.OVERLAY -> {
+                    val check = HarmonyBinaryValidator.validateFile(destFile, ModelRole.OVERLAY)
+                    if (!check.valid &&
+                        !check.isBlockedEngineBinary &&
+                        !check.isRawGguf &&
+                        check.badgeLabel.contains("missing .q4sc.json")
+                    ) {
+                        check.copy(valid = true)
+                    } else {
+                        check
+                    }
+                }
+
+                ModelRole.AUDIO_PACK -> {
+                    if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
+                        return HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Audio pack must use .q4aud container extension: $fileName",
+                        )
+                    }
+                    val hdr = AudioModelCatalog.parseQ4auHeader(prefix)
+                    if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = AudioModelCatalog.Q4AU_MAGIC,
+                            badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4AU audio container header in $fileName",
+                        )
+                    }
+                }
+
+                ModelRole.OCR_PACK -> {
+                    if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
+                        return HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "OCR pack must use .q4ocr container extension: $fileName",
+                        )
+                    }
+                    val ok = WaraqaAssetExtractor.hasQ4OcrMagic(prefix, prefix.size)
+                    if (ok) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.OCR_PACK,
+                            magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
+                            badgeLabel = "Q4OCR Pack",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4OCR container header in $fileName",
+                        )
+                    }
+                }
+
+                ModelRole.REFLEX -> {
+                    if (!fileName.endsWith(".q4rf", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Reflex (.q4rf) artifact header or extension: $fileName",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.REFLEX,
+                            magicTag = "Q4RF",
+                            badgeLabel = "Tier-0 Reflex (.q4rf)",
+                        )
+                    }
+                }
+
+                ModelRole.PROFILE -> {
+                    if (!fileName.endsWith(".q4p", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Routing Profile (.q4p) artifact: $fileName",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4P",
+                            badgeLabel = "Routing Profile (.q4p)",
+                        )
+                    }
+                }
+
+                ModelRole.OTHER -> HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Unsupported artifact role for binary file: $fileName",
+                )
+            }
         }
 
         fun buildCustomInputData(
@@ -474,10 +657,27 @@ class ModelTransferJobService : JobService() {
 
             if (res.success) {
                 var validationFailedMsg: String? = null
-                if (expectedRoleWire.isNotBlank()) {
-                    val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
-                    val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
-                    if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
+                val expectedRole = if (expectedRoleWire.isNotBlank()) {
+                    ModelRole.fromWire(expectedRoleWire, filename)
+                } else {
+                    ModelRole.fromWire("", filename)
+                }
+                if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+                    val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
+                        filename = filename,
+                        role = expectedRole,
+                        expectedSha256 = expectedSha,
+                        actualSha256 = res.sha256,
+                        requirePinnedHash = true,
+                    )
+                    if (!shaGate.ok) {
+                        if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
+                        validationFailedMsg = shaGate.errorMessage
+                    }
+                }
+                if (validationFailedMsg == null) {
+                    val check = ModelDownloadWorker.validateDownloadedArtifact(destFile, expectedRole)
+                    if (!check.valid) {
                         runCatching { destFile.delete() }
                         validationFailedMsg = check.errorMessage
                     }
@@ -554,6 +754,18 @@ class ModelTransferJobService : JobService() {
     companion object {
         fun jobIdFor(filename: String): Int = 7100 + (ModelCatalog.sanitizeFilename(filename).hashCode() and 0x3FF)
 
+        fun buildTransferMetadata(artifact: ModelArtifact): Map<String, String> = buildMap {
+            put(ModelDownloadWorker.KEY_URL, artifact.downloadUrl)
+            put(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
+            put(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
+            put(ModelDownloadWorker.KEY_EXPECTED_ROLE, artifact.role.wire)
+            when (artifact.role) {
+                ModelRole.IMAGE_PACK -> put(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+                ModelRole.AUDIO_PACK -> put(ModelDownloadWorker.KEY_DEST_SUBDIR, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+                else -> Unit
+            }
+        }
+
         fun scheduleUserInitiatedTransfer(
             context: Context,
             artifact: ModelArtifact,
@@ -569,6 +781,7 @@ class ModelTransferJobService : JobService() {
                     putString(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
                     putLong(ModelDownloadWorker.KEY_SIZE_BYTES, artifact.sizeBytes)
                     putString(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
+                    putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, artifact.role.wire)
                     when (artifact.role) {
                         ModelRole.IMAGE_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
                         ModelRole.AUDIO_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, AudioModelCatalog.AUDIO_MODELS_SUBDIR)

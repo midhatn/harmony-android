@@ -217,22 +217,33 @@ object McpNetworkSecurityGuard {
     fun isPrivateLanOrTailscaleAddress(addr: InetAddress): Boolean {
         if (addr.isLoopbackAddress || addr.isSiteLocalAddress) return true
         if (addr is Inet4Address) {
-            val b = addr.address
-            val o0 = b[0].toInt() and 0xFF
-            val o1 = b[1].toInt() and 0xFF
-            return o0 == 127 ||
-                o0 == 10 ||
-                (o0 == 172 && o1 in 16..31) ||
-                (o0 == 192 && o1 == 168) ||
-                (o0 == 100 && o1 in 64..127) // Tailscale CGNAT 100.64.0.0/10
+            return isPrivateLanOrTailscaleIpv4Bytes(addr.address, 0)
         }
         if (addr is Inet6Address) {
             val b = addr.address
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            if (b.size == 16 &&
+                (0 until 10).all { b[it] == 0.toByte() } &&
+                b[10] == 0xFF.toByte() &&
+                b[11] == 0xFF.toByte()
+            ) {
+                return isPrivateLanOrTailscaleIpv4Bytes(b, 12)
+            }
             val first = b[0].toInt() and 0xFF
             // IPv6 ULA fc00::/7 (includes Tailscale fd7a:115c:a1e0::/48)
             return (first and 0xFE) == 0xFC
         }
         return false
+    }
+
+    private fun isPrivateLanOrTailscaleIpv4Bytes(b: ByteArray, offset: Int): Boolean {
+        val o0 = b[offset].toInt() and 0xFF
+        val o1 = b[offset + 1].toInt() and 0xFF
+        return o0 == 127 ||
+            o0 == 10 ||
+            (o0 == 172 && o1 in 16..31) ||
+            (o0 == 192 && o1 == 168) ||
+            (o0 == 100 && o1 in 64..127) // Tailscale CGNAT 100.64.0.0/10
     }
 
     fun isNonPublicAddress(addr: InetAddress): Boolean =
@@ -250,6 +261,113 @@ object McpNetworkSecurityGuard {
         val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
         if (isLoopbackHostname(h) || h.endsWith(".local") || h.endsWith(".ts.net")) return true
         return McpPolicyFirewall.isLoopbackOrPrivateHost(h)
+    }
+
+    /**
+     * Checks whether [host] is a literal IP address (IPv4 or IPv6, zero DNS lookups) whose
+     * address falls in loopback, RFC1918, Tailscale CGNAT, link-local, unspecified, or multicast space.
+     */
+    fun isLiteralNonPublicIp(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        if (h.isEmpty()) return false
+        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
+        val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
+        if (!isLiteralIpv4 && !isLiteralIpv6) return false
+        val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return true
+        return isNonPublicAddress(addr)
+    }
+
+    /**
+     * Strict browser `Origin` / local-server `Host` private-LAN matcher: permits loopback,
+     * literal RFC1918/Tailscale/ULA IP addresses, and `*.ts.net`, while explicitly REJECTING
+     * wildcard `*.local` origins (preventing `https://studio.harmony.local` or arbitrary `.local`
+     * origins from bypassing Origin/Host checks in LAN mode).
+     */
+    fun isPrivateLanOrTailscaleOriginHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        if (h.isEmpty()) return false
+        if (isLoopbackHostname(h)) return true
+        if (h.endsWith(".local") || h == "local") return false
+        if (h.length > ".ts.net".length && h.endsWith(".ts.net")) return true
+        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
+        val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
+        if (isLiteralIpv4 || isLiteralIpv6) {
+            val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return false
+            return isPrivateLanOrTailscaleAddress(addr)
+        }
+        return false
+    }
+
+    /**
+     * Validates an HTTP `Origin` header for local MCP server CORS / DNS-rebinding defense.
+     * Wildcard `*.local` origins are NEVER trusted (even when [allowPrivateLan] is enabled).
+     */
+    fun isAllowedOrigin(
+        originHeader: String,
+        allowPrivateLan: Boolean,
+        explicitAllowedOrigins: Set<String> = emptySet(),
+    ): Boolean {
+        val clean = originHeader.trim()
+        if (clean.isEmpty() || clean.equals("null", ignoreCase = true)) return false
+        if (explicitAllowedOrigins.any { it.trim().equals(clean, ignoreCase = true) }) return true
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]").orEmpty()
+        if (host.isEmpty()) return false
+        if (isLoopbackHostname(host)) return true
+        if (allowPrivateLan && isPrivateLanOrTailscaleOriginHost(host)) return true
+        return false
+    }
+
+    /**
+     * Infers the required [McpNetworkTier] from an MCP server URL so public internet servers
+     * are strictly isolated in [McpNetworkTier.PUBLIC_HTTPS] and can never pivot into loopback
+     * or private LAN targets via OAuth metadata or redirects.
+     */
+    fun inferNetworkTierForEndpoint(rawUrl: String): McpNetworkTier {
+        val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return McpNetworkTier.PUBLIC_HTTPS
+        val host = parsed.host
+        return if (isPrivateOrTailscaleHostname(host) || isLiteralNonPublicIp(host)) {
+            McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE
+        } else {
+            McpNetworkTier.PUBLIC_HTTPS
+        }
+    }
+
+    /**
+     * Synchronous pre-flight URL validator enforcing [tier] isolation before any HTTP request
+     * is issued (rejects userinfo, cleartext HTTP on `PUBLIC_HTTPS`, and loopback/private/LAN/
+     * link-local/`.local`/`.ts.net` targets when operating in [McpNetworkTier.PUBLIC_HTTPS]).
+     */
+    fun validateUrlForNetworkTier(rawUrl: String, tier: McpNetworkTier) {
+        val parsed = rawUrl.trim().toHttpUrlOrNull()
+            ?: throw IOException("Invalid MCP/OAuth URL: $rawUrl")
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            throw IOException("Rejected URL containing embedded credentials (userinfo): ${parsed.host}")
+        }
+        val scheme = parsed.scheme.lowercase(Locale.ROOT)
+        val host = parsed.host
+        when (tier) {
+            McpNetworkTier.PUBLIC_HTTPS -> {
+                if (scheme != "https") {
+                    throw IOException("PUBLIC_HTTPS tier blocked cleartext '$scheme://' endpoint '$rawUrl'")
+                }
+                if (isPrivateOrTailscaleHostname(host) || isLiteralNonPublicIp(host)) {
+                    throw IOException("PUBLIC_HTTPS tier blocked private/loopback/LAN target '$host' ($rawUrl)")
+                }
+            }
+            McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE -> {
+                if (scheme == "http" && !isPrivateOrTailscaleHostname(host) && !isLiteralNonPublicIp(host)) {
+                    throw IOException("Cleartext HTTP blocked to public host '$host'; use HTTPS for remote endpoints.")
+                }
+            }
+            McpNetworkTier.EXPLICIT_LOOPBACK -> {
+                if (!isLoopbackHostname(host)) {
+                    throw IOException("EXPLICIT_LOOPBACK tier blocked non-loopback host '$host'")
+                }
+            }
+        }
     }
 
     fun validateResolvedAddresses(
@@ -388,8 +506,26 @@ class McpOAuthPkceClient(
     ),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val publicHttpsClient: OkHttpClient by lazy {
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = httpClient.dns)
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(publicDns)
+            .addInterceptor(McpTransportSecurityInterceptor(tier = McpNetworkTier.PUBLIC_HTTPS, dns = publicDns))
+            .build()
+    }
 
-    suspend fun discoverProtectedResource(mcpEndpointUrl: String): McpProtectedResourceMetadata = withContext(Dispatchers.IO) {
+    private fun clientForTier(tier: McpNetworkTier): OkHttpClient = when (tier) {
+        McpNetworkTier.PUBLIC_HTTPS -> publicHttpsClient
+        else -> httpClient
+    }
+
+    suspend fun discoverProtectedResource(
+        mcpEndpointUrl: String,
+        networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(mcpEndpointUrl),
+    ): McpProtectedResourceMetadata = withContext(Dispatchers.IO) {
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(mcpEndpointUrl, networkTier)
         val parsed = mcpEndpointUrl.trim().toHttpUrlOrNull()
             ?: throw IOException("Invalid MCP endpoint URL: $mcpEndpointUrl")
         val origin = "${parsed.scheme}://${parsed.host}:${parsed.port}"
@@ -401,11 +537,13 @@ class McpOAuthPkceClient(
             add("$origin/.well-known/oauth-protected-resource")
         }
 
+        val activeClient = clientForTier(networkTier)
         var lastError = "Protected resource metadata not found"
         for (url in candidates) {
+            McpNetworkSecurityGuard.validateUrlForNetworkTier(url, networkTier)
             val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
             val body = runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                activeClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) resp.body?.string() else {
                         lastError = "HTTP ${resp.code} from $url"
                         null
@@ -422,7 +560,10 @@ class McpOAuthPkceClient(
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val s = arr.optString(i, "").trim()
-                        if (s.isNotEmpty()) servers += s
+                        if (s.isNotEmpty()) {
+                            McpNetworkSecurityGuard.validateUrlForNetworkTier(s, networkTier)
+                            servers += s
+                        }
                     }
                 }
                 val scopes = mutableListOf<String>()
@@ -443,7 +584,11 @@ class McpOAuthPkceClient(
         throw IOException("OAuth protected-resource discovery failed: $lastError")
     }
 
-    suspend fun discoverAuthorizationServer(authServerBaseUrl: String): McpAuthServerMetadata = withContext(Dispatchers.IO) {
+    suspend fun discoverAuthorizationServer(
+        authServerBaseUrl: String,
+        networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(authServerBaseUrl),
+    ): McpAuthServerMetadata = withContext(Dispatchers.IO) {
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(authServerBaseUrl, networkTier)
         val parsed = authServerBaseUrl.trim().toHttpUrlOrNull()
             ?: throw IOException("Invalid OAuth authorization server URL: $authServerBaseUrl")
         val origin = "${parsed.scheme}://${parsed.host}:${parsed.port}"
@@ -456,11 +601,13 @@ class McpOAuthPkceClient(
             add("$origin/.well-known/oauth-authorization-server")
         }
 
+        val activeClient = clientForTier(networkTier)
         var lastError = "Authorization server metadata not found"
         for (url in candidates) {
+            McpNetworkSecurityGuard.validateUrlForNetworkTier(url, networkTier)
             val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
             val body = runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                activeClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) resp.body?.string() else {
                         lastError = "HTTP ${resp.code} from $url"
                         null
@@ -484,12 +631,23 @@ class McpOAuthPkceClient(
                 if (tokenEp.isEmpty()) {
                     throw IOException("Authorization server metadata missing token_endpoint")
                 }
+                val authEp = obj.optString("authorization_endpoint", "").trim()
+                val regEp = obj.optString("registration_endpoint", "").trim()
+                val pairEp = obj.optString("pairing_endpoint", "").trim()
+                val issuer = obj.optString("issuer", authServerBaseUrl).ifBlank { authServerBaseUrl }
+
+                // Enforce network tier isolation on every advertised OAuth endpoint (anti-SSRF!)
+                McpNetworkSecurityGuard.validateUrlForNetworkTier(tokenEp, networkTier)
+                if (authEp.isNotEmpty()) McpNetworkSecurityGuard.validateUrlForNetworkTier(authEp, networkTier)
+                if (regEp.isNotEmpty()) McpNetworkSecurityGuard.validateUrlForNetworkTier(regEp, networkTier)
+                if (pairEp.isNotEmpty()) McpNetworkSecurityGuard.validateUrlForNetworkTier(pairEp, networkTier)
+
                 return@withContext McpAuthServerMetadata(
-                    issuer = obj.optString("issuer", authServerBaseUrl).ifBlank { authServerBaseUrl },
-                    authorizationEndpoint = obj.optString("authorization_endpoint", "").trim(),
+                    issuer = issuer,
+                    authorizationEndpoint = authEp,
                     tokenEndpoint = tokenEp,
-                    registrationEndpoint = obj.optString("registration_endpoint", "").trim(),
-                    pairingEndpoint = obj.optString("pairing_endpoint", "").trim(),
+                    registrationEndpoint = regEp,
+                    pairingEndpoint = pairEp,
                     codeChallengeMethodsSupported = methods.ifEmpty { listOf("S256") },
                     clientIdMetadataDocumentSupported = obj.optBoolean("client_id_metadata_document_supported", false),
                 )
@@ -502,7 +660,9 @@ class McpOAuthPkceClient(
         registrationEndpoint: String,
         clientName: String = "Harmony Android",
         redirectUri: String = DEFAULT_REDIRECT_URI,
+        networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(registrationEndpoint),
     ): String = withContext(Dispatchers.IO) {
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(registrationEndpoint, networkTier)
         val bodyJson = JSONObject().apply {
             put("client_name", clientName)
             put("redirect_uris", JSONArray().put(redirectUri))
@@ -515,7 +675,7 @@ class McpOAuthPkceClient(
             .header("Accept", "application/json")
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        clientForTier(networkTier).newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw IOException("Dynamic client registration failed (HTTP ${resp.code}): ${raw.take(200)}")
@@ -545,14 +705,15 @@ class McpOAuthPkceClient(
         clientName: String = "Harmony Android",
         redirectUri: String = DEFAULT_REDIRECT_URI,
         deviceId: String = "",
+        networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(mcpEndpointUrl),
     ): McpOAuthTokenBundle = withContext(Dispatchers.IO) {
         val cleanPin = pairingPin.trim()
         require(isValidPairingPin(cleanPin)) { "Pairing PIN must be exactly 6 digits." }
 
-        val prm = discoverProtectedResource(mcpEndpointUrl)
+        val prm = discoverProtectedResource(mcpEndpointUrl, networkTier = networkTier)
         val authServerUrl = prm.authorizationServers.firstOrNull()
             ?: throw IOException("No authorization_servers advertised by $mcpEndpointUrl")
-        val asm = discoverAuthorizationServer(authServerUrl)
+        val asm = discoverAuthorizationServer(authServerUrl, networkTier = networkTier)
 
         val directPairUrl = asm.pairingEndpoint.ifBlank {
             "${asm.issuer.ifBlank { authServerUrl }.trimEnd('/')}/oauth/pair"
@@ -564,13 +725,14 @@ class McpOAuthPkceClient(
             deviceId = deviceId,
             tokenEndpoint = asm.tokenEndpoint,
             explicitPairingEndpointAdvertised = asm.pairingEndpoint.isNotBlank(),
+            networkTier = networkTier,
         )
         if (directBundle != null) {
             return@withContext directBundle
         }
 
         val clientId = if (asm.registrationEndpoint.isNotBlank()) {
-            registerDynamicClient(asm.registrationEndpoint, clientName, redirectUri)
+            registerDynamicClient(asm.registrationEndpoint, clientName, redirectUri, networkTier = networkTier)
         } else {
             "harmony-android-mcp"
         }
@@ -593,8 +755,10 @@ class McpOAuthPkceClient(
             pin = cleanPin,
             resource = prm.resource,
             scope = requestedScope,
+            networkTier = networkTier,
         )
 
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(asm.tokenEndpoint, networkTier)
         val tokenForm = FormBody.Builder()
             .add("grant_type", "authorization_code")
             .add("code", authCode)
@@ -612,7 +776,7 @@ class McpOAuthPkceClient(
             .post(tokenForm)
             .build()
 
-        httpClient.newCall(tokenReq).execute().use { resp ->
+        clientForTier(networkTier).newCall(tokenReq).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw IOException("OAuth token exchange failed (HTTP ${resp.code}): ${raw.take(240)}")
@@ -642,8 +806,10 @@ class McpOAuthPkceClient(
         deviceId: String,
         tokenEndpoint: String,
         explicitPairingEndpointAdvertised: Boolean,
+        networkTier: McpNetworkTier,
     ): McpOAuthTokenBundle? {
         if (pairEndpoint.isBlank()) return null
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(pairEndpoint, networkTier)
         val bodyJson = JSONObject().apply {
             put("pin", pin)
             put("client_name", clientName.ifBlank { "Harmony Android" })
@@ -655,7 +821,7 @@ class McpOAuthPkceClient(
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        return httpClient.newCall(req).execute().use { resp ->
+        return clientForTier(networkTier).newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             when {
                 resp.isSuccessful -> {
@@ -680,10 +846,14 @@ class McpOAuthPkceClient(
         }
     }
 
-    suspend fun refreshAccessToken(current: McpOAuthTokenBundle): McpOAuthTokenBundle = withContext(Dispatchers.IO) {
+    suspend fun refreshAccessToken(
+        current: McpOAuthTokenBundle,
+        networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(current.tokenEndpoint),
+    ): McpOAuthTokenBundle = withContext(Dispatchers.IO) {
         if (current.refreshToken.isBlank() || current.tokenEndpoint.isBlank()) {
             throw IOException("Cannot refresh OAuth token: missing refresh_token or token_endpoint")
         }
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(current.tokenEndpoint, networkTier)
         val form = FormBody.Builder()
             .add("grant_type", "refresh_token")
             .add("refresh_token", current.refreshToken)
@@ -698,7 +868,7 @@ class McpOAuthPkceClient(
             .post(form)
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        clientForTier(networkTier).newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw IOException("OAuth token refresh failed (HTTP ${resp.code}): ${raw.take(240)}")
@@ -721,7 +891,9 @@ class McpOAuthPkceClient(
         pin: String,
         resource: String,
         scope: String,
+        networkTier: McpNetworkTier,
     ): String {
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(authEndpoint, networkTier)
         val form = FormBody.Builder()
             .add("response_type", "code")
             .add("client_id", clientId)
@@ -742,7 +914,7 @@ class McpOAuthPkceClient(
             .post(form)
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        clientForTier(networkTier).newCall(req).execute().use { resp ->
             if (resp.code in 300..399) {
                 val loc = resp.header("Location").orEmpty()
                 val parsed = loc.toHttpUrlOrNull()

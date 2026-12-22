@@ -15,12 +15,18 @@ import androidx.work.WorkManager
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.engine.HarmonyEngineService
+import com.harmony.qwen4.ocr.WaraqaAssetExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class LocalModelFile(
@@ -241,9 +247,15 @@ class ModelRepository(private val context: Context) {
         if (!ModelCatalog.isAllowedDownloadUrl(artifact.downloadUrl)) {
             throw IllegalArgumentException("Untrusted URL rejected: ${artifact.downloadUrl}")
         }
-        // Automatically enqueue companion manifest (e.g. .q4sc.json alongside .q4sc) when missing
+        // Automatically enqueue companion manifest (e.g. .q4sc.json, .q4img.json, .q4aud.json)
+        // in the exact subdirectory matching its preserved parent role when missing.
         artifact.companionArtifact?.let { comp ->
-            val compDest = File(modelsDir, comp.filename)
+            val compDir = when (comp.role) {
+                ModelRole.IMAGE_PACK -> ImageModelCatalog.imageModelsDir(context)
+                ModelRole.AUDIO_PACK -> AudioModelCatalog.audioModelsDir(context).apply { mkdirs() }
+                else -> modelsDir
+            }
+            val compDest = File(compDir, comp.filename)
             if ((!compDest.isFile || compDest.length() <= 0L) && ModelCatalog.isAllowedDownloadUrl(comp.downloadUrl)) {
                 enqueueSingleDownload(comp, preferUidt = preferUidt, wifiOnly = wifiOnly)
             }
@@ -317,8 +329,8 @@ class ModelRepository(private val context: Context) {
                     freed += sz
                 }
             }
-            // Also clean any leftover .part / .part.meta for this pack file
-            for (suffix in listOf(".part", ".part.meta")) {
+            // Also clean any companion manifest (.json) and leftover .part / .part.meta for this pack file
+            for (suffix in listOf(".json", ".part", ".part.meta")) {
                 val pf = File(imageDir, "$fname$suffix")
                 if (pf.isFile) {
                     freed += pf.length()
@@ -528,23 +540,14 @@ class ModelRepository(private val context: Context) {
         val safeId = CustomModelProfile.sanitizeProfileId(profileId)
         if (safeId.isBlank()) return false
         val target = File(customModelsRootDir, safeId)
-        val canonicalTarget = runCatching { target.canonicalFile }.getOrElse { target }
-        val canonicalRoot = runCatching { customModelsRootDir.canonicalFile }.getOrElse { customModelsRootDir }
-        if (!canonicalTarget.path.startsWith(canonicalRoot.path) || canonicalTarget == canonicalRoot) {
+        if (!isContainedPath(customModelsRootDir, target, allowEqualRoot = false)) {
             return false
         }
-        return canonicalTarget.deleteRecursively()
+        return runCatching { target.canonicalFile.deleteRecursively() }.getOrDefault(false)
     }
 
     suspend fun verifyFileSha256(file: File, expectedSha256: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        if (!file.isFile) return@withContext false to "File not found"
-        val actual = ResumableHttpDownloader.computeSha256(file)
-        val norm = expectedSha256.trim().lowercase()
-        if (norm.length == 64) {
-            (actual == norm) to actual
-        } else {
-            true to actual
-        }
+        verifyFileSha256Sync(file, expectedSha256)
     }
 
     suspend fun importFromSafUri(
@@ -570,8 +573,46 @@ class ModelRepository(private val context: Context) {
             }
 
             val safeName = ModelCatalog.sanitizeFilename(displayName)
+            if (HarmonyBinaryValidator.isBlockedEngineFilename(safeName)) {
+                return@withContext Result.failure(SecurityException(HarmonyBinaryValidator.ENGINE_LOCK_ERROR))
+            }
+
             val destFile = File(modelsDir, safeName)
             val tmpFile = File(modelsDir, "$safeName.import.tmp")
+            if (!isContainedPath(modelsDir, destFile, allowEqualRoot = false)) {
+                return@withContext Result.failure(SecurityException("Rejected path outside models directory: $safeName"))
+            }
+
+            val siblingJsonExists = if (safeName.lowercase(Locale.ROOT).endsWith(".q4sc")) {
+                val s = File(modelsDir, "$safeName.json")
+                s.isFile && s.length() > 0L
+            } else {
+                false
+            }
+
+            // 1. Fail-closed header magic-byte peek BEFORE copying multi-GB files
+            val peekStream = cr.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalStateException("Unable to open selected document"))
+            val peekBytes = peekStream.use { ins ->
+                val pBuf = ByteArray(896)
+                var off = 0
+                while (off < pBuf.size) {
+                    val n = ins.read(pBuf, off, pBuf.size - off)
+                    if (n <= 0) break
+                    off += n
+                }
+                if (off == pBuf.size) pBuf else pBuf.copyOf(off)
+            }
+            val peekValidation = validateSafImportBytes(
+                headerBytes = peekBytes,
+                fileName = safeName,
+                siblingJsonExists = siblingJsonExists,
+            )
+            if (!peekValidation.valid) {
+                return@withContext Result.failure(
+                    SecurityException(peekValidation.errorMessage.ifBlank { "Rejected invalid model artifact: $safeName" }),
+                )
+            }
 
             if (totalSize > 0L && !getStorageSummary().hasRoomFor(totalSize)) {
                 return@withContext Result.failure(
@@ -598,6 +639,15 @@ class ModelRepository(private val context: Context) {
                 }
             }
 
+            // 2. Post-copy TOCTOU re-validation on the written file before publishing into modelsDir
+            val finalValidation = validateSafImportFile(tmpFile, logicalFileName = safeName, siblingJsonExists = siblingJsonExists)
+            if (!finalValidation.valid) {
+                runCatching { tmpFile.delete() }
+                return@withContext Result.failure(
+                    SecurityException(finalValidation.errorMessage.ifBlank { "Rejected invalid model artifact: $safeName" }),
+                )
+            }
+
             if (destFile.exists()) destFile.delete()
             if (!tmpFile.renameTo(destFile)) {
                 tmpFile.copyTo(destFile, overwrite = true)
@@ -610,11 +660,10 @@ class ModelRepository(private val context: Context) {
     }
 
     fun deleteLocalFile(file: File): Boolean {
-        val canonical = runCatching { file.canonicalFile }.getOrElse { file }
-        val base = runCatching { modelsDir.canonicalFile }.getOrElse { modelsDir }
-        if (!canonical.path.startsWith(base.path)) {
+        if (!isContainedPath(modelsDir, file, allowEqualRoot = false)) {
             return false
         }
+        val canonical = runCatching { file.canonicalFile }.getOrElse { return false }
         val meta = File(canonical.parentFile, "${canonical.name}.part.meta")
         if (meta.isFile) meta.delete()
         if (canonical.name.endsWith(".q4sc", ignoreCase = true)) {
@@ -772,6 +821,222 @@ class ModelRepository(private val context: Context) {
     companion object {
         const val WORK_TAG_MODEL_DL = "harmony_model_download"
         const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
+        private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
+
+        /**
+         * Separator-bounded canonical path containment check preventing sibling-prefix escapes
+         * (e.g., `/data/.../models_evil/secret` MUST NOT match root `/data/.../models`).
+         */
+        fun isContainedPath(
+            rootDir: File,
+            candidateFile: File,
+            allowEqualRoot: Boolean = false,
+        ): Boolean {
+            val canonicalRoot = runCatching { rootDir.canonicalFile }.getOrElse { return false }
+            val canonicalTarget = runCatching { candidateFile.canonicalFile }.getOrElse { return false }
+            if (canonicalTarget == canonicalRoot) return allowEqualRoot
+            val rootPrefix = if (canonicalRoot.path.endsWith(File.separator)) {
+                canonicalRoot.path
+            } else {
+                canonicalRoot.path + File.separator
+            }
+            return canonicalTarget.path.startsWith(rootPrefix)
+        }
+
+        /**
+         * Fail-closed SHA-256 verification: rejects missing files, blank hashes, non-64-char
+         * hashes, and non-hex strings instead of returning `true` on invalid expected hashes.
+         */
+        fun verifyFileSha256Sync(file: File, expectedSha256: String): Pair<Boolean, String> {
+            if (!file.isFile) return false to "File not found"
+            val actual = ResumableHttpDownloader.computeSha256(file)
+            val norm = expectedSha256.trim().lowercase(Locale.ROOT)
+            if (!SHA256_HEX_64_RE.matches(norm)) {
+                return false to actual
+            }
+            val matched = MessageDigest.isEqual(
+                actual.toByteArray(Charsets.US_ASCII),
+                norm.toByteArray(Charsets.US_ASCII),
+            )
+            return matched to actual
+        }
+
+        /**
+         * Fail-closed SAF import header & filename validator enforcing [HarmonyBinaryValidator]
+         * engine-binary locks (`\x7fELF`, `.so`, `.apk`, `.dex`) and exact container magics.
+         */
+        fun validateSafImportBytes(
+            headerBytes: ByteArray,
+            fileName: String,
+            siblingJsonExists: Boolean = false,
+        ): HarmonyBinaryValidator.ValidationResult {
+            val safeName = ModelCatalog.sanitizeFilename(fileName)
+            if (HarmonyBinaryValidator.isBlockedEngineFilename(safeName)) {
+                return HarmonyBinaryValidator.validateBytes(ByteArray(0), safeName, ModelRole.TRUNK)
+            }
+            if (headerBytes.size < 4) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "File too small (< 4 bytes) to be a valid Harmony model artifact: $safeName",
+                )
+            }
+            val magic = ByteBuffer.wrap(headerBytes, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            if (magic == HarmonyBinaryValidator.MAGIC_ELF) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    magicTag = "ELF",
+                    errorMessage = HarmonyBinaryValidator.ENGINE_LOCK_ERROR,
+                    isBlockedEngineBinary = true,
+                )
+            }
+            val lower = safeName.lowercase(Locale.ROOT)
+            if (lower.endsWith(".q4sc.json") ||
+                lower.endsWith(".q4img.json") ||
+                lower.endsWith(".q4aud.json") ||
+                lower == "mllm_tokenizer.json" ||
+                lower == "flux2_qwen3_tokenizer.json"
+            ) {
+                val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                return if (trimmed.startsWith("{")) {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.fromWire("", safeName),
+                        magicTag = "JSON",
+                        badgeLabel = "Companion Manifest JSON ($safeName)",
+                    )
+                } else {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = false,
+                        errorMessage = "Invalid JSON manifest header in $safeName",
+                    )
+                }
+            }
+
+            val inferredRole = ModelRole.fromWire("", safeName)
+            return when (inferredRole) {
+                ModelRole.TRUNK,
+                ModelRole.ENGRAM,
+                ModelRole.TOKENIZER,
+                ModelRole.DFLASH2,
+                ModelRole.VISION,
+                ModelRole.IMAGE_PACK,
+                -> HarmonyBinaryValidator.validateBytes(
+                    headerBytes = headerBytes,
+                    fileName = safeName,
+                    expectedRole = inferredRole,
+                    siblingJsonExists = siblingJsonExists,
+                )
+
+                ModelRole.OVERLAY -> {
+                    val res = HarmonyBinaryValidator.validateBytes(
+                        headerBytes = headerBytes,
+                        fileName = safeName,
+                        expectedRole = ModelRole.OVERLAY,
+                        siblingJsonExists = siblingJsonExists,
+                    )
+                    if (!res.valid && !res.isBlockedEngineBinary && !res.isRawGguf && lower.endsWith(".q4sc")) {
+                        res.copy(valid = true)
+                    } else {
+                        res
+                    }
+                }
+
+                ModelRole.AUDIO_PACK -> {
+                    val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
+                    if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = AudioModelCatalog.Q4AU_MAGIC,
+                            badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4AU audio container header in $safeName",
+                        )
+                    }
+                }
+
+                ModelRole.OCR_PACK -> {
+                    if (WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.OCR_PACK,
+                            magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
+                            badgeLabel = "Q4OCR Pack",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4OCR container header in $safeName",
+                        )
+                    }
+                }
+
+                ModelRole.REFLEX -> {
+                    if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                        HarmonyBinaryValidator.validateBytes(headerBytes, safeName, ModelRole.TRUNK)
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.REFLEX,
+                            magicTag = "Q4RF",
+                            badgeLabel = "Tier-0 Reflex (.q4rf)",
+                        )
+                    }
+                }
+
+                ModelRole.PROFILE -> {
+                    if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                        HarmonyBinaryValidator.validateBytes(headerBytes, safeName, ModelRole.TRUNK)
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4P",
+                            badgeLabel = "Routing Profile (.q4p)",
+                        )
+                    }
+                }
+
+                ModelRole.OTHER -> HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Unsupported model file format: $safeName",
+                )
+            }
+        }
+
+        fun validateSafImportFile(
+            file: File,
+            logicalFileName: String = file.name,
+            siblingJsonExists: Boolean = false,
+        ): HarmonyBinaryValidator.ValidationResult {
+            if (!file.isFile || !file.canRead() || file.length() <= 0L) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Imported file is missing, unreadable, or empty: $logicalFileName",
+                )
+            }
+            val prefix = runCatching {
+                val buf = ByteArray(896)
+                FileInputStream(file).use { fis ->
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = fis.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off == buf.size) buf else buf.copyOf(off)
+                }
+            }.getOrElse {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Failed reading imported file header: ${it.message}",
+                )
+            }
+            return validateSafImportBytes(prefix, logicalFileName, siblingJsonExists)
+        }
 
         /**
          * Resolves generation-consistent local artifacts for engine startup:

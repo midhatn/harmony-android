@@ -19,7 +19,6 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
@@ -470,6 +469,33 @@ class McpLocalServerHandler(
         val cleanPath = path.substringBefore('?').trimEnd('/').ifBlank { "/" }
         val normalizedHeaders = headers.entries.associate { (k, v) -> k.lowercase(Locale.ROOT) to v }
 
+        // DNS-Rebinding Protection (MCP 2025-11-25 & 2026-07-28) enforced on ALL endpoints (including /health):
+        // 1. Require non-empty Host header and validate against loopback (or private LAN IP/Tailnet when LAN mode is enabled).
+        val hostHeader = normalizedHeaders["host"].orEmpty().trim()
+        val lanAllowed = lanExposureProvider()
+        if (hostHeader.isEmpty() || !isAllowedHostHeader(hostHeader, lanAllowed)) {
+            return McpHttpResponse(
+                statusCode = 403,
+                statusReason = "Forbidden",
+                bodyBytes = JSONObject()
+                    .put("error", "Forbidden: rejected missing or unrecognized Host header '$hostHeader' (DNS-rebinding protection)")
+                    .toString()
+                    .toByteArray(Charsets.UTF_8),
+            )
+        }
+        // 2. Validate Origin header strictly whenever present (reject non-loopback/unrecognized/wildcard .local Origins with 403).
+        val originHeader = normalizedHeaders["origin"].orEmpty().trim()
+        if (originHeader.isNotEmpty() && !isAllowedOriginHeader(originHeader, lanAllowed, allowedOriginsProvider())) {
+            return McpHttpResponse(
+                statusCode = 403,
+                statusReason = "Forbidden",
+                bodyBytes = JSONObject()
+                    .put("error", "Forbidden: rejected unrecognized Origin '$originHeader' (DNS-rebinding protection)")
+                    .toString()
+                    .toByteArray(Charsets.UTF_8),
+            )
+        }
+
         if (method.equals("GET", ignoreCase = true) && cleanPath == "/health") {
             val health = JSONObject()
                 .put("status", "ok")
@@ -481,33 +507,6 @@ class McpLocalServerHandler(
 
         if (cleanPath != "/mcp") {
             return jsonErrorHttp(404, "Not Found", -32004, "Unknown endpoint '$cleanPath'; use POST /mcp")
-        }
-
-        // DNS-Rebinding Protection (MCP 2025-11-25 & 2026-07-28):
-        // 1. Validate Host header against loopback (or private LAN/Tailscale when LAN mode is enabled).
-        val hostHeader = normalizedHeaders["host"].orEmpty().trim()
-        val lanAllowed = lanExposureProvider()
-        if (hostHeader.isNotEmpty() && !isAllowedHostHeader(hostHeader, lanAllowed)) {
-            return McpHttpResponse(
-                statusCode = 403,
-                statusReason = "Forbidden",
-                bodyBytes = JSONObject()
-                    .put("error", "Forbidden: rejected unrecognized Host header '$hostHeader' (DNS-rebinding protection)")
-                    .toString()
-                    .toByteArray(Charsets.UTF_8),
-            )
-        }
-        // 2. Validate Origin header strictly whenever present (reject non-loopback/unrecognized Origins with 403).
-        val originHeader = normalizedHeaders["origin"].orEmpty().trim()
-        if (originHeader.isNotEmpty() && !isAllowedOriginHeader(originHeader, lanAllowed, allowedOriginsProvider())) {
-            return McpHttpResponse(
-                statusCode = 403,
-                statusReason = "Forbidden",
-                bodyBytes = JSONObject()
-                    .put("error", "Forbidden: rejected unrecognized Origin '$originHeader' (DNS-rebinding protection)")
-                    .toString()
-                    .toByteArray(Charsets.UTF_8),
-            )
         }
 
         // Enforce Bearer token authentication whenever required or configured
@@ -932,16 +931,17 @@ class McpLocalServerHandler(
 
     private suspend fun requireLocalControlConfirmation(
         toolName: String,
-        args: JSONObject,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
         summary: String,
         block: suspend () -> McpToolCallResult,
     ): McpToolCallResult {
-        val explicitConfirmed = args.optBoolean("confirmed", false)
+        // Fail closed whenever no interactive on-device confirmation callback is bound:
+        // NEVER trust caller-supplied JSON flags such as args["confirmed"]!
         val confirmCb = localControlConfirmCallback
         val approved = if (confirmCb != null) {
             runCatching { confirmCb.invoke(toolName, redactSecrets(summary)) }.getOrDefault(false)
         } else {
-            explicitConfirmed
+            false
         }
         if (!approved) {
             val payload = JSONObject()
@@ -1105,7 +1105,7 @@ class McpLocalServerHandler(
             val hostOnly = extractHostFromHostHeader(hostHeader)
             if (hostOnly.isEmpty()) return false
             if (McpNetworkSecurityGuard.isLoopbackHostname(hostOnly)) return true
-            if (allowPrivateLan && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(hostOnly)) return true
+            if (allowPrivateLan && McpNetworkSecurityGuard.isPrivateLanOrTailscaleOriginHost(hostOnly)) return true
             return false
         }
 
@@ -1113,19 +1113,11 @@ class McpLocalServerHandler(
             originHeader: String,
             allowPrivateLan: Boolean,
             explicitAllowedOrigins: Set<String> = emptySet(),
-        ): Boolean {
-            val clean = originHeader.trim()
-            if (clean.isEmpty() || clean.equals("null", ignoreCase = true)) return false
-            if (explicitAllowedOrigins.any { it.trim().equals(clean, ignoreCase = true) }) return true
-            val uri = runCatching { URI(clean) }.getOrNull() ?: return false
-            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-            if (scheme != "http" && scheme != "https") return false
-            val host = uri.host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]").orEmpty()
-            if (host.isEmpty()) return false
-            if (McpNetworkSecurityGuard.isLoopbackHostname(host)) return true
-            if (allowPrivateLan && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(host)) return true
-            return false
-        }
+        ): Boolean = McpNetworkSecurityGuard.isAllowedOrigin(
+            originHeader = originHeader,
+            allowPrivateLan = allowPrivateLan,
+            explicitAllowedOrigins = explicitAllowedOrigins,
+        )
     }
 }
 
@@ -1210,7 +1202,19 @@ class McpLocalHttpServer(
             val input = BufferedInputStream(sock.getInputStream(), 8192)
             val output = sock.getOutputStream()
 
-            val requestLine = readAsciiLine(input) ?: return
+            val requestLine = try {
+                readAsciiLine(input)
+            } catch (e: HeaderLineTooLargeException) {
+                writeHttpResponse(
+                    output,
+                    McpHttpResponse(
+                        431,
+                        "Request Header Fields Too Large",
+                        bodyBytes = JSONObject().put("error", e.message ?: "Request line too large").toString().toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                return
+            } ?: return
             val parts = requestLine.trim().split(' ')
             if (parts.size < 2) {
                 writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
@@ -1221,16 +1225,58 @@ class McpLocalHttpServer(
 
             val headers = linkedMapOf<String, String>()
             var headerCount = 0
+            var sawHostHeader = false
+            var sawHeaderTerminator = false
             while (headerCount < MAX_HEADERS) {
-                val line = readAsciiLine(input) ?: break
-                if (line.isEmpty()) break
+                val line = try {
+                    readAsciiLine(input)
+                } catch (e: HeaderLineTooLargeException) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            431,
+                            "Request Header Fields Too Large",
+                            bodyBytes = JSONObject().put("error", e.message ?: "Header line exceeds byte cap").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
+                } ?: break
+                if (line.isEmpty()) {
+                    sawHeaderTerminator = true
+                    break
+                }
                 val colon = line.indexOf(':')
                 if (colon > 0) {
                     val k = line.substring(0, colon).trim()
                     val v = line.substring(colon + 1).trim()
+                    if (k.equals("Host", ignoreCase = true)) {
+                        if (sawHostHeader) {
+                            writeHttpResponse(
+                                output,
+                                McpHttpResponse(
+                                    400,
+                                    "Bad Request",
+                                    bodyBytes = JSONObject().put("error", "Duplicate Host header rejected").toString().toByteArray(Charsets.UTF_8),
+                                ),
+                            )
+                            return
+                        }
+                        sawHostHeader = true
+                    }
                     headers[k] = v
                 }
                 headerCount++
+            }
+            if (!sawHeaderTerminator && headerCount >= MAX_HEADERS) {
+                writeHttpResponse(
+                    output,
+                    McpHttpResponse(
+                        431,
+                        "Request Header Fields Too Large",
+                        bodyBytes = JSONObject().put("error", "Too many HTTP headers (max $MAX_HEADERS)").toString().toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                return
             }
 
             val transferEncoding = headers.entries
@@ -1293,13 +1339,20 @@ class McpLocalHttpServer(
         val buf = ByteArrayOutputStream(128)
         var b = input.read()
         if (b == -1) return null
-        while (b != -1 && buf.size() < MAX_HEADER_LINE_BYTES) {
+        while (b != -1) {
             if (b == '\n'.code) break
-            if (b != '\r'.code) buf.write(b)
+            if (b != '\r'.code) {
+                if (buf.size() >= MAX_HEADER_LINE_BYTES) {
+                    throw HeaderLineTooLargeException("HTTP header line exceeds $MAX_HEADER_LINE_BYTES byte cap")
+                }
+                buf.write(b)
+            }
             b = input.read()
         }
         return buf.toString(Charsets.ISO_8859_1.name())
     }
+
+    private class HeaderLineTooLargeException(message: String) : IOException(message)
 
     private class ChunkPayloadTooLargeException(message: String) : IOException(message)
 
