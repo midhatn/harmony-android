@@ -14,6 +14,7 @@ import com.harmony.qwen4.data.ThermalRetryPolicy
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1428,6 +1429,15 @@ class HardwareLeaseScheduler(
                     }
                 }
             }
+        } catch (te: TimeoutCancellationException) {
+            activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
+            errorMessage = te.message?.takeIf { it.isNotBlank() } ?: "Pipeline stage timed out before completing"
+            abortedPhase = ImageGenPhase.FAILED
+            blackboard.abortedReason = errorMessage
+            blackboard.abortedPhase = abortedPhase
+            if (!leaseMachine.isFaultLatched) {
+                leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+            }
         } catch (ce: CancellationException) {
             activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
             activeCancelled.set(true)
@@ -1569,6 +1579,8 @@ class HardwareLeaseScheduler(
         leaseMachine.transitionTo(HardwareLeaseState.RUNNING_EPHEMERAL)
         return try {
             block(remTimeoutMs)
+        } catch (te: TimeoutCancellationException) {
+            onError("Stage ${stage.stageId} timed out after ${(remTimeoutMs / 1000L).coerceAtLeast(1L)}s")
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {

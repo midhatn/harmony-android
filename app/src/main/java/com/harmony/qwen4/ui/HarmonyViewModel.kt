@@ -4537,12 +4537,90 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val idx = state.messages.indexOfFirst { it.id == assistantMessageId }
         if (idx <= 0) return
         val prefix = state.messages.subList(0, idx)
-        val targetSeq = state.messages[idx].seq
-        val freshAssistant = ChatMessage(seq = targetSeq, role = "assistant")
+        val targetAssistant = state.messages[idx]
+        val targetSeq = targetAssistant.seq
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
         val convTitle = state.activeConversationTitle
-        val updatedHistory = prefix + freshAssistant
         val clearCompaction = state.compactedUpToSeq >= targetSeq
+        val lastUser = prefix.lastOrNull()?.takeIf { it.role == "user" }
+        val priorMessagesBeforeUser = if (lastUser != null) prefix.dropLast(1) else prefix
+        val priorGenRef = priorMessagesBeforeUser
+            .lastOrNull { it.generatedImageRefs.isNotEmpty() && !it.redacted }
+            ?.generatedImageRefs?.lastOrNull()
+        val retryImgIntent = if (lastUser != null) {
+            ImageOrchestrator.detectUserImageIntent(
+                prompt = lastUser.content,
+                hasAttachedPhoto = lastUser.attachments.isNotEmpty() || lastUser.mediaRefs.isNotEmpty(),
+                latestGeneratedImageRef = priorGenRef,
+            )
+        } else {
+            null
+        }
+        if (lastUser != null && shouldRouteRegenerateToImagePipeline(
+                targetHadImageState = targetAssistant.imageGenState != null || targetAssistant.generatedImageRefs.isNotEmpty(),
+                detectedImageIntent = retryImgIntent != null,
+            )
+        ) {
+            val isArUi = resolveIsArabic(state.appLanguage)
+            val imgSafety = ContentSafetyFilter.evaluateImageRequest(
+                rawUserPrompt = lastUser.content,
+                rewrittenPrompt = "",
+                isPhotoEdit = retryImgIntent?.isEdit == true,
+                isArabicUi = isArUi,
+            )
+            if (!state.isIncognito) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        historyStore.deleteMessagesFromSeq(convId, targetSeq)
+                        if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
+                    }
+                }
+            }
+            if (!imgSafety.allowed) {
+                val safeRefusal = ChatMessage(
+                    seq = targetSeq,
+                    role = "assistant",
+                    content = imgSafety.refusalMessage,
+                    hasAnswerStarted = true,
+                )
+                val updatedHistory = prefix + safeRefusal
+                _ui.update {
+                    it.copy(
+                        activeConversationId = convId,
+                        messages = updatedHistory,
+                        compactedSummary = if (clearCompaction) "" else it.compactedSummary,
+                        compactedUpToSeq = if (clearCompaction) -1 else it.compactedUpToSeq,
+                        isGenerating = false,
+                        engineStatusBanner = "",
+                    )
+                }
+                if (!state.isIncognito) {
+                    persistIncrementalTurn(convId, convTitle, listOf(safeRefusal), updatedHistory)
+                }
+                return
+            }
+            if (clearCompaction) {
+                _ui.update { it.copy(compactedSummary = "", compactedUpToSeq = -1) }
+            }
+            startConversationalImageGeneration(
+                convId = convId,
+                convTitle = convTitle,
+                sessionMemorySnapshot = state.activeMemorySnapshot,
+                snapshotToPersist = null,
+                priorMessages = priorMessagesBeforeUser,
+                userMsg = lastUser,
+                rawPrompt = lastUser.content,
+                aspectRatio = retryImgIntent?.aspectRatio ?: targetAssistant.generatedImageAspect.ifBlank { "1:1" },
+                referenceMediaRef = retryImgIntent?.referenceMediaRef ?: lastUser.mediaRefs.firstOrNull(),
+                isPhotoEdit = retryImgIntent?.isEdit == true,
+                isIncognito = state.isIncognito,
+                clearComposer = false,
+                clearPendingAttachments = false,
+            )
+            return
+        }
+        val freshAssistant = ChatMessage(seq = targetSeq, role = "assistant")
+        val updatedHistory = prefix + freshAssistant
         _ui.update {
             it.copy(
                 activeConversationId = convId,
@@ -5883,7 +5961,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             defaultSteps = effectiveSteps,
             requiredMemMb = installedPack.requiredRamMb,
             includePromptDrafting = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
-            enableArabicTypographyHarmonizer = _ui.value.arabicTypographyHarmonizerEnabled,
+            enableArabicTypographyHarmonizer = shouldEnableArabicTypographyHarmonizer(
+                settingEnabled = _ui.value.arabicTypographyHarmonizerEnabled,
+                rawPrompt = rawPrompt,
+                expectedArabicText = blackboard.expectedArabicText,
+            ),
             enableMingPromptEnhance = (enableMingPromptEnhanceOverride ?: _ui.value.mingPromptEnhanceEnabled) && !isPhotoEdit,
             transparentRgba = _ui.value.imageTransparentRgbaEnabled,
             readThermalPolicy = {
@@ -8258,6 +8340,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 AgentMode.OFF
             else -> requestedMode
         }
+
+        /**
+         * Only schedule Arabic HarfBuzz reference-card / Waraqa verification stages when the user's
+         * prompt actually requests Arabic lettering — avoids misleading "Preparing Arabic typography
+         * reference…" and "Verifying Arabic lettering…" steps on pure English image prompts (`#26`).
+         */
+        internal fun shouldEnableArabicTypographyHarmonizer(
+            settingEnabled: Boolean,
+            rawPrompt: String,
+            expectedArabicText: String = "",
+        ): Boolean {
+            if (!settingEnabled) return false
+            if (expectedArabicText.isNotBlank()) return true
+            return ArabicPromptTypographyParser.parseAndRewrite(rawPrompt).hasRequestedArabicText
+        }
+
+        /**
+         * Retry (`regenerateFrom`) on an image-generation turn must re-enter the image pipeline
+         * instead of sending "Generate an image of..." to the text chat endpoint (`#26`).
+         */
+        internal fun shouldRouteRegenerateToImagePipeline(
+            targetHadImageState: Boolean,
+            detectedImageIntent: Boolean,
+        ): Boolean = targetHadImageState || detectedImageIntent
 
         /**
          * Avoids issuing a generic web search (e.g. querying DuckDuckGo for `"Summarize this document..."`)

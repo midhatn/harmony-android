@@ -810,4 +810,103 @@ class QaEnginePipelineHardeningUnitTest {
             .substringBefore("fun isActiveNetworkMetered()")
         assertTrue(dlCompleteSection.contains("refreshAudioPacksStatus()"))
     }
+
+    @Test
+    fun hardwareLeaseSchedulerReportsStageTimeoutAsFailureNotUserCancellation() = runBlocking {
+        val exec = object : HardwareLeaseExecutor {
+            override fun readThermalAndBattery() = ThermalAndBatterySnapshot(
+                thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+                thermalHeadroom30s = 0.9f,
+                batteryPercent = 90,
+                isCharging = false,
+            )
+            override fun readMemAvailableMb(): Long = 8_000L
+            override suspend fun suspendEngine(isIncognito: Boolean): Boolean = true
+            override suspend fun awaitEphemeralWorkerDeath(workerProcessSuffix: String): Boolean = true
+            override suspend fun resumeEngine(isIncognito: Boolean): Boolean = true
+            override suspend fun runLlmStage(
+                stage: AgentStage.LlmStage,
+                messages: List<WireChatMessage>,
+                blackboard: PipelineBlackboard,
+            ): String = "{}"
+
+            override suspend fun runEphemeralImageBatch(
+                jobs: List<ImageRenderJob>,
+                blackboard: PipelineBlackboard,
+                onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
+            ): List<ImageRenderSlotResult> {
+                delay(500L)
+                return emptyList()
+            }
+        }
+        val scheduler = HardwareLeaseScheduler(exec)
+        val stage = AgentStage.ImageT2iStage(
+            stageId = "render_timeout_test",
+            stepTitleEn = "Creating image…",
+            stepTitleAr = "جاري إنشاء الصورة…",
+            requiredMemMb = 512L,
+            timeoutMs = 50L,
+            slotsProvider = {
+                listOf(
+                    ImageRenderJob(
+                        slotId = "slot_1",
+                        prompt = "a red apple",
+                        aspectRatio = "1:1",
+                        width = 512,
+                        height = 512,
+                        steps = 4,
+                    ),
+                )
+            },
+        )
+        val res = scheduler.run(
+            stages = listOf(stage),
+            blackboard = PipelineBlackboard(scheduler.nextRunId(), "a red apple", false, false),
+        )
+        assertFalse("Timed-out image stage must not succeed", res.success)
+        assertFalse("TimeoutCancellationException must NOT be misreported as user cancellation", res.cancelled)
+        assertEquals(ImageGenPhase.FAILED, res.abortedPhase)
+        assertTrue(
+            "Error message must explain the timeout, got: ${res.errorMessage}",
+            res.errorMessage.contains("timed out", ignoreCase = true),
+        )
+        assertEquals(HardwareLeaseState.IDLE, scheduler.leaseMachine.state)
+    }
+
+    @Test
+    fun englishImagePromptsSkipArabicTypographyStagesAndRetryRoutesBackToImagePipeline() {
+        assertFalse(
+            "Pure English prompt must not schedule Arabic typography reference stages",
+            HarmonyViewModel.shouldEnableArabicTypographyHarmonizer(
+                settingEnabled = true,
+                rawPrompt = "Generate an image of a red apple on a white wooden table",
+            ),
+        )
+        assertTrue(
+            "Prompt with Arabic text must keep Arabic typography harmonizer enabled",
+            HarmonyViewModel.shouldEnableArabicTypographyHarmonizer(
+                settingEnabled = true,
+                rawPrompt = "Poster saying \"مرحبا بكم\" in gold calligraphy",
+            ),
+        )
+        assertFalse(
+            "Disabled setting must keep Arabic typography harmonizer off even with Arabic text",
+            HarmonyViewModel.shouldEnableArabicTypographyHarmonizer(
+                settingEnabled = false,
+                rawPrompt = "Poster saying \"مرحبا بكم\"",
+            ),
+        )
+
+        val englishStages = ImageOrchestrator.buildImageStudioPipeline(
+            includePromptDrafting = false,
+            enableArabicTypographyHarmonizer = false,
+            renderArabicReferenceCard = { _, _, _, _ -> "/tmp/ref.png" },
+        )
+        assertFalse(englishStages.any { it.stageId == "arabic_ref_card_render" })
+        assertFalse(englishStages.any { it.stageId == "arabic_f2_ocr_verify" })
+
+        assertTrue(HarmonyViewModel.shouldRouteRegenerateToImagePipeline(targetHadImageState = true, detectedImageIntent = false))
+        assertTrue(HarmonyViewModel.shouldRouteRegenerateToImagePipeline(targetHadImageState = false, detectedImageIntent = true))
+        assertFalse(HarmonyViewModel.shouldRouteRegenerateToImagePipeline(targetHadImageState = false, detectedImageIntent = false))
+    }
 }
