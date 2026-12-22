@@ -270,15 +270,31 @@ class OnboardingEngramChoiceV072UnitTest {
     @Test
     fun v5aManifestDefaultBundleAlwaysIncludesVisionUnifiedDrafterAndChosenEngram() {
         val v5aCatalog = ModelCatalog.defaultArtifacts.map { art ->
-            when (art.filename) {
-                ModelCatalog.V6B_TRUNK_FILENAME,
-                ModelCatalog.V4_TRUNK_FILENAME,
-                -> art.copy(recommended = false)
-                ModelCatalog.V5A_TRUNK_FILENAME -> art.copy(recommended = true, sha256 = "a".repeat(64))
-                ModelCatalog.V5A_DFLASH2_FILENAME -> art.copy(recommended = true, sha256 = "b".repeat(64))
-                else -> art
-            }
-        }
+            if (art.filename == ModelCatalog.V6B_TRUNK_FILENAME) art.copy(recommended = false) else art
+        } + listOf(
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "trunk_v5a_synthetic",
+                name = "V5-A Test Trunk",
+                filename = ModelCatalog.V5A_TRUNK_FILENAME,
+                role = ModelRole.TRUNK,
+                sizeBytes = ModelCatalog.V5A_TRUNK_SIZE_BYTES,
+                sha256 = "a".repeat(64),
+                description = "Synthetic V5-A manifest entry for migration coverage.",
+                recommended = true,
+                generation = com.harmony.qwen4.models.ModelGeneration.V5A,
+            ),
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "dflash2_v5a_synthetic",
+                name = "V5-A Test Drafter",
+                filename = ModelCatalog.V5A_DFLASH2_FILENAME,
+                role = ModelRole.DFLASH2,
+                sizeBytes = ModelCatalog.V5A_DFLASH2_SIZE_BYTES,
+                sha256 = "b".repeat(64),
+                description = "Synthetic V5-A drafter for migration coverage.",
+                recommended = true,
+                generation = com.harmony.qwen4.models.ModelGeneration.V5A,
+            ),
+        )
         for (choice in listOf(EngramChoice.Q4_FAST, EngramChoice.I8_MAX)) {
             val bundle = ModelCatalog.defaultBundleArtifacts(engramChoice = choice, catalog = v5aCatalog)
             assertEquals(13, bundle.size) // V5-A trunk (no V6-B W2 LM-Head) + All-In-One Day-1 modalities

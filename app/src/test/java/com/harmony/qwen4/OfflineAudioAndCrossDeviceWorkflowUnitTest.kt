@@ -143,14 +143,14 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         )
         assertEquals(24_000, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sampleRateHz)
         assertEquals(2, AudioModelKind.SILMA_TTS_V1_VOCOS.headerCode)
-        assertEquals("silma_tts_v1_vocos_q8.q4aud", AudioModelCatalog.SILMA_TTS_V1_VOCOS_PACK.filename)
+        assertEquals("silma_tts_v1_vocos_q8.q4aud", AudioModelCatalog.LEGACY_SILMA_TTS_Q8_FILENAME)
 
         val dir = Files.createTempDirectory("harmony_audio_catalog_test").toFile()
         try {
             val nanoFile = File(dir, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.filename)
             val audarOfficialFile = File(dir, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename)
             val audarByomFile = File(dir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME)
-            val silmaOfficialFile = File(dir, AudioModelCatalog.SILMA_TTS_V1_VOCOS_PACK.filename)
+            val silmaOfficialFile = File(dir, AudioModelCatalog.LEGACY_SILMA_TTS_Q8_FILENAME)
             val silmaLegacyFile = File(dir, AudioModelCatalog.LEGACY_SILMA_TTS_FILENAME)
             nanoFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000, nFft = 512))
             audarOfficialFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000, nMelBins = 0, nFft = 1920, hopLength = 480))
@@ -167,8 +167,8 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
                 "Official Audar Q8 filename with non-matching SHA-256 MUST fail pinned digest check",
                 AudioModelCatalog.validateTtsPackFile(audarOfficialFile).valid,
             )
-            assertFalse(
-                "Official SILMA Q8 filename with non-matching SHA-256 MUST fail pinned digest check",
+            assertTrue(
+                "Legacy BYOM SILMA Q8 file stays accepted locally via header validation",
                 AudioModelCatalog.validateTtsPackFile(silmaOfficialFile).valid,
             )
 
@@ -251,7 +251,7 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue(fallbackInstalled.ttsValid)
             assertEquals(legacyQwen3File, fallbackInstalled.asrPackFile)
             assertEquals(AudioModelKind.QWEN3_ASR_06B, fallbackInstalled.asrModelKind)
-            assertEquals(silmaLegacyFile, fallbackInstalled.ttsPackFile)
+            assertEquals(silmaOfficialFile, fallbackInstalled.ttsPackFile)
             assertEquals(AudioModelKind.SILMA_TTS_V1_VOCOS, fallbackInstalled.ttsModelKind)
         } finally {
             dir.deleteRecursively()

@@ -1051,17 +1051,19 @@ class HarmonyAppUnitTest {
         assertEquals(ModelRole.OVERLAY, ModelRole.fromWire("", "swift_attn_overlay_v4.q4sc"))
         assertEquals("Reasoning Overlay (.q4sc)", ModelRole.OVERLAY.label)
 
-        // Built-in default catalog includes optional Swift-Qwen4 overlay with verified companion .q4sc.json
-        val swift = ModelCatalog.defaultArtifacts.firstOrNull { it.role == ModelRole.OVERLAY }
+        // Built-in default catalog includes optional Swift-Qwen4 V6-B overlay with verified companion .q4sc.json
+        val swift = ModelCatalog.defaultArtifacts.firstOrNull {
+            it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true)
+        }
         assertNotNull(swift)
-        assertEquals("swift_attn_overlay_v4.q4sc", swift!!.filename)
-        assertEquals(1_088_552_960L, swift.sizeBytes)
+        assertEquals(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME, swift!!.filename)
+        assertEquals(ModelCatalog.V6B_SWIFT_OVERLAY_SIZE_BYTES, swift.sizeBytes)
         assertFalse(swift.required)
         assertFalse(swift.recommended)
         val comp = swift.companionArtifact
         assertNotNull(comp)
-        assertEquals("swift_attn_overlay_v4.q4sc.json", comp!!.filename)
-        assertEquals(101_119L, comp.sizeBytes)
+        assertEquals("${ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME}.json", comp!!.filename)
+        assertEquals(ModelCatalog.V6B_SWIFT_COMPANION_SIZE_BYTES, comp.sizeBytes)
         assertTrue(ModelCatalog.isAllowedDownloadUrl(comp.downloadUrl))
 
         // Default 1-tap All-In-One onboarding bundle excludes optional Swift reasoning overlays while
@@ -1239,22 +1241,28 @@ class HarmonyAppUnitTest {
         assertEquals(ModelGeneration.V4, ModelCatalog.detectGeneration(ModelCatalog.V4_DFLASH2_FILENAME))
         assertEquals(ModelGeneration.SHARED, ModelCatalog.detectGeneration("engram_page4k_q4.q4e2"))
 
-        // Generation-matched catalog resolution
+        // Generation-matched catalog resolution (with synthetic legacy manifest entries)
+        val syntheticLegacyCatalog = ModelCatalog.defaultArtifacts + listOf(
+            com.harmony.qwen4.models.ModelArtifact("ov_v5a", "V5-A Swift", ModelCatalog.V5A_OVERLAY_FILENAME, ModelRole.OVERLAY, 1L, "", "", generation = ModelGeneration.V5A),
+            com.harmony.qwen4.models.ModelArtifact("ov_v4", "V4 Swift", ModelCatalog.V4_OVERLAY_FILENAME, ModelRole.OVERLAY, 1L, "", "", generation = ModelGeneration.V4),
+            com.harmony.qwen4.models.ModelArtifact("df_v5a", "V5-A DFlash2", ModelCatalog.V5A_DFLASH2_FILENAME, ModelRole.DFLASH2, 1L, "", "", generation = ModelGeneration.V5A),
+            com.harmony.qwen4.models.ModelArtifact("df_v4", "V4 DFlash2", ModelCatalog.V4_DFLASH2_FILENAME, ModelRole.DFLASH2, 1L, "", "", generation = ModelGeneration.V4),
+        )
         assertEquals(
             ModelCatalog.V5A_OVERLAY_FILENAME,
-            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V5A_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V5A_TRUNK_FILENAME, syntheticLegacyCatalog)?.filename,
         )
         assertEquals(
             ModelCatalog.V4_OVERLAY_FILENAME,
-            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V4_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V4_TRUNK_FILENAME, syntheticLegacyCatalog)?.filename,
         )
         assertEquals(
             ModelCatalog.V5A_DFLASH2_FILENAME,
-            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V5A_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V5A_TRUNK_FILENAME, syntheticLegacyCatalog)?.filename,
         )
         assertEquals(
             ModelCatalog.V4_DFLASH2_FILENAME,
-            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V4_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V4_TRUNK_FILENAME, syntheticLegacyCatalog)?.filename,
         )
 
         // Manifest promoting V5-A trunk pairs unified V5-A DFlash2 in onboarding and keeps overlay optional

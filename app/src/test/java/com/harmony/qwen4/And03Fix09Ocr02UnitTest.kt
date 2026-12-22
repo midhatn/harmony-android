@@ -212,11 +212,11 @@ class And03Fix09Ocr02UnitTest {
         assertEquals(120_966L, swiftV6b.companionArtifact?.sizeBytes)
         assertEquals("a8a7043dd2f9d9c271168db21336d46388f0f2754f42ffc59bf0b09c03729620", swiftV6b.companionArtifact?.sha256)
 
-        // Default onboarding promotes V6-B AC trunk while keeping V5-A & V4 available in catalog
+        // Default onboarding promotes V6-B AC trunk; legacy V5-A & V4 retired from HF catalog
         val defaultBundle = ModelCatalog.defaultBundleArtifacts()
         assertTrue(defaultBundle.any { it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
-        assertTrue(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
-        assertTrue(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V4_TRUNK_FILENAME })
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V4_TRUNK_FILENAME })
         assertEquals(
             ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME,
             ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
