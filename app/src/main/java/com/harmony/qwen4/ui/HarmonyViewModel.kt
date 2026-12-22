@@ -246,6 +246,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
@@ -721,6 +722,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private var neuralTtsJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var draftDebounceJob: Job? = null
+    private var selectConversationJob: Job? = null
+    @Volatile
+    private var pendingSelectConversationId: String? = null
+    private val isLoadingEarlierMessages = AtomicBoolean(false)
+    private val loadEarlierMessagesToken = AtomicLong(0L)
+    private var loadEarlierMessagesJob: Job? = null
     private var lastDeletedSnapshot: Pair<ConversationSummary, List<StoredMessage>>? = null
     private val activeTurnId = AtomicLong(0L)
 
@@ -908,25 +915,41 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (!healthy) return ""
 
             val sb = StringBuilder()
-            runCatching {
-                val endpoint = EndpointConfig(
-                    mode = EndpointMode.LOCAL_NPU,
-                    localPort = st.port,
-                    apiKey = st.apiKey,
-                )
-                api.streamChatCompletion(
-                    endpoint = endpoint,
-                    model = st.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
-                    messages = messages,
-                    reasoningEffort = "low",
-                    maxTokens = if (stage.role == com.harmony.qwen4.engine.LlmRole.HTML_DRAFTER) 2048 else 320,
-                    temperature = if (stage.requiresVision) 0.0 else 0.2,
-                    thinkingBudget = 0,
-                ).collect { ev ->
-                    if (ev is ChatStreamEvent.ContentDelta && ev.text.isNotEmpty()) {
-                        sb.append(ev.text)
-                    }
+            var streamError: ChatStreamEvent.Error? = null
+            val endpoint = EndpointConfig(
+                mode = EndpointMode.LOCAL_NPU,
+                localPort = st.port,
+                apiKey = st.apiKey,
+            )
+            val stageThinkingBudget = 0
+            val stageReasoningEffort = if (stageThinkingBudget == 0) {
+                ThinkingMode.FAST.wireEffort
+            } else {
+                ThinkingMode.THINK.wireEffort
+            }
+            api.streamChatCompletion(
+                endpoint = endpoint,
+                model = st.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                messages = messages,
+                reasoningEffort = stageReasoningEffort,
+                maxTokens = if (stage.role == com.harmony.qwen4.engine.LlmRole.HTML_DRAFTER) 2048 else 320,
+                temperature = if (stage.requiresVision) 0.0 else 0.2,
+                thinkingBudget = stageThinkingBudget,
+            ).collect { ev ->
+                when (ev) {
+                    is ChatStreamEvent.ContentDelta -> if (ev.text.isNotEmpty()) sb.append(ev.text)
+                    is ChatStreamEvent.Error -> streamError = ev
+                    else -> Unit
                 }
+            }
+            val err = streamError
+            if (err != null) {
+                android.util.Log.w(
+                    "HarmonyViewModel",
+                    "Lease LLM stage '${stage.stageId}' stream error (http=${err.httpCode}): ${err.message}",
+                )
+                blackboard.extras["lastLlmStageError"] = err.message
+                throw IllegalStateException("LLM stage '${stage.stageId}' failed: ${err.message}")
             }
             return sb.toString()
         }
@@ -1219,7 +1242,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     val res = host.harmonyGenerateImage(
                         prompt = args.optString("prompt"),
                         aspectRatio = args.optString("aspect_ratio", "").ifBlank { null },
-                        qualityMode = null,
+                        qualityMode = args.optString("quality_mode", "").ifBlank { null },
                     )
                     HarmonyAppFunctionResult(ok = !res.isError, functionId = fnId.wireId, outputText = res.combinedText, structuredJson = res.structuredContentJson ?: "{}")
                 }
@@ -2648,14 +2671,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
+        selectConversationJob?.cancel()
+        selectConversationJob = null
+        pendingSelectConversationId = null
+        cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         lastDeletedSnapshot = null
         prefs.activeConversationId = ""
+        incognitoActiveFlag.set(false)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { historyStore.clearAllConversations() }
             runCatching { memoryRepo.clearAll() }
             runCatching { localLscSearch.wipeAll() }
+            runCatching { parallelOrchestrator.clearAllPersistedRuns() }
+            runCatching { agentDb.purgeAllPersistedState() }
+            runCatching { if (flagStoreFile.exists()) flagStoreFile.delete() }
+            runCatching { if (mcpAuditLogger.auditFile.exists()) mcpAuditLogger.auditFile.delete() }
             incognitoDocIndex.clearAllDocumentChunks()
             pinnedEditImageRef = null
             runCatching { MediaCache.clearExportCache(appContext) }
@@ -2672,6 +2704,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     activeConversationId = "",
                     activeConversationTitle = "New Chat",
                     activeMemorySnapshot = "",
+                    activeArtifact = null,
+                    flagCount = 0,
                     memories = emptyList(),
                     memoryFeedback = null,
                     isIncognito = false,
@@ -2713,6 +2747,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
+        selectConversationJob?.cancel()
+        selectConversationJob = null
+        pendingSelectConversationId = null
+        cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         incognitoDocIndex.clearAllDocumentChunks()
@@ -2729,6 +2767,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 activeConversationId = "",
                 activeConversationTitle = if (next) "Temporary Chat" else "New Chat",
                 activeMemorySnapshot = "",
+                activeArtifact = null,
                 messages = emptyList(),
                 hasEarlierMessages = false,
                 totalMessagesCount = 0,
@@ -3447,10 +3486,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun cancelLoadEarlierMessages() {
+        loadEarlierMessagesToken.incrementAndGet()
+        loadEarlierMessagesJob?.cancel()
+        loadEarlierMessagesJob = null
+        isLoadingEarlierMessages.set(false)
+    }
+
     fun newChat() {
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
+        selectConversationJob?.cancel()
+        selectConversationJob = null
+        pendingSelectConversationId = null
+        cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         if (_ui.value.isIncognito) {
@@ -3465,12 +3515,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         prefs.activeConversationId = ""
+        incognitoActiveFlag.set(false)
         _ui.update {
             it.copy(
                 isIncognito = false,
                 activeConversationId = "",
                 activeConversationTitle = "New Chat",
                 activeMemorySnapshot = "",
+                activeArtifact = null,
                 messages = emptyList(),
                 hasEarlierMessages = false,
                 totalMessagesCount = 0,
@@ -3496,33 +3548,41 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
+        selectConversationJob?.cancel()
+        cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
         val wasIncognito = _ui.value.isIncognito
-        viewModelScope.launch(Dispatchers.IO) {
+        pendingSelectConversationId = convId
+        incognitoActiveFlag.set(false)
+        selectConversationJob = viewModelScope.launch(Dispatchers.IO) {
             if (!wasIncognito && prevId.isNotBlank() && prevId != convId) {
                 runCatching { historyStore.saveDraft(prevId, prevDraft) }
             }
+            if (!isActive || pendingSelectConversationId != convId) return@launch
             val conv = runCatching { historyStore.getConversation(convId) }.getOrNull()
                 ?: _ui.value.conversations.firstOrNull { it.id == convId }
             val totalCount = runCatching { historyStore.countMessages(convId) }.getOrDefault(0)
             val stored = runCatching {
                 historyStore.loadRecentMessages(convId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
             }.getOrDefault(emptyList())
-            val loaded = stored.map { it.toChatMessage() }
+            if (!isActive || pendingSelectConversationId != convId) return@launch
+            val loaded = stored.map { it.toChatMessage() }.distinctBy { it.id }
             prefs.activeConversationId = convId
             val compSummary = conv?.compactedSummary.orEmpty()
             val compUpTo = conv?.compactedUpToSeq ?: -1
             val used = computeContextTokens(loaded, compSummary, compUpTo)
             val maxCtx = _ui.value.contextMaxTokens
             _ui.update {
+                if (pendingSelectConversationId != convId) return@update it
                 it.copy(
                     isIncognito = false,
                     activeConversationId = convId,
                     activeConversationTitle = conv?.title ?: "Chat",
                     activeMemorySnapshot = conv?.memorySnapshot.orEmpty(),
+                    activeArtifact = null,
                     messages = loaded,
                     hasEarlierMessages = loaded.size < totalCount,
                     totalMessagesCount = totalCount,
@@ -3530,6 +3590,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactedUpToSeq = compUpTo,
                     composerText = conv?.draftText.orEmpty(),
                     composerExternalVersion = it.composerExternalVersion + 1L,
+                    pendingAttachments = emptyList(),
                     pendingDocuments = emptyList(),
                     readingDocumentName = null,
                     lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
@@ -3544,23 +3605,33 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val state = _ui.value
         val convId = state.activeConversationId
         if (convId.isBlank() || !state.hasEarlierMessages || state.messages.isEmpty()) return
+        if (!isLoadingEarlierMessages.compareAndSet(false, true)) return
+        val token = loadEarlierMessagesToken.incrementAndGet()
         val earliestSeq = state.messages.first().seq
-        viewModelScope.launch(Dispatchers.IO) {
-            val older = runCatching {
-                historyStore.loadMessagesBefore(convId, earliestSeq, ChatHistoryStore.DEFAULT_PAGE_SIZE)
-            }.getOrDefault(emptyList())
-            if (older.isEmpty()) {
-                _ui.update { it.copy(hasEarlierMessages = false) }
-                return@launch
-            }
-            val olderChat = older.map { it.toChatMessage() }
-            _ui.update { cur ->
-                if (cur.activeConversationId != convId) return@update cur
-                val merged = olderChat + cur.messages
-                cur.copy(
-                    messages = merged,
-                    hasEarlierMessages = merged.size < cur.totalMessagesCount,
-                )
+        loadEarlierMessagesJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val older = runCatching {
+                    historyStore.loadMessagesBefore(convId, earliestSeq, ChatHistoryStore.DEFAULT_PAGE_SIZE)
+                }.getOrDefault(emptyList())
+                if (older.isEmpty()) {
+                    _ui.update { cur ->
+                        if (cur.activeConversationId != convId) cur else cur.copy(hasEarlierMessages = false)
+                    }
+                    return@launch
+                }
+                val olderChat = older.map { it.toChatMessage() }
+                _ui.update { cur ->
+                    if (cur.activeConversationId != convId) return@update cur
+                    val merged = (olderChat + cur.messages).distinctBy { it.id }
+                    cur.copy(
+                        messages = merged,
+                        hasEarlierMessages = merged.size < cur.totalMessagesCount,
+                    )
+                }
+            } finally {
+                if (loadEarlierMessagesToken.get() == token) {
+                    isLoadingEarlierMessages.set(false)
+                }
             }
         }
     }
@@ -3601,13 +3672,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { Q4pcCacheManager.deleteConversationSnapshots(repo.stateCacheDir, convId) }
             val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
             val deletingActive = _ui.value.activeConversationId == convId
-            if (deletingActive) prefs.activeConversationId = ""
+            if (deletingActive) {
+                if (pendingSelectConversationId == convId) {
+                    selectConversationJob?.cancel()
+                    selectConversationJob = null
+                    pendingSelectConversationId = null
+                }
+                cancelLoadEarlierMessages()
+                prefs.activeConversationId = ""
+            }
             _ui.update { cur ->
                 cur.copy(
                     conversations = list,
                     pendingUndoDeleteTitle = existingConv?.title ?: "Chat",
                     activeConversationId = if (deletingActive) "" else cur.activeConversationId,
                     activeConversationTitle = if (deletingActive) "New Chat" else cur.activeConversationTitle,
+                    activeArtifact = if (deletingActive) null else cur.activeArtifact,
                     messages = if (deletingActive) emptyList() else cur.messages,
                     hasEarlierMessages = if (deletingActive) false else cur.hasEarlierMessages,
                     totalMessagesCount = if (deletingActive) 0 else cur.totalMessagesCount,
@@ -3615,6 +3695,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactedUpToSeq = if (deletingActive) -1 else cur.compactedUpToSeq,
                     composerText = if (deletingActive) "" else cur.composerText,
                     composerExternalVersion = if (deletingActive) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
+                    pendingAttachments = if (deletingActive) emptyList() else cur.pendingAttachments,
                     pendingDocuments = if (deletingActive) emptyList() else cur.pendingDocuments,
                     contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
                     showContextWarning = if (deletingActive) false else cur.showContextWarning,
@@ -5532,6 +5613,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         isIncognito: Boolean,
         clearComposer: Boolean,
         clearPendingAttachments: Boolean,
+        preferredPackIdOverride: String? = null,
+        stepsOverride: Int? = null,
+        enableMingPromptEnhanceOverride: Boolean? = null,
+        qualityMode: String? = null,
     ) {
         val isArUi = resolveIsArabic(_ui.value.appLanguage)
         val strings = stringsForLanguage(isArUi)
@@ -5542,9 +5627,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val installedPacks = ImageModelCatalog.findAllInstalledOfficialPacks(ImageModelCatalog.imageModelsDir(appContext))
         val thermalSnap = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
         val memAvailMb = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
+        val effectivePreferredPackId = preferredPackIdOverride?.takeIf { it.isNotBlank() } ?: prefs.selectedImagePackId
         val (installedPack, _) = ImageModelCatalog.resolveEffectivePackForRun(
             installedPacks = installedPacks,
-            preferredPackId = prefs.selectedImagePackId,
+            preferredPackId = effectivePreferredPackId,
             thermalStatus = thermalSnap.thermalStatus,
             memAvailMb = memAvailMb,
         )
@@ -5579,6 +5665,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        val effectiveSteps = stepsOverride?.coerceIn(1, 32) ?: installedPack.defaultSteps
         val initialGenUi = ImageGenerationUiState(
             jobId = jobId,
             phase = if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running) {
@@ -5587,7 +5674,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ImageGenPhase.PREPARING_ENGINE
             },
             step = 0,
-            totalSteps = installedPack.defaultSteps,
+            totalSteps = effectiveSteps,
             aspectRatio = aspectRatio,
         )
         val assistantMsg = ChatMessage(
@@ -5629,15 +5716,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             expectedArabicText = ImageOrchestrator.extractRequestedArabicText(userPrompt).orEmpty()
             extras["assistantMsgId"] = assistantMsgId
             extras["activeModelId"] = installedPack.packId
+            extras["preferredImagePackId"] = installedPack.packId
+            if (!qualityMode.isNullOrBlank()) extras["qualityMode"] = qualityMode
             if (isMingRiggingRun) extras["mingLayerRiggingMode"] = true
         }
 
         val stages = ImageOrchestrator.buildImageStudioPipeline(
-            defaultSteps = installedPack.defaultSteps,
+            defaultSteps = effectiveSteps,
             requiredMemMb = installedPack.requiredRamMb,
             includePromptDrafting = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
             enableArabicTypographyHarmonizer = _ui.value.arabicTypographyHarmonizerEnabled,
-            enableMingPromptEnhance = _ui.value.mingPromptEnhanceEnabled && !isPhotoEdit,
+            enableMingPromptEnhance = (enableMingPromptEnhanceOverride ?: _ui.value.mingPromptEnhanceEnabled) && !isPhotoEdit,
             transparentRgba = _ui.value.imageTransparentRgbaEnabled,
             readThermalPolicy = {
                 ImageOrchestrator.evaluateThermalAndBatteryPolicy(
@@ -7108,18 +7197,59 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     isError = true,
                 )
             }
+            val spec = resolveMcpImageGenerationSpec(
+                rawPrompt = prompt,
+                aspectRatio = aspectRatio,
+                qualityMode = qualityMode,
+                installedPackIds = s.installedImagePackIds,
+                defaultSelectedPackId = s.selectedImagePackId,
+            )
+            if (spec.prompt.isBlank()) {
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text("Missing required image generation prompt.")),
+                    isError = true,
+                )
+            }
+            val safety = ContentSafetyFilter.evaluateImageRequest(
+                rawUserPrompt = spec.prompt,
+                isPhotoEdit = false,
+                isArabicUi = resolveIsArabic(s.appLanguage),
+            )
+            if (!safety.allowed) {
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text(safety.refusalMessage)),
+                    isError = true,
+                )
+            }
+            val accepted = withContext(Dispatchers.Main) {
+                enqueueLocalMcpImageGeneration(spec)
+            }
+            if (!accepted) {
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text("Harmony is currently busy generating another response. Please retry once finished.")),
+                    isError = true,
+                )
+            }
+            val activePackLabel = ImageModelCatalog.packById(spec.preferredPackId)?.displayName
+                ?: s.installedImagePackName
+                ?: spec.preferredPackId
+            val effectiveSteps = spec.stepsOverride
+                ?: ImageModelCatalog.packById(spec.preferredPackId)?.defaultSteps
+                ?: 12
             val queued = JSONObject().apply {
                 put("status", "accepted")
-                put("prompt", prompt)
-                put("aspect_ratio", aspectRatio ?: "1:1")
-                put("quality_mode", qualityMode ?: "fast")
-                put("active_pack", s.installedImagePackName ?: s.selectedImagePackId)
-            }
-            withContext(Dispatchers.Main) {
-                sendMessageWithPrompt("/image $prompt")
+                put("prompt", spec.prompt)
+                put("aspect_ratio", spec.aspectRatio)
+                put("quality_mode", spec.qualityMode)
+                put("steps", effectiveSteps)
+                put("active_pack", activePackLabel)
             }
             return McpToolCallResult(
-                content = listOf(McpContentBlock.Text("Queued on-device image generation on Harmony (${s.installedImagePackName ?: s.selectedImagePackId}): $prompt")),
+                content = listOf(
+                    McpContentBlock.Text(
+                        "Queued on-device image generation on Harmony ($activePackLabel, ${spec.aspectRatio}, ${spec.qualityMode}): ${spec.prompt}",
+                    ),
+                ),
                 isError = false,
                 structuredContentJson = queued.toString(),
             )
@@ -7877,7 +8007,120 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         super.onCleared()
     }
 
+    private fun enqueueLocalMcpImageGeneration(spec: McpImageGenerationSpec): Boolean {
+        val state = _ui.value
+        if (state.isGenerating) return false
+        cancelTypingPrewarm(resetFingerprint = true)
+        memoryReflectionJob?.cancel()
+        val incognito = state.isIncognito
+        val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val convTitle = if (state.messages.isEmpty() ||
+            state.activeConversationTitle == "New Chat" ||
+            state.activeConversationTitle == "Temporary Chat"
+        ) {
+            if (incognito) "Temporary Chat" else ChatHistoryStore.autoTitleFromPrompt(spec.prompt)
+        } else {
+            state.activeConversationTitle
+        }
+        if (!incognito) {
+            prefs.activeConversationId = convId
+        }
+        val nextSeq = (state.messages.lastOrNull()?.seq ?: -1) + 1
+        val userMsg = ChatMessage(
+            seq = nextSeq,
+            role = "user",
+            content = spec.prompt,
+        )
+        startConversationalImageGeneration(
+            convId = convId,
+            convTitle = convTitle,
+            sessionMemorySnapshot = state.activeMemorySnapshot,
+            snapshotToPersist = null,
+            priorMessages = state.messages,
+            userMsg = userMsg,
+            rawPrompt = spec.prompt,
+            aspectRatio = spec.aspectRatio,
+            referenceMediaRef = null,
+            isPhotoEdit = false,
+            isIncognito = incognito,
+            clearComposer = false,
+            clearPendingAttachments = false,
+            preferredPackIdOverride = spec.preferredPackId,
+            stepsOverride = spec.stepsOverride,
+            enableMingPromptEnhanceOverride = spec.enablePromptEnhance,
+            qualityMode = spec.qualityMode,
+        )
+        return true
+    }
+
+    internal data class McpImageGenerationSpec(
+        val prompt: String,
+        val aspectRatio: String,
+        val qualityMode: String,
+        val preferredPackId: String,
+        val stepsOverride: Int?,
+        val enablePromptEnhance: Boolean?,
+    )
+
     companion object {
+        private val SUPPORTED_IMAGE_ASPECT_RATIOS = setOf("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3")
+
+        internal fun resolveMcpImageGenerationSpec(
+            rawPrompt: String,
+            aspectRatio: String?,
+            qualityMode: String?,
+            installedPackIds: Set<String>,
+            defaultSelectedPackId: String,
+        ): McpImageGenerationSpec {
+            val cleanPrompt = rawPrompt.trim()
+            val normalizedExplicitAspect = aspectRatio
+                ?.trim()
+                ?.replace(" ", "")
+                ?.replace('x', ':')
+                ?.replace('×', ':')
+            val resolvedAspect = if (normalizedExplicitAspect in SUPPORTED_IMAGE_ASPECT_RATIOS) {
+                normalizedExplicitAspect!!
+            } else {
+                ImageOrchestrator.detectAspectRatio(cleanPrompt)
+            }
+            val normQuality = when (qualityMode?.trim()?.lowercase()) {
+                "studio_max", "studio", "high", "quality" -> "studio_max"
+                "fast", "quick", "draft" -> "fast"
+                else -> "fast"
+            }
+            val (preferredPack, stepsOverride, enhanceOverride) = when (normQuality) {
+                "studio_max" -> {
+                    val packId = if (ImageModelCatalog.MING_IMAGE_02_PACK.id in installedPackIds) {
+                        ImageModelCatalog.MING_IMAGE_02_PACK.id
+                    } else {
+                        defaultSelectedPackId
+                    }
+                    val packSteps = ImageModelCatalog.packById(packId)?.defaultSteps ?: 12
+                    Triple(packId, maxOf(packSteps, 12), true)
+                }
+                else -> {
+                    val packId = if (ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id in installedPackIds) {
+                        ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id
+                    } else {
+                        defaultSelectedPackId
+                    }
+                    val steps = when (packId) {
+                        ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id -> ImageModelCatalog.FLUX2_KLEIN_4B_PACK.defaultSteps
+                        ImageModelCatalog.MING_IMAGE_02_PACK.id -> 8
+                        else -> ImageModelCatalog.packById(packId)?.defaultSteps
+                    }
+                    Triple(packId, steps, false)
+                }
+            }
+            return McpImageGenerationSpec(
+                prompt = cleanPrompt,
+                aspectRatio = resolvedAspect,
+                qualityMode = normQuality,
+                preferredPackId = preferredPack,
+                stepsOverride = stepsOverride,
+                enablePromptEnhance = enhanceOverride,
+            )
+        }
         const val FRAME_COALESCE_MS = 40L
         const val REPLY_CHANNEL_ID = "harmony_replies"
         const val REPLY_NOTIF_ID = 7020

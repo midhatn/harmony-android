@@ -858,6 +858,118 @@ class FullDuplexVoiceSession(
 }
 
 /**
+ * Pure JVM-testable bounded, epoch-aware PCM16 playback queue used by [AndroidFullDuplexAudioDriver]:
+ * - Default capacity `256` chunks (~5.1 s @ 20 ms/chunk) prevents fast neural TTS bursts from silently
+ *   dropping audio frames.
+ * - Uses bounded blocking `offer(item, slice, MILLISECONDS)` backpressure that wakes immediately on
+ *   flush, stop, thread interruption, or newer turn epoch.
+ * - Rejects stale-epoch writes (`epoch < activeEpoch`) so out-of-order callbacks from a superseded
+ *   turn can never play into a newer turn.
+ */
+internal class BoundedEpochPcmQueue(
+    val capacity: Int = DEFAULT_CAPACITY,
+    private val maxOfferWaitMs: Long = DEFAULT_MAX_OFFER_WAIT_MS,
+    private val offerSliceMs: Long = DEFAULT_OFFER_SLICE_MS,
+) {
+    internal data class Chunk(
+        val flushGen: Long,
+        val epoch: Long,
+        val pcm: ShortArray,
+    )
+
+    private val queue = LinkedBlockingQueue<Chunk>(capacity.coerceAtLeast(1))
+    private val flushGeneration = AtomicLong(0L)
+    private val activeEpoch = AtomicLong(Long.MIN_VALUE)
+
+    val size: Int
+        get() = queue.size
+
+    val isEmpty: Boolean
+        get() = queue.isEmpty()
+
+    val currentFlushGeneration: Long
+        get() = flushGeneration.get()
+
+    val currentActiveEpoch: Long
+        get() = activeEpoch.get()
+
+    fun reset() {
+        flushGeneration.incrementAndGet()
+        activeEpoch.set(Long.MIN_VALUE)
+        queue.clear()
+    }
+
+    fun flush() {
+        flushGeneration.incrementAndGet()
+        queue.clear()
+    }
+
+    fun isChunkCurrent(chunk: Chunk): Boolean =
+        chunk.flushGen == flushGeneration.get() && chunk.epoch >= activeEpoch.get()
+
+    fun offerBlocking(
+        epoch: Long,
+        pcm: ShortArray,
+        isRunning: () -> Boolean,
+    ): Boolean {
+        if (!isRunning() || pcm.isEmpty()) return false
+        var observed = activeEpoch.get()
+        while (epoch > observed) {
+            if (activeEpoch.compareAndSet(observed, epoch)) {
+                observed = epoch
+                break
+            }
+            observed = activeEpoch.get()
+        }
+        if (epoch < observed) return false
+
+        val gen = flushGeneration.get()
+        val item = Chunk(flushGen = gen, epoch = epoch, pcm = pcm)
+        if (queue.offer(item)) {
+            if (!isRunning() || flushGeneration.get() != gen || epoch < activeEpoch.get()) {
+                queue.remove(item)
+                return false
+            }
+            return true
+        }
+
+        val deadlineNs = System.nanoTime() + maxOfferWaitMs.coerceAtLeast(1L) * 1_000_000L
+        while (isRunning() &&
+            flushGeneration.get() == gen &&
+            epoch >= activeEpoch.get() &&
+            !Thread.currentThread().isInterrupted
+        ) {
+            val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) break
+            val sliceMs = minOf(offerSliceMs.coerceAtLeast(1L), remainingMs)
+            val offered = try {
+                queue.offer(item, sliceMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            if (offered) {
+                if (!isRunning() || flushGeneration.get() != gen || epoch < activeEpoch.get()) {
+                    queue.remove(item)
+                    return false
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    fun poll(timeoutMs: Long): Chunk? =
+        runCatching { queue.poll(timeoutMs, TimeUnit.MILLISECONDS) }.getOrNull()
+
+    companion object {
+        const val DEFAULT_CAPACITY: Int = 256 // ~5.1 s @ 20 ms/chunk
+        const val DEFAULT_MAX_OFFER_WAIT_MS: Long = 2_000L
+        const val DEFAULT_OFFER_SLICE_MS: Long = 20L
+    }
+}
+
+/**
  * Foreground-only Android 15/16 hardware AEC Full-Duplex driver (`#1547` hardened):
  * - Sets `AudioManager.MODE_IN_COMMUNICATION` + API 31+ `setCommunicationDevice(...)`
  *   (`BLE_HEADSET -> BLUETOOTH_SCO -> USB_HEADSET -> WIRED_HEADSET -> BUILTIN_SPEAKER`) BEFORE
@@ -879,12 +991,11 @@ class AndroidFullDuplexAudioDriver(
 
     private val running = AtomicBoolean(false)
     private val softPaused = AtomicBoolean(false)
-    private val flushGeneration = AtomicLong(0L)
     private val recordRef = AtomicReference<AudioRecord?>(null)
     private val aecRef = AtomicReference<AcousticEchoCanceler?>(null)
     private val nsRef = AtomicReference<NoiseSuppressor?>(null)
     private val trackRef = AtomicReference<AudioTrack?>(null)
-    private val playbackQueue = LinkedBlockingQueue<Pair<Long, ShortArray>>(32)
+    private val playbackQueue = BoundedEpochPcmQueue(PLAYBACK_QUEUE_CAPACITY)
 
     private var prevAudioMode: Int = AudioManager.MODE_NORMAL
     private var commDeviceApplied: Boolean = false
@@ -928,7 +1039,7 @@ class AndroidFullDuplexAudioDriver(
         softPaused.set(false)
         micPausedForTts = false
         activeMediaFriendlyMode = mediaFriendlyMode
-        playbackQueue.clear()
+        playbackQueue.reset()
         return try {
             if (mediaFriendlyMode) {
                 configureMediaFriendlyRouting()
@@ -979,7 +1090,11 @@ class AndroidFullDuplexAudioDriver(
                 }
             }
 
-            createSharedSessionPlaybackTrack(sessionId, mediaFriendlyMode)
+            val playbackTrack = createSharedSessionPlaybackTrack(sessionId, mediaFriendlyMode)
+            if (playbackTrack == null) {
+                stopAndRelease()
+                return false
+            }
             record.startRecording()
 
             // Dedicated THREAD_PRIORITY_AUDIO capture thread with preallocated reusable 320-sample buffer
@@ -1015,22 +1130,22 @@ class AndroidFullDuplexAudioDriver(
             ) {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
                 while (running.get()) {
-                    val item = runCatching { playbackQueue.poll(40L, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
-                    val (gen, pcm) = item
+                    val item = playbackQueue.poll(40L) ?: continue
+                    if (!playbackQueue.isChunkCurrent(item)) continue
                     val track = trackRef.get() ?: continue
                     if (activeMediaFriendlyMode) micPausedForTts = true
                     var pos = 0
-                    while (pos < pcm.size && running.get() && flushGeneration.get() == gen) {
+                    while (pos < item.pcm.size && running.get() && playbackQueue.isChunkCurrent(item)) {
                         if (softPaused.get()) {
                             runCatching { Thread.sleep(10L) }
                             continue
                         }
-                        val chunk = minOf(640, pcm.size - pos)
-                        val written = runCatching { track.write(pcm, pos, chunk) }.getOrDefault(-1)
+                        val chunk = minOf(640, item.pcm.size - pos)
+                        val written = runCatching { track.write(item.pcm, pos, chunk) }.getOrDefault(-1)
                         if (written <= 0) break
                         pos += written
                     }
-                    if (activeMediaFriendlyMode && playbackQueue.isEmpty()) {
+                    if (activeMediaFriendlyMode && playbackQueue.isEmpty) {
                         micPausedForTts = false
                     }
                 }
@@ -1133,15 +1248,25 @@ class AndroidFullDuplexAudioDriver(
             }
             builder.build()
         }.getOrNull() ?: return null
-        runCatching { track.play() }
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return null
+        }
+        val playStarted = runCatching {
+            track.play()
+            true
+        }.getOrDefault(false)
+        if (!playStarted) {
+            runCatching { track.release() }
+            return null
+        }
         trackRef.set(track)
         return track
     }
 
     override fun writePcm16(epoch: Long, pcm: ShortArray): Boolean {
-        if (!running.get() || pcm.isEmpty()) return false
-        val gen = flushGeneration.get()
-        return playbackQueue.offer(gen to pcm)
+        if (!running.get() || pcm.isEmpty() || trackRef.get() == null) return false
+        return playbackQueue.offerBlocking(epoch = epoch, pcm = pcm, isRunning = { running.get() })
     }
 
     override fun pauseSoft() {
@@ -1159,9 +1284,8 @@ class AndroidFullDuplexAudioDriver(
     }
 
     override fun flushImmediately() {
-        flushGeneration.incrementAndGet()
+        playbackQueue.flush()
         softPaused.set(false)
-        playbackQueue.clear()
         trackRef.get()?.let { track ->
             runCatching {
                 track.pause()
@@ -1174,20 +1298,41 @@ class AndroidFullDuplexAudioDriver(
     fun stopAndRelease() {
         running.set(false)
         softPaused.set(false)
-        flushGeneration.incrementAndGet()
-        playbackQueue.clear()
-        captureThread?.interrupt()
-        captureThread = null
-        playbackThread?.interrupt()
-        playbackThread = null
-        recordRef.getAndSet(null)?.let { rec ->
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
+        playbackQueue.reset()
+
+        // Step 1: Stop native I/O first so blocking `AudioRecord.read()` and `AudioTrack.write()`
+        // unblock before joining worker threads — preventing native use-after-release races.
+        val rec = recordRef.getAndSet(null)
+        rec?.let { runCatching { it.stop() } }
+        val track = trackRef.getAndSet(null)
+        track?.let {
+            runCatching { it.pause() }
+            runCatching { it.flush() }
+            runCatching { it.stop() }
         }
+
+        // Step 2: Interrupt and join capture & playback threads before releasing native handles.
+        val cap = captureThread
+        captureThread = null
+        val play = playbackThread
+        playbackThread = null
+        cap?.interrupt()
+        play?.interrupt()
+        val current = Thread.currentThread()
+        if (cap != null && cap !== current) {
+            runCatching { cap.join(THREAD_JOIN_TIMEOUT_MS) }
+        }
+        if (play != null && play !== current) {
+            runCatching { play.join(THREAD_JOIN_TIMEOUT_MS) }
+        }
+
+        // Step 3: Release native AudioRecord, effects, and AudioTrack after threads have exited.
+        rec?.let { runCatching { it.release() } }
         aecRef.getAndSet(null)?.let { runCatching { it.release() } }
         nsRef.getAndSet(null)?.let { runCatching { it.release() } }
         isAecEnabled = false
         isNoiseSuppressorEnabled = false
+        track?.let { runCatching { it.release() } }
         release()
         restoreCommunicationRouting()
     }
@@ -1199,5 +1344,10 @@ class AndroidFullDuplexAudioDriver(
             runCatching { track.stop() }
             runCatching { track.release() }
         }
+    }
+
+    companion object {
+        const val PLAYBACK_QUEUE_CAPACITY: Int = BoundedEpochPcmQueue.DEFAULT_CAPACITY
+        private const val THREAD_JOIN_TIMEOUT_MS: Long = 500L
     }
 }

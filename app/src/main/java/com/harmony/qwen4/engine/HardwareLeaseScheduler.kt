@@ -272,6 +272,7 @@ data class ThermalGateSample(
     val sampledAtMs: Long,
     val severeThreshold: Float = EarnedRecoveryThermalGate.BLOCK_HEADROOM_THRESHOLD,
     val reopenThreshold: Float = EarnedRecoveryThermalGate.REOPEN_HEADROOM_THRESHOLD,
+    val batteryTempC: Float = Float.NaN,
 )
 
 data class ThermalGateDecision(
@@ -326,15 +327,25 @@ class EarnedRecoveryThermalGate(
 
         lastAcceptedSampleMs = sample.sampledAtMs
 
-        // 3. Immediate block on invalid/negative headroom or severe thermal pressure (API 35+ calibrated thresholds)
+        // 3. Immediate block on invalid/negative headroom or thermal pressure (API 35+ calibrated thresholds).
+        // When `PowerManager.getThermalHeadroom(30)` returns `Float.NaN` (sensor unavailable / cold boot /
+        // unsupported HAL), fall back conservatively to `thermalStatus >= THERMAL_STATUS_MODERATE` and
+        // optional `batteryTempC` instead of permanently locking out image generation on cold devices.
         val severeThreshold = sample.severeThreshold
             .takeIf { it.isFinite() && it > 0.1f } ?: BLOCK_HEADROOM_THRESHOLD
         val reopenThreshold = sample.reopenThreshold
             .takeIf { it.isFinite() && it > 0.05f && it < severeThreshold } ?: REOPEN_HEADROOM_THRESHOLD
-        val invalidHeadroom = !ThermalTelemetryCache.isValidHeadroom(sample.headroom30s)
+        val headroomUnavailable = sample.headroom30s.isNaN()
+        val invalidHeadroom = !headroomUnavailable && !ThermalTelemetryCache.isValidHeadroom(sample.headroom30s)
+        val highBatteryTemp = sample.batteryTempC.isFinite() && sample.batteryTempC >= BLOCK_BATTERY_TEMP_C
         val highPressure = invalidHeadroom ||
-            sample.headroom30s >= severeThreshold ||
-            sample.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+            highBatteryTemp ||
+            if (headroomUnavailable) {
+                sample.thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+            } else {
+                sample.headroom30s >= severeThreshold ||
+                    sample.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+            }
         if (highPressure) {
             isBlocked = true
             recoveryStartMs = null
@@ -346,8 +357,13 @@ class EarnedRecoveryThermalGate(
 
         // 4. Asymmetric earned recovery when previously blocked
         if (isBlocked) {
-            val cooledEnough = sample.headroom30s <= reopenThreshold &&
-                sample.thermalStatus < PowerManager.THERMAL_STATUS_SEVERE
+            val batteryCooled = !sample.batteryTempC.isFinite() || sample.batteryTempC <= REOPEN_BATTERY_TEMP_C
+            val cooledEnough = batteryCooled && if (headroomUnavailable) {
+                sample.thermalStatus < PowerManager.THERMAL_STATUS_MODERATE
+            } else {
+                sample.headroom30s <= reopenThreshold &&
+                    sample.thermalStatus < PowerManager.THERMAL_STATUS_SEVERE
+            }
             if (!cooledEnough) {
                 recoveryStartMs = null
                 return ThermalGateDecision(
@@ -378,6 +394,8 @@ class EarnedRecoveryThermalGate(
     companion object {
         const val BLOCK_HEADROOM_THRESHOLD: Float = 1.0f
         const val REOPEN_HEADROOM_THRESHOLD: Float = 0.80f
+        const val BLOCK_BATTERY_TEMP_C: Float = 43.0f
+        const val REOPEN_BATTERY_TEMP_C: Float = 40.0f
         const val MAX_SAMPLE_AGE_MS: Long = 1_500L
         const val EARNED_RECOVERY_WINDOW_MS: Long = 5_000L
         const val MAX_FUTURE_SKEW_MS: Long = 50L
