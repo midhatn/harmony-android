@@ -327,7 +327,7 @@ class HarmonyPreferences(context: Context) {
         get() = clampTavilySearchDepth(prefs.getString(KEY_TAVILY_SEARCH_DEPTH, DEFAULT_TAVILY_SEARCH_DEPTH) ?: DEFAULT_TAVILY_SEARCH_DEPTH)
         set(value) = prefs.edit().putString(KEY_TAVILY_SEARCH_DEPTH, clampTavilySearchDepth(value)).apply()
 
-    // Allow Serial Agents (/team) to run pre-plan grounding when Web Research consent is accepted
+    // Opt-in toggle allowing Serial Agents (/team) to run pre-plan web grounding when Web Research consent is accepted (strictly OFF by default so Agent Team stays offline)
     var serialTeamWebEnabled: Boolean
         get() = prefs.getBoolean(KEY_SERIAL_TEAM_WEB_ENABLED, DEFAULT_SERIAL_TEAM_WEB_ENABLED)
         set(value) = prefs.edit().putBoolean(KEY_SERIAL_TEAM_WEB_ENABLED, value).apply()
@@ -423,7 +423,7 @@ class HarmonyPreferences(context: Context) {
         val DEFAULT_APP_LANGUAGE: AppLanguage = AppLanguage.SYSTEM
         val DEFAULT_WEB_SEARCH_PROVIDER: WebSearchProvider = WebSearchProvider.AUTO
         const val DEFAULT_TAVILY_SEARCH_DEPTH = "basic"
-        const val DEFAULT_SERIAL_TEAM_WEB_ENABLED = true
+        const val DEFAULT_SERIAL_TEAM_WEB_ENABLED = false
         const val DEFAULT_JS_MARKDOWN_READER_ENABLED = true
         const val DEFAULT_ONBOARDING_DISMISSED = false
         const val DEFAULT_MEMORY_ENABLED = true

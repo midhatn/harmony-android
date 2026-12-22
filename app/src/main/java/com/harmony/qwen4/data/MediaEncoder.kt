@@ -12,6 +12,7 @@ import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 
 /**
@@ -80,17 +81,21 @@ object MediaEncoder {
                     }
                 }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
 
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                cr.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, bounds)
-                } ?: return@withContext Result.failure(IllegalStateException("Unable to read image"))
-
-                val decodeOpts = BitmapFactory.Options().apply {
-                    inSampleSize = computeSubsampleFactor(bounds.outWidth, bounds.outHeight, maxDim)
-                }
-                val decoded = cr.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, decodeOpts)
-                } ?: return@withContext Result.failure(IllegalStateException("Unsupported image format"))
+                val decoded = decodeTwoPassFromStream(
+                    openStream = { cr.openInputStream(uri) },
+                    readBounds = { stream ->
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                        bounds.outWidth to bounds.outHeight
+                    },
+                    maxDim = maxDim,
+                    decodeWithSampleSize = { stream, sampleSize ->
+                        val decodeOpts = BitmapFactory.Options().apply {
+                            inSampleSize = sampleSize
+                        }
+                        BitmapFactory.decodeStream(stream, null, decodeOpts)
+                    },
+                ).getOrElse { return@withContext Result.failure(it) }
 
                 encodeDecodedBitmap(decoded, orientation = orientation, label = "Photo", maxDim = maxDim, quality = 86)
             } catch (t: Throwable) {
@@ -122,6 +127,9 @@ object MediaEncoder {
 
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return@withContext Result.failure(IllegalStateException("Unsupported camera image format"))
+            }
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = computeSubsampleFactor(bounds.outWidth, bounds.outHeight, maxDim)
             }
@@ -280,9 +288,11 @@ object MediaEncoder {
             val bytes = Base64.decode(dataUri.substring(comma + 1), Base64.DEFAULT)
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            val safeMaxThumb = maxThumbDim.coerceAtLeast(1)
             var sample = 1
-            while (longest / (sample * 2) >= maxThumbDim) sample *= 2
+            while (longest / (sample * 2) >= safeMaxThumb) sample *= 2
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (_: Throwable) {
@@ -290,10 +300,38 @@ object MediaEncoder {
         }
     }
 
-    private fun computeSubsampleFactor(outWidth: Int, outHeight: Int, maxDim: Int): Int {
+    /**
+     * Pure JVM-testable two-pass stream image decoder:
+     * 1. Opens the stream, inspects bounds (`inJustDecodeBounds = true` returns `null` by Android
+     *    contract while populating `outWidth`/`outHeight`), closes the bounds stream, and validates
+     *    positive dimensions.
+     * 2. Re-opens a fresh stream with computed `inSampleSize`, decodes, and closes it cleanly.
+     */
+    internal fun <S : Closeable, B> decodeTwoPassFromStream(
+        openStream: () -> S?,
+        readBounds: (S) -> Pair<Int, Int>,
+        maxDim: Int,
+        decodeWithSampleSize: (S, Int) -> B?,
+    ): Result<B> {
+        val boundsStream = openStream()
+            ?: return Result.failure(IllegalStateException("Unable to read image"))
+        val (outWidth, outHeight) = boundsStream.use { readBounds(it) }
+        if (outWidth <= 0 || outHeight <= 0) {
+            return Result.failure(IllegalStateException("Unsupported image format"))
+        }
+        val sampleSize = computeSubsampleFactor(outWidth, outHeight, maxDim)
+        val decodeStream = openStream()
+            ?: return Result.failure(IllegalStateException("Unable to read image"))
+        val decoded = decodeStream.use { decodeWithSampleSize(it, sampleSize) }
+            ?: return Result.failure(IllegalStateException("Unsupported image format"))
+        return Result.success(decoded)
+    }
+
+    internal fun computeSubsampleFactor(outWidth: Int, outHeight: Int, maxDim: Int): Int {
+        val safeMaxDim = maxDim.coerceAtLeast(1)
         val longest = maxOf(outWidth, outHeight).coerceAtLeast(1)
         var sample = 1
-        while (longest / (sample * 2) >= maxDim * 2) sample *= 2
+        while (longest / (sample * 2) >= safeMaxDim * 2) sample *= 2
         return sample
     }
 

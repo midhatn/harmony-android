@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.service
 
+import android.os.Build
+import android.system.Os
 import org.json.JSONObject
+import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
@@ -223,9 +227,14 @@ object HarmonyAudioNative {
     const val RC_UNSUPPORTED_SYMBOL: Int = -1002
     const val RC_EXCEPTION: Int = -1003
     const val RC_INVALID_HANDLE: Int = -1004
+    const val UNSUPPORTED_ISA_MESSAGE: String =
+        "Offline neural audio engine requires an ARM64 CPU with dotprod/i8mm support on this device"
 
     private val loadAttempted = AtomicBoolean(false)
     private val fallbackVad = FallbackEnergyVad()
+    private val hostSimdSupported: Boolean by lazy {
+        hasRequiredSimdExtensions(readProcCpuInfo(), detectHostPrimaryAbi())
+    }
 
     @Volatile
     var isNativeLoaded: Boolean = false
@@ -235,17 +244,91 @@ object HarmonyAudioNative {
     var nativeLoadError: String? = null
         private set
 
+    private fun isArm64Abi(abi: String): Boolean = when (abi.trim().lowercase(Locale.US)) {
+        "arm64-v8a", "aarch64", "arm64" -> true
+        else -> false
+    }
+
+    internal fun resolveEffectiveHostAbi(
+        buildPrimaryAbi: String?,
+        unameMachine: String?,
+        jvmOsArch: String?,
+    ): String {
+        val build = buildPrimaryAbi?.trim().orEmpty()
+        val uname = unameMachine?.trim().orEmpty()
+        if (build.isNotEmpty() && !isArm64Abi(build)) return build
+        if (uname.isNotEmpty() && !isArm64Abi(uname)) return uname
+        if (build.isNotEmpty()) return build
+        if (uname.isNotEmpty()) return uname
+        return jvmOsArch?.trim().orEmpty()
+    }
+
+    /**
+     * Pure JVM-testable ARM64 CPU ISA gate for `libharmony_audio_engine.so`, which requires both
+     * ARMv8.2-A DotProd (`asimddp` / `SDOT`) and ARMv8.6-A Int8 Matrix Multiply (`i8mm`).
+     *
+     * Fails closed (`false`) on non-ARM64 ABIs, x86/Berberis translated environments lacking ARM
+     * `Features` lines, empty/unreadable `/proc/cpuinfo`, or any CPU core missing `asimddp` or
+     * `i8mm` — preventing in-process `SIGILL` crashes so callers cleanly fall back to system TTS.
+     */
+    fun hasRequiredSimdExtensions(cpuInfoText: String, abi: String): Boolean {
+        if (!isArm64Abi(abi)) return false
+        if (cpuInfoText.isBlank()) return false
+        var foundFeaturesLine = false
+        for (rawLine in cpuInfoText.lineSequence()) {
+            val colonIdx = rawLine.indexOf(':')
+            if (colonIdx <= 0) continue
+            val key = rawLine.substring(0, colonIdx).trim()
+            if (!key.equals("Features", ignoreCase = true)) continue
+            foundFeaturesLine = true
+            val tokens = rawLine.substring(colonIdx + 1)
+                .trim()
+                .split(Regex("\\s+"))
+                .mapTo(HashSet()) { it.lowercase(Locale.US) }
+            if ("asimddp" !in tokens || "i8mm" !in tokens) {
+                return false
+            }
+        }
+        return foundFeaturesLine
+    }
+
+    private fun readProcCpuInfo(): String = runCatching {
+        File("/proc/cpuinfo").takeIf { it.isFile && it.canRead() }?.readText(Charsets.UTF_8).orEmpty()
+    }.getOrDefault("")
+
+    internal fun detectHostPrimaryAbi(): String {
+        val buildPrimary = runCatching { Build.SUPPORTED_ABIS?.firstOrNull() }.getOrNull()
+        val unameMachine = runCatching { Os.uname()?.machine }.getOrNull()
+        val jvmOsArch = runCatching { System.getProperty("os.arch") }.getOrNull()
+        return resolveEffectiveHostAbi(buildPrimary, unameMachine, jvmOsArch)
+    }
+
+    fun isHostCpuSimdSupported(): Boolean = hostSimdSupported
+
     fun ensureLoaded(): Boolean {
         if (isNativeLoaded) return true
-        if (loadAttempted.compareAndSet(false, true)) {
-            try {
-                System.loadLibrary(NATIVE_LIB_NAME)
-                isNativeLoaded = true
-                nativeLoadError = null
-            } catch (t: Throwable) {
-                isNativeLoaded = false
-                nativeLoadError = "${t::class.java.simpleName}: ${t.message ?: "audio engine library unavailable"}"
-            }
+        if (loadAttempted.get()) return isNativeLoaded
+        return ensureLoadedSynchronized()
+    }
+
+    @Synchronized
+    private fun ensureLoadedSynchronized(): Boolean {
+        if (loadAttempted.get()) return isNativeLoaded
+        if (!isHostCpuSimdSupported()) {
+            isNativeLoaded = false
+            nativeLoadError = UNSUPPORTED_ISA_MESSAGE
+            loadAttempted.set(true)
+            return false
+        }
+        try {
+            System.loadLibrary(NATIVE_LIB_NAME)
+            isNativeLoaded = true
+            nativeLoadError = null
+        } catch (t: Throwable) {
+            isNativeLoaded = false
+            nativeLoadError = "${t::class.java.simpleName}: ${t.message ?: "audio engine library unavailable"}"
+        } finally {
+            loadAttempted.set(true)
         }
         return isNativeLoaded
     }
@@ -395,7 +478,12 @@ object HarmonyAudioNative {
         langHint: String = "auto",
     ): String {
         if (!isNativeLoaded) {
-            return buildErrorJson(nativeLoadError ?: "libharmony_audio_engine.so not loaded")
+            val reason = nativeLoadError ?: if (!isHostCpuSimdSupported()) {
+                UNSUPPORTED_ISA_MESSAGE
+            } else {
+                "libharmony_audio_engine.so not loaded"
+            }
+            return buildErrorJson(reason)
         }
         if (handle == 0L) {
             return buildErrorJson("Invalid audio engine handle")
@@ -464,7 +552,12 @@ object HarmonyAudioNative {
         langHint: String = "auto",
     ): String {
         if (!isNativeLoaded) {
-            return buildErrorJson(nativeLoadError ?: "libharmony_audio_engine.so not loaded")
+            val reason = nativeLoadError ?: if (!isHostCpuSimdSupported()) {
+                UNSUPPORTED_ISA_MESSAGE
+            } else {
+                "libharmony_audio_engine.so not loaded"
+            }
+            return buildErrorJson(reason)
         }
         if (handle == 0L) {
             return buildErrorJson("Invalid audio engine handle")
@@ -675,7 +768,10 @@ object NativeHarmonyAudioBackend : HarmonyAudioBackend {
         get() = HarmonyAudioNative.ensureLoaded()
 
     override val unavailableReason: String
-        get() = HarmonyAudioNative.nativeLoadError ?: "libharmony_audio_engine.so not bundled"
+        get() {
+            HarmonyAudioNative.ensureLoaded()
+            return HarmonyAudioNative.nativeLoadError ?: "libharmony_audio_engine.so not bundled"
+        }
 
     override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long =
         HarmonyAudioNative.safeOpen(asrModelPath, ttsModelPath, nThreads)

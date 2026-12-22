@@ -79,12 +79,21 @@ class WaraqaOcrSessionManager(
         return if (runCatching { isNpuIdleProvider() }.getOrDefault(false)) cleaned else null
     }
 
+    private fun formatUnavailableMessage(rawReason: String): String {
+        val cleaned = rawReason.trim()
+        return if (cleaned.startsWith("Offline Waraqa OCR", ignoreCase = true)) {
+            cleaned
+        } else {
+            "Waraqa native engine unavailable ($cleaned)"
+        }
+    }
+
     private fun ensureHandleLocked(
         modelPath: String,
         candidateDspLibDir: String? = null,
     ): Pair<Long, String> {
         if (!backend.isAvailable) {
-            return 0L to "Waraqa native engine unavailable (${backend.unavailableReason})"
+            return 0L to formatUnavailableMessage(backend.unavailableReason)
         }
         if (modelPath.isBlank()) {
             return 0L to "Waraqa model file path is blank"
@@ -285,6 +294,18 @@ class WaraqaOcrSessionManager(
             )
         }
         val safeCap = maxPages.coerceAtLeast(1)
+        if (!backend.isAvailable) {
+            return WaraqaDocumentResult(
+                pages = emptyList(),
+                markdown = "",
+                totalPdfPages = totalPages,
+                processedPages = 0,
+                truncatedByPageCap = totalPages > safeCap,
+                totalElapsedMs = 0.0,
+                available = false,
+                error = formatUnavailableMessage(backend.unavailableReason),
+            )
+        }
         val limit = minOf(totalPages, safeCap)
         val outPages = ArrayList<WaraqaDocumentPage>(limit)
         var totalElapsed = 0.0
@@ -641,6 +662,13 @@ object WaraqaOcrService {
         bitmap: Bitmap,
         autoOrient: Boolean = true,
     ): WaraqaPageResult = withContext(Dispatchers.Default) {
+        if (!WaraqaNativeBridge.isNativeAvailable) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = false,
+                error = WaraqaNativeBridge.loadError.ifBlank { WaraqaNativeBridge.UNSUPPORTED_ISA_MESSAGE },
+            )
+        }
         val (modelFile, err) = resolveActiveModelFile(context)
         if (modelFile == null) {
             return@withContext WaraqaPageResult(
@@ -668,6 +696,13 @@ object WaraqaOcrService {
         context: Context,
         bitmap: Bitmap,
     ): WaraqaPageResult = withContext(Dispatchers.Default) {
+        if (!WaraqaNativeBridge.isNativeAvailable) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = false,
+                error = WaraqaNativeBridge.loadError.ifBlank { WaraqaNativeBridge.UNSUPPORTED_ISA_MESSAGE },
+            )
+        }
         val (modelFile, err) = resolveActiveModelFile(context)
         if (modelFile == null) {
             return@withContext WaraqaPageResult(
@@ -699,6 +734,18 @@ object WaraqaOcrService {
         autoOrient: Boolean = true,
         onPageProgress: ((WaraqaPageProgress) -> Unit)? = null,
     ): WaraqaDocumentResult = withContext(Dispatchers.IO) {
+        if (!WaraqaNativeBridge.isNativeAvailable) {
+            return@withContext WaraqaDocumentResult(
+                pages = emptyList(),
+                markdown = "",
+                totalPdfPages = 0,
+                processedPages = 0,
+                truncatedByPageCap = false,
+                totalElapsedMs = 0.0,
+                available = false,
+                error = WaraqaNativeBridge.loadError.ifBlank { WaraqaNativeBridge.UNSUPPORTED_ISA_MESSAGE },
+            )
+        }
         val (modelFile, err) = resolveActiveModelFile(context)
         if (modelFile == null) {
             return@withContext WaraqaDocumentResult(
@@ -776,6 +823,13 @@ object WaraqaOcrService {
         imageBytes: ByteArray,
         outputPdfFile: File,
     ): WaraqaPdfExportResult = withContext(Dispatchers.IO) {
+        if (!WaraqaNativeBridge.isNativeAvailable) {
+            return@withContext WaraqaPdfExportResult(
+                ok = false,
+                rc = WaraqaNativeBridge.RC_NOT_LOADED,
+                error = WaraqaNativeBridge.loadError.ifBlank { WaraqaNativeBridge.UNSUPPORTED_ISA_MESSAGE },
+            )
+        }
         val (modelFile, err) = resolveActiveModelFile(context)
         if (modelFile == null) {
             return@withContext WaraqaPdfExportResult(
