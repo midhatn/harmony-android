@@ -59,6 +59,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
@@ -91,6 +92,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.Compress
@@ -164,18 +166,23 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.harmony.qwen4.R
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AgentStepStatus
@@ -194,8 +201,11 @@ import com.harmony.qwen4.data.OfflineSpeechPolicy
 import com.harmony.qwen4.data.SlashCommand
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.ToolCallFormatter
+import com.harmony.qwen4.data.VoiceNoteSegmentSearch
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSource
+import com.harmony.qwen4.image.ArabicTypographyPreset
+import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.delay
@@ -234,6 +244,8 @@ fun ChatScreen(
     var pendingConsentRequest by remember { mutableStateOf<Pair<FeatureConsentType, () -> Unit>?>(null) }
     var showAnswerStyleSheet by rememberSaveable { mutableStateOf(false) }
     var showAttachSheet by rememberSaveable { mutableStateOf(false) }
+    var showCreativeStudioSheet by rememberSaveable { mutableStateOf(false) }
+    var showBboxLayerDialog by rememberSaveable { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var stickToBottom by remember { mutableStateOf(true) }
     var prevGenerating by remember { mutableStateOf(false) }
@@ -271,6 +283,15 @@ fun ChatScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) vm.attachDocumentUri(uri)
+    }
+
+    // Zero-permission SAF OpenDocument picker for offline EN/AR voice notes & audio files (Cohere Transcribe 2.0 Nano)
+    val audioNotePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.importAudioNoteUri(uri, autoSend = false) { msg -> onToast(msg) }
+        }
     }
 
     // Full-resolution zero-CAMERA-permission capture via FileProvider -> cacheDir/camera_captures/
@@ -496,6 +517,19 @@ fun ChatScreen(
                 OptInPerformanceHudPill(state = state)
             }
 
+            // Play-Compliant Parallel Multi-Agent Control Strip (collapses cleanly; physical LTR Stop All kill switch)
+            if (state.multiAgentSnapshot.hasAnyVisibleWork) {
+                MultiAgentActiveStrip(
+                    snapshot = state.multiAgentSnapshot,
+                    onCancelTask = { tid -> vm.cancelAgentTask(tid) },
+                    onStopAllBackground = { vm.cancelAllBackgroundAgents() },
+                    onResolveUncertain = { tid, confirmed -> vm.resolveUncertainAgentTask(tid, confirmed) },
+                    onResumePausedAgents = { vm.resumePausedAgents() },
+                    onSetCuaExecutionMode = { mode -> vm.setCuaExecutionMode(mode) },
+                    onDismissTeachGuide = { vm.dismissTeachGuideStep() },
+                )
+            }
+
             // Friendly context window reminder (>= 85%) — Light & Dark contrast verified
             if (state.showContextWarning) {
                 val warnBg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
@@ -712,6 +746,17 @@ fun ChatScreen(
                                         onToast(strings.imageGen.editPinnedToast)
                                         runCatching { composerFocusRequester.requestFocus() }
                                     },
+                                    onAdjustArabicTypography = { ref, arText, preset, dx, dy ->
+                                        vm.reharmonizeArabicImage(
+                                            messageId = msg.id,
+                                            mediaRef = ref,
+                                            arabicText = arText,
+                                            preset = preset,
+                                            offsetNormX = dx,
+                                            offsetNormY = dy,
+                                        )
+                                        onToast(strings.imageGen.arabicTypographyAppliedToast)
+                                    },
                                     onPreviewArtifact = { art -> vm.openArtifact(art) },
                                     onShareArtifact = { art ->
                                         shareArtifactExternally(
@@ -776,6 +821,21 @@ fun ChatScreen(
                     stickToBottom = true
                     vm.sendMessageWithPrompt(prompt)
                 },
+                onExtractArabicOcr = {
+                    vm.extractArabicTextFromPendingImages()
+                },
+                onArmMingRiggingPreset = {
+                    vm.armMingCharacterRiggingPreset()
+                    onToast(
+                        if (strings.isArabic) {
+                            "تم تجهيز قالب تفكيك الشخصيات للتحريك"
+                        } else {
+                            "Character Rigging layer preset armed"
+                        },
+                    )
+                    runCatching { composerFocusRequester.requestFocus() }
+                },
+                onOpenBboxLayerDialog = { showBboxLayerDialog = true },
                 onVoiceInput = {
                     requireVoiceConsent {
                         if (!voiceAvailable) {
@@ -850,6 +910,7 @@ fun ChatScreen(
                     }
                 },
                 onNewChat = { vm.newChat() },
+                onSelectImagePackMode = { packId -> vm.selectImagePackMode(packId) },
                 onSend = {
                     stickToBottom = true
                     vm.sendMessage()
@@ -953,6 +1014,14 @@ fun ChatScreen(
                     runCatching { filePicker.launch(arrayOf("*/*")) }
                         .onFailure { onToast("File picker unavailable on this device") }
                 },
+                onImportAudioNote = {
+                    showAttachSheet = false
+                    runCatching {
+                        audioNotePicker.launch(com.harmony.qwen4.data.OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
+                    }.onFailure {
+                        onToast("Audio picker unavailable on this device")
+                    }
+                },
                 onSelectAgentMode = { mode ->
                     showAttachSheet = false
                     if (mode == AgentMode.WEB_SEARCH || mode == AgentMode.DEEP_RESEARCH) {
@@ -965,8 +1034,47 @@ fun ChatScreen(
                         runCatching { composerFocusRequester.requestFocus() }
                     }
                 },
+                onOpenCreativeStudio = {
+                    showAttachSheet = false
+                    showCreativeStudioSheet = true
+                },
             )
         }
+    }
+
+    // Day-One Offline Creative Studio Modal Sheet (Slide -> Editable PPTX & Picture -> Live Code)
+    if (showCreativeStudioSheet) {
+        val studioSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showCreativeStudioSheet = false },
+            sheetState = studioSheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            CreativeStudioSheetContent(
+                state = state,
+                vm = vm,
+                onToast = onToast,
+                onDismiss = { showCreativeStudioSheet = false },
+            )
+        }
+    }
+
+    if (showBboxLayerDialog) {
+        BboxLayerPresetDialog(
+            onDismiss = { showBboxLayerDialog = false },
+            onApply = { targets, _ ->
+                showBboxLayerDialog = false
+                vm.applyMingBboxLayerPrompt(targets)
+                onToast(
+                    if (strings.isArabic) {
+                        "تم إدراج أمر تفكيك الطبقات بالإحداثيات"
+                    } else {
+                        "Inserted Ming BBox layer prompt"
+                    },
+                )
+                runCatching { composerFocusRequester.requestFocus() }
+            },
+        )
     }
 
     flaggingMessage?.let { target ->
@@ -1098,7 +1206,392 @@ fun ChatScreen(
         }
     }
 
+    state.waraqaOcrPreview?.let { ocrPreview ->
+        val ocrSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { vm.dismissWaraqaOcrPreview() },
+            sheetState = ocrSheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Description,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.waraqaOcrResultTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = ocrPreview.badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = { vm.dismissWaraqaOcrPreview() }) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(maxHeight = 280.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = ocrPreview.extractedText,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                textDirection = TextDirection.Content,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(ocrPreview.extractedText))
+                            onToast(strings.waraqaOcrCopiedToast)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.waraqaOcrCopyBtn, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, ocrPreview.extractedText)
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(sendIntent, strings.waraqaOcrResultTitle))
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.waraqaOcrShareBtn, maxLines = 1)
+                    }
+                    Button(
+                        onClick = {
+                            vm.attachWaraqaOcrPreviewToChat()
+                            onToast(strings.waraqaOcrAttachedToast)
+                        },
+                        modifier = Modifier.weight(1.25f),
+                    ) {
+                        Text(strings.waraqaOcrAttachBtn, maxLines = 1)
+                    }
+                }
+                if (ocrPreview.sourceImageRef.isNotBlank()) {
+                    OutlinedButton(
+                        enabled = !ocrPreview.exportingPdf,
+                        onClick = {
+                            vm.exportWaraqaOcrPreviewToSearchablePdf { res ->
+                                if (res.ok && res.pdfFile != null) {
+                                    val pdfUri = runCatching {
+                                        FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            res.pdfFile,
+                                        )
+                                    }.getOrNull()
+                                    if (pdfUri != null) {
+                                        val sharePdf = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/pdf"
+                                            putExtra(Intent.EXTRA_STREAM, pdfUri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent.createChooser(
+                                                    sharePdf,
+                                                    if (strings.isArabic) "تصدير PDF عربي قابل للبحث" else "Export Searchable Arabic PDF",
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    onToast(
+                                        if (strings.isArabic) {
+                                            "تم تصدير PDF قابل للبحث (${res.byteSize / 1024L} KB)"
+                                        } else {
+                                            "Exported Searchable Arabic PDF (${res.byteSize / 1024L} KB)"
+                                        },
+                                    )
+                                } else {
+                                    onToast(res.error.ifBlank { "Searchable Arabic PDF export unavailable" })
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (ocrPreview.exportingPdf) {
+                                if (strings.isArabic) "جاري تصدير PDF عربي…" else "Exporting Searchable Arabic PDF…"
+                            } else {
+                                if (strings.isArabic) "تصدير PDF عربي قابل للبحث" else "Export Searchable Arabic PDF"
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    state.activeVoiceNoteTranscript?.let { note ->
+        val isArabic = strings.isArabic
+        val searchHits = remember(note.segments, state.voiceNoteSearchQuery) {
+            VoiceNoteSegmentSearch.search(note.segments, state.voiceNoteSearchQuery)
+        }
+        val hitByIndex = remember(searchHits) { searchHits.associateBy { it.segmentIndex } }
+        ModalBottomSheet(
+            onDismissRequest = { vm.dismissActiveVoiceNote() },
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isArabic) "بحث الملاحظة الصوتية بالوقت" else "Timestamped Voice Note Search",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "${note.displayName} · ${note.segments.size} ${if (isArabic) "مقطع" else "segments"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(onClick = { vm.dismissActiveVoiceNote() }) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+                OutlinedTextField(
+                    value = state.voiceNoteSearchQuery,
+                    onValueChange = { vm.updateVoiceNoteSearchQuery(it) },
+                    label = { Text(if (isArabic) "ابحث داخل النص الصوتي…" else "Search transcript segments…") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val visibleIndices = remember(note.segments, state.voiceNoteSearchQuery, searchHits) {
+                    if (state.voiceNoteSearchQuery.isBlank()) {
+                        note.segments.indices.toList()
+                    } else {
+                        searchHits.map { it.segmentIndex }
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(maxHeight = 280.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (visibleIndices.isEmpty()) {
+                        Text(
+                            text = if (isArabic) "لا توجد مقاطع مطابقة." else "No matching timestamped segments.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        visibleIndices.forEach { segIdx ->
+                            val seg = note.segments[segIdx]
+                            val hit = hitByIndex[segIdx]
+                            val selected = state.voiceNoteSelectedTimestampMs == seg.startMs
+                            val highlightBg = MaterialTheme.colorScheme.primaryContainer
+                            val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+                            Surface(
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        vm.jumpVoiceNoteToTimestamp(seg.startMs)
+                                        onToast(
+                                            "${VoiceNoteSegmentSearch.formatTimestampMs(seg.startMs)} · ${seg.text.take(48)}",
+                                        )
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) {
+                                        Text(
+                                            text = VoiceNoteSegmentSearch.formatTimestampMs(seg.startMs),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    val annotated = remember(seg.text, hit, highlightBg, highlightFg) {
+                                        buildAnnotatedString {
+                                            if (hit != null && hit.matchStartChar in 0 until hit.matchEndChar && hit.matchEndChar <= seg.text.length) {
+                                                append(seg.text.substring(0, hit.matchStartChar))
+                                                withStyle(
+                                                    SpanStyle(
+                                                        background = highlightBg,
+                                                        color = highlightFg,
+                                                        fontWeight = FontWeight.Bold,
+                                                    ),
+                                                ) {
+                                                    append(seg.text.substring(hit.matchStartChar, hit.matchEndChar))
+                                                }
+                                                append(seg.text.substring(hit.matchEndChar))
+                                            } else {
+                                                append(seg.text)
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = annotated,
+                                        style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.stopVoiceNotePreviewPlayback() },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isArabic) "إيقاف" else "Stop", maxLines = 1)
+                    }
+                    Button(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(note.transcript))
+                            onToast(if (isArabic) "تم نسخ النص" else "Transcript copied")
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isArabic) "نسخ الكل" else "Copy All", maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+
     OfflineSpeechGateDialogs(controller = chatVoiceGate)
+
+    state.pendingMcpApproval?.let { req ->
+        McpToolApprovalDialog(
+            request = req,
+            onChoose = { choice -> vm.resolveMcpApproval(choice) },
+        )
+    }
+
+    state.pendingMcpElicitation?.let { req ->
+        McpElicitationDialog(
+            request = req,
+            onRespond = { response -> vm.resolveMcpElicitation(response) },
+        )
+    }
+
+    state.pendingMcpTofuMismatch?.let { mismatch ->
+        McpTofuRetrustDialog(
+            mismatch = mismatch,
+            onRetrust = { vm.retrustMcpTofuPin(mismatch) },
+            onBlock = { vm.dismissMcpTofuMismatch() },
+        )
+    }
+
+    state.multiAgentSnapshot.pendingWebApproval?.let { approval ->
+        AgentWebActionApprovalDialog(
+            approval = approval,
+            onResolve = { ok -> vm.resolvePendingWebApproval(ok) },
+        )
+    }
 
     pendingConsentRequest?.let { (consentType, onAccepted) ->
         val (title, body, confirm, cancel) = strings.consentCopy(consentType)
@@ -1660,7 +2153,9 @@ private fun AttachMediaSheetContent(
     onPickPhoto: () -> Unit,
     onPickVideo: () -> Unit,
     onPickFile: () -> Unit,
+    onImportAudioNote: () -> Unit,
     onSelectAgentMode: (AgentMode) -> Unit,
+    onOpenCreativeStudio: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
     Column(
@@ -1701,6 +2196,12 @@ private fun AttachMediaSheetContent(
             subtitle = strings.attachVideoSubtitle,
             onClick = onPickVideo,
         )
+        AttachOptionTile(
+            icon = Icons.Default.GraphicEq,
+            title = strings.audioWorkflow.importAudioNoteTitle,
+            subtitle = strings.audioWorkflow.importAudioNoteSubtitle,
+            onClick = onImportAudioNote,
+        )
 
         HorizontalDivider(
             modifier = Modifier.padding(vertical = 4.dp),
@@ -1730,6 +2231,18 @@ private fun AttachMediaSheetContent(
             title = strings.modeAgentTeamTitle,
             subtitle = strings.modeAgentTeamSubtitle,
             onClick = { onSelectAgentMode(AgentMode.SERIAL_TEAM) },
+        )
+
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 4.dp),
+            color = MaterialTheme.colorScheme.outlineVariant,
+        )
+
+        AttachOptionTile(
+            icon = Icons.Default.AutoAwesome,
+            title = strings.studio.entryTitle,
+            subtitle = strings.studio.entrySubtitle,
+            onClick = onOpenCreativeStudio,
         )
     }
 }
@@ -1804,12 +2317,16 @@ private fun UnifiedComposerBar(
     onRemoveDocument: (Int) -> Unit,
     onOpenAttachment: (String) -> Unit,
     onQuickPhotoPrompt: (String) -> Unit,
+    onExtractArabicOcr: () -> Unit,
+    onArmMingRiggingPreset: () -> Unit,
+    onOpenBboxLayerDialog: () -> Unit,
     onVoiceInput: () -> Unit,
     onOpenLiveVoice: () -> Unit,
     onClearAgentMode: () -> Unit,
     onToggleReadLink: (String) -> Unit,
     onSlashCommand: (SlashCommand) -> Unit,
     onNewChat: () -> Unit,
+    onSelectImagePackMode: (String) -> Unit,
     onSend: () -> Unit,
     onAbort: () -> Unit,
 ) {
@@ -1887,6 +2404,60 @@ private fun UnifiedComposerBar(
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
+        // Legacy dual-pack switcher pill — hidden for 100% of default single-model users (shown ONLY if both legacy FLUX.2 & Ming are installed!)
+        if (ImageModelCatalog.hasDualImagePacksInstalled(state.installedImagePackIds) &&
+            !state.isGenerating &&
+            matchingSlash.isEmpty()
+        ) {
+            val isFastSelected = state.selectedImagePackId == ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 5.dp),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Surface(
+                            color = if (isFastSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            shape = RoundedCornerShape(999.dp),
+                            onClick = { onSelectImagePackMode(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id) },
+                        ) {
+                            Text(
+                                text = strings.imageGen.composerModeFast,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (isFastSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isFastSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                        Surface(
+                            color = if (!isFastSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            shape = RoundedCornerShape(999.dp),
+                            onClick = { onSelectImagePackMode(ImageModelCatalog.MING_IMAGE_02_PACK.id) },
+                        ) {
+                            Text(
+                                text = strings.imageGen.composerModeStudioMax,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (!isFastSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (!isFastSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Subtle 1-tap "Read link" pill when a safe https:// URL is pasted into the composer
         if (detectedUrl != null && !state.isGenerating && matchingSlash.isEmpty()) {
             val activeLink = state.singleLinkUrlToRead == detectedUrl
@@ -2040,8 +2611,15 @@ private fun UnifiedComposerBar(
                 }
             }
 
-            // Inline "Reading <name>…" progress indicator while extracting PDF/Office/HTML on Dispatchers.IO
-            state.readingDocumentName?.let { readingName ->
+            // Inline "Reading <name>…" or Waraqa OCR progress indicator
+            val activeReadLabel = when {
+                state.waraqaOcrRunning -> state.waraqaOcrProgressLabel.ifBlank { strings.waraqaOcrRunningLabel }
+                state.readingDocumentName != null -> state.waraqaOcrProgressLabel.ifBlank {
+                    "${strings.readingFilePrefix} ${state.readingDocumentName}…"
+                }
+                else -> null
+            }
+            activeReadLabel?.let { progressLabel ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2056,7 +2634,7 @@ private fun UnifiedComposerBar(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "${strings.readingFilePrefix} $readingName…",
+                        text = progressLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -2219,13 +2797,17 @@ private fun UnifiedComposerBar(
                     }
                 }
 
-                if (!hasDocuments && state.composerText.isBlank() && !state.isGenerating) {
+                if (!hasDocuments && state.composerText.isBlank() && !state.isGenerating && !state.waraqaOcrRunning) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        QuickPhotoChip(
+                            label = strings.quickChipExtractArabicOcr,
+                            onClick = onExtractArabicOcr,
+                        )
                         QuickPhotoChip(
                             label = strings.quickChipWhatIsThis,
                             onClick = { onQuickPhotoPrompt(HarmonyViewModel.DEFAULT_PHOTO_PROMPT) },
@@ -2237,6 +2819,34 @@ private fun UnifiedComposerBar(
                         QuickPhotoChip(
                             label = strings.quickChipExplain,
                             onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_PHOTO_EXPLAIN_PROMPT) },
+                        )
+                        QuickPhotoChip(
+                            label = if (isArabic) "طبقات تحريك (Rigging)" else "Rigging Layers",
+                            onClick = onArmMingRiggingPreset,
+                        )
+                        QuickPhotoChip(
+                            label = if (isArabic) "طبقات إحداثيات (BBox)" else "BBox Layers",
+                            onClick = onOpenBboxLayerDialog,
+                        )
+                    }
+                } else if (hasAttachments && !state.isGenerating && !state.waraqaOcrRunning) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        QuickPhotoChip(
+                            label = strings.quickChipExtractArabicOcr,
+                            onClick = onExtractArabicOcr,
+                        )
+                        QuickPhotoChip(
+                            label = if (isArabic) "طبقات تحريك (Rigging)" else "Rigging Layers",
+                            onClick = onArmMingRiggingPreset,
+                        )
+                        QuickPhotoChip(
+                            label = if (isArabic) "طبقات إحداثيات (BBox)" else "BBox Layers",
+                            onClick = onOpenBboxLayerDialog,
                         )
                     }
                 }
@@ -2513,6 +3123,7 @@ internal fun ChatHistoryDrawerSheet(
     onDismissUndoDelete: () -> Unit,
     onSearchChange: (String) -> Unit,
     onOpenModels: () -> Unit,
+    onOpenApiHub: () -> Unit = {},
     onOpenSettings: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
@@ -2581,7 +3192,8 @@ internal fun ChatHistoryDrawerSheet(
                 shape = RoundedCornerShape(50),
             )
 
-            if (grouped.isEmpty()) {
+            val hasLscHits = state.historySearchQuery.isNotBlank() && state.lscSearchHits.isNotEmpty()
+            if (grouped.isEmpty() && !hasLscHits) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -2600,6 +3212,72 @@ internal fun ChatHistoryDrawerSheet(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    if (hasLscHits) {
+                        item(key = "hdr_lsc_fused_hits") {
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "نتائج البحث المحلي (المحادثات · ورقة · الصوت)"
+                                } else {
+                                    "Offline Memory, OCR & Voice Matches"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 10.dp, top = 8.dp, bottom = 4.dp),
+                            )
+                        }
+                        itemsIndexed(
+                            state.lscSearchHits,
+                            key = { idx, hit -> "lsc_${hit.record.id}_$idx" },
+                        ) { _, hit ->
+                            val sourceBadge = when (hit.record.source) {
+                                com.harmony.qwen4.data.LscSourceKind.WARAQA_OCR ->
+                                    if (strings.isArabic) "ورقة OCR" else "Waraqa OCR"
+                                com.harmony.qwen4.data.LscSourceKind.AUDIO_TRANSCRIPT ->
+                                    if (strings.isArabic) "صوت" else "Voice"
+                                com.harmony.qwen4.data.LscSourceKind.WORKFLOW_NOTE ->
+                                    if (strings.isArabic) "مسار عمل" else "Workflow"
+                                com.harmony.qwen4.data.LscSourceKind.CHAT_TURN ->
+                                    if (strings.isArabic) "محادثة" else "Chat"
+                            }
+                            val snippet = hit.record.text.replace('\n', ' ').trim()
+                            val canOpenConv = hit.record.conversationId.isNotBlank()
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .then(
+                                        if (canOpenConv) {
+                                            Modifier.clickable { onSelectConversation(hit.record.conversationId) }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = sourceBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = snippet,
+                                        style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     grouped.forEach { (bucket, convs) ->
                         item(key = "hdr_$bucket") {
                             Text(
@@ -2774,6 +3452,12 @@ internal fun ChatHistoryDrawerSheet(
                 onClick = onOpenModels,
             )
             DrawerFooterNavRow(
+                icon = Icons.Default.Terminal,
+                title = stringResource(R.string.api_hub_title),
+                subtitle = stringResource(R.string.api_hub_subtitle),
+                onClick = onOpenApiHub,
+            )
+            DrawerFooterNavRow(
                 icon = Icons.Default.Settings,
                 title = strings.settingsTitle,
                 subtitle = strings.settingsSubtitle,
@@ -2870,6 +3554,7 @@ private fun ChatMessageCard(
     onSaveGeneratedImage: (String) -> Unit = {},
     onShareGeneratedImage: (String) -> Unit = {},
     onEditGeneratedImage: (String) -> Unit = {},
+    onAdjustArabicTypography: (ref: String, text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit = { _, _, _, _, _ -> },
     onPreviewArtifact: (WebArtifact) -> Unit,
     onShareArtifact: (WebArtifact) -> Unit,
     onOpenSource: (WebSource) -> Unit,
@@ -2936,6 +3621,32 @@ private fun ChatMessageCard(
                                         .size(160.dp)
                                         .clip(RoundedCornerShape(14.dp))
                                         .clickable { onOpenPhoto(source) },
+                                )
+                            }
+                        }
+                    }
+                    if (msg.visionGroundingBadge.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Description,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = msg.visionGroundingBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = bubbleFg.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -3170,10 +3881,16 @@ private fun ChatMessageCard(
                     GeneratedImageResultCard(
                         mediaRef = ref,
                         aspectRatio = msg.generatedImageAspect,
+                        harmonizedArabicText = msg.harmonizedArabicText,
+                        harmonizedArabicPresetWire = msg.harmonizedArabicPresetWire,
+                        revisionKey = msg.harmonizedImageRevision,
                         onOpenLightbox = { onOpenGeneratedImage(ref) },
                         onSaveToGallery = { onSaveGeneratedImage(ref) },
                         onShareImage = { onShareGeneratedImage(ref) },
                         onEditFix = { onEditGeneratedImage(ref) },
+                        onAdjustArabicTypography = { newText, newPreset, dx, dy ->
+                            onAdjustArabicTypography(ref, newText, newPreset, dx, dy)
+                        },
                         onReportImage = onFlag,
                     )
                 }

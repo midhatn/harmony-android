@@ -8,6 +8,8 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -37,11 +39,13 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -68,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -75,9 +80,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.harmony.app.cua.SideloadCuaBackend
+import com.harmony.app.cua.SideloadCuaController
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.R
+import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.MarkdownShareDeliveryMode
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
@@ -93,10 +102,14 @@ import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.ThinkingMode
+import com.harmony.qwen4.data.NeuralVoicePreset
+import com.harmony.qwen4.data.TtsVoiceQualityMode
+import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.engine.HarmonyApiTileService
+import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 
@@ -108,6 +121,7 @@ fun ApiIntegrationsScreen(
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
     onBack: () -> Unit = {},
+    onOpenApiHub: () -> Unit = {},
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
@@ -131,6 +145,15 @@ fun ApiIntegrationsScreen(
     val copyWithToast: (String, String) -> Unit = { label, text ->
         clipboard.setText(AnnotatedString(text))
         onToast("Copied $label")
+    }
+    val safWorkspaceSavedToast = stringResource(R.string.saf_workspace_saved_toast)
+    val safWorkspaceClearedToast = stringResource(R.string.saf_workspace_cleared_toast)
+    val safWorkspacePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null && vm.setSafWorkspaceUri(treeUri)) {
+            onToast(safWorkspaceSavedToast)
+        }
     }
 
     val pairedLocal = remember(state.localFiles, state.selectedModelFile) {
@@ -180,6 +203,263 @@ fun ApiIntegrationsScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // 0. Quick Jump to Dedicated API Hub (USB-C / Opt-In LAN + QR Pairing + Agent Presets)
+            item {
+                OutlinedButton(
+                    onClick = onOpenApiHub,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.api_hub_settings_card_cta))
+                }
+            }
+
+            // 0b. Bidirectional MCP Servers (PC Control & Tools — gemini-pc-mcp 1-click preset + custom)
+            item {
+                McpServersSettingsSection(
+                    state = state,
+                    vm = vm,
+                    onToast = onToast,
+                )
+            }
+
+            // 0b2. AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
+            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled) {
+                item {
+                    val cua = state.sideloadCuaState
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "التحكم الشامل بالنظام (إصدار Sideload · خيارات المطور)"
+                                } else {
+                                    "OS-Wide CUA (Sideload · Developer Options)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "متاح فقط في إصدار التحميل الجانبي عند تفعيل خيارات المطور. أي لمسة مادية من المستخدم تُلغي الخطوة النشطة فوراً."
+                                } else {
+                                    "Available only in Sideload builds with Developer Options enabled. Any physical user touch immediately aborts active CUA actions."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (strings.isArabic) "تفعيل التحكم بالموافقة الصريحة" else "Enable with explicit consent",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = if (strings.isArabic) {
+                                            "مؤشر Pearl Cursor · حالة: ${cua.pearlCursor.phase.wire}"
+                                        } else {
+                                            "Pearl Cursor · status: ${cua.pearlCursor.phase.wire}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = cua.enabledByUser,
+                                    onCheckedChange = { enable ->
+                                        val ok = vm.setSideloadCuaConsentAndEnabled(
+                                            enabled = enable,
+                                            consentGranted = enable,
+                                        )
+                                        onToast(
+                                            if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
+                                        )
+                                    },
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SideloadCuaBackend.entries.forEach { backend ->
+                                    FilterChip(
+                                        selected = cua.selectedBackend == backend,
+                                        onClick = {
+                                            vm.selectSideloadCuaBackend(backend)
+                                            onToast(if (strings.isArabic) backend.labelAr else backend.labelEn)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = if (strings.isArabic) backend.labelAr else backend.labelEn,
+                                                maxLines = 1,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilterChip(
+                                    selected = cua.pipOverlayActive,
+                                    enabled = cua.enabledByUser,
+                                    onClick = { vm.setSideloadCuaPipOverlay(!cua.pipOverlayActive) },
+                                    label = {
+                                        Text(
+                                            if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
+                                            maxLines = 1,
+                                        )
+                                    },
+                                )
+                                OutlinedButton(
+                                    enabled = cua.enabledByUser,
+                                    onClick = {
+                                        val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
+                                        onToast(if (ok) "CUA step started" else "CUA step blocked")
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "فحص الواجهة" else "Probe UI", maxLines = 1)
+                                }
+                                Spacer(Modifier.weight(1f))
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.abortSideloadCuaSession("manual_stop")
+                                        onToast("Sideload CUA stopped")
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "إيقاف فوري" else "Abort CUA", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 0c. Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.saf_workspace_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.saf_workspace_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = if (state.safWorkspace.isConfigured) {
+                                stringResource(R.string.saf_workspace_selected_prefix, state.safWorkspace.displayName)
+                            } else {
+                                stringResource(R.string.saf_workspace_empty)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = if (state.safWorkspace.isConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { safWorkspacePicker.launch(null) },
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    stringResource(
+                                        if (state.safWorkspace.isConfigured) {
+                                            R.string.saf_workspace_change_btn
+                                        } else {
+                                            R.string.saf_workspace_pick_btn
+                                        },
+                                    ),
+                                )
+                            }
+                            if (state.safWorkspace.isConfigured) {
+                                TextButton(
+                                    onClick = {
+                                        vm.clearSafWorkspace()
+                                        onToast(safWorkspaceClearedToast)
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.saf_workspace_clear_btn))
+                                }
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val sbm = context.getSystemService(StatusBarManager::class.java)
+                                            sbm?.requestAddTileService(
+                                                ComponentName(context, HarmonyQuickTileService::class.java),
+                                                context.getString(R.string.tile_harmony_label),
+                                                AndroidIcon.createWithResource(context, R.drawable.ic_tile_harmony),
+                                                context.mainExecutor,
+                                            ) { res ->
+                                                val msg = when (res) {
+                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                                        "Pinned \"${context.getString(R.string.tile_harmony_label)}\" to Quick Settings!"
+                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                                        "\"${context.getString(R.string.tile_harmony_label)}\" tile is already in Quick Settings."
+                                                    else -> "Tile pin dismissed."
+                                                }
+                                                onToast(msg)
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.DashboardCustomize, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.tile_harmony_pin_btn))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Everyday Settings (Clean Consumer M3 Tonal Card)
             item {
                 Card(
@@ -379,17 +659,19 @@ fun ApiIntegrationsScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    val md = vm.exportActiveConversationMarkdown()
-                                    if (md.isBlank()) {
+                                    val export = if (state.messages.isEmpty()) null else vm.exportCurrentConversationMarkdown()
+                                    if (export == null || export.markdown.isBlank()) {
                                         onToast("No messages in current chat yet")
                                     } else {
                                         runCatching {
-                                            val send = if (md.length > MediaCache.INLINE_SHARE_CHAR_LIMIT) {
+                                            val useFileDelivery = export.deliveryMode == MarkdownShareDeliveryMode.FILE_OR_CLIPBOARD_FALLBACK ||
+                                                export.markdown.length > MediaCache.INLINE_SHARE_CHAR_LIMIT
+                                            val send = if (useFileDelivery) {
                                                 val outFile = MediaCache.writeShareableExportFile(
                                                     context = context,
-                                                    prefix = state.activeConversationTitle,
+                                                    prefix = export.suggestedFilename.removeSuffix(".md"),
                                                     extension = "md",
-                                                    content = md,
+                                                    content = export.markdown,
                                                 )
                                                 val uri = FileProvider.getUriForFile(
                                                     context,
@@ -398,15 +680,15 @@ fun ApiIntegrationsScreen(
                                                 )
                                                 Intent(Intent.ACTION_SEND).apply {
                                                     type = "text/markdown"
-                                                    putExtra(Intent.EXTRA_SUBJECT, "${state.activeConversationTitle}.md")
+                                                    putExtra(Intent.EXTRA_SUBJECT, export.suggestedFilename)
                                                     putExtra(Intent.EXTRA_STREAM, uri)
                                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                 }
                                             } else {
                                                 Intent(Intent.ACTION_SEND).apply {
                                                     type = "text/markdown"
-                                                    putExtra(Intent.EXTRA_SUBJECT, "${state.activeConversationTitle}.md")
-                                                    putExtra(Intent.EXTRA_TEXT, md)
+                                                    putExtra(Intent.EXTRA_SUBJECT, export.suggestedFilename)
+                                                    putExtra(Intent.EXTRA_TEXT, export.markdown)
                                                 }
                                             }
                                             context.startActivity(Intent.createChooser(send, "Export Current Chat"))
@@ -568,6 +850,208 @@ fun ApiIntegrationsScreen(
                                     )
                                 }
                             }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Offline Neural Voice (SILMA TTS v1 + Vocos 24 kHz via zero-permission AudioTrack)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = strings.audioWorkflow.neuralVoiceTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Surface(
+                                        color = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                    ) {
+                                        Text(
+                                            text = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                                                strings.audioWorkflow.neuralVoicePackReadyBadge
+                                            } else {
+                                                strings.audioWorkflow.neuralVoiceFallbackBadge
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.audioWorkflow.neuralVoiceSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.neuralVoiceTtsEnabled,
+                                onCheckedChange = { enabled ->
+                                    vm.setNeuralVoiceTtsEnabled(enabled)
+                                    onToast(
+                                        if (enabled) strings.audioWorkflow.neuralVoiceTitle
+                                        else strings.audioWorkflow.neuralVoiceFallbackBadge,
+                                    )
+                                },
+                            )
+                        }
+
+                        // Neural Voice ODE Quality chips (Conversational 10-step Sway vs Studio 16-step)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.audioWorkflow.voiceQualityLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    TtsVoiceQualityMode.CONVERSATIONAL_10 to strings.audioWorkflow.voiceQualityConversational,
+                                    TtsVoiceQualityMode.STUDIO_16 to strings.audioWorkflow.voiceQualityStudio,
+                                ).forEach { (mode, label) ->
+                                    FilterChip(
+                                        selected = state.ttsVoiceQualityMode == mode,
+                                        onClick = {
+                                            vm.setTtsVoiceQualityMode(mode)
+                                            onToast(label)
+                                        },
+                                        label = { Text(label, maxLines = 1, softWrap = false) },
+                                    )
+                                }
+                            }
+                        }
+
+                        // 6 Built-In Synthetic Voices (Audar-TTS-V1-Flash: demo_male_1..3, demo_female_1..3)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.audioWorkflow.voicePresetLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = strings.audioWorkflow.voicePresetSyntheticCaption,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                NeuralVoicePreset.entries.forEach { preset ->
+                                    val label = "${preset.displayLabel(strings.isArabic)} · ${preset.displayPersona(strings.isArabic)}"
+                                    FilterChip(
+                                        selected = state.neuralVoicePreset == preset,
+                                        onClick = {
+                                            vm.setNeuralVoicePreset(preset)
+                                            onToast(label)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = preset.displayLabel(strings.isArabic),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // AUD-01 Opt-In Media-Friendly Mic Mode (VOICE_RECOGNITION + AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK + pause-mic-during-TTS)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (strings.isArabic) {
+                                        "وضع الميكروفون المتوافق مع الوسائط"
+                                    } else {
+                                        "Media-Friendly Mic Mode"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (strings.isArabic) {
+                                        "يحافظ على جودة صوت البلوتوث والوسائط (VOICE_RECOGNITION مع خفض مؤقت للصوت وإيقاف الميكروفون أثناء نطق المساعد). اتركه مغلقاً للمقاطعة الفورية الكاملة عبر AEC العتادي."
+                                    } else {
+                                        "Preserves A2DP media audio (VOICE_RECOGNITION + transient duck focus + pauses mic during TTS). Leave off for default Full-Duplex Barge-In with matched 16 kHz hardware AEC."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.mediaFriendlyMicMode,
+                                onCheckedChange = { enabled ->
+                                    vm.setMediaFriendlyMicMode(enabled)
+                                    onToast(
+                                        if (enabled) {
+                                            if (strings.isArabic) "تم تفعيل وضع الميكروفون المتوافق مع الوسائط"
+                                            else "Media-Friendly Mic Mode enabled"
+                                        } else {
+                                            if (strings.isArabic) "الوضع الافتراضي: مقاطعة فورية مع AEC عتادي"
+                                            else "Default Full-Duplex Barge-In (HW AEC) active"
+                                        },
+                                    )
+                                },
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Voice-Note Clean vs Verbatim Transcription Toggle (Cohere Transcribe 2.0 Nano)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = strings.audioWorkflow.audioNoteVerbatimTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.audioWorkflow.audioNoteVerbatimSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.audioNoteVerbatimMode,
+                                onCheckedChange = { enabled ->
+                                    vm.setAudioNoteVerbatimMode(enabled)
+                                },
+                            )
                         }
                     }
                 }
@@ -1176,6 +1660,37 @@ fun ApiIntegrationsScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
+                                    text = strings.multiAgent.recoverySettingTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.multiAgent.recoverySettingSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.agentRestartRecoveryEnabled,
+                                onCheckedChange = { enabled ->
+                                    vm.setAgentRestartRecoveryEnabled(enabled)
+                                    if (!enabled) {
+                                        onToast(strings.multiAgent.recoveryDisabledPurgedToast)
+                                    }
+                                },
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
                                     text = strings.voicePrivacy.settingsAllowSystemFallbackTitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
@@ -1230,6 +1745,35 @@ fun ApiIntegrationsScreen(
                                 onClick = { showConfirmDeleteAllDialog = true },
                             ) {
                                 Text(strings.clearAllDataBtn)
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Open-Source & Open-Weight Voice Attributions (AudarAI Open License v1.0 Sec 5.1/5.2 + Apache-2.0)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.audioWorkflow.aboutModelLicensesTitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = strings.audioWorkflow.aboutVoiceLicensesBody,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)),
+                                        )
+                                    }.onFailure {
+                                        onToast(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)
+                                    }
+                                },
+                            ) {
+                                Text(strings.audioWorkflow.openAudarLicenseBtn)
                             }
                         }
 
@@ -1349,6 +1893,191 @@ fun ApiIntegrationsScreen(
                                             },
                                             label = { Text(label, maxLines = 1, softWrap = false) },
                                         )
+                                    }
+                                }
+                            }
+
+                            // Hybrid Vision + Waraqa Arabic OCR Auto-Grounding (Default ON)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = strings.hybridVisionOcrTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.hybridVisionOcrSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.hybridArabicVisionGrounding,
+                                    onCheckedChange = { enabled ->
+                                        vm.setHybridArabicVisionGrounding(enabled)
+                                        onToast(
+                                            if (enabled) {
+                                                "${strings.hybridVisionOcrTitle}: ON"
+                                            } else {
+                                                "${strings.hybridVisionOcrTitle}: OFF"
+                                            },
+                                        )
+                                    },
+                                )
+                            }
+
+                            // OCR-02: Waraqa OCR Pack Selector (Day-1 Modern v1 vs Classical/Tashkeel Turath H=96 Pro)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = if (strings.isArabic) "حزمة القراءة العربية (Waraqa OCR Pack)" else "Arabic OCR Pack (Waraqa)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (strings.isArabic) {
+                                        "اختر بين حزمة ورقة v1 المدمجة (13.5 MB) أو حزمة Turath H=96 للنصوص التراثية والتشكيل الكامل (~35 MB)."
+                                    } else {
+                                        "Switch between bundled Day-1 Waraqa v1 (13.5 MB) and optional Classical/Tashkeel Turath H=96 Pro (~35 MB, Apache-2.0)."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    WaraqaOcrPackChoice.entries.forEach { pack ->
+                                        val isInstalled = pack == WaraqaOcrPackChoice.DAY_ONE_V1 || state.turathOcrPackInstalled
+                                        FilterChip(
+                                            selected = state.selectedWaraqaOcrPack == pack,
+                                            onClick = {
+                                                vm.setSelectedWaraqaOcrPack(pack)
+                                                val lbl = if (strings.isArabic) pack.labelAr else pack.labelEn
+                                                if (!isInstalled) {
+                                                    onToast("$lbl (using Day-1 v1 until downloaded)")
+                                                } else {
+                                                    onToast(lbl)
+                                                }
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = if (strings.isArabic) pack.labelAr else pack.labelEn,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                                if (!state.turathOcrPackInstalled) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val ok = vm.downloadOptionalCatalogPack(ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
+                                            onToast(
+                                                if (ok) "Downloading Waraqa Turath H=96 Pro…" else "Turath H=96 manifest pending",
+                                            )
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            if (strings.isArabic) "تنزيل Turath H=96 (~35 MB)" else "Download Turath H=96 Pro (~35 MB)",
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                // GAP-A09 (nuqta-ocr#6): Uthmani -> Modern Arabic Imla'i normalization toggle
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "تطبيع الرسم العثماني إلى الإملائي الحديث"
+                                            } else {
+                                                "Normalize Uthmani -> Modern Arabic (Imla'i)"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "يحول علامات الرسم العثماني التراثي والألف الخنجرية إلى الإملاء الحديث داخل محرك ورقة."
+                                            } else {
+                                                "Converts classical Uthmani orthography (dagger Alef / Wasla) into standard modern Imla'i inside Waraqa OCR."
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.ocrUthmaniNormalizeEnabled,
+                                        onCheckedChange = { enabled ->
+                                            vm.setOcrUthmaniNormalizeEnabled(enabled)
+                                            onToast(
+                                                if (strings.isArabic) {
+                                                    if (enabled) "تطبيع الرسم العثماني: مفعّل" else "تطبيع الرسم العثماني: معطّل"
+                                                } else {
+                                                    if (enabled) "Uthmani -> Imla'i normalization: ON" else "Uthmani -> Imla'i normalization: OFF"
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+
+                            // FIX-09: Tier-0 Reflex 0.8B CPU Companion Status & Download
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = if (strings.isArabic) "مساعد Reflex الفوري (0.8B CPU)" else "Tier-0 Reflex 0.8B (Instant CPU Triage)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = when {
+                                            state.reflexEngineReady ->
+                                                if (strings.isArabic) "نشط على المعالج (EG-A6) أثناء تبديل NPU" else "Active on CPU (EG-A6) during NPU lease handoffs"
+                                            state.reflexModelInstalled ->
+                                                if (strings.isArabic) "مثبّت (${state.reflexModelFilename})" else "Installed (${state.reflexModelFilename})"
+                                            else ->
+                                                if (strings.isArabic) "حزمة Qwen3.5-0.8B اختيارية (Apache-2.0) لإبقاء الواجهة فورية" else "Optional Qwen3.5-0.8B (Apache-2.0) pack keeping UI instant during NPU handoffs"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (!state.reflexModelInstalled) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val ok = vm.downloadOptionalCatalogPack(ModelCatalog.REFLEX_QWEN35_FILENAME)
+                                            onToast(
+                                                if (ok) "Downloading Tier-0 Reflex 0.8B…" else "Reflex pack manifest pending",
+                                            )
+                                        },
+                                    ) {
+                                        Text(if (strings.isArabic) "تنزيل" else "Download", maxLines = 1)
                                     }
                                 }
                             }

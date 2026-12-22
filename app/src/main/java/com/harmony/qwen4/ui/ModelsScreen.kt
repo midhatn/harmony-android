@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -71,6 +72,7 @@ import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.rememberLiveNetworkStatus
+import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.ImageModelCatalog
@@ -99,6 +101,7 @@ fun ModelsScreen(
     var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~21 GB") }
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showMoreImagePacks by rememberSaveable { mutableStateOf(false) }
     val strings = LocalAppStrings.current
     val networkStatus = rememberLiveNetworkStatus()
     val clipboard = LocalClipboardManager.current
@@ -390,10 +393,17 @@ fun ModelsScreen(
                 )
             }
 
-            // 1C. Optional 1-Tap Harmony Image Studio Add-On Card (exact dynamic GB size + Wi-Fi notice)
+            // 1C. Dual-Mode Harmony Image Studio Card (Fast default + Studio Max optional, collapsed More Packs)
             item {
                 val ig = strings.imageGen
+                val installedIds = state.installedImagePackIds
                 val installedName = state.installedImagePackName
+                val activePackId = if (state.selectedImagePackId in installedIds) {
+                    state.selectedImagePackId
+                } else {
+                    installedIds.firstOrNull() ?: state.selectedImagePackId
+                }
+                val activeLicense = state.activeImagePackLicense.ifBlank { defaultImagePack.licenseSpdx }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -431,7 +441,7 @@ fun ModelsScreen(
                             ) {
                                 Text(
                                     text = if (installedName != null) {
-                                        ig.modelsImageStudioInstalledBadge
+                                        "${ig.modelsImageStudioInstalledBadge} · $activeLicense"
                                     } else {
                                         "+$defaultImagePackGb"
                                     },
@@ -448,7 +458,7 @@ fun ModelsScreen(
                         }
                         Text(
                             text = if (installedName != null) {
-                                "$installedName · ${defaultImagePack.licenseSpdx}"
+                                "$installedName · $activeLicense"
                             } else {
                                 ig.onboardingImagePackSubtitle
                             },
@@ -461,34 +471,299 @@ fun ModelsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                        }
+
+                        // Single Flagship Image Model Card: Ming-Image-0.2-Design (FP8_E4M3, MIT — zero confusing multi-model picker!)
+                        ImageModelCatalog.consumerCatalogPacks.forEach { pack ->
+                            val isInstalled = pack.id in installedIds
+                            val isActive = isInstalled && pack.id == activePackId
+                            val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+                            val tileTitle = ig.studioMaxModeTitle
+                            val tileSubtitle = ig.studioMaxModeSubtitle
+                            Surface(
+                                color = if (isActive) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    width = if (isActive) 1.5.dp else 1.dp,
+                                    color = if (isActive) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    },
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = isInstalled && !isActive) {
+                                        vm.selectImagePackMode(pack.id)
+                                        onToast("$tileTitle · ${ig.packStatusActive}")
+                                    },
                             ) {
-                                Button(
-                                    onClick = requestImageStudioDownload,
-                                    shape = RoundedCornerShape(24.dp),
-                                    modifier = Modifier.weight(1f),
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("${ig.modelsImageStudioInstallBtnPrefix} (+$defaultImagePackGb)")
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        if (isActive) {
+                                            Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = "$tileTitle · $packGb",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = tileSubtitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (isActive) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primary,
+                                                shape = RoundedCornerShape(999.dp),
+                                            ) {
+                                                Text(
+                                                    text = ig.packStatusActive,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onPrimary,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                )
+                                            }
+                                        } else if (isInstalled) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    vm.selectImagePackMode(pack.id)
+                                                    onToast("$tileTitle · ${ig.packStatusActive}")
+                                                },
+                                                shape = RoundedCornerShape(20.dp),
+                                            ) {
+                                                Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        } else if (pack.isDefault && installedName == null) {
+                                            Button(
+                                                onClick = requestImageStudioDownload,
+                                                shape = RoundedCornerShape(20.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.CloudDownload,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("+$packGb", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = { requestImagePackDownload(pack) },
+                                                shape = RoundedCornerShape(20.dp),
+                                            ) {
+                                                Text("+$packGb", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                    if (isInstalled) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                        ) {
+                                            TextButton(
+                                                onClick = {
+                                                    vm.removeImagePack(pack)
+                                                    onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                },
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.Delete,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        // Optional Pro Photo-Edit (FireRed-Image-Edit-1.1) & Compact/Fast (FLUX.2-klein-4B) add-ons
-                        val secondaryPacks = ImageModelCatalog.officialPacks.filter { !it.isDefault }
-                        if (secondaryPacks.isNotEmpty()) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            secondaryPacks.forEach { pack ->
+                        // Honest 12 GB vs 16 GB Quality Transparency Note (same exact FP8 model, zero quality downgrade)
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = ig.ram12Vs16TransparencyNote,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            )
+                        }
+
+                        // Image Studio Intelligence Toggles: Prompt Enhance (Qwen4), Transparent PNG (RGBA), True Arabic Typography (HarfBuzz)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = ig.mingPromptEnhanceTitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = ig.mingPromptEnhanceSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.mingPromptEnhanceEnabled,
+                                onCheckedChange = { vm.setMingPromptEnhanceEnabled(it) },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = ig.transparentRgbaTitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = ig.transparentRgbaSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.imageTransparentRgbaEnabled,
+                                onCheckedChange = { vm.setImageTransparentRgbaEnabled(it) },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = ig.arabicTypographyToggleTitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = ig.arabicTypographyToggleSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.arabicTypographyHarmonizerEnabled,
+                                onCheckedChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
+                            )
+                        }
+
+                        // Collapsed "More Packs & Custom Import" expander (FireRed Pro Photo-Edit, already-downloaded legacy compat, BYOM)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showMoreImagePacks = !showMoreImagePacks }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = ig.morePacksExpanderTitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                imageVector = if (showMoreImagePacks) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (showMoreImagePacks) {
+                            // Surface legacy packs ONLY if already downloaded on disk so existing users can switch/remove cleanly
+                            ImageModelCatalog.legacyCompatPacks.filter { it.id in installedIds }.forEach { pack ->
                                 val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+                                val isLegacyActive = pack.id == activePackId
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = pack.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${pack.licenseSpdx} · $packGb · ${pack.tierBadge}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (!isLegacyActive) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                vm.selectImagePackMode(pack.id)
+                                                onToast("${pack.displayName} · ${ig.packStatusActive}")
+                                            },
+                                            shape = RoundedCornerShape(20.dp),
+                                        ) {
+                                            Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            vm.removeImagePack(pack)
+                                            onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                        },
+                                    ) {
+                                        Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                            ImageModelCatalog.extraPacks.forEach { pack ->
+                                val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+                                val isExtraInstalled = pack.id in installedIds
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
                                         Text(
                                             text = pack.displayName,
                                             style = MaterialTheme.typography.labelLarge,
@@ -500,11 +775,145 @@ fun ModelsScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    OutlinedButton(
-                                        onClick = { requestImagePackDownload(pack) },
-                                        shape = RoundedCornerShape(20.dp),
+                                    if (isExtraInstalled) {
+                                        TextButton(
+                                            onClick = {
+                                                vm.removeImagePack(pack)
+                                                onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                            },
+                                        ) {
+                                            Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { requestImagePackDownload(pack) },
+                                            shape = RoundedCornerShape(20.dp),
+                                        ) {
+                                            Text("+$packGb", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { showCustomModelDialog = true },
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(ig.importByomImagePackBtn, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1D. Single Clean 2-File Offline Voice Bundle (~1.01 GiB studio flagship, 12 GB-RAM-safe, 0 MB RAM when Voice is closed)
+            item {
+                val aw = strings.audioWorkflow
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = aw.voiceBundleSectionTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Surface(
+                                color = if (state.audioAsrPackInstalled && state.audioTtsPackInstalled) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(50),
+                            ) {
+                                Text(
+                                    text = if (state.audioAsrPackInstalled && state.audioTtsPackInstalled) {
+                                        aw.voiceBundleInstalledBadge
+                                    } else {
+                                        aw.voiceBundleOptionalBadge
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = aw.voiceBundleSectionSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        AudioModelCatalog.OFFICIAL_PACKS.forEach { pack ->
+                            val installed = if (pack.kind.isAsr) {
+                                state.audioAsrPackInstalled
+                            } else {
+                                state.audioTtsPackInstalled
+                            }
+                            val title = if (pack.kind.isAsr) aw.voiceEarsLabel else aw.voiceMouthLabel
+                            val detail = if (pack.kind.isAsr) aw.voiceEarsDetail else aw.voiceMouthDetail
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
-                                        Text("+$packGb", style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            text = title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Text(
+                                            text = detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Surface(
+                                        color = if (installed) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                    ) {
+                                        Text(
+                                            text = if (installed) aw.voiceBundleInstalledBadge else aw.voiceBundleOptionalBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        )
                                     }
                                 }
                             }
@@ -513,7 +922,7 @@ fun ModelsScreen(
                 }
             }
 
-            // Graceful V4 -> V5-A Upgrade Banner (shown only when V4 installed without V5-A)
+            // Graceful V4/V5-A -> V6-B Upgrade Banner (shown only when legacy trunk installed without V6-B)
             if (state.v4Migration.showBanner) {
                 item {
                     Card(
@@ -527,9 +936,9 @@ fun ModelsScreen(
                         ) {
                             Text(
                                 text = if (state.v4Migration.v5aLiveDownloadable) {
-                                    "New Qwen4 V5-A Upgrade Available"
+                                    "New Qwen4 V6-B Upgrade Available"
                                 } else {
-                                    "Qwen4 V4 Active · V5-A Ready"
+                                    "Legacy Qwen4 Active · V6-B Ready"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
@@ -556,7 +965,7 @@ fun ModelsScreen(
                                     OutlinedButton(
                                         onClick = {
                                             vm.refreshRemoteManifest()
-                                            onToast("Checking for V5-A release…")
+                                            onToast("Checking for V6-B release…")
                                         },
                                     ) {
                                         Text("Check Updates")
@@ -872,16 +1281,30 @@ fun ModelsScreen(
 }
 
 private fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artifact.role) {
-    ModelRole.TRUNK -> if (artifact.generation == ModelGeneration.V5A) "Qwen4 AI Core (V5-A)" else "Qwen4 AI Core"
+    ModelRole.TRUNK -> when (artifact.generation) {
+        ModelGeneration.V6B -> "Qwen4 AI Core (V6-B · 10.22 GiB)"
+        ModelGeneration.V5A -> "Qwen4 AI Core (V5-A)"
+        else -> "Qwen4 AI Core"
+    }
     ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
         "Knowledge Memory · 10 GB (Recommended)"
     } else {
         "Knowledge Memory · 20 GB (Max Quality)"
     }
     ModelRole.VISION -> "Camera & Photo Vision"
-    ModelRole.DFLASH2 -> if (artifact.generation == ModelGeneration.V5A) "Speed Booster (V5-A)" else "Speed Booster"
-    ModelRole.OVERLAY -> "Swift Reasoning Mode"
+    ModelRole.DFLASH2 -> when (artifact.generation) {
+        ModelGeneration.V6B -> "Speed Booster (V6-B)"
+        ModelGeneration.V5A -> "Speed Booster (V5-A)"
+        else -> "Speed Booster"
+    }
+    ModelRole.OVERLAY -> when {
+        artifact.filename.contains("lm_head", ignoreCase = true) -> "2-Bit FWHT-128 LM-Head Overlay (V6-B)"
+        artifact.generation == ModelGeneration.V6B -> "Swift Reasoning Mode (V6-B)"
+        else -> "Swift Reasoning Mode"
+    }
     ModelRole.TOKENIZER -> "Language Tokenizer"
+    ModelRole.REFLEX -> "Tier-0 Reflex 0.8B (Instant CPU Triage)"
+    ModelRole.OCR_PACK -> "Waraqa Turath H=96 Classical Arabic OCR"
     else -> artifact.name
 }
 
@@ -896,6 +1319,8 @@ private fun friendlyArtifactSubtitle(artifact: ModelArtifact): String = when (ar
     ModelRole.DFLASH2 -> "Included by default · Accelerates response generation speed on-device"
     ModelRole.OVERLAY -> "Optional mode for faster, sharper replies"
     ModelRole.TOKENIZER -> "Text vocabulary and chat formatting"
+    ModelRole.REFLEX -> "Optional Apache-2.0 CPU companion keeping UI triage alive during NPU handoffs"
+    ModelRole.OCR_PACK -> "Optional ~35 MB Classical Arabic & full-tashkeel H=96 OCR pack (Apache-2.0)"
     else -> artifact.description
 }
 

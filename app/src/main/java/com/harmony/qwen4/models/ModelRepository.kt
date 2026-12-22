@@ -65,11 +65,12 @@ class ModelRepository(private val context: Context) {
         get() = File(context.filesDir, "custom_models").apply { mkdirs() }
 
     /**
-     * Opt-in Wave-15B `.q4state` v2 SSD prefix tree cache directory (`<app_cache_dir>/q4state`).
-     * Intentionally lazy (does NOT create directories on disk unless explicitly enabled).
+     * Android 16 background-safe `.q4state` v2 SSD prefix tree cache directory
+     * (`<noBackupFilesDir>/q4pc_v2`, immune to OS `cacheDir` wipes, zero Cloud Backup).
+     * Intentionally lazy (does NOT create directories on disk unless explicitly written).
      */
     val stateCacheDir: File
-        get() = File(context.cacheDir, "q4state")
+        get() = Q4pcCacheManager.canonicalCacheDir(context)
 
     fun customProfileDir(profileId: String): File {
         val safeId = CustomModelProfile.sanitizeProfileId(profileId).ifBlank { CustomModelProfile.newProfileId() }
@@ -106,9 +107,13 @@ class ModelRepository(private val context: Context) {
 
     fun listLocalFiles(extraExternalDir: String = ""): List<LocalModelFile> {
         val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+        val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
         val dirs = mutableListOf(modelsDir)
         if (imageDir.isDirectory && imageDir.canRead()) {
             dirs += imageDir
+        }
+        if (audioDir.isDirectory && audioDir.canRead()) {
+            dirs += audioDir
         }
         if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
             val ext = File(extraExternalDir)
@@ -133,7 +138,11 @@ class ModelRepository(private val context: Context) {
                 }
                 val isPart = f.name.endsWith(".part")
                 val logicalName = if (isPart) f.name.removeSuffix(".part") else f.name
-                val role = if (isImageSubdir && logicalName.equals("mllm_tokenizer.json", ignoreCase = true)) {
+                val role = if (isImageSubdir && (
+                        logicalName.equals("mllm_tokenizer.json", ignoreCase = true) ||
+                            logicalName.equals("flux2_qwen3_tokenizer.json", ignoreCase = true)
+                    )
+                ) {
                     ModelRole.IMAGE_PACK
                 } else {
                     ModelRole.fromWire("", logicalName)
@@ -278,6 +287,46 @@ class ModelRepository(private val context: Context) {
         ModelTransferJobService.cancelUserInitiatedTransfer(context, filename)
         WorkManager.getInstance(context).cancelUniqueWork("dl_$filename")
         DownloadProgressBus.remove(filename)
+    }
+
+    /**
+     * Safely removes an installed official [ImageModelPack] from `noBackupFilesDir/models/image/`,
+     * preserving any shared files (such as `qwen_wan_vae_bf16.q4img`) still needed by another
+     * installed pack in [otherInstalledPackIds].
+     */
+    fun deleteImagePackFiles(
+        pack: ImageModelPack,
+        otherInstalledPackIds: Set<String> = emptySet(),
+    ): Pair<Int, Long> {
+        val imageDir = ImageModelCatalog.imageModelsDir(context)
+        val keepNames = buildSet {
+            for (otherId in otherInstalledPackIds) {
+                if (otherId == pack.id) continue
+                ImageModelCatalog.packById(otherId)?.let { addAll(ImageModelCatalog.allKnownFilenamesForPack(it)) }
+            }
+        }
+        val candidates = ImageModelCatalog.allKnownFilenamesForPack(pack) - keepNames
+        var removed = 0
+        var freed = 0L
+        for (fname in candidates) {
+            val f = File(imageDir, fname)
+            if (f.isFile) {
+                val sz = f.length()
+                if (f.delete()) {
+                    removed++
+                    freed += sz
+                }
+            }
+            // Also clean any leftover .part / .part.meta for this pack file
+            for (suffix in listOf(".part", ".part.meta")) {
+                val pf = File(imageDir, "$fname$suffix")
+                if (pf.isFile) {
+                    freed += pf.length()
+                    pf.delete()
+                }
+            }
+        }
+        return removed to freed
     }
 
     /**
@@ -612,17 +661,29 @@ class ModelRepository(private val context: Context) {
     }
 
     /**
-     * One-tap session cache cleanup reclaiming both `.q4state` v2 SSD checkpoints
-     * (`<cacheDir>/q4state`) and legacy `.q4pc` files (`prefix_cache/`).
+     * One-tap session cache cleanup reclaiming persistent `.q4state` v2 checkpoints
+     * (`<noBackupFilesDir>/q4pc_v2`) plus any legacy `cacheDir/q4state` and `prefix_cache/` files.
      */
     fun clearSessionCache(prefs: HarmonyPreferences): Pair<Int, Long> {
         val (pcRemoved, pcFreed) = clearPrefixCacheDir(resolvePrefixCacheDir(prefs))
-        val (stRemoved, stFreed) = clearStateCacheDir(stateCacheDir)
-        return (pcRemoved + stRemoved) to (pcFreed + stFreed)
+        val (stRemoved, stFreed) = Q4pcCacheManager.clearAllSnapshots(stateCacheDir)
+        val legacy = Q4pcCacheManager.migrateAndCleanLegacyCaches(context.noBackupFilesDir, context.cacheDir)
+        return (pcRemoved + stRemoved + legacy.deletedFiles) to (pcFreed + stFreed + legacy.bytesFreed)
     }
 
     fun buildStartConfig(prefs: HarmonyPreferences): HarmonyEngineService.StartConfig {
         val files = listLocalFiles(prefs.customExternalModelDir).filter { !it.isPartial }
+        val (availStorageBytes, totalStorageBytes) = Q4pcCacheManager.queryStorageStats(modelsDir)
+        val cacheBudget = Q4pcCacheManager.resolveBudget(
+            prefEnabled = prefs.stateCacheEnabled,
+            availableBytes = availStorageBytes,
+            totalStorageBytes = totalStorageBytes,
+            isIncognito = false,
+            requireDefaultOnFreeFloor = true,
+        )
+        val effStateEnabled = cacheBudget.effectiveEnabled
+        val effStateDir = if (effStateEnabled) stateCacheDir.absolutePath else ""
+        val effStateMaxMb = if (effStateEnabled) cacheBudget.maxMb else HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB
         val activeCustom = loadActiveCustomProfile(prefs)
         if (activeCustom != null) {
             val resolved = CustomModelProfile.resolveCustomStartPaths(
@@ -650,9 +711,9 @@ class ModelRepository(private val context: Context) {
                 prefixCacheRamSlots = prefs.prefixCacheRamSlots,
                 moeTopK = prefs.moeTopK,
                 prefillGpuShare = prefs.prefillGpuShare,
-                stateCacheEnabled = prefs.stateCacheEnabled,
-                stateCacheDir = if (prefs.stateCacheEnabled) stateCacheDir.absolutePath else "",
-                stateCacheMaxMb = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
+                stateCacheEnabled = effStateEnabled,
+                stateCacheDir = effStateDir,
+                stateCacheMaxMb = effStateMaxMb,
                 twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
                 twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
             )
@@ -667,9 +728,10 @@ class ModelRepository(private val context: Context) {
         } else {
             ""
         }
+        val activeLmHeadW2Path = paired.lmHeadW2Overlay?.file?.takeIf { isOverlayReady(it) }?.absolutePath ?: ""
 
         return HarmonyEngineService.StartConfig(
-            modelPath = paired.trunk?.file?.absolutePath ?: File(modelsDir, ModelCatalog.V4_TRUNK_FILENAME).absolutePath,
+            modelPath = paired.trunk?.file?.absolutePath ?: File(modelsDir, ModelCatalog.V6B_TRUNK_FILENAME).absolutePath,
             engramPath = paired.engram?.file?.absolutePath ?: "",
             tokenizerPath = paired.tokenizer?.file?.absolutePath ?: File(modelsDir, "tokenizer.q4t").absolutePath,
             dflash2Path = paired.dflash2?.file?.absolutePath ?: "",
@@ -684,12 +746,13 @@ class ModelRepository(private val context: Context) {
             keepEngineLoaded = prefs.keepEngineLoaded,
             forceCpuFallback = prefs.cachedCpuFallback,
             denseOverlayPath = activeOverlayPath,
+            lmHeadW2Path = activeLmHeadW2Path,
             prefixCacheRamSlots = prefs.prefixCacheRamSlots,
             moeTopK = prefs.moeTopK,
             prefillGpuShare = prefs.prefillGpuShare,
-            stateCacheEnabled = prefs.stateCacheEnabled,
-            stateCacheDir = if (prefs.stateCacheEnabled) stateCacheDir.absolutePath else "",
-            stateCacheMaxMb = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
+            stateCacheEnabled = effStateEnabled,
+            stateCacheDir = effStateDir,
+            stateCacheMaxMb = effStateMaxMb,
             twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
             twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
         )
@@ -703,6 +766,7 @@ class ModelRepository(private val context: Context) {
         val dflash2: LocalModelFile?,
         val vision: LocalModelFile?,
         val overlay: LocalModelFile?,
+        val lmHeadW2Overlay: LocalModelFile? = null,
     )
 
     companion object {
@@ -723,9 +787,10 @@ class ModelRepository(private val context: Context) {
             val complete = files.filter { !it.isPartial }
             val trunks = complete.filter { it.role == ModelRole.TRUNK }
             val trunk = trunks.firstOrNull { it.file.name == selectedTrunkFilename }
+                ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
                 ?: trunks.firstOrNull()
-            val gen = trunk?.let { ModelCatalog.detectGeneration(it.file.name) } ?: ModelGeneration.V4
+            val gen = trunk?.let { ModelCatalog.detectGeneration(it.file.name) } ?: ModelGeneration.V6B
 
             val tok = complete.firstOrNull { it.role == ModelRole.TOKENIZER }
             val engrams = complete.filter { it.role == ModelRole.ENGRAM }
@@ -737,6 +802,10 @@ class ModelRepository(private val context: Context) {
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {
+                ModelGeneration.V6B -> drafters.firstOrNull { it.file.name.equals(ModelCatalog.V6B_DFLASH2_FILENAME, ignoreCase = true) }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
+                    ?: drafters.firstOrNull()
                 ModelGeneration.V5A -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
                     ?: drafters.firstOrNull()
                 else -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V4 }
@@ -745,18 +814,33 @@ class ModelRepository(private val context: Context) {
 
             val vision = complete.firstOrNull { it.role == ModelRole.VISION }
 
-            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A!)
+            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B
+            // and never conflate lm_head_2bit_fwht128_v6b.q4sc with Swift attention overlays!)
             val overlays = complete.filter { it.role == ModelRole.OVERLAY }
+            val swiftOverlays = overlays.filter { !it.file.name.contains("lm_head", ignoreCase = true) }
             val overlay = when (gen) {
-                ModelGeneration.V5A -> overlays.firstOrNull {
+                ModelGeneration.V6B -> swiftOverlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    og == ModelGeneration.V6B || og == ModelGeneration.SHARED
+                }
+                ModelGeneration.V5A -> swiftOverlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     og == ModelGeneration.V5A || og == ModelGeneration.SHARED
                 }
-                ModelGeneration.V4 -> overlays.firstOrNull {
+                ModelGeneration.V4 -> swiftOverlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     og == ModelGeneration.V4 || og == ModelGeneration.SHARED
                 }
-                ModelGeneration.SHARED -> overlays.firstOrNull()
+                ModelGeneration.SHARED -> swiftOverlays.firstOrNull()
+            }
+            val lmHeadW2Overlay = if (gen == ModelGeneration.V6B) {
+                overlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    it.file.name.contains("lm_head", ignoreCase = true) &&
+                        (og == ModelGeneration.V6B || og == ModelGeneration.SHARED)
+                }
+            } else {
+                null
             }
 
             return PairedLocalArtifacts(
@@ -767,6 +851,7 @@ class ModelRepository(private val context: Context) {
                 dflash2 = dflash,
                 vision = vision,
                 overlay = overlay,
+                lmHeadW2Overlay = lmHeadW2Overlay,
             )
         }
 

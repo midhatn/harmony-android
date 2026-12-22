@@ -9,6 +9,13 @@
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Foreground-only Full-Duplex Barge-In inside LiveVoiceDialog (NO FOREGROUND_SERVICE_MICROPHONE!) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Normal zero-prompt permission required so AudioManager.MODE_IN_COMMUNICATION enables hardware AEC -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
 
     <!-- Android 11+ (API 30+) package visibility for zero-RECORD_AUDIO speech pack checks & RecognizerIntent -->
     <queries>
@@ -81,10 +88,30 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
             <intent-filter android:label="@string/process_text_label">
                 <action android:name="android.intent.action.PROCESS_TEXT" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Zero-CAMERA harmony-mcp://pair?... deep-link pairing URI -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="pair"
+                    android:scheme="harmony-mcp" />
+            </intent-filter>
+            <!-- Play-safe ROLE_ASSISTANT / ACTION_ASSIST entrypoint (0 extra permissions) -->
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <meta-data
                 android:name="android.app.shortcuts"
@@ -121,6 +148,18 @@
             </intent-filter>
         </service>
 
+        <!-- 1-tap Android Quick Settings tile to launch Harmony & display active parallel-agent count -->
+        <service
+            android:name=".engine.HarmonyQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_harmony"
+            android:label="@string/tile_harmony_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- Transparent foreground proxy launched from QS Tile (Android 14-16 FGS compliance) -->
         <activity
             android:name=".engine.TileStartProxyActivity"
@@ -129,6 +168,16 @@
             android:launchMode="singleInstance"
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Android 16/17 Play-safe AppFunctions structured schema service (0 extra uses-permission) -->
+        <service
+            android:name=".appfunctions.HarmonyAppFunctionsService"
+            android:exported="true"
+            android:permission="android.permission.BIND_APP_FUNCTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.app.appfunctions.AppFunctionService" />
+            </intent-filter>
+        </service>
 
         <!-- Android 14-16 User-Initiated Data Transfer Job for multi-GB HF model downloads -->
         <service

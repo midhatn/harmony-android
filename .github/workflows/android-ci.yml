@@ -59,7 +59,7 @@ jobs:
           # 1. Verify ENGINE_VERSION.json integrity
           eng = json.loads((root / "ENGINE_VERSION.json").read_text(encoding="utf-8"))
           assert eng.get("engine_release_tag"), "ENGINE_VERSION.json missing engine_release_tag"
-          for key in ("jni_arm64", "dsp_v81", "dsp_v79"):
+          for key in ("jni_arm64", "img_jni_arm64", "ocr_jni_arm64", "dsp_v81", "dsp_v79", "img_dsp_v81", "img_dsp_v79", "waraqa_ocr_model"):
               art = eng.get("artifacts", {}).get(key, {})
               assert art.get("filename") and art.get("stage_relpath"), f"ENGINE_VERSION.json malformed artifact {key}"
               if art.get("required"):
@@ -94,7 +94,10 @@ jobs:
               if p.is_file()
               and ".git" not in p.parts
               and "build" not in p.parts
-              and p.suffix.lower() in {".so", ".apk", ".aab", ".jks", ".keystore"}
+              and (
+                  p.suffix.lower() in {".so", ".apk", ".aab", ".jks", ".keystore"}
+                  or re.search(r"\.q4[a-z0-9]*$", p.name.lower())
+              )
           ]
           assert not bad_blobs, f"Binary blobs found in source tree: {bad_blobs}"
 
@@ -106,8 +109,10 @@ jobs:
           ssrf_test_files = {
               "AgenticResearchAndSerialTeamUnitTest.kt",
               "AdaptiveAndHardeningV070UnitTest.kt",
+              "ApiHubUnitTest.kt",
               "FreeJsReaderAndSearxngV071UnitTest.kt",
               "android-ci.yml",
+              "ci-verify.yml",
           }
           missing = []
           hits = []

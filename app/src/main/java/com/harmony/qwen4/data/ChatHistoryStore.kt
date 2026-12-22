@@ -74,6 +74,12 @@ class ChatHistoryStore(context: Context) :
     @Volatile
     private var docChunksFtsMode: Int = MEM_FTS_5 // 5 = FTS5, 4 = FTS4, 0 = LIKE fallback
 
+    @Volatile
+    var onConversationDeleted: ((String) -> Unit)? = null
+
+    @Volatile
+    var onAllConversationsCleared: (() -> Unit)? = null
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
@@ -476,6 +482,7 @@ class ChatHistoryStore(context: Context) :
         } finally {
             db.endTransaction()
         }
+        runCatching { onConversationDeleted?.invoke(convId) }
     }
 
     /**
@@ -499,6 +506,7 @@ class ChatHistoryStore(context: Context) :
         } finally {
             db.endTransaction()
         }
+        runCatching { onAllConversationsCleared?.invoke() }
     }
 
     /**

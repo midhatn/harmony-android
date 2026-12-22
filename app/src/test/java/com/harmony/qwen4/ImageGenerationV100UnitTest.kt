@@ -498,7 +498,7 @@ class ImageGenerationV100UnitTest {
         val androidNs = "http://schemas.android.com/apk/res/android"
 
         val forbidden = setOf(
-            "android.permission.RECORD_AUDIO",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.CAMERA",
             "android.permission.MANAGE_EXTERNAL_STORAGE",
             "android.permission.READ_EXTERNAL_STORAGE",

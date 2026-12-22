@@ -255,18 +255,35 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
     }
 
     @Test
-    fun updatedImageModelCatalogPromotesMing02DefaultFireRedProEditAndFlux2CompactWithExactBytesAndTokenizer() {
-        // Default optional Image Studio pack MUST be unchecked on first launch and resolve to Ming-Image-0.2-Design (17,234,043,413 B, MIT)
-        assertFalse(HarmonyUiState().onboardingIncludeImagePack)
+    fun updatedImageModelCatalogPromotesSingleFlagshipMingFp8HidesFlux2FromDefaultPickerAndKeepsLegacyCompat() {
+        // Built-in Day-1 Image Studio MUST be enabled by default on first launch (#1707) and resolve to single flagship Ming-Image-0.2-Design (17,234,043,413 B, MIT)
+        assertTrue(HarmonyUiState().onboardingIncludeImagePack)
 
         val defaultPack = ImageModelCatalog.defaultOfficialPack()
         assertEquals(ImageModelCatalog.MING_IMAGE_02_PACK, defaultPack)
+        assertEquals(defaultPack, com.harmony.qwen4.models.ModelCatalog.flagshipImagePack())
+        assertEquals(com.harmony.qwen4.models.ModelCatalog.FLAGSHIP_IMAGE_MODEL_ID, defaultPack.id)
+        assertEquals(defaultPack.id, com.harmony.qwen4.data.HarmonyPreferences.DEFAULT_IMAGE_PACK_ID)
         assertEquals("MIT", defaultPack.licenseSpdx)
         assertTrue(defaultPack.commercialAllowed)
         assertTrue(defaultPack.isDefault)
         assertEquals(17_234_043_413L, defaultPack.totalDiskBytes)
         assertEquals("mllm_tokenizer.json", defaultPack.tokenizerFilename)
         assertEquals("16.1 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
+
+        // Single user-facing consumer catalog entry: Ming-Image-0.2-Design ONLY (FLUX.2-klein-4B hidden from default picker!)
+        assertEquals(listOf(ImageModelCatalog.MING_IMAGE_02_PACK), ImageModelCatalog.consumerCatalogPacks)
+        assertFalse(ImageModelCatalog.FLUX2_KLEIN_4B_PACK in ImageModelCatalog.consumerCatalogPacks)
+        assertFalse(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.isDefault)
+        assertEquals(listOf(ImageModelCatalog.FLUX2_KLEIN_4B_PACK), ImageModelCatalog.legacyCompatPacks)
+
+        // Legacy compatibility metadata for already-downloaded FLUX.2-klein-4B stays intact
+        val flux2 = ImageModelCatalog.FLUX2_KLEIN_4B_PACK
+        assertEquals("Apache-2.0", flux2.licenseSpdx)
+        assertTrue(flux2.commercialAllowed)
+        assertEquals(7_718_656_958L, flux2.totalDiskBytes)
+        assertEquals("flux2_qwen3_tokenizer.json", flux2.tokenizerFilename)
+        assertEquals("7.2 GB", ImageModelCatalog.formatPackSizeGb(flux2.totalDiskBytes))
 
         // Pro Photo-Edit add-on: FireRed-Image-Edit-1.1 (+12.6 GB, Apache-2.0, shares WanVAE with Ming-0.2)
         val fireRed = ImageModelCatalog.FIRERED_EDIT_11_PACK
@@ -276,21 +293,14 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         assertEquals("12.6 GB", ImageModelCatalog.formatPackSizeGb(fireRed.totalDiskBytes))
         assertEquals(defaultPack.vaeFilename, fireRed.vaeFilename)
 
-        // Compact / Fast option: FLUX.2-klein-4B (~7.1 GB, Apache-2.0, non-default)
-        val flux2 = ImageModelCatalog.FLUX2_KLEIN_4B_PACK
-        assertEquals("Apache-2.0", flux2.licenseSpdx)
-        assertTrue(flux2.commercialAllowed)
-        assertFalse(flux2.isDefault)
-        assertEquals("7.1 GB", ImageModelCatalog.formatPackSizeGb(flux2.totalDiskBytes))
-
-        // All official packs pass Play Store Commercial License Guard & Wi-Fi threshold
+        // All official loader-registered packs pass Play Store Commercial License Guard & Wi-Fi threshold
         assertEquals(3, ImageModelCatalog.officialPacks.size)
         for (pack in ImageModelCatalog.officialPacks) {
             assertTrue(ImageModelCatalog.isEligibleForOfficialDownload(pack))
             assertTrue(ImageModelCatalog.requiresWifiWarning(pack))
         }
 
-        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~37.1 GB (when 16.1 GB Ming-0.2 toggled ON)
+        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~37.1 GB (when 16.1 GB Flagship Ming FP8 toggled ON)
         val qwen21GiB = 21L * 1024L * 1024L * 1024L
         val planOff = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = false)
         assertEquals("~21 GB", planOff.totalSizeLabel)
@@ -304,11 +314,11 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         assertTrue(planOn.requiresWifiWarningOnCellular)
 
         assertEquals(
-            "Download Qwen4 + Image Studio (~37.1 GB)",
+            "Set Up All-In-One Harmony (~37.1 GB)",
             EnglishStrings.imageGen.onboardingDownloadCta(false, true, planOn.totalSizeLabel, EnglishStrings.downloadAndStart21GbCta),
         )
         assertEquals(
-            "تحميل Qwen4 + استوديو الصور (~37.1 GB)",
+            "إعداد هارموني المتكامل (~37.1 GB)",
             ArabicStrings.imageGen.onboardingDownloadCta(true, true, planOn.totalSizeLabel, ArabicStrings.downloadAndStart21GbCta),
         )
 

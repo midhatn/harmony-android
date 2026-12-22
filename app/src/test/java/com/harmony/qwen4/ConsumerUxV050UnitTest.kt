@@ -107,7 +107,7 @@ class ConsumerUxV050UnitTest {
             "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.WRITE_EXTERNAL_STORAGE",
             "android.permission.REQUEST_INSTALL_PACKAGES",
-            "android.permission.RECORD_AUDIO",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.READ_MEDIA_IMAGES",
             "android.permission.READ_MEDIA_VIDEO",
         )

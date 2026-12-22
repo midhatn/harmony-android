@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: Apache-2.0
+// Upstream attribution: Creative Studio workflows faithfully port inclusionAI/ling-cookbook (MIT License,
+// https://github.com/inclusionAI/ling-cookbook — image-to-editable-ppt & ling-ui-design).
+package com.harmony.qwen4.ui
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
+import com.harmony.qwen4.image.LayerBboxTarget
+import com.harmony.qwen4.image.MingPromptEnhancer
+import com.harmony.qwen4.studio.PreviewViewportPreset
+import com.harmony.qwen4.studio.WebProjectZipExporter
+import com.harmony.qwen4.studio.WebUiProjectBundle
+import java.io.File
+
+@Immutable
+data class CreativeStudioUiState(
+    val isBusy: Boolean = false,
+    val statusText: String = "",
+    val errorText: String = "",
+    val pptxOutputFilePath: String = "",
+    val pptxSummaryText: String = "",
+    val webProjectBundle: WebUiProjectBundle? = null,
+    val webZipOutputFilePath: String = "",
+    val visualFirstPromptUsed: String = "",
+)
+
+/**
+ * Day-One Offline **Creative Studio** Modal Sheet (`inclusionAI/ling-cookbook` MIT workflows):
+ * 1. **Slide → Editable PowerPoint (`.pptx`)**: pick any slide image/screenshot -> offline OCR +
+ *    clean text-free background + tight foreground crops -> pure-Kotlin OOXML `.pptx` + Share / SAF Save.
+ * 2. **Picture → Live Code (`HTML/CSS/JS`)** + **Visual-First Prompt → Code** toggle: live
+ *    sandboxed WebView preview (`allowFileAccess = false`) with Mobile (`390px`) / Tablet (`768px`)
+ *    / Desktop (`1280px`) viewport switcher, Copy Code, and Export `.zip` / SAF Save.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun CreativeStudioSheetContent(
+    state: HarmonyUiState,
+    vm: HarmonyViewModel,
+    onToast: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val strings = LocalAppStrings.current
+    val st = strings.studio
+    val studioUi = state.creativeStudio
+
+    var activeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Slide->PPTX, 1 = Picture->Code, 2 = Ming Layer Presets
+    var visualFirstMode by rememberSaveable { mutableStateOf(false) }
+    var webBriefInput by rememberSaveable { mutableStateOf("") }
+    var selectedViewport by rememberSaveable { mutableStateOf(PreviewViewportPreset.MOBILE) }
+    var jsConsoleErrors by remember { mutableStateOf<List<String>>(emptyList()) }
+    var riggingSubjectHint by rememberSaveable { mutableStateOf("") }
+    var bboxTargetLabel by rememberSaveable { mutableStateOf("main foreground subject") }
+    var bboxX1 by rememberSaveable { mutableStateOf("180") }
+    var bboxY1 by rememberSaveable { mutableStateOf("120") }
+    var bboxX2 by rememberSaveable { mutableStateOf("820") }
+    var bboxY2 by rememberSaveable { mutableStateOf("880") }
+
+    val slideImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            vm.runSlideToPptxFromUri(uri)
+        }
+    }
+
+    val uiScreenshotPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            vm.runPictureToCodeFromUri(uri, brief = webBriefInput)
+        }
+    }
+
+    val shareFile: (File, String, String) -> Unit = { file, mimeType, chooserTitle ->
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(send, chooserTitle))
+        }.onFailure { err ->
+            onToast(err.message ?: "Share unavailable")
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = st.studioTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = st.studioSubtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        // 3-workflow tab switcher (Slide->PPTX, Picture->Code, Ming Layer Presets)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FilterChip(
+                selected = activeTab == 0,
+                onClick = { activeTab = 0 },
+                leadingIcon = { Icon(Icons.Default.Slideshow, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text(st.tabSlideToPptx, style = MaterialTheme.typography.labelMedium) },
+            )
+            FilterChip(
+                selected = activeTab == 1,
+                onClick = { activeTab = 1 },
+                leadingIcon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text(st.tabPictureToCode, style = MaterialTheme.typography.labelMedium) },
+            )
+            FilterChip(
+                selected = activeTab == 2,
+                onClick = { activeTab = 2 },
+                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = {
+                    Text(
+                        if (strings.isArabic) "طبقات Ming" else "Ming Layers",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                },
+            )
+        }
+
+        if (studioUi.isBusy) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Text(
+                    text = studioUi.statusText.ifBlank { st.processingLabel },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        if (studioUi.errorText.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = studioUi.errorText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+
+        if (activeTab == 0) {
+            // ---- Workflow 1: Slide -> Editable PowerPoint (.pptx) ----
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = st.slideToPptxTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = st.slideToPptxSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        enabled = !studioUi.isBusy,
+                        onClick = {
+                            slideImagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Slideshow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(st.pickSlideImageBtn)
+                    }
+
+                    val pptxFile = studioUi.pptxOutputFilePath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                    if (pptxFile != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Text(
+                            text = studioUi.pptxSummaryText.ifBlank { pptxFile.name },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    shareFile(
+                                        pptxFile,
+                                        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                        st.exportPptxBtn,
+                                    )
+                                },
+                            ) {
+                                Icon(Icons.Default.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(st.exportPptxBtn)
+                            }
+                            if (state.safWorkspace.isConfigured) {
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.saveStudioFileToSafWorkspace(
+                                            pptxFile,
+                                            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                        ) { ok, msg -> onToast(msg) }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(st.saveToWorkspaceBtn)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (activeTab == 1) {
+            // ---- Workflow 2: Picture -> Live Code (HTML/CSS/JS) + Visual-First Toggle ----
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = st.pictureToCodeTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = st.pictureToCodeSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = st.visualFirstToggleTitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = st.visualFirstToggleSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = visualFirstMode,
+                            onCheckedChange = { visualFirstMode = it },
+                        )
+                    }
+                    OutlinedTextField(
+                        value = webBriefInput,
+                        onValueChange = { webBriefInput = it },
+                        label = { Text(st.briefInputLabel) },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (visualFirstMode) {
+                        Button(
+                            enabled = !studioUi.isBusy && webBriefInput.isNotBlank(),
+                            onClick = {
+                                jsConsoleErrors = emptyList()
+                                vm.runVisualFirstPromptToCode(webBriefInput, selectedViewport)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(st.generateVisualFirstBtn)
+                        }
+                    } else {
+                        Button(
+                            enabled = !studioUi.isBusy,
+                            onClick = {
+                                jsConsoleErrors = emptyList()
+                                uiScreenshotPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(st.pickUiScreenshotBtn)
+                        }
+                    }
+
+                    val bundle = studioUi.webProjectBundle
+                    if (bundle != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        // Viewport switcher: Mobile 390px / Tablet 768px / Desktop 1280px
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PreviewViewportPreset.entries.forEach { vp ->
+                                FilterChip(
+                                    selected = selectedViewport == vp,
+                                    onClick = { selectedViewport = vp },
+                                    label = { Text(vp.label, style = MaterialTheme.typography.labelSmall) },
+                                )
+                            }
+                        }
+
+                        // Sandboxed WebView live preview (allowFileAccess=false, in-memory data-URI assets!)
+                        val previewHtml = remember(bundle) {
+                            WebProjectZipExporter.buildSandboxedWebViewPreviewHtml(bundle)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 240.dp, max = 340.dp),
+                        ) {
+                            SandboxedStudioWebView(
+                                htmlContent = previewHtml,
+                                viewport = selectedViewport,
+                                onConsoleError = { msg -> jsConsoleErrors = (jsConsoleErrors + msg).takeLast(5) },
+                            )
+                        }
+
+                        if (jsConsoleErrors.isNotEmpty()) {
+                            Text(
+                                text = "JS Console: ${jsConsoleErrors.last()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        val zipFile = studioUi.webZipOutputFilePath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(bundle.indexHtml))
+                                    onToast(st.copiedCodeToast)
+                                },
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(st.copyCodeBtn)
+                            }
+                            if (zipFile != null) {
+                                Button(
+                                    onClick = {
+                                        shareFile(zipFile, "application/zip", st.exportZipBtn)
+                                    },
+                                ) {
+                                    Icon(Icons.Default.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(st.exportZipBtn)
+                                }
+                                if (state.safWorkspace.isConfigured) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            vm.saveStudioFileToSafWorkspace(zipFile, "application/zip") { _, msg -> onToast(msg) }
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(st.saveToWorkspaceBtn)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // ---- Workflow 3: Ming-Image-0.2-Design Rigging & BBox Layer Decomposition Presets ----
+            val isAr = strings.isArabic
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (isAr) "تفكيك طبقات الشخصيات للتحريك (2D Rigging)" else "2D Character Rigging Layers (Ming)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (isAr) {
+                            "يستخدم موجه النظام الرسمي لـ Ming-Image لفصل الشعر والوجه والأطراف والملابس والخلفية كطبقات RGBA قابلة للتحرير."
+                        } else {
+                            "Uses Ming-Image's official character-rigging system prompt to decompose visible hair, facial controls, limbs, garments, and background into front-to-back RGBA layers."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = riggingSubjectHint,
+                        onValueChange = { riggingSubjectHint = it },
+                        label = { Text(if (isAr) "ملاحظة اختيارية للشخصية" else "Optional character focus note") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                vm.armMingCharacterRiggingPreset(riggingSubjectHint)
+                                onToast(
+                                    if (isAr) {
+                                        "تم تجهيز قالب تفكيك الشخصيات في مربع الرسائل"
+                                    } else {
+                                        "Character Rigging preset armed in composer"
+                                    },
+                                )
+                                onDismiss()
+                            },
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isAr) "تجهيز في استوديو الصور" else "Use Rigging Preset")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(MingPromptEnhancer.LAYER_RIGGING_SYSTEM_PROMPT))
+                                onToast(if (isAr) "تم نسخ موجه Rigging" else "Copied Rigging system prompt")
+                            },
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isAr) "نسخ الموجه" else "Copy System Prompt")
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text(
+                        text = if (isAr) "تفكيك الطبقات بالإحداثيات (BBox 0–999)" else "Bounding-Box Layer Decomposition (0–999 xyxy)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = bboxX1 == "180" && bboxX2 == "820",
+                            onClick = { bboxX1 = "180"; bboxY1 = "120"; bboxX2 = "820"; bboxY2 = "880" },
+                            label = { Text(if (isAr) "الوسط" else "Center", style = MaterialTheme.typography.labelSmall) },
+                        )
+                        FilterChip(
+                            selected = bboxX1 == "40" && bboxX2 == "480",
+                            onClick = { bboxX1 = "40"; bboxY1 = "120"; bboxX2 = "480"; bboxY2 = "900" },
+                            label = { Text(if (isAr) "اليسار" else "Left", style = MaterialTheme.typography.labelSmall) },
+                        )
+                        FilterChip(
+                            selected = bboxX1 == "520" && bboxX2 == "960",
+                            onClick = { bboxX1 = "520"; bboxY1 = "120"; bboxX2 = "960"; bboxY2 = "900" },
+                            label = { Text(if (isAr) "اليمين" else "Right", style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                    OutlinedTextField(
+                        value = bboxTargetLabel,
+                        onValueChange = { bboxTargetLabel = it },
+                        label = { Text(if (isAr) "وصف العنصر الأمامي" else "Foreground target label") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = bboxX1,
+                            onValueChange = { bboxX1 = it.filter(Char::isDigit).take(3) },
+                            label = { Text("x1") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = bboxY1,
+                            onValueChange = { bboxY1 = it.filter(Char::isDigit).take(3) },
+                            label = { Text("y1") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = bboxX2,
+                            onValueChange = { bboxX2 = it.filter(Char::isDigit).take(3) },
+                            label = { Text("x2") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = bboxY2,
+                            onValueChange = { bboxY2 = it.filter(Char::isDigit).take(3) },
+                            label = { Text("y2") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    val studioBboxTargets = remember(bboxTargetLabel, bboxX1, bboxY1, bboxX2, bboxY2) {
+                        val ax1 = bboxX1.toIntOrNull()?.coerceIn(0, 999) ?: 180
+                        val ay1 = bboxY1.toIntOrNull()?.coerceIn(0, 999) ?: 120
+                        val ax2 = bboxX2.toIntOrNull()?.coerceIn(0, 999) ?: 820
+                        val ay2 = bboxY2.toIntOrNull()?.coerceIn(0, 999) ?: 880
+                        listOf(
+                            LayerBboxTarget(
+                                x1 = minOf(ax1, ax2),
+                                y1 = minOf(ay1, ay2),
+                                x2 = maxOf(ax1, ax2),
+                                y2 = maxOf(ay1, ay2),
+                                targetLabel = bboxTargetLabel.trim().ifBlank { "foreground subject" },
+                            ),
+                        )
+                    }
+                    val studioBboxPrompt = remember(studioBboxTargets) {
+                        MingPromptEnhancer.buildBboxLayerDecompositionPrompt(studioBboxTargets)
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            enabled = bboxTargetLabel.isNotBlank(),
+                            onClick = {
+                                vm.applyMingBboxLayerPrompt(studioBboxTargets)
+                                onToast(
+                                    if (isAr) "تم إدراج أمر طبقات BBox" else "Inserted BBox layer prompt into composer",
+                                )
+                                onDismiss()
+                            },
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isAr) "إدراج في المحادثة" else "Insert BBox Prompt")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(studioBboxPrompt))
+                                onToast(if (isAr) "تم نسخ أمر BBox" else "Copied BBox layer prompt")
+                            },
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isAr) "نسخ الأمر" else "Copy Prompt")
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+        OutlinedButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
+            Text(strings.closeLabel)
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun SandboxedStudioWebView(
+    htmlContent: String,
+    viewport: PreviewViewportPreset,
+    onConsoleError: (String) -> Unit,
+) {
+    val scalePct = when (viewport) {
+        PreviewViewportPreset.MOBILE -> 100
+        PreviewViewportPreset.TABLET -> 65
+        PreviewViewportPreset.DESKTOP -> 42
+    }
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                }
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                        if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                            onConsoleError(consoleMessage.message().orEmpty())
+                        }
+                        return true
+                    }
+                }
+            }
+        },
+        update = { webView ->
+            webView.setInitialScale(scalePct)
+            if (webView.tag != htmlContent) {
+                webView.tag = htmlContent
+                webView.loadDataWithBaseURL("https://studio.harmony.local/", htmlContent, "text/html", "UTF-8", null)
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(300.dp),
+    )
+}

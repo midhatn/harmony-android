@@ -141,6 +141,29 @@ class ModelDownloadWorker(
         if (result.success) {
             if (expectedRoleWire.isNotBlank()) {
                 val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
+                // Strict supplemental SHA-256 gate: fail loudly if DFlash2 draft SHA verification fails
+                if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+                    val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
+                        filename = filename,
+                        role = expectedRole,
+                        expectedSha256 = expectedSha,
+                        actualSha256 = result.sha256,
+                        requirePinnedHash = true,
+                    )
+                    if (!shaGate.ok) {
+                        if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
+                        cancelDownloadNotification(applicationContext, notifId)
+                        DownloadProgressBus.update(
+                            DownloadTransferStatus(
+                                filename = filename,
+                                state = "FAILED",
+                                error = shaGate.errorMessage,
+                                backend = "workmanager",
+                            ),
+                        )
+                        return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to shaGate.errorMessage))
+                    }
+                }
                 val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
                 if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
                     runCatching { destFile.delete() }
@@ -212,10 +235,10 @@ class ModelDownloadWorker(
         fun notifIdFor(filename: String): Int = (filename.hashCode() and 0x7FFF) + 5200
 
         fun buildInputData(artifact: ModelArtifact): Data {
-            val destSubdir = if (artifact.role == ModelRole.IMAGE_PACK) {
-                ImageModelCatalog.IMAGE_MODELS_SUBDIR
-            } else {
-                ""
+            val destSubdir = when (artifact.role) {
+                ModelRole.IMAGE_PACK -> ImageModelCatalog.IMAGE_MODELS_SUBDIR
+                ModelRole.AUDIO_PACK -> AudioModelCatalog.AUDIO_MODELS_SUBDIR
+                else -> ""
             }
             return workDataOf(
                 KEY_URL to artifact.downloadUrl,
@@ -246,11 +269,15 @@ class ModelDownloadWorker(
          * Strictly confines download destinations inside app-private storage:
          *  - Official catalog: `noBackupFilesDir/models/`
          *  - Official Image Studio packs (`IMAGE_PACK`): `noBackupFilesDir/models/image/`
+         *  - Official Full-Duplex Voice packs (`AUDIO_PACK`): `noBackupFilesDir/models/audio/`
          *  - BYOM custom profile: `filesDir/custom_models/<sanitizedProfileId>/`
          */
         fun resolveConfinedDestDir(context: Context, customProfileSubdir: String): File {
             if (customProfileSubdir == ImageModelCatalog.IMAGE_MODELS_SUBDIR) {
                 return ImageModelCatalog.imageModelsDir(context)
+            }
+            if (customProfileSubdir == AudioModelCatalog.AUDIO_MODELS_SUBDIR) {
+                return AudioModelCatalog.audioModelsDir(context)
             }
             val safeId = CustomModelProfile.sanitizeProfileId(customProfileSubdir)
             return if (safeId.isNotBlank()) {
@@ -542,8 +569,10 @@ class ModelTransferJobService : JobService() {
                     putString(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
                     putLong(ModelDownloadWorker.KEY_SIZE_BYTES, artifact.sizeBytes)
                     putString(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
-                    if (artifact.role == ModelRole.IMAGE_PACK) {
-                        putString(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+                    when (artifact.role) {
+                        ModelRole.IMAGE_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+                        ModelRole.AUDIO_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+                        else -> Unit
                     }
                 }
                 val netReqBuilder = NetworkRequest.Builder()

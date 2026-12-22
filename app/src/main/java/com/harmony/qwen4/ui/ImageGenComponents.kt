@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,17 +33,21 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -49,6 +55,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -61,6 +70,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.harmony.qwen4.data.ImageGenPhase
 import com.harmony.qwen4.data.MediaCache
+import com.harmony.qwen4.image.ArabicTypographyPreset
+import com.harmony.qwen4.image.LayerBboxTarget
+import com.harmony.qwen4.image.MingPromptEnhancer
 import com.harmony.qwen4.models.ImageModelCatalog
 import kotlinx.coroutines.delay
 
@@ -77,12 +89,66 @@ data class ImageGenerationUiState(
     val statusDetail: String = "",
 )
 
-private fun aspectFloat(aspectRatio: String): Float = when (aspectRatio.trim()) {
+internal const val PREVIEW_ASPECT_MIN: Float = 0.50f
+internal const val PREVIEW_ASPECT_MAX: Float = 2.10f
+
+internal fun resolvePreviewAspectFloat(aspectRatio: String): Float = when (aspectRatio.trim()) {
     "16:9" -> 16f / 9f
     "9:16" -> 9f / 16f
     "4:3" -> 4f / 3f
     "3:4" -> 3f / 4f
+    "3:2" -> 3f / 2f
+    "2:3" -> 2f / 3f
     else -> 1f
+}
+
+internal fun clampPreviewAspectFloat(aspectRatio: String): Float =
+    resolvePreviewAspectFloat(aspectRatio).coerceIn(PREVIEW_ASPECT_MIN, PREVIEW_ASPECT_MAX)
+
+/**
+ * Fast low-overhead RGBA transparency check sampling corners + a 16x16 stride grid (`< 0.1 ms`,
+ * zero full-frame allocation) so [GeneratedImageResultCard] draws a transparency checkerboard
+ * behind `Ming-Image-0.2-Design` alpha=0 cutouts.
+ */
+internal fun bitmapHasTransparentPixels(bitmap: Bitmap): Boolean {
+    if (!bitmap.hasAlpha() || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return false
+    val w = bitmap.width
+    val h = bitmap.height
+    val stepX = (w / 16).coerceAtLeast(1)
+    val stepY = (h / 16).coerceAtLeast(1)
+    var y = 0
+    while (y < h) {
+        var x = 0
+        while (x < w) {
+            if (((bitmap.getPixel(x, y) ushr 24) and 0xFF) < 250) return true
+            x += stepX
+        }
+        y += stepY
+    }
+    val corners = arrayOf(
+        0 to 0,
+        (w - 1) to 0,
+        0 to (h - 1),
+        (w - 1) to (h - 1),
+    )
+    return corners.any { (cx, cy) -> ((bitmap.getPixel(cx, cy) ushr 24) and 0xFF) < 250 }
+}
+
+private fun Modifier.alphaCheckerboardBackground(isDark: Boolean): Modifier = drawBehind {
+    val lightSquare = if (isDark) Color(0xFF334155) else Color(0xFFFFFFFF)
+    val darkSquare = if (isDark) Color(0xFF1E293B) else Color(0xFFE2E8F0)
+    val cellPx = 12.dp.toPx().coerceAtLeast(8f)
+    val cols = (size.width / cellPx).toInt() + 1
+    val rows = (size.height / cellPx).toInt() + 1
+    for (r in 0 until rows) {
+        for (c in 0 until cols) {
+            drawRect(
+                color = if ((r + c) % 2 == 0) lightSquare else darkSquare,
+                topLeft = Offset(c * cellPx, r * cellPx),
+                size = Size(cellPx, cellPx),
+            )
+        }
+    }
 }
 
 /**
@@ -97,7 +163,7 @@ fun ImageGeneratingShimmerCard(
 ) {
     val strings = LocalAppStrings.current
     val ig = strings.imageGen
-    val ratio = remember(genState.aspectRatio) { aspectFloat(genState.aspectRatio) }
+    val clampedRatio = remember(genState.aspectRatio) { clampPreviewAspectFloat(genState.aspectRatio) }
 
     // Slow calm 1.2s pulse ONLY when no progressive preview is shown (zero 120 Hz redraws!)
     var pulseHigh by remember { mutableStateOf(false) }
@@ -155,7 +221,7 @@ fun ImageGeneratingShimmerCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(ratio.coerceIn(0.65f, 1.85f))
+                    .aspectRatio(clampedRatio)
                     .clip(RoundedCornerShape(14.dp))
                     .background(
                         Brush.linearGradient(
@@ -228,22 +294,31 @@ fun ImageGeneratingShimmerCard(
 fun GeneratedImageResultCard(
     mediaRef: String,
     aspectRatio: String = "1:1",
+    harmonizedArabicText: String = "",
+    harmonizedArabicPresetWire: String = "",
+    revisionKey: Int = 0,
     onOpenLightbox: () -> Unit,
     onSaveToGallery: () -> Unit,
     onShareImage: () -> Unit,
     onEditFix: () -> Unit,
+    onAdjustArabicTypography: ((text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit)? = null,
     onReportImage: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val strings = LocalAppStrings.current
+    val isDarkTheme = LocalHarmonyDarkTheme.current
     val ig = strings.imageGen
-    val ratio = remember(aspectRatio) { aspectFloat(aspectRatio) }
+    val clampedRatio = remember(aspectRatio) { clampPreviewAspectFloat(aspectRatio) }
+    var showArabicAdjustDialog by remember { mutableStateOf(false) }
 
-    val imageBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = mediaRef) {
-        value = MediaCache.loadFullBitmapAsync(context, mediaRef, maxDim = 1280)?.asImageBitmap()
+    val loadedImage by produceState<Pair<ImageBitmap, Boolean>?>(initialValue = null, key1 = mediaRef, key2 = revisionKey) {
+        val rawBmp = MediaCache.loadFullBitmapAsync(context, mediaRef, maxDim = 1280)
+        value = rawBmp?.let { bmp -> bmp.asImageBitmap() to bitmapHasTransparentPixels(bmp) }
     }
+    val imageBitmap = loadedImage?.first
+    val hasTransparency = loadedImage?.second == true
 
     LaunchedEffect(imageBitmap != null) {
         if (imageBitmap != null) {
@@ -263,9 +338,15 @@ fun GeneratedImageResultCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(ratio.coerceIn(0.65f, 1.85f))
+                    .aspectRatio(clampedRatio)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .then(
+                        if (hasTransparency) {
+                            Modifier.alphaCheckerboardBackground(isDark = isDarkTheme)
+                        } else {
+                            Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
+                        },
+                    )
                     .clickable(onClick = onOpenLightbox),
             ) {
                 val bmp = imageBitmap
@@ -273,7 +354,7 @@ fun GeneratedImageResultCard(
                     Image(
                         bitmap = bmp,
                         contentDescription = ig.aiGeneratedBadge,
-                        contentScale = ContentScale.Crop,
+                        contentScale = if (hasTransparency) ContentScale.Fit else ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
@@ -354,13 +435,129 @@ fun GeneratedImageResultCard(
                     Text(ig.reportImageLabel, style = MaterialTheme.typography.labelSmall)
                 }
             }
+
+            if (harmonizedArabicText.isNotBlank() && onAdjustArabicTypography != null) {
+                OutlinedButton(
+                    onClick = { showArabicAdjustDialog = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "${ig.arabicTypographyChipLabel}: $harmonizedArabicText",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
+
+    if (showArabicAdjustDialog && onAdjustArabicTypography != null) {
+        ArabicTypographyAdjustDialog(
+            initialText = harmonizedArabicText,
+            initialPreset = ArabicTypographyPreset.fromWire(harmonizedArabicPresetWire),
+            onDismiss = { showArabicAdjustDialog = false },
+            onApply = { newText, newPreset, dx, dy ->
+                showArabicAdjustDialog = false
+                onAdjustArabicTypography(newText, newPreset, dx, dy)
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ArabicTypographyAdjustDialog(
+    initialText: String,
+    initialPreset: ArabicTypographyPreset,
+    onDismiss: () -> Unit,
+    onApply: (text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val ig = strings.imageGen
+    var textValue by remember(initialText) { mutableStateOf(initialText) }
+    var selectedPreset by remember(initialPreset) { mutableStateOf(initialPreset) }
+    var dxNorm by remember { mutableFloatStateOf(0f) }
+    var dyNorm by remember { mutableFloatStateOf(0f) }
+
+    val presetChoices = listOf(
+        ArabicTypographyPreset.HIGHWAY_SIGN to ig.presetHighwaySign,
+        ArabicTypographyPreset.WOOD_CAFE to ig.presetWoodCafe,
+        ArabicTypographyPreset.ENAMEL_STREET to ig.presetEnamelStreet,
+        ArabicTypographyPreset.MODERN_POSTER to ig.presetModernPoster,
+        ArabicTypographyPreset.BOOK_COVER to ig.presetBookCover,
+        ArabicTypographyPreset.NEON_SIGN to ig.presetNeonSign,
+        ArabicTypographyPreset.CLASSIC_NASKH to ig.presetClassicNaskh,
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(ig.arabicTypographyDialogTitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = textValue,
+                    onValueChange = { textValue = it },
+                    label = { Text(ig.arabicTypographyTextFieldLabel) },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = ig.arabicTypographyPresetLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    presetChoices.forEach { (preset, label) ->
+                        FilterChip(
+                            selected = selectedPreset == preset,
+                            onClick = { selectedPreset = preset },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                Text(
+                    text = "${ig.arabicTypographyPositionLabel} (${(dxNorm * 100).toInt()}%, ${(dyNorm * 100).toInt()}%)",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(onClick = { dyNorm = (dyNorm - 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("↑") }
+                    OutlinedButton(onClick = { dyNorm = (dyNorm + 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("↓") }
+                    OutlinedButton(onClick = { dxNorm = (dxNorm - 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("←") }
+                    OutlinedButton(onClick = { dxNorm = (dxNorm + 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("→") }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = textValue.isNotBlank(),
+                onClick = { onApply(textValue.trim(), selectedPreset, dxNorm, dyNorm) },
+            ) {
+                Text(ig.arabicTypographyApplyBtn)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.cancelLabel)
+            }
+        },
+    )
 }
 
 /**
  * Just-in-Time inline prompt shown when a user asks to generate an image before installing
- * the optional Apache-2.0 FLUX.2-klein-4B image pack (zero impact on the 21 GB base setup).
+ * the optional MIT Ming-Image-0.2-Design FP8 image pack (zero impact on the 21 GB base setup).
  */
 @Composable
 fun ImagePackInstallPromptCard(
@@ -409,6 +606,11 @@ fun ImagePackInstallPromptCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
             )
+            Text(
+                text = ig.ram12Vs16TransparencyNote,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(Modifier.height(2.dp))
             Button(
                 onClick = onOpenModels,
@@ -424,4 +626,154 @@ fun ImagePackInstallPromptCard(
             }
         }
     }
+}
+
+/**
+ * Compact dialog exposing `Ming-Image-0.2-Design` Zero-PE Bounding-Box-Guided Layer Decomposition
+ * (`MingPromptEnhancer.buildBboxLayerDecompositionPrompt`, normalized `0..999` `xyxy` coordinates).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BboxLayerPresetDialog(
+    onDismiss: () -> Unit,
+    onApply: (targets: List<LayerBboxTarget>, prompt: String) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val isAr = strings.isArabic
+    var targetLabel by remember { mutableStateOf("main foreground subject") }
+    var x1Text by remember { mutableStateOf("180") }
+    var y1Text by remember { mutableStateOf("120") }
+    var x2Text by remember { mutableStateOf("820") }
+    var y2Text by remember { mutableStateOf("880") }
+
+    val parsedTargets = remember(targetLabel, x1Text, y1Text, x2Text, y2Text) {
+        val ax1 = x1Text.trim().toIntOrNull()?.coerceIn(0, 999) ?: 180
+        val ay1 = y1Text.trim().toIntOrNull()?.coerceIn(0, 999) ?: 120
+        val ax2 = x2Text.trim().toIntOrNull()?.coerceIn(0, 999) ?: 820
+        val ay2 = y2Text.trim().toIntOrNull()?.coerceIn(0, 999) ?: 880
+        listOf(
+            LayerBboxTarget(
+                x1 = minOf(ax1, ax2),
+                y1 = minOf(ay1, ay2),
+                x2 = maxOf(ax1, ax2),
+                y2 = maxOf(ay1, ay2),
+                targetLabel = targetLabel.trim().ifBlank { "foreground subject" },
+            ),
+        )
+    }
+    val previewPrompt = remember(parsedTargets) {
+        MingPromptEnhancer.buildBboxLayerDecompositionPrompt(parsedTargets)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (isAr) "تفكيك الطبقات بالإحداثيات (BBox)" else "BBox Layer Decomposition (Ming)")
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (isAr) {
+                        "حدد العنصر الأمامي وإحداثياته المعيارية (0–999 xyxy) لفصله عن الخلفية بدقة."
+                    } else {
+                        "Pick a foreground target and normalized 0–999 (xyxy) box to isolate it cleanly from the background."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = x1Text == "180" && x2Text == "820",
+                        onClick = { x1Text = "180"; y1Text = "120"; x2Text = "820"; y2Text = "880" },
+                        label = { Text(if (isAr) "الوسط" else "Center", style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = x1Text == "40" && x2Text == "480",
+                        onClick = { x1Text = "40"; y1Text = "120"; x2Text = "480"; y2Text = "900" },
+                        label = { Text(if (isAr) "اليسار" else "Left", style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = x1Text == "520" && x2Text == "960",
+                        onClick = { x1Text = "520"; y1Text = "120"; x2Text = "960"; y2Text = "900" },
+                        label = { Text(if (isAr) "اليمين" else "Right", style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = y1Text == "40" && y2Text == "320",
+                        onClick = { x1Text = "80"; y1Text = "40"; x2Text = "920"; y2Text = "320" },
+                        label = { Text(if (isAr) "العنوان العلوي" else "Top Banner", style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+                OutlinedTextField(
+                    value = targetLabel,
+                    onValueChange = { targetLabel = it },
+                    label = { Text(if (isAr) "وصف العنصر الأمامي" else "Foreground target label") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = x1Text,
+                        onValueChange = { x1Text = it.filter(Char::isDigit).take(3) },
+                        label = { Text("x1") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = y1Text,
+                        onValueChange = { y1Text = it.filter(Char::isDigit).take(3) },
+                        label = { Text("y1") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = x2Text,
+                        onValueChange = { x2Text = it.filter(Char::isDigit).take(3) },
+                        label = { Text("x2") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = y2Text,
+                        onValueChange = { y2Text = it.filter(Char::isDigit).take(3) },
+                        label = { Text("y2") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = previewPrompt,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(8.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = targetLabel.isNotBlank(),
+                onClick = { onApply(parsedTargets, previewPrompt) },
+            ) {
+                Text(if (isAr) "إدراج الأمر" else "Use Prompt")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.cancelLabel)
+            }
+        },
+    )
 }

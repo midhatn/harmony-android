@@ -155,7 +155,7 @@ class LocalizationAndThemeV070UnitTest {
         val manifest = resolveAppFile("src/main/AndroidManifest.xml").readText()
         assertTrue(manifest.contains("android:localeConfig=\"@xml/locales_config\""))
         assertFalse(manifest.contains("android.permission.CAMERA"))
-        assertFalse(manifest.contains("android.permission.RECORD_AUDIO"))
+        assertFalse(manifest.contains("android.permission.FOREGROUND_SERVICE_MICROPHONE"))
     }
 
     @Test

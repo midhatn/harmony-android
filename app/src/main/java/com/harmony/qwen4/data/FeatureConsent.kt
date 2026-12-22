@@ -4,9 +4,10 @@ package com.harmony.qwen4.data
 /**
  * First-time prominent disclosures and Play Store legal constants.
  *
- * Even though Harmony follows Android's minimum-permissions model (zero `CAMERA` and zero
- * `RECORD_AUDIO` permissions), each sensitive capability displays a clear one-time consent
- * dialog before its first use and can be reset anytime from Settings.
+ * Harmony follows Android's minimum-permissions model (zero `CAMERA` and zero
+ * `FOREGROUND_SERVICE_MICROPHONE` permissions). Optional foreground-only Full-Duplex Barge-In
+ * microphone access (`RECORD_AUDIO`) displays a clear prominent disclosure before requesting
+ * runtime permission and degrades seamlessly to zero-permission `RecognizerIntent` if declined.
  */
 enum class FeatureConsentType(
     val title: String,
@@ -24,12 +25,24 @@ enum class FeatureConsentType(
     ),
     VOICE(
         title = "Use Voice with Harmony",
-        disclosure = "Harmony prioritizes Android's on-device offline speech recognition packs and offline " +
-            "text-to-speech so your voice stays private. If an offline speech pack is missing, Harmony helps " +
-            "you download one and will never use system speech servers without your explicit consent " +
-            "(and never in Temporary / Incognito chats). All AI replies run 100% locally.",
+        disclosure = "Harmony prioritizes 100% on-device offline speech recognition and offline " +
+            "text-to-speech so your voice never leaves this phone. In Live Voice, optional foreground-only " +
+            "microphone access enables real-time Full-Duplex Barge-In with hardware echo cancellation " +
+            "(released immediately when you leave or hang up). If declined, Harmony uses zero-permission " +
+            "offline-first speech recognition and never uses non-offline system speech without explicit " +
+            "consent (blocked in Temporary / Incognito chats). All AI replies run 100% locally.",
         positiveLabel = "Continue to Voice",
         negativeLabel = "Not now",
+    ),
+    FULL_DUPLEX_MIC(
+        title = "Enable On-Device Full-Duplex Microphone?",
+        disclosure = "100% on-device — your voice never leaves this phone. Harmony uses your microphone " +
+            "strictly while Harmony Live is open in the foreground for real-time speech recognition and " +
+            "instant barge-in interruption, with zero background recording and zero cloud audio uploads. " +
+            "The microphone is released immediately when you leave the screen or tap End. " +
+            "If you choose Not now, Live Voice still works using zero-permission tap-to-talk dictation.",
+        positiveLabel = "Allow On-Device Mic",
+        negativeLabel = "Use Tap-to-Talk Instead",
     ),
     WEB_RESEARCH(
         title = "Enable Optional Web Research?",

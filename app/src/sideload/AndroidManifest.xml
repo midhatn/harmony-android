@@ -1,10 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Sideload GitHub Release flavor: optional All Files Access for zero-copy /sdcard & Termux model sharing -->
+<!-- Sideload GitHub Release flavor ONLY: optional OS-Wide CUA drivers (NEVER merged into Play flavor!) -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
+    <!-- Sideload-only floating Pearl Cursor / PiP status overlay for Dev-Options OS-Wide CUA (NEVER in Play flavor!) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Sideload-only live MediaProjection Screen Co-Pilot foreground service (NEVER in Play flavor!) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <application>
+        <service
+            android:name="com.harmony.app.cua.SideloadScreenCoPilotService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name="com.harmony.app.cua.SideloadNotificationReplyBridge"
+            android:exported="true"
+            android:label="Harmony Notification Reply Bridge"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
 </manifest>

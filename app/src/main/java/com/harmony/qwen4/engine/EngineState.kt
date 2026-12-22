@@ -9,6 +9,17 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
+data class ReleaseProof(
+    val ownerEpoch: Long = 0L,
+    val vtcmReleased: Boolean = false,
+    val hmxReleased: Boolean = false,
+    val vulkanDestroyed: Boolean = false,
+    val dmaBufSlabsFreed: Boolean = false,
+) {
+    val isComplete: Boolean
+        get() = ownerEpoch > 0L && vtcmReleased && hmxReleased && vulkanDestroyed && dmaBufSlabsFreed
+}
+
 data class EngineTelemetry(
     val running: Boolean = false,
     val attachedExternal: Boolean = false,
@@ -41,6 +52,9 @@ data class EngineTelemetry(
     val thermalStatus: Int = 0,
     val loadStage: String = "",
     val errorMsg: String = "",
+    val ownerEpoch: Long = 0L,
+    val leaseActive: Boolean = false,
+    val releaseProof: ReleaseProof? = null,
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
@@ -163,6 +177,17 @@ data class EngineTelemetry(
                     thermalStatus = obj.optInt("thermal_status", 0),
                     loadStage = obj.optString("load_stage", ""),
                     errorMsg = obj.optString("error_msg", ""),
+                    ownerEpoch = obj.optLong("owner_epoch", 0L).coerceAtLeast(0L),
+                    leaseActive = obj.optBoolean("lease_active", false),
+                    releaseProof = obj.optJSONObject("release_proof")?.let { rp ->
+                        ReleaseProof(
+                            ownerEpoch = rp.optLong("owner_epoch", 0L).coerceAtLeast(0L),
+                            vtcmReleased = rp.optBoolean("vtcm_released", false),
+                            hmxReleased = rp.optBoolean("hmx_released", false),
+                            vulkanDestroyed = rp.optBoolean("vulkan_destroyed", false),
+                            dmaBufSlabsFreed = rp.optBoolean("dmabuf_slabs_freed", false),
+                        )
+                    },
                 )
             } catch (_: Throwable) {
                 EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")
@@ -588,12 +613,20 @@ data class EngineCapabilities(
             val isV5aTrunk = installedTrunkFilename.contains("v5a", ignoreCase = true) ||
                 installedTrunkFilename.contains("harmony-v5", ignoreCase = true)
             val fitqStatus = when {
+                socTier == DspSkelExtractor.SupportTier.BETA_SM8975 ->
+                    "FITQ 4-Code + V5-A FITQ-t4 HMX Zero-Day Beta (SM8975 Hexagon v81+)"
+                socTier == DspSkelExtractor.SupportTier.BETA_SM8950 ->
+                    "FITQ 4-Code + V5-A FITQ-t4 HMX Zero-Day Beta (SM8950 Hexagon v81+)"
                 socTier == DspSkelExtractor.SupportTier.BETA_SM8845 ->
                     if (isV5aTrunk) {
                         "V5-A FITQ-t4 HMX Zero-Day Beta (SM8845 Hexagon v81)"
                     } else {
                         "FITQ 4-Code + V5-A FITQ-t4 HMX Beta (SM8845 Hexagon v81)"
                     }
+                socTier == DspSkelExtractor.SupportTier.BETA_SM8835 ->
+                    "FITQ 4-Code + V5-A FITQ-t4 HMX Zero-Day Beta (SM8835 Hexagon v81)"
+                socTier == DspSkelExtractor.SupportTier.BETA_FUTURE_FLAGSHIP ->
+                    "FITQ 4-Code + V5-A FITQ-t4 HMX Zero-Day Beta (Snapdragon Flagship Hexagon v81+)"
                 socTier == DspSkelExtractor.SupportTier.BETA_SM8750 ->
                     "FITQ 4-Code + V5-A FITQ-t4 HMX Beta (SM8750 Hexagon v79)"
                 telemetry.dspAvailable || socTier == DspSkelExtractor.SupportTier.VERIFIED_SM8850 ->
@@ -606,6 +639,9 @@ data class EngineCapabilities(
             }
 
             val dflash2 = when {
+                installedDrafterFilename.contains("v6b", ignoreCase = true) &&
+                    installedDrafterFilename.contains("swift", ignoreCase = true) ->
+                    "Unified V6-B Base+Swift Drafter ($installedDrafterFilename)"
                 installedDrafterFilename.contains("v5", ignoreCase = true) &&
                     installedDrafterFilename.contains("swift", ignoreCase = true) ->
                     "Unified V5-A Base+Swift Drafter ($installedDrafterFilename)"

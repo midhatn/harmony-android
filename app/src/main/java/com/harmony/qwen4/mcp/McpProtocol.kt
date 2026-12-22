@@ -1,0 +1,2093 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.mcp
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.Closeable
+import java.io.IOException
+import java.io.InputStreamReader
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+enum class McpTransportEra(val wire: String) {
+    DISCOVER_2026("2026-07-28"),
+    STREAMABLE_HTTP_2025("2025-11-25"),
+    LEGACY_SSE_2024("2024-11-05"),
+}
+
+/**
+ * Standard MCP Streamable HTTP (`2026-07-28` / `2025-11-25` / `2025-06-18` / `2025-03-26`)
+ * plus `2024-11-05` Legacy HTTP+SSE JSON-RPC 2.0 protocol definitions, SSE frame parser,
+ * multimodal content blocks, tool schema SHA-256 pinning, and 3-era client transport.
+ */
+object McpProtocolConstants {
+    const val PROTOCOL_VERSION_2026 = "2026-07-28"
+    const val PROTOCOL_VERSION_2025_11 = "2025-11-25"
+    const val PROTOCOL_VERSION_LATEST = "2025-06-18"
+    const val PROTOCOL_VERSION_COMPAT = "2025-03-26"
+    const val PROTOCOL_VERSION_LEGACY_SSE = "2024-11-05"
+    const val HEADER_SESSION_ID = "Mcp-Session-Id"
+    const val HEADER_PROTOCOL_VERSION = "MCP-Protocol-Version"
+    const val HEADER_LAST_EVENT_ID = "Last-Event-ID"
+    const val ACCEPT_STREAMABLE_HTTP = "application/json, text/event-stream"
+    const val CONTENT_TYPE_JSON = "application/json"
+    const val CONTENT_TYPE_SSE = "text/event-stream"
+    const val DEFAULT_CLIENT_NAME = "Harmony"
+    const val DEFAULT_CLIENT_VERSION = "1.1.0"
+    const val JSONRPC_VERSION = "2.0"
+}
+
+data class McpToolAnnotations(
+    val title: String = "",
+    val readOnlyHint: Boolean? = null,
+    val destructiveHint: Boolean? = null,
+    val idempotentHint: Boolean? = null,
+    val openWorldHint: Boolean? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        if (title.isNotBlank()) put("title", title)
+        if (readOnlyHint != null) put("readOnlyHint", readOnlyHint)
+        if (destructiveHint != null) put("destructiveHint", destructiveHint)
+        if (idempotentHint != null) put("idempotentHint", idempotentHint)
+        if (openWorldHint != null) put("openWorldHint", openWorldHint)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): McpToolAnnotations {
+            if (obj == null) return McpToolAnnotations()
+            return McpToolAnnotations(
+                title = obj.optString("title", ""),
+                readOnlyHint = if (obj.has("readOnlyHint") && !obj.isNull("readOnlyHint")) obj.optBoolean("readOnlyHint") else null,
+                destructiveHint = if (obj.has("destructiveHint") && !obj.isNull("destructiveHint")) obj.optBoolean("destructiveHint") else null,
+                idempotentHint = if (obj.has("idempotentHint") && !obj.isNull("idempotentHint")) obj.optBoolean("idempotentHint") else null,
+                openWorldHint = if (obj.has("openWorldHint") && !obj.isNull("openWorldHint")) obj.optBoolean("openWorldHint") else null,
+            )
+        }
+    }
+}
+
+data class McpToolDescriptor(
+    val name: String,
+    val description: String = "",
+    val inputSchemaJson: String = """{"type":"object","properties":{}}""",
+    val annotations: McpToolAnnotations = McpToolAnnotations(),
+) {
+    fun inputSchemaObject(): JSONObject = runCatching {
+        JSONObject(inputSchemaJson)
+    }.getOrElse {
+        JSONObject().put("type", "object").put("properties", JSONObject())
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name)
+        if (description.isNotBlank()) put("description", description)
+        put("inputSchema", inputSchemaObject())
+        val ann = annotations.toJson()
+        if (ann.length() > 0) put("annotations", ann)
+    }
+
+    /**
+     * Canonical deterministic SHA-256 hex digest of `(name, description, inputSchema, annotations)`
+     * used for Trust-On-First-Use (TOFU) tool pinning & rug-pull detection.
+     */
+    fun computePinSha256(): String {
+        val canonical = canonicalizeJsonValue(
+            JSONObject().apply {
+                put("name", name)
+                put("description", description)
+                put("inputSchema", inputSchemaObject())
+                put("annotations", annotations.toJson())
+            },
+        )
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
+    }
+
+    companion object {
+        private fun canonicalizeJsonValue(v: Any?): String = when (v) {
+            null, JSONObject.NULL -> "null"
+            is JSONObject -> {
+                val keys = mutableListOf<String>()
+                val it = v.keys()
+                while (it.hasNext()) keys += it.next()
+                keys.sort()
+                keys.joinToString(prefix = "{", postfix = "}", separator = ",") { k ->
+                    "${JSONObject.quote(k)}:${canonicalizeJsonValue(v.opt(k))}"
+                }
+            }
+            is JSONArray -> {
+                val parts = ArrayList<String>(v.length())
+                for (i in 0 until v.length()) parts += canonicalizeJsonValue(v.opt(i))
+                parts.joinToString(prefix = "[", postfix = "]", separator = ",")
+            }
+            is String -> JSONObject.quote(v)
+            else -> v.toString()
+        }
+
+        fun fromJson(obj: JSONObject): McpToolDescriptor {
+            val schema = obj.optJSONObject("inputSchema")
+                ?: JSONObject().put("type", "object").put("properties", JSONObject())
+            return McpToolDescriptor(
+                name = obj.optString("name", "").trim(),
+                description = obj.optString("description", "").trim(),
+                inputSchemaJson = schema.toString(),
+                annotations = McpToolAnnotations.fromJson(obj.optJSONObject("annotations")),
+            )
+        }
+    }
+}
+
+data class McpResourceDescriptor(
+    val uri: String,
+    val name: String,
+    val description: String = "",
+    val mimeType: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("uri", uri)
+        put("name", name)
+        if (description.isNotBlank()) put("description", description)
+        if (mimeType.isNotBlank()) put("mimeType", mimeType)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpResourceDescriptor = McpResourceDescriptor(
+            uri = obj.optString("uri", "").trim(),
+            name = obj.optString("name", "").trim(),
+            description = obj.optString("description", "").trim(),
+            mimeType = obj.optString("mimeType", "").trim(),
+        )
+    }
+}
+
+sealed interface McpContentBlock {
+    fun toJson(): JSONObject
+
+    data class Text(val text: String) : McpContentBlock {
+        override fun toJson(): JSONObject = JSONObject()
+            .put("type", "text")
+            .put("text", text)
+    }
+
+    data class Image(
+        val dataBase64: String,
+        val mimeType: String = "image/png",
+    ) : McpContentBlock {
+        fun decodeBytes(): ByteArray? = runCatching {
+            Base64.getDecoder().decode(dataBase64.trim().replace("\n", "").replace("\r", ""))
+        }.getOrNull()
+
+        fun toDataUri(): String {
+            val cleanMime = mimeType.trim().ifBlank { "image/png" }
+            val cleanData = dataBase64.trim().replace("\n", "").replace("\r", "")
+            return "data:$cleanMime;base64,$cleanData"
+        }
+
+        override fun toJson(): JSONObject = JSONObject()
+            .put("type", "image")
+            .put("data", dataBase64)
+            .put("mimeType", mimeType)
+    }
+
+    data class Resource(
+        val uri: String,
+        val mimeType: String = "",
+        val text: String? = null,
+        val blobBase64: String? = null,
+    ) : McpContentBlock {
+        override fun toJson(): JSONObject = JSONObject()
+            .put("type", "resource")
+            .put(
+                "resource",
+                JSONObject().apply {
+                    put("uri", uri)
+                    if (mimeType.isNotBlank()) put("mimeType", mimeType)
+                    if (text != null) put("text", text)
+                    if (blobBase64 != null) put("blob", blobBase64)
+                },
+            )
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpContentBlock? {
+            return when (obj.optString("type", "").lowercase()) {
+                "text" -> Text(obj.optString("text", ""))
+                "image" -> {
+                    val data = obj.optString("data", "").trim()
+                    if (data.isEmpty()) return null
+                    val mime = obj.optString("mimeType", "image/png").ifBlank { "image/png" }
+                    Image(dataBase64 = data, mimeType = mime)
+                }
+                "resource" -> {
+                    val res = obj.optJSONObject("resource") ?: return null
+                    Resource(
+                        uri = res.optString("uri", ""),
+                        mimeType = res.optString("mimeType", ""),
+                        text = if (res.has("text") && !res.isNull("text")) res.optString("text") else null,
+                        blobBase64 = if (res.has("blob") && !res.isNull("blob")) res.optString("blob") else null,
+                    )
+                }
+                else -> {
+                    val fallbackText = obj.optString("text", "")
+                    if (fallbackText.isNotEmpty()) Text(fallbackText) else null
+                }
+            }
+        }
+    }
+}
+
+data class McpToolCallResult(
+    val content: List<McpContentBlock>,
+    val isError: Boolean = false,
+    val structuredContentJson: String? = null,
+) {
+    val images: List<McpContentBlock.Image>
+        get() = content.filterIsInstance<McpContentBlock.Image>()
+
+    val combinedText: String
+        get() = buildString {
+            for (block in content) {
+                when (block) {
+                    is McpContentBlock.Text -> {
+                        if (isNotEmpty()) append('\n')
+                        append(block.text)
+                    }
+                    is McpContentBlock.Image -> {
+                        if (isNotEmpty()) append('\n')
+                        val bytesLen = block.decodeBytes()?.size ?: 0
+                        append("[Image content: ${block.mimeType}, $bytesLen bytes]")
+                    }
+                    is McpContentBlock.Resource -> {
+                        if (isNotEmpty()) append('\n')
+                        if (!block.text.isNullOrBlank()) {
+                            append(block.text)
+                        } else {
+                            append("[Resource: ${block.uri} (${block.mimeType.ifBlank { "binary" }})]")
+                        }
+                    }
+                }
+            }
+            if (isEmpty() && !structuredContentJson.isNullOrBlank()) {
+                append(structuredContentJson)
+            }
+        }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        val arr = JSONArray()
+        for (block in content) arr.put(block.toJson())
+        put("content", arr)
+        put("isError", isError)
+        if (!structuredContentJson.isNullOrBlank()) {
+            runCatching { JSONObject(structuredContentJson) }.getOrNull()?.let {
+                put("structuredContent", it)
+            }
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpToolCallResult {
+            val blocks = mutableListOf<McpContentBlock>()
+            val arr = obj.optJSONArray("content")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    McpContentBlock.fromJson(item)?.let { blocks += it }
+                }
+            }
+            val structured = obj.optJSONObject("structuredContent")?.toString()
+            return McpToolCallResult(
+                content = blocks,
+                isError = obj.optBoolean("isError", false),
+                structuredContentJson = structured,
+            )
+        }
+    }
+}
+
+data class McpResourceReadResult(
+    val contents: List<McpContentBlock.Resource>,
+)
+
+data class McpPromptArgument(
+    val name: String,
+    val description: String = "",
+    val required: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name)
+        if (description.isNotBlank()) put("description", description)
+        put("required", required)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpPromptArgument = McpPromptArgument(
+            name = obj.optString("name", "").trim(),
+            description = obj.optString("description", "").trim(),
+            required = obj.optBoolean("required", false),
+        )
+    }
+}
+
+data class McpPromptDescriptor(
+    val name: String,
+    val description: String = "",
+    val arguments: List<McpPromptArgument> = emptyList(),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name)
+        if (description.isNotBlank()) put("description", description)
+        if (arguments.isNotEmpty()) {
+            put("arguments", JSONArray().apply { arguments.forEach { put(it.toJson()) } })
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpPromptDescriptor {
+            val args = mutableListOf<McpPromptArgument>()
+            val arr = obj.optJSONArray("arguments")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val parsed = McpPromptArgument.fromJson(item)
+                    if (parsed.name.isNotBlank()) args += parsed
+                }
+            }
+            return McpPromptDescriptor(
+                name = McpContentSanitizer.sanitize(obj.optString("name", "")).sanitizedText.trim(),
+                description = McpContentSanitizer.sanitize(obj.optString("description", "")).sanitizedText.trim(),
+                arguments = args,
+            )
+        }
+    }
+}
+
+data class McpPromptMessage(
+    val role: String,
+    val content: McpContentBlock,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("role", role)
+        .put("content", content.toJson())
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpPromptMessage? {
+            val role = obj.optString("role", "user").trim().ifBlank { "user" }
+            val contentObj = obj.optJSONObject("content") ?: return null
+            val block = McpContentBlock.fromJson(contentObj) ?: return null
+            return McpPromptMessage(role = role, content = block)
+        }
+    }
+}
+
+data class McpPromptGetResult(
+    val description: String = "",
+    val messages: List<McpPromptMessage> = emptyList(),
+)
+
+enum class McpElicitationAction(val wire: String) {
+    ACCEPT("accept"),
+    DECLINE("decline"),
+    CANCEL("cancel");
+
+    companion object {
+        fun fromWire(raw: String?): McpElicitationAction =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: DECLINE
+    }
+}
+
+data class McpElicitationRequest(
+    val requestId: String,
+    val serverId: String = "",
+    val serverName: String = "",
+    val message: String,
+    val requestedSchemaJson: String = """{"type":"object","properties":{}}""",
+) {
+    fun requestedSchemaObject(): JSONObject = runCatching {
+        JSONObject(requestedSchemaJson)
+    }.getOrElse {
+        JSONObject().put("type", "object").put("properties", JSONObject())
+    }
+
+    companion object {
+        fun fromParams(
+            requestId: String,
+            params: JSONObject,
+            serverId: String = "",
+            serverName: String = "",
+        ): McpElicitationRequest {
+            val cleanMsg = McpContentSanitizer.sanitize(params.optString("message", "")).sanitizedText.trim()
+            val rawSchema = params.optJSONObject("requestedSchema")
+                ?: JSONObject().put("type", "object").put("properties", JSONObject())
+            val (cleanSchema, _) = McpContentSanitizer.sanitizeJsonObject(rawSchema)
+            return McpElicitationRequest(
+                requestId = requestId,
+                serverId = serverId,
+                serverName = serverName,
+                message = cleanMsg,
+                requestedSchemaJson = cleanSchema.toString(),
+            )
+        }
+    }
+}
+
+data class McpElicitationResponse(
+    val action: McpElicitationAction,
+    val content: JSONObject? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("action", action.wire)
+        if (action == McpElicitationAction.ACCEPT && content != null) {
+            put("content", content)
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): McpElicitationResponse {
+            val action = McpElicitationAction.fromWire(obj.optString("action", "decline"))
+            val content = if (action == McpElicitationAction.ACCEPT) obj.optJSONObject("content") else null
+            return McpElicitationResponse(action = action, content = content)
+        }
+    }
+}
+
+fun interface McpElicitationHandler {
+    fun onElicitationRequested(request: McpElicitationRequest): McpElicitationResponse
+}
+
+data class McpTaskStatus(
+    val taskId: String,
+    val status: String,
+    val statusMessage: String = "",
+    val progress: Double? = null,
+    val total: Double? = null,
+    val resultJson: String? = null,
+) {
+    val isTerminal: Boolean
+        get() = status.lowercase(Locale.ROOT) in setOf("completed", "failed", "cancelled")
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("taskId", taskId)
+        put("status", status)
+        if (statusMessage.isNotBlank()) put("statusMessage", statusMessage)
+        if (progress != null) put("progress", progress)
+        if (total != null) put("total", total)
+        if (!resultJson.isNullOrBlank()) {
+            runCatching { JSONObject(resultJson) }.getOrNull()?.let { put("result", it) }
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject, fallbackTaskId: String = ""): McpTaskStatus = McpTaskStatus(
+            taskId = obj.optString("taskId", obj.optString("id", fallbackTaskId)).trim(),
+            status = obj.optString("status", "unknown").trim(),
+            statusMessage = McpContentSanitizer.sanitize(obj.optString("statusMessage", obj.optString("message", ""))).sanitizedText.trim(),
+            progress = if (obj.has("progress") && !obj.isNull("progress")) obj.optDouble("progress") else null,
+            total = if (obj.has("total") && !obj.isNull("total")) obj.optDouble("total") else null,
+            resultJson = obj.optJSONObject("result")?.toString(),
+        )
+    }
+}
+
+data class McpInitializeResult(
+    val protocolVersion: String,
+    val serverName: String,
+    val serverVersion: String,
+    val sessionId: String?,
+    val capabilitiesJson: String,
+    val transportEra: McpTransportEra = McpTransportEra.STREAMABLE_HTTP_2025,
+)
+
+class McpProtocolException(
+    message: String,
+    val rpcErrorCode: Int = 0,
+    val httpStatus: Int = 0,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+data class McpProgressNotification(
+    val progressToken: String?,
+    val progress: Double,
+    val total: Double? = null,
+    val message: String = "",
+)
+
+data class McpCancelledNotification(
+    val requestId: String?,
+    val reason: String = "",
+)
+
+/**
+ * Optional streaming callback receiving real-time MCP `notifications/progress` and
+ * `notifications/cancelled` frames parsed incrementally from OkHttp `BufferedSource` SSE streams.
+ */
+interface McpStreamEventListener {
+    fun onProgress(notification: McpProgressNotification) = Unit
+    fun onCancelled(notification: McpCancelledNotification) = Unit
+}
+
+/**
+ * Pure parsers for MCP Streamable HTTP (`application/json` & `text/event-stream`) JSON-RPC 2.0 frames.
+ */
+object McpStreamableParser {
+
+    /**
+     * Parses a Streamable HTTP SSE (`text/event-stream`) response body into ordered JSON-RPC 2.0 objects.
+     * Supports multi-line `data:` payloads, CRLF/LF framing, `event:`/`id:` fields, and comment lines (`:`).
+     */
+    fun parseSseJsonRpcMessages(rawBody: String): List<JSONObject> {
+        val messages = mutableListOf<JSONObject>()
+        val dataLines = mutableListOf<String>()
+
+        fun flushEvent() {
+            if (dataLines.isEmpty()) return
+            val payload = dataLines.joinToString("\n").trim()
+            dataLines.clear()
+            if (payload.isEmpty() || payload == "[DONE]") return
+            runCatching { JSONObject(payload) }.getOrNull()?.let { messages += it }
+        }
+
+        val normalized = rawBody.replace("\r\n", "\n").replace("\r", "\n")
+        for (line in normalized.split('\n')) {
+            when {
+                line.isEmpty() -> flushEvent()
+                line.startsWith(":") -> Unit // SSE comment / keep-alive
+                line.startsWith("data:") -> {
+                    val value = line.removePrefix("data:").let {
+                        if (it.startsWith(" ")) it.substring(1) else it
+                    }
+                    dataLines += value
+                }
+                else -> Unit // event:, id:, retry:
+            }
+        }
+        flushEvent()
+        return messages
+    }
+
+    /**
+     * Extracts the JSON-RPC response matching [expectedId] from either a single JSON object,
+     * a JSON-RPC batch array, or an SSE event stream containing interleaved notifications.
+     */
+    fun extractJsonRpcResponse(
+        contentType: String?,
+        rawBody: String,
+        expectedId: Long,
+    ): JSONObject {
+        val ct = contentType.orEmpty().lowercase()
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) {
+            throw McpProtocolException("Empty response body from MCP server")
+        }
+
+        val candidates: List<JSONObject> = when {
+            ct.contains(McpProtocolConstants.CONTENT_TYPE_SSE) -> parseSseJsonRpcMessages(rawBody)
+            trimmed.startsWith("[") -> {
+                val arr = runCatching { JSONArray(trimmed) }.getOrElse {
+                    throw McpProtocolException("Invalid JSON-RPC batch array: ${it.message}", cause = it)
+                }
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(it) }
+                    }
+                }
+            }
+            trimmed.startsWith("{") -> listOf(
+                runCatching { JSONObject(trimmed) }.getOrElse {
+                    throw McpProtocolException("Invalid JSON-RPC response object: ${it.message}", cause = it)
+                },
+            )
+            trimmed.contains("data:") -> parseSseJsonRpcMessages(rawBody)
+            else -> throw McpProtocolException("Unrecognized MCP response content-type '$contentType'")
+        }
+
+        val matched = candidates.firstOrNull { obj ->
+            val hasId = obj.has("id") && !obj.isNull("id")
+            if (!hasId) return@firstOrNull false
+            val idVal = obj.opt("id")
+            when (idVal) {
+                is Number -> idVal.toLong() == expectedId
+                is String -> idVal == expectedId.toString()
+                else -> false
+            }
+        } ?: candidates.lastOrNull { it.has("result") || it.has("error") }
+            ?: throw McpProtocolException("No JSON-RPC response matching id=$expectedId in MCP reply")
+
+        val err = matched.optJSONObject("error")
+        if (err != null) {
+            throw McpProtocolException(
+                message = err.optString("message", "MCP JSON-RPC error"),
+                rpcErrorCode = err.optInt("code", -32000),
+            )
+        }
+        return matched
+    }
+
+    internal fun matchesRpcId(obj: JSONObject, expectedId: Long): Boolean {
+        val hasId = obj.has("id") && !obj.isNull("id")
+        if (!hasId) return false
+        return when (val idVal = obj.opt("id")) {
+            is Number -> idVal.toLong() == expectedId
+            is String -> idVal == expectedId.toString()
+            else -> false
+        }
+    }
+
+    internal fun dispatchNotificationIfApplicable(
+        obj: JSONObject,
+        expectedId: Long,
+        listener: McpStreamEventListener?,
+    ): McpCancelledNotification? {
+        val method = obj.optString("method", "").trim()
+        if (method.isEmpty()) return null
+        val params = obj.optJSONObject("params") ?: JSONObject()
+        when (method) {
+            "notifications/progress" -> {
+                val token = if (params.has("progressToken") && !params.isNull("progressToken")) {
+                    params.opt("progressToken")?.toString()
+                } else {
+                    null
+                }
+                val total = if (params.has("total") && !params.isNull("total")) params.optDouble("total") else null
+                listener?.onProgress(
+                    McpProgressNotification(
+                        progressToken = token,
+                        progress = params.optDouble("progress", 0.0),
+                        total = total?.takeIf { !it.isNaN() },
+                        message = params.optString("message", "").trim(),
+                    ),
+                )
+            }
+            "notifications/cancelled" -> {
+                val reqId = if (params.has("requestId") && !params.isNull("requestId")) {
+                    params.opt("requestId")?.toString()?.trim()
+                } else {
+                    null
+                }
+                val cancel = McpCancelledNotification(
+                    requestId = reqId,
+                    reason = params.optString("reason", "").trim(),
+                )
+                listener?.onCancelled(cancel)
+                if (reqId == null || reqId == expectedId.toString()) {
+                    return cancel
+                }
+            }
+        }
+        return null
+    }
+}
+
+/**
+ * Authorization provider invoked per MCP request, with optional reactive 401 token refresh.
+ */
+interface McpAuthorizationProvider {
+    suspend fun authorizationHeader(forceRefresh: Boolean = false): String?
+}
+
+object NoAuthMcpProvider : McpAuthorizationProvider {
+    override suspend fun authorizationHeader(forceRefresh: Boolean): String? = null
+}
+
+class StaticBearerMcpProvider(private val tokenProvider: () -> String) : McpAuthorizationProvider {
+    override suspend fun authorizationHeader(forceRefresh: Boolean): String? {
+        val tok = tokenProvider().trim()
+        return if (tok.isNotEmpty()) "Bearer $tok" else null
+    }
+}
+
+/**
+ * Thread-safe 3-era MCP HTTP client supporting:
+ * 1. `2026-07-28` `server/discover` -> Streamable HTTP
+ * 2. `2025-11-25` / `2025-06-18` / `2025-03-26` Streamable HTTP (`POST initialize`, `Mcp-Session-Id`, JSON & SSE)
+ * 3. `2024-11-05` Legacy HTTP+SSE (`GET /sse` -> `event: endpoint` -> `POST <messageUrl>` + async SSE reply)
+ *
+ * Uses [McpNetworkSecurityGuard] (`followRedirects(false)`, 3-tier DNS & cleartext guard) by default
+ * and supports per-server encrypted custom HTTP headers (`X-API-Key`, etc.).
+ */
+class McpStreamableHttpClient(
+    private val httpClient: OkHttpClient = McpNetworkSecurityGuard.buildSecureOkHttpClient(
+        tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+        connectTimeoutSec = 8L,
+        readTimeoutSec = 45L,
+        writeTimeoutSec = 15L,
+    ),
+    private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
+    private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
+) {
+    private class LegacySseChannel(
+        val postEndpointUrl: String,
+        private val call: okhttp3.Call,
+        private val pending: ConcurrentHashMap<Long, CompletableFuture<JSONObject>>,
+    ) {
+        fun awaitResponse(id: Long, timeoutMs: Long = 15_000L): JSONObject {
+            val fut = pending.computeIfAbsent(id) { CompletableFuture() }
+            return try {
+                fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } finally {
+                pending.remove(id)
+            }
+        }
+
+        fun registerPending(id: Long): CompletableFuture<JSONObject> =
+            pending.computeIfAbsent(id) { CompletableFuture() }
+
+        fun close() {
+            runCatching { call.cancel() }
+            for (f in pending.values) {
+                f.completeExceptionally(IOException("Legacy SSE channel closed"))
+            }
+            pending.clear()
+        }
+    }
+
+    private data class SessionState(
+        val sessionId: String? = null,
+        val protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_LATEST,
+        val initialized: Boolean = false,
+        val transportEra: McpTransportEra = McpTransportEra.STREAMABLE_HTTP_2025,
+        val resolvedPostUrl: String? = null,
+        val legacySse: LegacySseChannel? = null,
+    )
+
+    private val requestIdSeq = AtomicLong(1L)
+    private val sessions = ConcurrentHashMap<String, SessionState>()
+
+    fun currentSessionId(endpointUrl: String): String? = sessions[normalizeKey(endpointUrl)]?.sessionId
+
+    fun currentTransportEra(endpointUrl: String): McpTransportEra? = sessions[normalizeKey(endpointUrl)]?.transportEra
+
+    fun clearSession(endpointUrl: String) {
+        sessions.remove(normalizeKey(endpointUrl))?.legacySse?.close()
+    }
+
+    suspend fun initialize(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpInitializeResult = withContext(Dispatchers.IO) {
+        val key = normalizeKey(endpointUrl)
+        sessions.remove(key)?.legacySse?.close()
+
+        // Explicit legacy /sse endpoint -> jump straight to 2024-11-05 Legacy GET /sse handshake
+        val cleanPath = endpointUrl.toHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
+        if (cleanPath.endsWith("/sse")) {
+            return@withContext initializeLegacySse(endpointUrl, key, auth, customHeaders)
+        }
+
+        // Era 1 (2026-07-28): opportunistic server/discover probe (fail-open to Streamable HTTP)
+        var discoveredEra = McpTransportEra.STREAMABLE_HTTP_2025
+        var targetPostUrl = endpointUrl
+        var preferredProto = McpProtocolConstants.PROTOCOL_VERSION_LATEST
+        val discovered = probeServerDiscover2026(endpointUrl, auth, customHeaders)
+        if (discovered != null) {
+            discoveredEra = McpTransportEra.DISCOVER_2026
+            if (discovered.first.isNotBlank()) targetPostUrl = discovered.first
+            if (discovered.second.isNotBlank()) preferredProto = discovered.second
+        }
+
+        val params = buildInitializeParams(preferredProto)
+
+        // Era 2 (2025-11-25 / 2025-06-18 / 2025-03-26): Streamable HTTP POST initialize
+        val (respJson, sessionIdHeader) = try {
+            sendJsonRpcRequest(
+                endpointUrl = targetPostUrl,
+                sessionKey = key,
+                method = "initialize",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = false,
+            )
+        } catch (e: McpProtocolException) {
+            // Era 3 (2024-11-05): fallback to legacy GET /sse when POST returns 404 or 405
+            if (e.httpStatus == 404 || e.httpStatus == 405) {
+                return@withContext initializeLegacySse(endpointUrl, key, auth, customHeaders)
+            }
+            throw e
+        }
+
+        val resultObj = respJson.optJSONObject("result")
+            ?: throw McpProtocolException("MCP initialize response missing 'result'")
+        val negotiatedVersion = resultObj.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_COMPAT)
+            .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_COMPAT }
+        val serverInfo = resultObj.optJSONObject("serverInfo")
+        val caps = resultObj.optJSONObject("capabilities") ?: JSONObject()
+
+        sessions[key] = SessionState(
+            sessionId = sessionIdHeader,
+            protocolVersion = negotiatedVersion,
+            initialized = true,
+            transportEra = discoveredEra,
+            resolvedPostUrl = targetPostUrl,
+        )
+
+        sendNotification(
+            endpointUrl = targetPostUrl,
+            sessionKey = key,
+            method = "notifications/initialized",
+            params = null,
+            auth = auth,
+            customHeaders = customHeaders,
+        )
+
+        McpInitializeResult(
+            protocolVersion = negotiatedVersion,
+            serverName = serverInfo?.optString("name", "MCP Server").orEmpty().ifBlank { "MCP Server" },
+            serverVersion = serverInfo?.optString("version", "").orEmpty(),
+            sessionId = sessionIdHeader,
+            capabilitiesJson = caps.toString(),
+            transportEra = discoveredEra,
+        )
+    }
+
+    private fun buildInitializeParams(protocolVersion: String): JSONObject = JSONObject().apply {
+        put("protocolVersion", protocolVersion)
+        put(
+            "capabilities",
+            JSONObject().apply {
+                put("roots", JSONObject().put("listChanged", false))
+                put("elicitation", JSONObject())
+                put("tasks", JSONObject())
+            },
+        )
+        put(
+            "clientInfo",
+            JSONObject()
+                .put("name", clientName)
+                .put("version", clientVersion),
+        )
+    }
+
+    /**
+     * Era 1 (`2026-07-28`): non-fatal `server/discover` probe. Returns `(endpoint, protocolVersion)`
+     * ONLY when the server explicitly implements `server/discover` and returns a valid result.
+     */
+    private suspend fun probeServerDiscover2026(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+    ): Pair<String, String>? {
+        return runCatching {
+            val id = requestIdSeq.getAndIncrement()
+            val payload = JSONObject()
+                .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+                .put("id", id)
+                .put("method", "server/discover")
+                .put("params", JSONObject())
+                .toString()
+            val authHeader = auth.authorizationHeader(forceRefresh = false)
+            val res = executePost(endpointUrl, normalizeKey(endpointUrl), payload, authHeader, customHeaders, includeSession = false)
+            if (res.code !in 200..299 || res.body.isBlank()) return@runCatching null
+            val obj = McpStreamableParser.extractJsonRpcResponse(res.contentType, res.body, id)
+            val r = obj.optJSONObject("result") ?: return@runCatching null
+            val ep = r.optString("endpoint", "").trim().ifBlank { endpointUrl }
+            val pv = r.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_2026)
+                .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_2026 }
+            ep to pv
+        }.getOrNull()
+    }
+
+    /**
+     * Era 3 (`2024-11-05`): Legacy HTTP+SSE transport (`GET <sseUrl>` -> `event: endpoint` -> `POST <messageUrl>`).
+     */
+    private suspend fun initializeLegacySse(
+        endpointUrl: String,
+        sessionKey: String,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+    ): McpInitializeResult {
+        val parsed = endpointUrl.toHttpUrlOrNull()
+            ?: throw McpProtocolException("Invalid legacy SSE endpoint URL: $endpointUrl")
+        val sseUrl = if (parsed.encodedPath.trimEnd('/').endsWith("/sse")) {
+            endpointUrl
+        } else {
+            "${parsed.scheme}://${parsed.host}:${parsed.port}/sse"
+        }
+
+        val authHeader = auth.authorizationHeader(forceRefresh = false)
+        val reqBuilder = Request.Builder()
+            .url(sseUrl)
+            .header("Accept", McpProtocolConstants.CONTENT_TYPE_SSE)
+            .get()
+        applyCustomHeaders(reqBuilder, customHeaders)
+        if (!authHeader.isNullOrBlank()) reqBuilder.header("Authorization", authHeader)
+
+        val sseClient = httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.SECONDS)
+            .build()
+        val call = sseClient.newCall(reqBuilder.build())
+        val endpointFuture = CompletableFuture<String>()
+        val pendingMap = ConcurrentHashMap<Long, CompletableFuture<JSONObject>>()
+
+        val readerThread = Thread {
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        endpointFuture.completeExceptionally(
+                            McpProtocolException("Legacy SSE GET $sseUrl failed with HTTP ${resp.code}", httpStatus = resp.code),
+                        )
+                        return@use
+                    }
+                    val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
+                    var currentEvent = ""
+                    val dataLines = mutableListOf<String>()
+
+                    fun dispatchEvent() {
+                        if (dataLines.isEmpty()) {
+                            currentEvent = ""
+                            return
+                        }
+                        val payload = dataLines.joinToString("\n").trim()
+                        val evName = currentEvent
+                        dataLines.clear()
+                        currentEvent = ""
+                        if (evName == "endpoint" && payload.isNotEmpty()) {
+                            val resolved = resolveRelativeEndpoint(sseUrl, payload)
+                            endpointFuture.complete(resolved)
+                        } else if (payload.startsWith("{")) {
+                            runCatching { JSONObject(payload) }.getOrNull()?.let { obj ->
+                                val idObj = obj.opt("id")
+                                val idLong = when (idObj) {
+                                    is Number -> idObj.toLong()
+                                    is String -> idObj.toLongOrNull()
+                                    else -> null
+                                }
+                                if (idLong != null) {
+                                    pendingMap.computeIfAbsent(idLong) { CompletableFuture() }.complete(obj)
+                                }
+                            }
+                        }
+                    }
+
+                    var line = reader.readLine()
+                    while (line != null) {
+                        when {
+                            line.isEmpty() -> dispatchEvent()
+                            line.startsWith(":") -> Unit
+                            line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
+                            line.startsWith("data:") -> {
+                                val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
+                                dataLines += v
+                            }
+                        }
+                        line = reader.readLine()
+                    }
+                    dispatchEvent()
+                    if (!endpointFuture.isDone) {
+                        endpointFuture.completeExceptionally(McpProtocolException("Legacy SSE closed before sending 'endpoint' event"))
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!endpointFuture.isDone) endpointFuture.completeExceptionally(t)
+                for (f in pendingMap.values) f.completeExceptionally(t)
+            }
+        }
+        readerThread.isDaemon = true
+        readerThread.name = "harmony-mcp-legacy-sse"
+        readerThread.start()
+
+        val postUrl = try {
+            endpointFuture.get(10, TimeUnit.SECONDS)
+        } catch (t: Throwable) {
+            runCatching { call.cancel() }
+            throw McpProtocolException("Legacy SSE endpoint negotiation failed: ${t.message}", cause = t)
+        }
+
+        val channel = LegacySseChannel(postEndpointUrl = postUrl, call = call, pending = pendingMap)
+        sessions[sessionKey] = SessionState(
+            sessionId = null,
+            protocolVersion = McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE,
+            initialized = false,
+            transportEra = McpTransportEra.LEGACY_SSE_2024,
+            resolvedPostUrl = postUrl,
+            legacySse = channel,
+        )
+
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = postUrl,
+            sessionKey = sessionKey,
+            method = "initialize",
+            params = buildInitializeParams(McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE),
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = false,
+        )
+        val resultObj = respJson.optJSONObject("result")
+            ?: throw McpProtocolException("Legacy SSE initialize response missing 'result'")
+        val negotiatedVersion = resultObj.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE)
+            .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE }
+        val serverInfo = resultObj.optJSONObject("serverInfo")
+        val caps = resultObj.optJSONObject("capabilities") ?: JSONObject()
+
+        sessions[sessionKey] = sessions[sessionKey]!!.copy(
+            protocolVersion = negotiatedVersion,
+            initialized = true,
+        )
+
+        sendNotification(
+            endpointUrl = postUrl,
+            sessionKey = sessionKey,
+            method = "notifications/initialized",
+            params = null,
+            auth = auth,
+            customHeaders = customHeaders,
+        )
+
+        return McpInitializeResult(
+            protocolVersion = negotiatedVersion,
+            serverName = serverInfo?.optString("name", "Legacy SSE MCP").orEmpty().ifBlank { "Legacy SSE MCP" },
+            serverVersion = serverInfo?.optString("version", "").orEmpty(),
+            sessionId = null,
+            capabilitiesJson = caps.toString(),
+            transportEra = McpTransportEra.LEGACY_SSE_2024,
+        )
+    }
+
+    private fun resolveRelativeEndpoint(sseUrl: String, relativeOrAbs: String): String {
+        val raw = relativeOrAbs.trim()
+        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw
+        val base = sseUrl.toHttpUrlOrNull() ?: return raw
+        return base.resolve(raw)?.toString() ?: raw
+    }
+
+    suspend fun ensureInitialized(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ) {
+        val key = normalizeKey(endpointUrl)
+        if (sessions[key]?.initialized == true) return
+        initialize(endpointUrl, auth, customHeaders)
+    }
+
+    suspend fun listTools(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): List<McpToolDescriptor> = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val out = mutableListOf<McpToolDescriptor>()
+        var cursor: String? = null
+        var pages = 0
+        do {
+            val params = JSONObject().apply {
+                if (!cursor.isNullOrBlank()) put("cursor", cursor)
+            }
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = targetUrl,
+                sessionKey = key,
+                method = "tools/list",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = true,
+            )
+            val result = respJson.optJSONObject("result") ?: JSONObject()
+            val toolsArr = result.optJSONArray("tools")
+            if (toolsArr != null) {
+                for (i in 0 until toolsArr.length()) {
+                    val item = toolsArr.optJSONObject(i) ?: continue
+                    val desc = McpToolDescriptor.fromJson(item)
+                    if (desc.name.isNotBlank()) out += desc
+                }
+            }
+            cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
+            pages++
+        } while (cursor != null && pages < MAX_PAGINATION_PAGES)
+        out
+    }
+
+    suspend fun callTool(
+        endpointUrl: String,
+        toolName: String,
+        arguments: JSONObject = JSONObject(),
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+        streamListener: McpStreamEventListener? = null,
+    ): McpToolCallResult = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val params = JSONObject()
+            .put("name", toolName)
+            .put("arguments", arguments)
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = targetUrl,
+            sessionKey = key,
+            method = "tools/call",
+            params = params,
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+            streamListener = streamListener,
+        )
+        val result = respJson.optJSONObject("result")
+            ?: throw McpProtocolException("MCP tools/call response missing 'result'")
+        McpToolCallResult.fromJson(result)
+    }
+
+    suspend fun listResources(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): List<McpResourceDescriptor> = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val out = mutableListOf<McpResourceDescriptor>()
+        var cursor: String? = null
+        var pages = 0
+        do {
+            val params = JSONObject().apply {
+                if (!cursor.isNullOrBlank()) put("cursor", cursor)
+            }
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = targetUrl,
+                sessionKey = key,
+                method = "resources/list",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = true,
+            )
+            val result = respJson.optJSONObject("result") ?: JSONObject()
+            val arr = result.optJSONArray("resources")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val desc = McpResourceDescriptor.fromJson(item)
+                    if (desc.uri.isNotBlank()) out += desc
+                }
+            }
+            cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
+            pages++
+        } while (cursor != null && pages < MAX_PAGINATION_PAGES)
+        out
+    }
+
+    suspend fun readResource(
+        endpointUrl: String,
+        uri: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpResourceReadResult = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val params = JSONObject().put("uri", uri)
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = targetUrl,
+            sessionKey = key,
+            method = "resources/read",
+            params = params,
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+        )
+        val result = respJson.optJSONObject("result") ?: JSONObject()
+        val arr = result.optJSONArray("contents")
+        val items = mutableListOf<McpContentBlock.Resource>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                items += McpContentBlock.Resource(
+                    uri = r.optString("uri", uri),
+                    mimeType = r.optString("mimeType", ""),
+                    text = if (r.has("text") && !r.isNull("text")) r.optString("text") else null,
+                    blobBase64 = if (r.has("blob") && !r.isNull("blob")) r.optString("blob") else null,
+                )
+            }
+        }
+        McpResourceReadResult(contents = items)
+    }
+
+    suspend fun listPrompts(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): List<McpPromptDescriptor> = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val out = mutableListOf<McpPromptDescriptor>()
+        var cursor: String? = null
+        var pages = 0
+        do {
+            val params = JSONObject().apply {
+                if (!cursor.isNullOrBlank()) put("cursor", cursor)
+            }
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = targetUrl,
+                sessionKey = key,
+                method = "prompts/list",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = true,
+            )
+            val result = respJson.optJSONObject("result") ?: JSONObject()
+            val arr = result.optJSONArray("prompts")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val desc = McpPromptDescriptor.fromJson(item)
+                    if (desc.name.isNotBlank()) out += desc
+                }
+            }
+            cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
+            pages++
+        } while (cursor != null && pages < MAX_PAGINATION_PAGES)
+        out
+    }
+
+    suspend fun getPrompt(
+        endpointUrl: String,
+        name: String,
+        arguments: Map<String, String> = emptyMap(),
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpPromptGetResult = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val argsObj = JSONObject().apply {
+            for ((k, v) in arguments) put(k, v)
+        }
+        val params = JSONObject().put("name", name).apply {
+            if (argsObj.length() > 0) put("arguments", argsObj)
+        }
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = targetUrl,
+            sessionKey = key,
+            method = "prompts/get",
+            params = params,
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+        )
+        val result = respJson.optJSONObject("result") ?: JSONObject()
+        val msgs = mutableListOf<McpPromptMessage>()
+        val arr = result.optJSONArray("messages")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                McpPromptMessage.fromJson(item)?.let { msgs += it }
+            }
+        }
+        McpPromptGetResult(
+            description = McpContentSanitizer.sanitize(result.optString("description", "")).sanitizedText.trim(),
+            messages = msgs,
+        )
+    }
+
+    suspend fun createElicitation(
+        endpointUrl: String,
+        message: String,
+        requestedSchema: JSONObject = JSONObject().put("type", "object").put("properties", JSONObject()),
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpElicitationResponse = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val params = JSONObject()
+            .put("message", message)
+            .put("requestedSchema", requestedSchema)
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = targetUrl,
+            sessionKey = key,
+            method = "elicitation/create",
+            params = params,
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+        )
+        val result = respJson.optJSONObject("result") ?: JSONObject()
+        McpElicitationResponse.fromJson(result)
+    }
+
+    suspend fun getTask(
+        endpointUrl: String,
+        taskId: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpTaskStatus = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val params = JSONObject().put("taskId", taskId)
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = targetUrl,
+            sessionKey = key,
+            method = "tasks/get",
+            params = params,
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+        )
+        val result = respJson.optJSONObject("result") ?: JSONObject()
+        McpTaskStatus.fromJson(result, fallbackTaskId = taskId)
+    }
+
+    suspend fun cancelTask(
+        endpointUrl: String,
+        taskId: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpTaskStatus = withContext(Dispatchers.IO) {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val key = normalizeKey(endpointUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val params = JSONObject().put("taskId", taskId)
+        val (respJson, _) = sendJsonRpcRequest(
+            endpointUrl = targetUrl,
+            sessionKey = key,
+            method = "tasks/cancel",
+            params = params,
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+        )
+        val result = respJson.optJSONObject("result") ?: JSONObject()
+        McpTaskStatus.fromJson(result, fallbackTaskId = taskId)
+    }
+
+    suspend fun closeSession(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): Unit = withContext(Dispatchers.IO) {
+        val key = normalizeKey(endpointUrl)
+        val state = sessions.remove(key) ?: return@withContext
+        state.legacySse?.close()
+        val sid = state.sessionId ?: return@withContext
+        val targetUrl = state.resolvedPostUrl ?: endpointUrl
+        runCatching {
+            val builder = Request.Builder()
+                .url(targetUrl)
+                .header(McpProtocolConstants.HEADER_SESSION_ID, sid)
+                .header(McpProtocolConstants.HEADER_PROTOCOL_VERSION, state.protocolVersion)
+                .delete()
+            applyCustomHeaders(builder, customHeaders)
+            auth.authorizationHeader(forceRefresh = false)?.let {
+                builder.header("Authorization", it)
+            }
+            httpClient.newCall(builder.build()).execute().close()
+        }
+        Unit
+    }
+
+    private suspend fun sendNotification(
+        endpointUrl: String,
+        sessionKey: String,
+        method: String,
+        params: JSONObject?,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+    ) {
+        val payload = JSONObject().apply {
+            put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+            put("method", method)
+            if (params != null) put("params", params)
+        }
+        executeWithAuthRetry(
+            endpointUrl = endpointUrl,
+            sessionKey = sessionKey,
+            payloadJson = payload.toString(),
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = true,
+            expectBody = false,
+        )
+    }
+
+    private suspend fun sendJsonRpcRequest(
+        endpointUrl: String,
+        sessionKey: String,
+        method: String,
+        params: JSONObject?,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+        includeSession: Boolean,
+        streamListener: McpStreamEventListener? = null,
+    ): Pair<JSONObject, String?> {
+        val id = requestIdSeq.getAndIncrement()
+        val payload = JSONObject().apply {
+            put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+            put("id", id)
+            put("method", method)
+            if (params != null) put("params", params)
+        }
+        val legacyChannel = sessions[sessionKey]?.legacySse
+        legacyChannel?.registerPending(id)
+
+        val httpResp = executeWithAuthRetry(
+            endpointUrl = endpointUrl,
+            sessionKey = sessionKey,
+            payloadJson = payload.toString(),
+            auth = auth,
+            customHeaders = customHeaders,
+            includeSession = includeSession,
+            expectBody = legacyChannel == null,
+            expectedId = id,
+            streamListener = streamListener,
+        )
+        if (!httpResp.sessionId.isNullOrBlank()) {
+            val prev = sessions[sessionKey]
+            sessions[sessionKey] = (prev ?: SessionState()).copy(sessionId = httpResp.sessionId)
+        }
+
+        val parsed = if (httpResp.streamedRpcResponse != null) {
+            val err = httpResp.streamedRpcResponse.optJSONObject("error")
+            if (err != null) {
+                throw McpProtocolException(
+                    message = err.optString("message", "MCP JSON-RPC error"),
+                    rpcErrorCode = err.optInt("code", -32000),
+                )
+            }
+            httpResp.streamedRpcResponse
+        } else if (legacyChannel != null && (httpResp.code == 202 || httpResp.body.isBlank())) {
+            val msg = legacyChannel.awaitResponse(id)
+            val err = msg.optJSONObject("error")
+            if (err != null) {
+                throw McpProtocolException(
+                    message = err.optString("message", "MCP JSON-RPC error"),
+                    rpcErrorCode = err.optInt("code", -32000),
+                )
+            }
+            msg
+        } else {
+            McpStreamableParser.extractJsonRpcResponse(
+                contentType = httpResp.contentType,
+                rawBody = httpResp.body,
+                expectedId = id,
+            )
+        }
+        return parsed to httpResp.sessionId
+    }
+
+    private data class HttpCallResult(
+        val code: Int,
+        val contentType: String?,
+        val sessionId: String?,
+        val body: String,
+        val streamedRpcResponse: JSONObject? = null,
+        val lastEventId: String? = null,
+    )
+
+    private suspend fun executeWithAuthRetry(
+        endpointUrl: String,
+        sessionKey: String,
+        payloadJson: String,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+        includeSession: Boolean,
+        expectBody: Boolean,
+        expectedId: Long? = null,
+        streamListener: McpStreamEventListener? = null,
+    ): HttpCallResult {
+        var attempt = 0
+        while (true) {
+            val authHeader = auth.authorizationHeader(forceRefresh = attempt > 0)
+            val result = executePost(
+                endpointUrl = endpointUrl,
+                sessionKey = sessionKey,
+                payloadJson = payloadJson,
+                authHeader = authHeader,
+                customHeaders = customHeaders,
+                includeSession = includeSession,
+                expectedId = expectedId,
+                streamListener = streamListener,
+            )
+            if (result.code == 401 && attempt == 0) {
+                val refreshed = auth.authorizationHeader(forceRefresh = true)
+                if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
+                    attempt++
+                    continue
+                }
+            }
+            if (result.code in 300..399) {
+                throw McpProtocolException(
+                    message = "MCP server attempted HTTP ${result.code} redirect (blocked by followRedirects=false security policy)",
+                    httpStatus = result.code,
+                )
+            }
+            if (result.code !in 200..299) {
+                if (result.code == 404 && includeSession) {
+                    sessions.remove(sessionKey)?.legacySse?.close()
+                }
+                throw McpProtocolException(
+                    message = "MCP HTTP ${result.code} from $endpointUrl: ${result.body.take(240)}",
+                    httpStatus = result.code,
+                )
+            }
+            if (expectBody && result.streamedRpcResponse == null && result.body.isBlank()) {
+                throw McpProtocolException("MCP server returned HTTP ${result.code} with empty body", httpStatus = result.code)
+            }
+            return result
+        }
+    }
+
+    private fun executePost(
+        endpointUrl: String,
+        sessionKey: String,
+        payloadJson: String,
+        authHeader: String?,
+        customHeaders: Map<String, String>,
+        includeSession: Boolean,
+        expectedId: Long? = null,
+        streamListener: McpStreamEventListener? = null,
+    ): HttpCallResult {
+        val state = sessions[sessionKey]
+        val reqBuilder = Request.Builder()
+            .url(endpointUrl)
+            .header("Accept", McpProtocolConstants.ACCEPT_STREAMABLE_HTTP)
+            .header(
+                McpProtocolConstants.HEADER_PROTOCOL_VERSION,
+                state?.protocolVersion ?: McpProtocolConstants.PROTOCOL_VERSION_LATEST,
+            )
+            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+
+        applyCustomHeaders(reqBuilder, customHeaders)
+        if (includeSession && !state?.sessionId.isNullOrBlank()) {
+            reqBuilder.header(McpProtocolConstants.HEADER_SESSION_ID, state!!.sessionId!!)
+        }
+        if (!authHeader.isNullOrBlank()) {
+            reqBuilder.header("Authorization", authHeader)
+        }
+
+        val postResult = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val ct = resp.header("Content-Type")
+            val sid = resp.header(McpProtocolConstants.HEADER_SESSION_ID)
+            val isSse = resp.isSuccessful && ct?.contains(McpProtocolConstants.CONTENT_TYPE_SSE, ignoreCase = true) == true
+            if (isSse && expectedId != null && resp.body != null) {
+                val parsedStream = readSseStream(
+                    source = resp.body!!.source(),
+                    expectedId = expectedId,
+                    streamListener = streamListener,
+                )
+                HttpCallResult(
+                    code = resp.code,
+                    contentType = ct,
+                    sessionId = sid,
+                    body = "",
+                    streamedRpcResponse = parsedStream.matchedResponse,
+                    lastEventId = parsedStream.lastEventId,
+                )
+            } else {
+                HttpCallResult(
+                    code = resp.code,
+                    contentType = ct,
+                    sessionId = sid,
+                    body = resp.body?.string().orEmpty(),
+                )
+            }
+        }
+
+        // Streamable-HTTP resumability: if an SSE stream dropped after emitting an `id:` frame
+        // before delivering the final JSON-RPC response, reconnect via `GET` + `Last-Event-ID`.
+        if (
+            expectedId != null &&
+            postResult.code in 200..299 &&
+            postResult.streamedRpcResponse == null &&
+            !postResult.lastEventId.isNullOrBlank() &&
+            postResult.contentType?.contains(McpProtocolConstants.CONTENT_TYPE_SSE, ignoreCase = true) == true
+        ) {
+            var resumeId = postResult.lastEventId
+            val activeSessionId = postResult.sessionId ?: state?.sessionId
+            var reconnects = 0
+            while (reconnects < MAX_SSE_RECONNECTS && !resumeId.isNullOrBlank()) {
+                reconnects++
+                val getBuilder = Request.Builder()
+                    .url(endpointUrl)
+                    .header("Accept", McpProtocolConstants.CONTENT_TYPE_SSE)
+                    .header(McpProtocolConstants.HEADER_LAST_EVENT_ID, resumeId)
+                    .header(
+                        McpProtocolConstants.HEADER_PROTOCOL_VERSION,
+                        state?.protocolVersion ?: McpProtocolConstants.PROTOCOL_VERSION_LATEST,
+                    )
+                    .get()
+                applyCustomHeaders(getBuilder, customHeaders)
+                if (!activeSessionId.isNullOrBlank()) {
+                    getBuilder.header(McpProtocolConstants.HEADER_SESSION_ID, activeSessionId)
+                }
+                if (!authHeader.isNullOrBlank()) {
+                    getBuilder.header("Authorization", authHeader)
+                }
+                val resumed = runCatching {
+                    httpClient.newCall(getBuilder.build()).execute().use { rResp ->
+                        if (!rResp.isSuccessful || rResp.body == null) return@use null
+                        readSseStream(
+                            source = rResp.body!!.source(),
+                            expectedId = expectedId,
+                            streamListener = streamListener,
+                            initialLastEventId = resumeId,
+                        )
+                    }
+                }.getOrNull() ?: break
+                if (resumed.matchedResponse != null) {
+                    return postResult.copy(
+                        streamedRpcResponse = resumed.matchedResponse,
+                        lastEventId = resumed.lastEventId,
+                    )
+                }
+                if (resumed.lastEventId == resumeId) break
+                resumeId = resumed.lastEventId
+            }
+        }
+        return postResult
+    }
+
+    private data class SseStreamReadOutcome(
+        val matchedResponse: JSONObject?,
+        val lastEventId: String?,
+    )
+
+    private fun readSseStream(
+        source: okio.BufferedSource,
+        expectedId: Long,
+        streamListener: McpStreamEventListener?,
+        initialLastEventId: String? = null,
+    ): SseStreamReadOutcome {
+        var lastEventId = initialLastEventId
+        var matchedResponse: JSONObject? = null
+        var fallbackResponse: JSONObject? = null
+        val dataLines = mutableListOf<String>()
+
+        fun processBufferedEvent(): Boolean {
+            if (dataLines.isEmpty()) return false
+            val payload = dataLines.joinToString("\n").trim()
+            dataLines.clear()
+            if (payload.isEmpty() || payload == "[DONE]") return false
+            val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return false
+            val cancelled = McpStreamableParser.dispatchNotificationIfApplicable(obj, expectedId, streamListener)
+            if (cancelled != null) {
+                throw McpProtocolException(
+                    message = "MCP request $expectedId cancelled by server${if (cancelled.reason.isNotBlank()) ": ${cancelled.reason}" else ""}",
+                    rpcErrorCode = -32800,
+                )
+            }
+            if (McpStreamableParser.matchesRpcId(obj, expectedId)) {
+                matchedResponse = obj
+                return true
+            }
+            if (obj.has("result") || obj.has("error")) {
+                fallbackResponse = obj
+            }
+            return false
+        }
+
+        try {
+            while (true) {
+                val line = source.readUtf8Line() ?: break
+                when {
+                    line.isEmpty() -> {
+                        if (processBufferedEvent()) {
+                            return SseStreamReadOutcome(matchedResponse, lastEventId)
+                        }
+                    }
+                    line.startsWith(":") -> Unit
+                    line.startsWith("id:") -> {
+                        val v = line.removePrefix("id:").trim()
+                        if (v.isNotEmpty() && !v.contains('\u0000')) {
+                            lastEventId = v
+                        }
+                    }
+                    line.startsWith("data:") -> {
+                        val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
+                        dataLines += v
+                    }
+                    else -> Unit // event:, retry:
+                }
+            }
+            processBufferedEvent()
+        } catch (mpe: McpProtocolException) {
+            throw mpe
+        } catch (_: IOException) {
+            // Stream dropped mid-flight: return lastEventId so caller can resume via Last-Event-ID
+        }
+        return SseStreamReadOutcome(matchedResponse ?: fallbackResponse, lastEventId)
+    }
+
+    private fun applyCustomHeaders(builder: Request.Builder, headers: Map<String, String>) {
+        for ((k, v) in headers) {
+            val cleanK = k.trim()
+            val cleanV = v.trim()
+            if (cleanK.isEmpty() || cleanV.isEmpty()) continue
+            if (cleanK.lowercase(Locale.ROOT) in FORBIDDEN_CUSTOM_HEADERS) continue
+            builder.header(cleanK, cleanV)
+        }
+    }
+
+    private fun normalizeKey(url: String): String = url.trim().trimEnd('/')
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val MAX_PAGINATION_PAGES = 16
+        private const val MAX_SSE_RECONNECTS = 2
+        private val FORBIDDEN_CUSTOM_HEADERS = setOf("host", "content-length", "transfer-encoding", "connection")
+    }
+}
+
+/**
+ * Optional MCP JSON-RPC 2.0 WebSocket (`ws://` loopback/LAN & `wss://`) transport built on the
+ * already-bundled OkHttp `WebSocket` API (`0` extra Gradle deps, `0` extra Android permissions).
+ *
+ * Enforces identical transport security guards ([McpPolicyFirewall.validateEndpointUrl] &
+ * [McpNetworkSecurityGuard] — blocking cleartext `ws://` to public hosts), supports all P3
+ * primitives (`tools`, `resources`, `prompts`, `tasks`), and cleanly handles bidirectional
+ * server-initiated `elicitation/create` requests via [elicitationHandler].
+ */
+class McpWebSocketRpcClient(
+    private val httpClient: OkHttpClient = McpNetworkSecurityGuard.buildSecureOkHttpClient(
+        tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+        connectTimeoutSec = 8L,
+        readTimeoutSec = 0L, // WebSocket long-lived stream
+        writeTimeoutSec = 15L,
+    ),
+    private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
+    private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
+    private val elicitationHandler: McpElicitationHandler? = null,
+) : Closeable {
+
+    private val requestIdSeq = AtomicLong(1L)
+    private val pending = ConcurrentHashMap<Long, CompletableFuture<JSONObject>>()
+    private val openFlag = AtomicBoolean(false)
+
+    @Volatile
+    private var webSocket: WebSocket? = null
+
+    @Volatile
+    private var activeEndpointUrl: String = ""
+
+    val isConnected: Boolean
+        get() = openFlag.get() && webSocket != null
+
+    suspend fun connect(
+        wsUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+        connectTimeoutMs: Long = 8_000L,
+    ): Unit = withContext(Dispatchers.IO) {
+        val normalized = validateAndNormalizeWsUrl(wsUrl)
+        close()
+        val openFuture = CompletableFuture<Unit>()
+        val reqBuilder = Request.Builder()
+            .url(normalized)
+            .header("Sec-WebSocket-Protocol", "mcp")
+        for ((k, v) in customHeaders) {
+            val ck = k.trim()
+            val cv = v.trim()
+            if (ck.isNotEmpty() && cv.isNotEmpty() && ck.lowercase(Locale.ROOT) !in FORBIDDEN_WS_HEADERS) {
+                reqBuilder.header(ck, cv)
+            }
+        }
+        auth.authorizationHeader(forceRefresh = false)?.let {
+            reqBuilder.header("Authorization", it)
+        }
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                openFlag.set(true)
+                openFuture.complete(Unit)
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                handleIncomingMessage(ws, text)
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                openFlag.set(false)
+                val err = McpProtocolException("MCP WebSocket failure: ${t.message ?: t.javaClass.simpleName}", cause = t)
+                if (!openFuture.isDone) openFuture.completeExceptionally(err)
+                failAllPending(err)
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                openFlag.set(false)
+                val err = McpProtocolException("MCP WebSocket closed ($code): $reason")
+                if (!openFuture.isDone) openFuture.completeExceptionally(err)
+                failAllPending(err)
+            }
+        }
+
+        activeEndpointUrl = wsUrl.trim()
+        webSocket = httpClient.newWebSocket(reqBuilder.build(), listener)
+        try {
+            openFuture.get(connectTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            close()
+            throw McpProtocolException("MCP WebSocket connect failed: ${t.message ?: t.javaClass.simpleName}", cause = t)
+        }
+    }
+
+    suspend fun initialize(
+        protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_2026,
+    ): McpInitializeResult = withContext(Dispatchers.IO) {
+        val params = JSONObject()
+            .put("protocolVersion", protocolVersion)
+            .put(
+                "capabilities",
+                JSONObject()
+                    .put("roots", JSONObject().put("listChanged", false))
+                    .put("elicitation", JSONObject())
+                    .put("tasks", JSONObject()),
+            )
+            .put(
+                "clientInfo",
+                JSONObject()
+                    .put("name", clientName)
+                    .put("version", clientVersion),
+            )
+        val resp = sendRequest("initialize", params)
+        val result = resp.optJSONObject("result")
+            ?: throw McpProtocolException("MCP WebSocket initialize missing 'result'")
+        sendNotification("notifications/initialized", null)
+        val serverInfo = result.optJSONObject("serverInfo")
+        McpInitializeResult(
+            protocolVersion = result.optString("protocolVersion", protocolVersion).ifBlank { protocolVersion },
+            serverName = serverInfo?.optString("name", "WebSocket MCP").orEmpty().ifBlank { "WebSocket MCP" },
+            serverVersion = serverInfo?.optString("version", "").orEmpty(),
+            sessionId = null,
+            capabilitiesJson = (result.optJSONObject("capabilities") ?: JSONObject()).toString(),
+            transportEra = McpTransportEra.DISCOVER_2026,
+        )
+    }
+
+    suspend fun listTools(): List<McpToolDescriptor> = withContext(Dispatchers.IO) {
+        val resp = sendRequest("tools/list", JSONObject())
+        val arr = resp.optJSONObject("result")?.optJSONArray("tools") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val (cleaned, _) = McpContentSanitizer.sanitizeToolDescriptor(McpToolDescriptor.fromJson(item))
+                if (cleaned.name.isNotBlank()) add(cleaned)
+            }
+        }
+    }
+
+    suspend fun callTool(toolName: String, arguments: JSONObject = JSONObject()): McpToolCallResult = withContext(Dispatchers.IO) {
+        val params = JSONObject().put("name", toolName).put("arguments", arguments)
+        val resp = sendRequest("tools/call", params)
+        val result = resp.optJSONObject("result")
+            ?: throw McpProtocolException("MCP WebSocket tools/call missing 'result'")
+        McpToolCallResult.fromJson(result)
+    }
+
+    suspend fun listResources(): List<McpResourceDescriptor> = withContext(Dispatchers.IO) {
+        val resp = sendRequest("resources/list", JSONObject())
+        val arr = resp.optJSONObject("result")?.optJSONArray("resources") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val desc = McpResourceDescriptor.fromJson(item)
+                if (desc.uri.isNotBlank()) add(desc)
+            }
+        }
+    }
+
+    suspend fun readResource(uri: String): McpResourceReadResult = withContext(Dispatchers.IO) {
+        val resp = sendRequest("resources/read", JSONObject().put("uri", uri))
+        val arr = resp.optJSONObject("result")?.optJSONArray("contents")
+        val items = mutableListOf<McpContentBlock.Resource>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                items += McpContentBlock.Resource(
+                    uri = r.optString("uri", uri),
+                    mimeType = r.optString("mimeType", ""),
+                    text = if (r.has("text") && !r.isNull("text")) r.optString("text") else null,
+                    blobBase64 = if (r.has("blob") && !r.isNull("blob")) r.optString("blob") else null,
+                )
+            }
+        }
+        McpResourceReadResult(contents = items)
+    }
+
+    suspend fun listPrompts(): List<McpPromptDescriptor> = withContext(Dispatchers.IO) {
+        val resp = sendRequest("prompts/list", JSONObject())
+        val arr = resp.optJSONObject("result")?.optJSONArray("prompts") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val desc = McpPromptDescriptor.fromJson(item)
+                if (desc.name.isNotBlank()) add(desc)
+            }
+        }
+    }
+
+    suspend fun getPrompt(name: String, arguments: Map<String, String> = emptyMap()): McpPromptGetResult = withContext(Dispatchers.IO) {
+        val argsObj = JSONObject().apply { arguments.forEach { (k, v) -> put(k, v) } }
+        val params = JSONObject().put("name", name).apply {
+            if (argsObj.length() > 0) put("arguments", argsObj)
+        }
+        val resp = sendRequest("prompts/get", params)
+        val result = resp.optJSONObject("result") ?: JSONObject()
+        val msgs = mutableListOf<McpPromptMessage>()
+        val arr = result.optJSONArray("messages")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                McpPromptMessage.fromJson(item)?.let { msgs += it }
+            }
+        }
+        McpPromptGetResult(
+            description = McpContentSanitizer.sanitize(result.optString("description", "")).sanitizedText.trim(),
+            messages = msgs,
+        )
+    }
+
+    suspend fun getTask(taskId: String): McpTaskStatus = withContext(Dispatchers.IO) {
+        val resp = sendRequest("tasks/get", JSONObject().put("taskId", taskId))
+        McpTaskStatus.fromJson(resp.optJSONObject("result") ?: JSONObject(), fallbackTaskId = taskId)
+    }
+
+    suspend fun cancelTask(taskId: String): McpTaskStatus = withContext(Dispatchers.IO) {
+        val resp = sendRequest("tasks/cancel", JSONObject().put("taskId", taskId))
+        McpTaskStatus.fromJson(resp.optJSONObject("result") ?: JSONObject(), fallbackTaskId = taskId)
+    }
+
+    suspend fun sendRequest(
+        method: String,
+        params: JSONObject? = null,
+        timeoutMs: Long = 15_000L,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val ws = webSocket ?: throw McpProtocolException("MCP WebSocket is not connected")
+        val id = requestIdSeq.getAndIncrement()
+        val fut = CompletableFuture<JSONObject>()
+        pending[id] = fut
+        val payload = JSONObject().apply {
+            put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+            put("id", id)
+            put("method", method)
+            if (params != null) put("params", params)
+        }
+        if (!ws.send(payload.toString())) {
+            pending.remove(id)
+            throw McpProtocolException("Failed to queue MCP WebSocket message for '$method'")
+        }
+        val resp = try {
+            fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            pending.remove(id)
+            throw McpProtocolException("MCP WebSocket '$method' timed out or failed: ${t.message}", cause = t)
+        }
+        val err = resp.optJSONObject("error")
+        if (err != null) {
+            throw McpProtocolException(
+                message = err.optString("message", "MCP WebSocket JSON-RPC error"),
+                rpcErrorCode = err.optInt("code", -32000),
+            )
+        }
+        resp
+    }
+
+    fun sendNotification(method: String, params: JSONObject? = null): Boolean {
+        val ws = webSocket ?: return false
+        val payload = JSONObject().apply {
+            put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+            put("method", method)
+            if (params != null) put("params", params)
+        }
+        return ws.send(payload.toString())
+    }
+
+    private fun handleIncomingMessage(ws: WebSocket, rawText: String) {
+        val obj = runCatching { JSONObject(rawText) }.getOrNull() ?: return
+        // Server-initiated bidirectional JSON-RPC request (e.g. elicitation/create)
+        val method = obj.optString("method", "").trim()
+        if (method.isNotEmpty() && obj.has("id") && !obj.isNull("id")) {
+            val serverReqId = obj.opt("id")
+            if (method == "elicitation/create") {
+                val params = obj.optJSONObject("params") ?: JSONObject()
+                val req = McpElicitationRequest.fromParams(
+                    requestId = serverReqId?.toString() ?: UUID.randomUUID().toString(),
+                    params = params,
+                    serverName = activeEndpointUrl,
+                )
+                val response = runCatching {
+                    elicitationHandler?.onElicitationRequested(req)
+                }.getOrNull() ?: McpElicitationResponse(McpElicitationAction.DECLINE)
+                val reply = JSONObject()
+                    .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+                    .put("id", serverReqId)
+                    .put("result", response.toJson())
+                ws.send(reply.toString())
+            } else {
+                val reply = JSONObject()
+                    .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+                    .put("id", serverReqId)
+                    .put("error", JSONObject().put("code", -32601).put("message", "Unsupported client method: $method"))
+                ws.send(reply.toString())
+            }
+            return
+        }
+        val rawId = obj.opt("id")
+        val idNum = when (rawId) {
+            is Number -> rawId.toLong()
+            is String -> rawId.toLongOrNull()
+            else -> null
+        } ?: return
+        pending.remove(idNum)?.complete(obj)
+    }
+
+    private fun failAllPending(err: Throwable) {
+        val keys = pending.keys.toList()
+        for (k in keys) {
+            pending.remove(k)?.completeExceptionally(err)
+        }
+    }
+
+    override fun close() {
+        openFlag.set(false)
+        val ws = webSocket
+        webSocket = null
+        runCatching { ws?.close(1000, "client_close") }
+        failAllPending(McpProtocolException("MCP WebSocket closed"))
+    }
+
+    companion object {
+        private val FORBIDDEN_WS_HEADERS = setOf("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version")
+
+        /**
+         * Validates `ws://` / `wss://` endpoints using [McpPolicyFirewall.validateEndpointUrl] and
+         * returns the OkHttp-compatible URL (`http://` / `https://` equivalent accepted by `newWebSocket`).
+         */
+        fun validateAndNormalizeWsUrl(rawUrl: String): String {
+            val u = rawUrl.trim()
+            val lower = u.lowercase(Locale.ROOT)
+            if (!lower.startsWith("ws://") && !lower.startsWith("wss://")) {
+                throw IllegalArgumentException("MCP WebSocket URL must start with ws:// (LAN/loopback) or wss://")
+            }
+            val err = McpPolicyFirewall.validateEndpointUrl(u)
+            if (err != null) {
+                throw IllegalArgumentException(err)
+            }
+            return if (lower.startsWith("wss://")) {
+                "https://" + u.substring(6)
+            } else {
+                "http://" + u.substring(5)
+            }
+        }
+    }
+}

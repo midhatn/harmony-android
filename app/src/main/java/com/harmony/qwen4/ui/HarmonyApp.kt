@@ -106,6 +106,7 @@ import java.util.Locale
 enum class AppDestination {
     CHAT,
     MODELS,
+    API_HUB,
     SETTINGS,
 }
 
@@ -261,6 +262,10 @@ fun HarmonyApp(
                     if (!permanent) scope.launch { drawerState.close() }
                     dest = AppDestination.MODELS
                 },
+                onOpenApiHub = {
+                    if (!permanent) scope.launch { drawerState.close() }
+                    dest = AppDestination.API_HUB
+                },
                 onOpenSettings = {
                     if (!permanent) scope.launch { drawerState.close() }
                     dest = AppDestination.SETTINGS
@@ -310,12 +315,20 @@ fun HarmonyApp(
                                 onToast = showToast,
                                 onBack = { dest = AppDestination.CHAT },
                             )
+                            AppDestination.API_HUB -> ApiHubScreen(
+                                state = state,
+                                vm = vm,
+                                onRequestNotifications = requestNotifIfNeeded,
+                                onToast = showToast,
+                                onBack = { dest = AppDestination.CHAT },
+                            )
                             AppDestination.SETTINGS -> ApiIntegrationsScreen(
                                 state = state,
                                 vm = vm,
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
                                 onBack = { dest = AppDestination.CHAT },
+                                onOpenApiHub = { dest = AppDestination.API_HUB },
                             )
                         }
                     }
@@ -446,11 +459,13 @@ fun HarmonyApp(
 }
 
 /**
- * Clean, zero-decision, font-scale-safe (`200%` safe) 1-tap first-time download screen:
- * - Downloads the complete default `~21 GB` offline bundle automatically in 1 tap:
- *   Core AI (`Qwen4-35B`) + `10 GB` Knowledge Memory (`engram_page4k_q4.q4e2`) +
- *   Vision (`qwen4_vision_q8.q4v`) + Fast Boost (`DFlash2`) + Tokenizer — ZERO choices!
- * - Optional `20 GB` Max-Precision (`+0.53%`) upgrade stays tucked quietly in Models & Storage.
+ * Clean, zero-decision, font-scale-safe (`200%` safe) 1-tap All-In-One Harmony Setup screen (`#1707`):
+ * - All 5 native engines + Waraqa v1 OCR are built directly into the APK/AAB from Day 1.
+ * - Provisions the complete built-in offline All-In-One suite in 1 tap with ZERO model/pack hunting:
+ *   Brain (`Qwen4-35B V6-B` + `W2 LM-Head` + `DFlash2` + `10 GB Engram` + `Vision` + `Reflex 0.8B`),
+ *   Full-Duplex Bilingual Voice (`Cohere Nano` + `Audar Q8`), Image Generation & Editing Studio
+ *   (`Ming-Image-0.2-Design FP8`), and Arabic OCR Pro (`Waraqa v1` + `Turath H=96`).
+ * - Legacy fallbacks (`V5-A`/`V4`/`SILMA`/`FireRed`) and power-user overrides stay tucked cleanly in Models.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -477,22 +492,18 @@ fun FirstTimeModelSetupContent(
     val bundle = remember(state.catalog) {
         ModelCatalog.defaultBundleArtifacts(
             engramChoice = EngramChoice.Q4_FAST,
-            catalog = state.catalog,
+            catalog = ModelCatalog.mergeBuiltInDayOneDefaults(state.catalog),
         )
     }
-    val defaultImagePack = remember { ImageModelCatalog.defaultOfficialPack() }
     val installedByName = remember(state.localFiles) {
         state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
     }
-    val requiredCoreBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
-    val onboardingPlan = remember(requiredCoreBytes, state.onboardingIncludeImagePack, defaultImagePack) {
-        ImageModelCatalog.computeOnboardingDownloadPlan(
-            qwen4BundleBytes = requiredCoreBytes,
-            includeImagePack = state.onboardingIncludeImagePack,
-            imagePack = defaultImagePack,
-        )
+    val requiredBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
+    val totalSizeLabel = remember(requiredBytes, bundle) {
+        val displayBytes = if (requiredBytes > 0L) requiredBytes else bundle.sumOf { it.sizeBytes }
+        "~${ImageModelCatalog.formatPackSizeGb(displayBytes.coerceAtLeast(1L))}"
     }
-    val requiredBytes = onboardingPlan.totalBytes
+    val requiresWifiWarningOnCellular = requiredBytes >= ImageModelCatalog.WIFI_WARNING_THRESHOLD_BYTES
     val freeBytes = state.storageSummary.freeBytes
     val enoughSpace = state.storageSummary.hasRoomFor(requiredBytes)
 
@@ -523,18 +534,14 @@ fun FirstTimeModelSetupContent(
         if (networkStatus == NetworkStatus.OFFLINE) {
             onToast(strings.offlineDownloadBlockedToast)
         } else if (
-            onboardingPlan.requiresWifiWarningOnCellular &&
+            requiresWifiWarningOnCellular &&
             (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered())
         ) {
             pendingDownloadAfterCellular = true
             showCellularConfirm = true
         } else {
             onRequestNotifications()
-            if (state.onboardingIncludeImagePack) {
-                vm.startRecommendedDownload(preferMaxQuality = false, includeImagePack = true)
-            } else {
-                vm.startRecommendedDownload(preferMaxQuality = false)
-            }
+            vm.startRecommendedDownload(preferMaxQuality = false)
         }
     }
 
@@ -543,7 +550,7 @@ fun FirstTimeModelSetupContent(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Header: HarmonyEmblem + "Download Harmony AI" + 1-line offline privacy subtitle
+        // Header: HarmonyEmblem + "All-In-One Harmony Setup" + built-in offline privacy subtitle
         Spacer(Modifier.height(12.dp))
         HarmonyEmblem(modifier = Modifier.size(60.dp))
         Text(
@@ -562,7 +569,7 @@ fun FirstTimeModelSetupContent(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        // Compact "Included Automatically" Strip (non-interactive badges — ZERO user decisions!)
+        // Compact "Built-In From Day 1" Strip (non-interactive badges — ZERO optional-pack choices!)
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(20.dp),
@@ -585,92 +592,10 @@ fun FirstTimeModelSetupContent(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     IncludedFeatureBadge(icon = Icons.Default.Psychology, label = strings.includedCoreAiChip)
-                    IncludedFeatureBadge(icon = Icons.Outlined.PhotoCamera, label = strings.includedVisionChip)
                     IncludedFeatureBadge(icon = Icons.Default.GraphicEq, label = strings.includedVoiceChip)
+                    IncludedFeatureBadge(icon = Icons.Default.AutoAwesome, label = strings.imageGen.onboardingImagePackTitle)
+                    IncludedFeatureBadge(icon = Icons.Outlined.PhotoCamera, label = strings.includedVisionChip)
                     IncludedFeatureBadge(icon = Icons.Default.Bolt, label = strings.includedFastBoostChip)
-                }
-            }
-        }
-
-        // Optional Add-On Card (UNCHECKED by default) — Harmony Image Studio (+X.X GB dynamic from ImageModelCatalog)
-        if (!isInsufficientRam && !isDownloading) {
-            val ig = strings.imageGen
-            Surface(
-                color = if (state.onboardingIncludeImagePack) {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-                } else {
-                    MaterialTheme.colorScheme.surface
-                },
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (state.onboardingIncludeImagePack) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = ig.onboardingImagePackTitle,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    text = "${ig.onboardingImagePackBadge} · ${onboardingPlan.imagePackDeltaLabel}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                )
-                            }
-                        }
-                        Text(
-                            text = if (state.onboardingIncludeImagePack) {
-                                ig.onboardingImagePackSelectedHint
-                            } else {
-                                ig.onboardingImagePackSubtitle
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = state.onboardingIncludeImagePack,
-                        onCheckedChange = { vm.setOnboardingIncludeImagePack(it) },
-                    )
                 }
             }
         }
@@ -697,20 +622,12 @@ fun FirstTimeModelSetupContent(
         }
 
         if (!isInsufficientRam || isDownloading) {
-            // Always-visible live dynamic Wi-Fi / Mobile Data / Offline awareness banner (~21 GB or ~21 + X.X GB)
-            val dynamicNetText = if (state.onboardingIncludeImagePack) {
-                strings.imageGen.onboardingNetworkNotice(
-                    isArabic = strings.isArabic,
-                    status = networkStatus,
-                    totalSizeLabel = onboardingPlan.totalSizeLabel,
-                )
-            } else {
-                when (networkStatus) {
-                    NetworkStatus.WIFI_UNMETERED -> strings.networkWifiConnected21Gb
-                    NetworkStatus.CELLULAR_OR_METERED -> strings.networkCellularWarning21Gb
-                    NetworkStatus.OFFLINE -> strings.networkOfflineNotice21Gb
-                }
-            }
+            // Always-visible live dynamic Wi-Fi / Mobile Data / Offline awareness banner
+            val dynamicNetText = strings.imageGen.onboardingNetworkNotice(
+                isArabic = strings.isArabic,
+                status = networkStatus,
+                totalSizeLabel = totalSizeLabel,
+            )
             val (netBg, netBorder, netIcon, netTint, netText) = when (networkStatus) {
                 NetworkStatus.WIFI_UNMETERED -> Quintuple(
                     MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
@@ -863,6 +780,11 @@ fun FirstTimeModelSetupContent(
                                 ModelRole.ENGRAM -> "10 GB Memory"
                                 ModelRole.VISION -> strings.includedVisionChip
                                 ModelRole.DFLASH2 -> strings.includedFastBoostChip
+                                ModelRole.OVERLAY -> "W2 LM-Head"
+                                ModelRole.REFLEX -> "Reflex 0.8B"
+                                ModelRole.AUDIO_PACK -> strings.includedVoiceChip
+                                ModelRole.IMAGE_PACK -> strings.imageGen.onboardingImagePackTitle
+                                ModelRole.OCR_PACK -> "Arabic OCR Pro"
                                 else -> "Tokenizer"
                             }
                             val pctText = when {
@@ -962,16 +884,12 @@ fun FirstTimeModelSetupContent(
                     .fillMaxWidth()
                     .heightIn(min = 52.dp),
             ) {
-                val primaryCtaLabel = if (state.onboardingIncludeImagePack) {
-                    strings.imageGen.onboardingDownloadCta(
-                        isArabic = strings.isArabic,
-                        includeImagePack = true,
-                        totalSizeLabel = onboardingPlan.totalSizeLabel,
-                        default21GbCta = strings.downloadAndStart21GbCta,
-                    )
-                } else {
-                    strings.downloadAndStart21GbCta
-                }
+                val primaryCtaLabel = strings.imageGen.onboardingDownloadCta(
+                    isArabic = strings.isArabic,
+                    includeImagePack = true,
+                    totalSizeLabel = totalSizeLabel,
+                    default21GbCta = strings.downloadAndStart21GbCta,
+                )
                 Icon(Icons.Default.CloudDownload, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -1045,7 +963,7 @@ fun FirstTimeModelSetupContent(
     }
 
     if (showCellularConfirm) {
-        val approxLabel = onboardingPlan.totalSizeLabel
+        val approxLabel = totalSizeLabel
         MobileDataDownloadDialog(
             sizeLabel = approxLabel,
             onWaitForWifi = {
@@ -1058,11 +976,7 @@ fun FirstTimeModelSetupContent(
                 if (pendingDownloadAfterCellular) {
                     pendingDownloadAfterCellular = false
                     onRequestNotifications()
-                    if (state.onboardingIncludeImagePack) {
-                        vm.startRecommendedDownload(preferMaxQuality = false, includeImagePack = true)
-                    } else {
-                        vm.startRecommendedDownload(preferMaxQuality = false)
-                    }
+                    vm.startRecommendedDownload(preferMaxQuality = false)
                 }
             },
         )

@@ -353,8 +353,11 @@ fun MarkdownMessageBody(
     onShareArtifact: ((WebArtifact) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val blocks = remember(text, isStreaming) {
-        if (isStreaming) MarkdownParser.parse(text) else MarkdownParser.parseCached(text)
+    val split = remember(text, isStreaming) {
+        StreamingTableSplitter.splitForStreaming(text, isStreaming)
+    }
+    val blocks = remember(split.committedMarkdown, isStreaming) {
+        if (isStreaming) MarkdownParser.parse(split.committedMarkdown) else MarkdownParser.parseCached(split.committedMarkdown)
     }
     val blockArtifacts = remember(blocks, isStreaming) {
         if (isStreaming) emptyMap() else ArtifactExtractor.mapBlocksToArtifacts(blocks)
@@ -770,49 +773,12 @@ fun MarkdownMessageBody(
                     }
 
                     is MdBlock.Table -> {
-                        Surface(
-                            color = tableBg,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp)),
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    block.headers.forEach { h ->
-                                        Text(
-                                            text = h,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.width(110.dp),
-                                        )
-                                    }
-                                }
-                                Spacer(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .height(1.dp)
-                                        .background(MaterialTheme.colorScheme.outline),
-                                )
-                                block.rows.forEach { r ->
-                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        r.forEach { cell ->
-                                            Text(
-                                                text = cell,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                modifier = Modifier.width(110.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        ZeroTwitchMarkdownTable(
+                            headers = block.headers,
+                            rows = block.rows,
+                            tableBg = tableBg,
+                            trailingLine = if (isTail) split.trailingTableLine else "",
+                        )
                     }
 
                     is MdBlock.Quote -> {

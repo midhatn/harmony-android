@@ -166,7 +166,7 @@ class LiveVoiceAndPersonalizationUnitTest {
         assertEquals("Keep it short", HarmonyPreferences.clampCustomInstructions("  Keep it short  "))
     }
 
-    // ---- 6. Zero New Permissions Gate (NO RECORD_AUDIO, NO CAMERA) ----
+    // ---- 6. Play Permissions Gate (NO FOREGROUND_SERVICE_MICROPHONE, NO CAMERA) ----
 
     @Test
     fun liveVoiceUsesRecognizerIntentAndDeclaresZeroAudioOrCameraPermissions() {
@@ -175,7 +175,7 @@ class LiveVoiceAndPersonalizationUnitTest {
         val doc = dbf.newDocumentBuilder().parse(manifestFile)
         val androidNs = "http://schemas.android.com/apk/res/android"
         val forbidden = setOf(
-            "android.permission.RECORD_AUDIO",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.CAMERA",
             "android.permission.MANAGE_EXTERNAL_STORAGE",
             "android.permission.READ_EXTERNAL_STORAGE",
@@ -191,7 +191,9 @@ class LiveVoiceAndPersonalizationUnitTest {
         val liveSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/LiveVoiceScreen.kt").readText()
         assertTrue(liveSrc.contains("RecognizerIntent.ACTION_RECOGNIZE_SPEECH"))
         assertTrue(liveSrc.contains("ActivityResultContracts.TakePicture()"))
-        assertFalse(liveSrc.contains("AudioRecord"))
+        assertTrue(liveSrc.contains("Lifecycle.Event.ON_STOP"))
+        assertTrue(liveSrc.contains("stopFullDuplexLiveVoice()"))
+        assertFalse(liveSrc.contains("FOREGROUND_SERVICE_MICROPHONE"))
     }
 
     @Test

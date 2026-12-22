@@ -121,7 +121,7 @@ object MediaCache {
         context: Context,
         rawPngBytes: ByteArray,
         isIncognito: Boolean,
-        modelLabel: String = "FLUX.2-klein-4B",
+        modelLabel: String = "Ming-Image-0.2-Design",
         thumbMaxDim: Int = 384,
     ): String? = withContext(Dispatchers.IO) {
         try {
@@ -255,7 +255,7 @@ object MediaCache {
         cacheDir: File,
         rawPngBytes: ByteArray,
         isIncognito: Boolean,
-        modelLabel: String = "FLUX.2-klein-4B",
+        modelLabel: String = "Ming-Image-0.2-Design",
     ): String? {
         if (rawPngBytes.isEmpty()) return null
         val pngBytes = PngProvenanceWriter.ensureTrainedAlgorithmicMediaIfPng(

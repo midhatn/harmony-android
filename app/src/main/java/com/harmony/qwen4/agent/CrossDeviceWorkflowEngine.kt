@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.agent
+
+import androidx.compose.runtime.Immutable
+import com.harmony.qwen4.mcp.McpServerStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Companion `harmony_mcp` `v1.0.0` one-line setup guide for pairing Windows, macOS, and Linux
+ * desktops with Harmony Android (`https://github.com/midhatn/harmony_mcp/releases`).
+ */
+@Immutable
+data class CompanionPlatformSetupCommand(
+    val osId: String,
+    val osLabel: String,
+    val binaryName: String,
+    val oneLineCommand: String,
+)
+
+object HarmonyMcpQuickSetupGuide {
+    const val RELEASES_URL: String = "https://github.com/midhatn/harmony_mcp/releases"
+    const val VERSION_TAG: String = "v1.0.0"
+
+    val PLATFORM_COMMANDS: List<CompanionPlatformSetupCommand> = listOf(
+        CompanionPlatformSetupCommand(
+            osId = "windows",
+            osLabel = "Windows (x64)",
+            binaryName = "harmony-mcp.exe",
+            oneLineCommand = ".\\harmony-mcp.exe start --lan --tray",
+        ),
+        CompanionPlatformSetupCommand(
+            osId = "macos",
+            osLabel = "macOS (Apple Silicon / Intel)",
+            binaryName = "harmony-mcp",
+            oneLineCommand = "chmod +x ./harmony-mcp && ./harmony-mcp start --lan --tray",
+        ),
+        CompanionPlatformSetupCommand(
+            osId = "linux",
+            osLabel = "Linux (x64 / ARM64)",
+            binaryName = "harmony-mcp",
+            oneLineCommand = "chmod +x ./harmony-mcp && ./harmony-mcp start --lan",
+        ),
+    )
+}
+
+/**
+ * Built-in Harmony v3 Cross-Device Agent Workflow templates orchestrating Phone (`AtMe`) <-> Paired
+ * `PC` / `Mac` / `Linux` (`harmony_mcp`).
+ */
+enum class CrossDeviceWorkflowTemplate(
+    val id: String,
+    val defaultTitleEn: String,
+    val defaultTitleAr: String,
+    val stepLabels: List<String>,
+    val remoteToolName: String,
+    val requiresRemoteWriteConfirmation: Boolean,
+) {
+    SCAN_AND_SEND_TO_PC(
+        id = "scan_and_send_to_pc",
+        defaultTitleEn = "Scan & Send to PC",
+        defaultTitleAr = "مسح وإرسال إلى الحاسوب",
+        stepLabels = listOf(
+            "Waraqa offline OCR scan",
+            "Qwen4 bilingual summary & Markdown/Slide formatting",
+            "Push Markdown / Slide deck to paired desktop",
+        ),
+        remoteToolName = "write_workspace_file",
+        requiresRemoteWriteConfirmation = true,
+    ),
+    VOICE_NOTE_TO_ACTION_PLAN(
+        id = "voice_note_to_action_plan",
+        defaultTitleEn = "Voice Note to Action Plan",
+        defaultTitleAr = "مذكرة صوتية إلى خطة عمل",
+        stepLabels = listOf(
+            "Offline Cohere Transcribe 2.0 Nano voice note transcription",
+            "Qwen4 structured EN/AR action plan extraction",
+            "Save action plan to paired desktop or local notes",
+        ),
+        remoteToolName = "save_action_plan",
+        requiresRemoteWriteConfirmation = true,
+    ),
+    DEEP_LOCAL_RESEARCH_TO_DESKTOP(
+        id = "deep_local_research_to_desktop",
+        defaultTitleEn = "Deep Local Research -> Desktop Brief",
+        defaultTitleAr = "بحث محلي عميق -> ملخص للحاسوب",
+        stepLabels = listOf(
+            "Local Qwen4 deep synthesis",
+            "Format structured Markdown executive brief",
+            "Push formatted brief to paired PC/Mac",
+        ),
+        remoteToolName = "write_workspace_file",
+        requiresRemoteWriteConfirmation = true,
+    );
+
+    companion object {
+        fun fromId(raw: String?): CrossDeviceWorkflowTemplate? =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+/**
+ * Explicit user confirmation request surfaced before ANY cross-device remote write executes.
+ */
+@Immutable
+data class PendingCrossDeviceConfirmation(
+    val taskId: String,
+    val requestId: String,
+    val template: CrossDeviceWorkflowTemplate,
+    val targetHandle: String,
+    val toolName: String,
+    val contentPreview: String,
+    val createdAtMs: Long,
+)
+
+/**
+ * Execution callbacks injected by Android runtime or JVM unit tests for each cross-device stage.
+ */
+interface CrossDeviceWorkflowExecutors {
+    suspend fun runWaraqaOcr(sourceInput: String): String
+    suspend fun runOfflineAsr(audioPathOrInput: String): String
+    suspend fun runLocalQwenSummary(template: CrossDeviceWorkflowTemplate, rawContent: String): String
+    suspend fun pushToPairedDesktop(
+        targetHandle: String,
+        toolName: String,
+        formattedContent: String,
+        requestId: String,
+    ): String
+}
+
+/**
+ * Harmony v3 Cross-Device Agent Workflow Engine (`Phone <-> Paired PC/Mac/Linux`).
+ *
+ * Non-negotiable safety & recovery guarantees:
+ * 1. **Resumable Step Checkpointing (`#1500`):** Every multi-step workflow runs directly on
+ *    [ParallelAgentOrchestrator.launchResumableStepsTask] backed by [AgentStateStore] and
+ *    [BatteryAndShutdownCheckpointGuard] so low-battery/app-restart resumes at `lastCompletedStepSeq + 1`
+ *    without re-running OCR, ASR, or local Qwen4 synthesis!
+ * 2. **Mandatory Explicit Confirmation Before Remote Write:** Before step 3 touches a paired desktop
+ *    via `harmony_mcp`, pauses in `WAITING_APPROVAL` and emits [PendingCrossDeviceConfirmation].
+ *    Denying confirmation preserves the local draft safely without executing any remote write.
+ * 3. **Fail-Closed `RECONCILE_REQUIRED` on In-Flight Remote Write Interruption:** Stamps
+ *    `uncertainCallId = requestId` on the task BEFORE invoking [CrossDeviceWorkflowExecutors.pushToPairedDesktop]
+ *    and clears it ONLY after the remote write confirms completion — so crash/battery-critical mid-write
+ *    ALWAYS fail-closes to `RECONCILE_REQUIRED` (never silently double-writes!).
+ */
+class CrossDeviceWorkflowEngine(
+    private val orchestrator: ParallelAgentOrchestrator,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val pendingConfirmations = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val _activeConfirmation = MutableStateFlow<PendingCrossDeviceConfirmation?>(null)
+    val activeConfirmation: StateFlow<PendingCrossDeviceConfirmation?> = _activeConfirmation.asStateFlow()
+
+    /**
+     * Launches a cross-device workflow template cleanly on [orchestrator].
+     *
+     * When [pushToRemoteDesktop] is `false` (e.g. Voice Note -> Local Notes), step 3 saves locally
+     * without requiring remote MCP confirmation. When `true`, step 3 strictly requires explicit
+     * user confirmation via [resolveConfirmation] and stamps `uncertainCallId` during in-flight RPC.
+     */
+    fun launchWorkflow(
+        template: CrossDeviceWorkflowTemplate,
+        inputPayload: String,
+        targetHandle: String = "@pc",
+        pushToRemoteDesktop: Boolean = true,
+        executors: CrossDeviceWorkflowExecutors,
+    ): String {
+        val normHandle = McpServerStore.normalizeHandle(targetHandle.ifBlank { "@pc" })
+        val requiredRisk = if (pushToRemoteDesktop) TaskRiskTier.COMMIT else TaskRiskTier.DRAFT
+        val envelope = TaskCapabilityEnvelope(
+            allowedDomains = emptySet(),
+            allowedMcpHandles = if (pushToRemoteDesktop) setOf(normHandle) else emptySet(),
+            maxRiskTier = requiredRisk,
+            allowSubdomains = false,
+            lockedFromPromptSha256 = sha256Hex("${template.id}|$normHandle|$inputPayload"),
+            sealedAtMs = clockMs(),
+        )
+        val taskTitle = if (pushToRemoteDesktop) {
+            "${template.defaultTitleEn} ($normHandle)"
+        } else {
+            "${template.defaultTitleEn} (Local)"
+        }
+
+        return orchestrator.launchResumableStepsTask(
+            title = taskTitle,
+            lane = if (pushToRemoteDesktop) AgentLane.REMOTE_MCP else AgentLane.TIER1_QWEN4,
+            stepLabels = template.stepLabels,
+            priority = AgentPriority.P1_INTERACTIVE_CUA,
+            envelope = envelope,
+            isForegroundUserTask = true,
+        ) { taskId, stepSeq, _, priorOutput ->
+            when (stepSeq) {
+                1 -> when (template) {
+                    CrossDeviceWorkflowTemplate.SCAN_AND_SEND_TO_PC ->
+                        executors.runWaraqaOcr(inputPayload)
+                    CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN ->
+                        executors.runOfflineAsr(inputPayload)
+                    CrossDeviceWorkflowTemplate.DEEP_LOCAL_RESEARCH_TO_DESKTOP ->
+                        executors.runLocalQwenSummary(template, inputPayload)
+                }
+
+                2 -> when (template) {
+                    CrossDeviceWorkflowTemplate.DEEP_LOCAL_RESEARCH_TO_DESKTOP ->
+                        formatDesktopBrief(template.defaultTitleEn, priorOutput)
+                    else ->
+                        executors.runLocalQwenSummary(template, priorOutput)
+                }
+
+                3 -> {
+                    val formatted = priorOutput.ifBlank { inputPayload }
+                    if (!pushToRemoteDesktop) {
+                        "Saved locally (0 remote writes):\n$formatted"
+                    } else {
+                        if (!envelope.isMcpHandleAllowed(normHandle) || !envelope.isRiskPermitted(TaskRiskTier.COMMIT)) {
+                            throw IllegalStateException("Capability envelope blocked remote write to $normHandle")
+                        }
+                        val requestId = "xd_${UUID.randomUUID().toString().take(10)}"
+                        val confirmed = awaitExplicitRemoteWriteConfirmation(
+                            taskId = taskId,
+                            requestId = requestId,
+                            template = template,
+                            targetHandle = normHandle,
+                            preview = formatted.take(400),
+                        )
+                        if (!confirmed) {
+                            orchestrator.store.appendEvent(
+                                taskId,
+                                "REMOTE_WRITE_DECLINED",
+                                AgentLane.REMOTE_MCP,
+                                "User kept output local; skipped remote push to $normHandle",
+                                clockMs(),
+                            )
+                            "Kept locally (remote push to $normHandle declined by user):\n$formatted"
+                        } else {
+                            // Fail-closed in-flight marker BEFORE remote side-effecting call!
+                            markInFlightRemoteWrite(taskId, requestId)
+                            try {
+                                val remoteReply = executors.pushToPairedDesktop(
+                                    targetHandle = normHandle,
+                                    toolName = template.remoteToolName,
+                                    formattedContent = formatted,
+                                    requestId = requestId,
+                                )
+                                clearInFlightRemoteWrite(taskId)
+                                "Pushed to $normHandle: $remoteReply"
+                            } catch (t: Throwable) {
+                                // Keep uncertainCallId / escalate to RECONCILE_REQUIRED on interruption/network ambiguity
+                                orchestrator.store.markUncertainCallForReconcile(
+                                    taskId = taskId,
+                                    callId = requestId,
+                                    reason = "Remote write to $normHandle interrupted (${t.message ?: t.javaClass.simpleName}); reconcile before retrying",
+                                    nowMs = clockMs(),
+                                )
+                                throw t
+                            }
+                        }
+                    }
+                }
+
+                else -> priorOutput
+            }
+        }
+    }
+
+    /**
+     * Resolves an active [PendingCrossDeviceConfirmation] (`approved = true` executes remote write,
+     * `approved = false` keeps the local result cleanly without touching the paired desktop).
+     */
+    fun resolveConfirmation(taskId: String, approved: Boolean): Boolean {
+        val deferred = pendingConfirmations.remove(taskId) ?: return false
+        if (_activeConfirmation.value?.taskId == taskId) {
+            _activeConfirmation.value = null
+        }
+        deferred.complete(approved)
+        return true
+    }
+
+    private suspend fun awaitExplicitRemoteWriteConfirmation(
+        taskId: String,
+        requestId: String,
+        template: CrossDeviceWorkflowTemplate,
+        targetHandle: String,
+        preview: String,
+    ): Boolean {
+        val now = clockMs()
+        val req = PendingCrossDeviceConfirmation(
+            taskId = taskId,
+            requestId = requestId,
+            template = template,
+            targetHandle = targetHandle,
+            toolName = template.remoteToolName,
+            contentPreview = preview,
+            createdAtMs = now,
+        )
+        val deferred = CompletableDeferred<Boolean>()
+        pendingConfirmations[taskId] = deferred
+        _activeConfirmation.value = req
+        orchestrator.store.updateTaskStatus(taskId, AgentTaskStatus.WAITING_APPROVAL, nowMs = now)
+        orchestrator.store.appendEvent(
+            taskId,
+            "REMOTE_WRITE_CONFIRM_REQUIRED",
+            AgentLane.REMOTE_MCP,
+            "Awaiting explicit confirmation to push ${template.remoteToolName} to $targetHandle",
+            now,
+        )
+        return try {
+            val ok = deferred.await()
+            orchestrator.store.updateTaskStatus(taskId, AgentTaskStatus.RUNNING, nowMs = clockMs())
+            ok
+        } finally {
+            pendingConfirmations.remove(taskId)
+            if (_activeConfirmation.value?.taskId == taskId) {
+                _activeConfirmation.value = null
+            }
+        }
+    }
+
+    private fun markInFlightRemoteWrite(taskId: String, requestId: String) {
+        val existing = orchestrator.store.getTask(taskId) ?: return
+        orchestrator.store.upsertTask(
+            existing.copy(
+                uncertainCallId = requestId,
+                updatedAtMs = clockMs(),
+            ),
+        )
+    }
+
+    private fun clearInFlightRemoteWrite(taskId: String) {
+        val existing = orchestrator.store.getTask(taskId) ?: return
+        orchestrator.store.upsertTask(
+            existing.copy(
+                uncertainCallId = null,
+                updatedAtMs = clockMs(),
+            ),
+        )
+    }
+
+    companion object {
+        fun formatDesktopBrief(title: String, body: String): String {
+            val cleanBody = body.trim()
+            return buildString {
+                appendLine("# $title")
+                appendLine()
+                appendLine(cleanBody)
+            }.trim()
+        }
+
+        private fun sha256Hex(raw: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF) }
+        }
+    }
+}

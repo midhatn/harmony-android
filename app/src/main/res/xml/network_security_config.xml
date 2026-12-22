@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <network-security-config>
-    <!-- Enforce strict HTTPS for all remote traffic (Hugging Face model downloads, etc.) -->
-    <base-config cleartextTrafficPermitted="false" />
-    <!-- Permit cleartext HTTP strictly for local loopback (:engine OpenAI API server) -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-    </domain-config>
+    <!--
+        Play-proven LAN/Tailscale connectivity pattern (Home Assistant / Jellyfin):
+        Android OS-level cleartext is enabled so local RFC1918 LAN and Tailscale MCP
+        endpoints (@pc/@mac/@server on :8765/mcp) can connect, while Harmony's mandatory
+        OkHttp Interceptor + 3-tier DNS guard hard-blocks ALL cleartext HTTP to public
+        internet hosts/IPs and disables silent redirects (followRedirects=false).
+    -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

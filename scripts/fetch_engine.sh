@@ -56,6 +56,26 @@ def verify_and_stage(src: Path, dst_rel: str, expected_sha: str, required: bool)
     print(f"[fetch_engine] Verified & staged -> {dst_rel} ({dst.stat().st_size} B, SHA256={actual})")
 
 arts = list(manifest["artifacts"].values())
+seen_stages = {a["stage_relpath"] for a in arts}
+# Day-One bare-metal Waraqa Arabic OCR engine + packed weights (fallback entries when manifest omits them)
+for waraqa_art in (
+    {
+        "filename": "libharmony_ocr_engine.so",
+        "local_relpath": "src_ocr/build/libharmony_ocr_engine.so",
+        "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so",
+        "sha256": "7d4835eed39ce7163f613cd860dd588db92417bdde92018bbbea633ea0e4d093",
+        "required": False,
+    },
+    {
+        "filename": "waraqa_v1_q8.q4ocr",
+        "local_relpath": "hw_quant/ocr/out/waraqa_v1_q8.q4ocr",
+        "stage_relpath": "app/src/main/assets/waraqa/waraqa_v1_q8.q4ocr",
+        "sha256": "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a",
+        "required": False,
+    },
+):
+    if waraqa_art["stage_relpath"] not in seen_stages:
+        arts.append(waraqa_art)
 
 if engine_dir:
     base = Path(engine_dir).resolve()

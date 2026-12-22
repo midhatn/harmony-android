@@ -3,6 +3,7 @@ package com.harmony.qwen4.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.harmony.qwen4.agent.AgentRecoverySettings
 import java.security.SecureRandom
 
 enum class ThemeMode {
@@ -114,6 +115,18 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_KEEP_ENGINE_LOADED, false)
         set(value) = prefs.edit().putBoolean(KEY_KEEP_ENGINE_LOADED, value).apply()
 
+    var apiHubKeepAwake: Boolean
+        get() = prefs.getBoolean(KEY_API_HUB_KEEP_AWAKE, DEFAULT_API_HUB_KEEP_AWAKE)
+        set(value) = prefs.edit().putBoolean(KEY_API_HUB_KEEP_AWAKE, value).apply()
+
+    var mcpServerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MCP_SERVER_ENABLED, DEFAULT_MCP_SERVER_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_MCP_SERVER_ENABLED, value).apply()
+
+    var mcpServerPort: Int
+        get() = prefs.getInt(KEY_MCP_SERVER_PORT, DEFAULT_MCP_SERVER_PORT).coerceIn(1024, 65535)
+        set(value) = prefs.edit().putInt(KEY_MCP_SERVER_PORT, value.coerceIn(1024, 65535)).apply()
+
     var lastHandledCrashTimestampMs: Long
         get() = prefs.getLong(KEY_LAST_CRASH_TS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_CRASH_TS, value).apply()
@@ -141,6 +154,66 @@ class HarmonyPreferences(context: Context) {
     var visionPresetName: String
         get() = prefs.getString(KEY_VISION_PRESET, VisionPreset.BALANCED.name) ?: VisionPreset.BALANCED.name
         set(value) = prefs.edit().putString(KEY_VISION_PRESET, value).apply()
+
+    var hybridArabicVisionGrounding: Boolean
+        get() = prefs.getBoolean(KEY_HYBRID_ARABIC_VISION_GROUNDING, DEFAULT_HYBRID_ARABIC_VISION_GROUNDING)
+        set(value) = prefs.edit().putBoolean(KEY_HYBRID_ARABIC_VISION_GROUNDING, value).apply()
+
+    var selectedWaraqaOcrPackWire: String
+        get() = prefs.getString(KEY_SELECTED_WARAQA_OCR_PACK, "day_one_v1") ?: "day_one_v1"
+        set(value) = prefs.edit().putString(KEY_SELECTED_WARAQA_OCR_PACK, value.trim().ifBlank { "day_one_v1" }).apply()
+
+    // GAP-A09 (nuqta-ocr#6): opt-in Uthmani -> Imla'i orthographic normalization in libharmony_ocr_engine.so
+    var ocrUthmaniNormalizeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_OCR_UTHMANI_NORMALIZE, DEFAULT_OCR_UTHMANI_NORMALIZE)
+        set(value) = prefs.edit().putBoolean(KEY_OCR_UTHMANI_NORMALIZE, value).apply()
+
+    var arabicTypographyHarmonizerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ARABIC_TYPOGRAPHY_HARMONIZER, DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER)
+        set(value) = prefs.edit().putBoolean(KEY_ARABIC_TYPOGRAPHY_HARMONIZER, value).apply()
+
+    var mingPromptEnhanceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MING_PROMPT_ENHANCE, DEFAULT_MING_PROMPT_ENHANCE)
+        set(value) = prefs.edit().putBoolean(KEY_MING_PROMPT_ENHANCE, value).apply()
+
+    var imageTransparentRgbaEnabled: Boolean
+        get() = prefs.getBoolean(KEY_IMAGE_TRANSPARENT_RGBA, DEFAULT_IMAGE_TRANSPARENT_RGBA)
+        set(value) = prefs.edit().putBoolean(KEY_IMAGE_TRANSPARENT_RGBA, value).apply()
+
+    var agentRestartRecoveryEnabled: Boolean
+        get() = prefs.getBoolean(
+            AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY,
+            AgentRecoverySettings.DEFAULT_AGENT_RESTART_RECOVERY,
+        )
+        set(value) = prefs.edit().putBoolean(AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY, value).apply()
+
+    var neuralVoiceTtsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_NEURAL_VOICE_TTS_ENABLED, DEFAULT_NEURAL_VOICE_TTS_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_NEURAL_VOICE_TTS_ENABLED, value).apply()
+
+    var ttsVoiceQualityModeWire: String
+        get() = prefs.getString(KEY_TTS_VOICE_QUALITY_MODE, TtsVoiceQualityMode.CONVERSATIONAL_10.wire)
+            ?: TtsVoiceQualityMode.CONVERSATIONAL_10.wire
+        set(value) = prefs.edit().putString(KEY_TTS_VOICE_QUALITY_MODE, value).apply()
+
+    var fullDuplexMicConsentAccepted: Boolean
+        get() = prefs.getBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
+        set(value) = prefs.edit().putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, value).apply()
+
+    // SAF voice-note / interview transcription style: false = clean (default), true = verbatim (",verbatim")
+    var audioNoteVerbatimMode: Boolean
+        get() = prefs.getBoolean(KEY_AUDIO_NOTE_VERBATIM_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUDIO_NOTE_VERBATIM_MODE, value).apply()
+
+    // Selected built-in synthetic voice preset for Audar-TTS-V1-Flash (demo_male_1..3, demo_female_1..3)
+    var neuralVoicePresetId: String
+        get() = NeuralVoicePreset.fromId(prefs.getString(KEY_NEURAL_VOICE_PRESET, NeuralVoicePreset.DEFAULT.id)).id
+        set(value) = prefs.edit().putString(KEY_NEURAL_VOICE_PRESET, NeuralVoicePreset.fromId(value).id).apply()
+
+    // AUD-01 opt-in Media-Friendly Mic Mode (VOICE_RECOGNITION + AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK + pause-mic-during-TTS)
+    var mediaFriendlyMicMode: Boolean
+        get() = prefs.getBoolean(KEY_MEDIA_FRIENDLY_MIC_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_MEDIA_FRIENDLY_MIC_MODE, value).apply()
 
     var activeConversationId: String
         get() = prefs.getString(KEY_ACTIVE_CONV_ID, "") ?: ""
@@ -178,6 +251,11 @@ class HarmonyPreferences(context: Context) {
     var stateCacheEnabled: Boolean
         get() = prefs.getBoolean(KEY_STATE_CACHE_ENABLED, DEFAULT_STATE_CACHE_ENABLED)
         set(value) = prefs.edit().putBoolean(KEY_STATE_CACHE_ENABLED, value).apply()
+
+    var selectedImagePackId: String
+        get() = prefs.getString(KEY_SELECTED_IMAGE_PACK_ID, DEFAULT_IMAGE_PACK_ID)
+            ?.takeIf { it.isNotBlank() } ?: DEFAULT_IMAGE_PACK_ID
+        set(value) = prefs.edit().putString(KEY_SELECTED_IMAGE_PACK_ID, value.trim().ifBlank { DEFAULT_IMAGE_PACK_ID }).apply()
 
     var twoPassPrefillEnabled: Boolean
         get() = prefs.getBoolean(KEY_TWO_PASS_PREFILL_ENABLED, DEFAULT_TWO_PASS_PREFILL)
@@ -311,6 +389,8 @@ class HarmonyPreferences(context: Context) {
     companion object {
         const val PREFS_NAME = "harmony_qwen4_prefs"
         const val DEFAULT_PORT = 8080
+        const val DEFAULT_MCP_SERVER_PORT = 8081
+        const val DEFAULT_MCP_SERVER_ENABLED = false
         const val MIN_LAN_KEY_LENGTH = 24
         const val MIN_CONTEXT = 1024
         const val DEFAULT_MAX_CONTEXT = 32_768
@@ -324,13 +404,17 @@ class HarmonyPreferences(context: Context) {
         const val MAX_PREFILL_GPU_SHARE = 80
         val PREFILL_GPU_SHARE_PRESETS: List<Int> = listOf(0, 35, 50, 55, 65)
         const val DEFAULT_DRAFT_ADAPTIVE = false
-        const val DEFAULT_DRAFT_TREE = false
+        const val DEFAULT_DRAFT_TREE = true
         const val DEFAULT_TYPING_PREWARM = true
-        const val DEFAULT_STATE_CACHE_ENABLED = false
+        const val DEFAULT_STATE_CACHE_ENABLED = true
         const val DEFAULT_STATE_CACHE_MAX_MB = 2048
-        const val DEFAULT_TWO_PASS_PREFILL = false
-        const val DEFAULT_TWO_PASS_K_SUPER = 512
+        const val DEFAULT_STATE_CACHE_MAX_MB_128GB = 1024
+        const val STATE_CACHE_MIN_FREE_BYTES: Long = 4L * 1024L * 1024L * 1024L
+        const val DEFAULT_IMAGE_PACK_ID = "ming_image_02_design_fp8"
+        const val DEFAULT_TWO_PASS_PREFILL = true
+        const val DEFAULT_TWO_PASS_K_SUPER = 2048
         const val DEFAULT_SHOW_PERFORMANCE_STATS = false
+        const val DEFAULT_API_HUB_KEEP_AWAKE = false
         const val DEFAULT_CAMERA_CONSENT = false
         const val DEFAULT_VOICE_CONSENT = false
         const val DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT = false
@@ -344,6 +428,12 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_ONBOARDING_DISMISSED = false
         const val DEFAULT_MEMORY_ENABLED = true
         const val DEFAULT_MEMORY_AUTO_LEARN = true
+        const val DEFAULT_HYBRID_ARABIC_VISION_GROUNDING = true
+        const val DEFAULT_OCR_UTHMANI_NORMALIZE = false
+        const val DEFAULT_NEURAL_VOICE_TTS_ENABLED = true
+        const val DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER = true
+        const val DEFAULT_MING_PROMPT_ENHANCE = true
+        const val DEFAULT_IMAGE_TRANSPARENT_RGBA = false
 
         fun clampTavilySearchDepth(raw: String): String =
             if (raw.trim().equals("advanced", ignoreCase = true)) "advanced" else DEFAULT_TAVILY_SEARCH_DEPTH
@@ -382,10 +472,23 @@ class HarmonyPreferences(context: Context) {
         fun clampCustomInstructions(raw: String): String =
             raw.trim().take(MAX_CUSTOM_INSTRUCTIONS_CHARS)
 
-        fun clampTwoPassKSuper(kSuper: Int): Int =
-            if (kSuper == 1024) 1024 else DEFAULT_TWO_PASS_K_SUPER
+        fun clampTwoPassKSuper(kSuper: Int): Int = when (kSuper) {
+            512, 1024, 2048 -> kSuper
+            else -> DEFAULT_TWO_PASS_K_SUPER
+        }
 
         fun clampStateCacheMaxMb(maxMb: Int): Int = maxMb.coerceIn(64, 16_384)
+
+        /**
+         * Dynamic storage-gated default-ON evaluation for `.q4state` v2:
+         * enabled when user preference is ON AND free storage meets the `>= 4 GiB` floor
+         * (unknown `availableBytes <= 0` fails open to the user preference).
+         */
+        fun isEffectiveStateCacheEnabled(prefEnabled: Boolean, availableBytes: Long): Boolean {
+            if (!prefEnabled) return false
+            if (availableBytes <= 0L) return true
+            return availableBytes >= STATE_CACHE_MIN_FREE_BYTES
+        }
 
         fun clampMaxContext(tokens: Int): Int = tokens.coerceIn(MIN_CONTEXT, MAX_CONTEXT_LIMIT)
 
@@ -421,6 +524,9 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted"
         private const val KEY_WIFI_ONLY_DL = "wifi_only_downloads"
         private const val KEY_KEEP_ENGINE_LOADED = "keep_engine_loaded"
+        private const val KEY_API_HUB_KEEP_AWAKE = "api_hub_keep_awake"
+        private const val KEY_MCP_SERVER_ENABLED = "mcp_server_enabled"
+        private const val KEY_MCP_SERVER_PORT = "mcp_server_port"
         private const val KEY_LAST_CRASH_TS = "last_handled_crash_ts"
         private const val KEY_CACHED_CPU_FALLBACK = "cached_cpu_fallback"
         private const val KEY_ENDPOINT_MODE = "endpoint_mode"
@@ -428,6 +534,12 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_CUSTOM_ENDPOINT_KEY = "custom_endpoint_api_key"
         private const val KEY_LAST_STATUS_JSON = "last_status_json"
         private const val KEY_VISION_PRESET = "vision_preset"
+        private const val KEY_HYBRID_ARABIC_VISION_GROUNDING = "hybrid_arabic_vision_grounding"
+        private const val KEY_SELECTED_WARAQA_OCR_PACK = "selected_waraqa_ocr_pack"
+        private const val KEY_OCR_UTHMANI_NORMALIZE = "ocr_uthmani_normalize"
+        private const val KEY_ARABIC_TYPOGRAPHY_HARMONIZER = "arabic_typography_harmonizer"
+        private const val KEY_MING_PROMPT_ENHANCE = "ming_prompt_enhance"
+        private const val KEY_IMAGE_TRANSPARENT_RGBA = "image_transparent_rgba"
         private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"
         private const val KEY_SWIFT_OVERLAY_ENABLED = "swift_overlay_enabled"
         private const val KEY_PREFIX_CACHE_RAM_SLOTS = "prefix_cache_ram_slots"
@@ -441,11 +553,18 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_DRAFT_TREE_ENABLED = "draft_tree_enabled"
         private const val KEY_TYPING_PREWARM_ENABLED = "typing_prewarm_enabled"
         private const val KEY_STATE_CACHE_ENABLED = "state_cache_enabled"
+        private const val KEY_SELECTED_IMAGE_PACK_ID = "selected_image_pack_id"
         private const val KEY_TWO_PASS_PREFILL_ENABLED = "two_pass_prefill_enabled"
         private const val KEY_SHOW_PERFORMANCE_STATS = "show_performance_stats"
         private const val KEY_RESPONSE_STYLE = "response_style"
         private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
+        private const val KEY_NEURAL_VOICE_TTS_ENABLED = "neural_voice_tts_enabled"
+        private const val KEY_TTS_VOICE_QUALITY_MODE = "tts_voice_quality_mode"
+        private const val KEY_FULL_DUPLEX_MIC_CONSENT = "full_duplex_mic_consent_accepted"
+        private const val KEY_AUDIO_NOTE_VERBATIM_MODE = "audio_note_verbatim_mode"
+        private const val KEY_NEURAL_VOICE_PRESET = "neural_voice_preset"
+        private const val KEY_MEDIA_FRIENDLY_MIC_MODE = "media_friendly_mic_mode"
         private const val KEY_CUSTOM_SEARCH_ENDPOINT = "custom_search_endpoint"
         private const val KEY_SEARXNG_URL = "searxng_url"
         private const val KEY_JS_MARKDOWN_READER_ENABLED = "js_markdown_reader_enabled"

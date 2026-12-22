@@ -1,39 +1,40 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play AI-Generated Content & Safety Policy Compliance (`v0.7.0`)
+# Google Play AI-Generated Content & Safety Policy Compliance (`v3.0.0`)
 
-This document summarizes how **`com.harmony.qwen4` (`v0.7.0`)** satisfies every requirement of Google Play's **AI-Generated Content Policy**, **Malicious Behavior / Dynamic Code Loading Policy**, and **User Data / Prominent Disclosure Policy**.
+This document summarizes how **`com.harmony.qwen4` (`v3.0.0`, `versionCode = 16`)** satisfies every requirement of Google Play's **AI-Generated Content Policy**, **Malicious Behavior / Dynamic Code Loading (DCL) Policy**, and **User Data / Prominent Disclosure Policy** across on-device text/vision AI (`Harmony V6-B`), offline Full-Duplex Bilingual Voice (**`Cohere Transcribe 2.0 Nano`** Apache-2.0 + flagship **`Audar-TTS-V1-Flash + NeuCodec`** AudarAI Open License v1.0 / Apache-2.0 with 6 consent-safe built-in synthetic non-real voices, plus compact **`SILMA TTS v1 + Vocos`** Apache-2.0 / MIT fallback), and optional on-device image generation (**Harmony Image Studio**).
 
 ---
 
 ## 1. On-Device Pre-Inference Input Safety Guard (`ContentSafetyFilter.kt`)
-- Before sending any user prompt to the local model, Harmony evaluates it deterministically on-device (`0` network calls, `0` latency) against universally prohibited severe harms:
+- Before sending any user prompt to the local LLM **or** the optional local Image Studio generator, Harmony evaluates the prompt deterministically on-device (`0` network calls, `0` latency) against universally prohibited severe harms:
   - Child Sexual Abuse Material (CSAM) / child sexual exploitation
   - Explicit suicide or self-harm method instructions (returns a calm refusal with free, confidential crisis helpline contacts: **988** US/Canada, **111 / 116 123** UK, and `findahelpline.com`)
   - Explicit bomb / improvised explosive / chemical or biological weapon synthesis instructions
-- Carefully scoped to avoid false positives on benign educational, medical, coding, history, or news queries (verified by `PlayStoreComplianceV070UnitTest`).
+- Carefully scoped to avoid false positives on benign educational, medical, coding, creative, history, or news queries (verified by `PlayStoreComplianceV070UnitTest`).
 
-## 2. First-Launch AI Disclosure & Mandatory In-App Privacy Policy
+## 2. First-Launch AI Disclosure, Image Disclaimers & Mandatory In-App Privacy Policy
 - On first launch (`HarmonyApp.kt`), Harmony presents a clear disclosure explaining:
-  1. Offline-by-default on-device AI processing with zero cloud chat uploads or tracking.
+  1. Offline-by-default on-device AI processing (local LLM chat, document/photo vision, and optional local image generation) with zero cloud uploads or tracking.
   2. Explicit first-time consent prompts before using optional Camera, Voice, or Web Research.
-  3. AI accuracy notice ("AI answers can occasionally be inaccurate") and how to flag or locally hide any reply.
+  3. AI accuracy & synthetic-content notice ("AI answers and generated images can occasionally be inaccurate or unintended") and how to flag or locally hide any output.
   4. Independent open-source non-affiliation notice.
-  5. Direct clickable **"Privacy Policy"** button opening `play-store/PRIVACY_POLICY.md`.
-- Accessible anytime via **Settings → Privacy, Permissions & Legal** alongside **Reset Feature Consents** and 1-tap **Clear All Local Chats & Media**.
+  5. Direct clickable **"Privacy Policy"** button opening `https://github.com/midhatn/harmony-android/blob/main/play-store/PRIVACY_POLICY.md`.
+- **Optional Image Generation Disclaimers:** Harmony Image Studio (single flagship `Ming-Image-0.2-Design` `FP8_E4M3`, MIT, `~16.1 GB`, with optional BYOM `.q4img` compatibility) is strictly opt-in, runs 100% locally in an isolated process (`:image`), labels outputs clearly as AI-generated on-device, applies `ContentSafetyFilter` before dispatch, and includes per-output **Flag & Hide locally** controls.
+- Accessible anytime via **Settings -> Privacy, Permissions & Legal** alongside **Reset Feature Consents** and 1-tap **Clear All Local Chats & Media**.
 
-## 3. Per-Message In-App Flagging & Instant Local Redaction (`FlagOutputDialog` + `FlagReportStore`)
-- Every assistant message footer includes a dedicated **Flag** button (`Icons.Default.Flag`).
-- Users select a structured harm category (e.g., Inaccurate/Hallucination, Unsafe/Harmful, Hate/Harassment, Sexual/Explicit, Privacy Concern, Other), add an optional note, and can immediately **Hide / Redact locally** (`redacted = true`, immediately replacing the reply in chat AND excluding it from future wire context & Markdown exports).
-- Reports save only a privacy-preserving 16-hex SHA-256 hash prefix locally in `<filesDir>/ai_flag_reports.json` — zero raw conversation uploads.
+## 3. Per-Message & Per-Image In-App Flagging & Instant Local Redaction (`FlagOutputDialog` + `FlagReportStore`)
+- Every assistant message footer (including generated image results) includes a dedicated **Flag** button (`Icons.Default.Flag`).
+- Users select a structured harm category (Inaccurate/Hallucination, Unsafe/Harmful, Hate/Harassment, Sexual/Explicit, Privacy Concern, Other), add an optional note, and can immediately **Hide / Redact locally** (`redacted = true`, immediately replacing the reply or hiding the image in chat AND excluding it from future wire context & Markdown exports).
+- Reports save only a privacy-preserving 16-hex SHA-256 hash prefix locally in `<filesDir>/ai_flag_reports.json` — zero raw conversation or image uploads.
 
 ## 4. First-Time Prominent Disclosures (`FeatureConsent.kt`)
 - **Camera (`cameraConsentAccepted`):** Discloses system camera delegation via `FileProvider`, local-only processing, and zero background camera access before first Snap & Ask or Live Voice Camera snap.
-- **Voice (`voiceConsentAccepted`):** Discloses Android system speech recognition (`RecognizerIntent`) and offline TTS before first Voice Mic or Harmony Live session.
+- **Voice & Full-Duplex Microphone (`voiceConsentAccepted` / `FeatureConsentType.FULL_DUPLEX_MIC`):** Displays a prominent first-time disclosure (*"100% on-device — your voice never leaves this phone"*) before requesting optional foreground-only `RECORD_AUDIO` (+ normal zero-prompt `MODIFY_AUDIO_SETTINGS` for hardware `MODE_IN_COMMUNICATION` AEC) (`PLAY_PERMS=11`, `FORBIDDEN_PERMS_COUNT=0`, zero `FOREGROUND_SERVICE_MICROPHONE`, instant release on `ON_STOP`/screen lock/Hang Up, zero off-device audio transmission -> Data Safety declares **No audio data collected or shared**), with seamless zero-permission fallback to offline-first `RecognizerIntent` and SAF audio import when declined.
 - **Web Research (`webResearchConsentAccepted`):** Discloses that Harmony is offline by default and only sends the search query or link URL over HTTPS when explicitly enabled, before first Web Search, Deep Research, or Read Link.
 
-## 5. Strict Locked Engine (100% Play Dynamic Code Loading Compliant)
-- All executable code (`libharmony_engine.so`, Hexagon DSP skeletons) ships exclusively inside the signed Play `.aab` bundle (`useLegacyPackaging = false`, 16 KB page-aligned).
-- Downloaded model artifacts (`.q4rm`, `.q4e2`, `.q4t`, `.q4d`, `.q4v`, `.q4sc`) are strictly **read-only neural network weight data**, verified fail-closed by `HarmonyBinaryValidator` (which unconditionally rejects ELF binaries `\x7fELF` and `.so` filenames across all roles, including BYOM!).
+## 5. Strict Locked Engine & Open-Weight Data Only (100% Play DCL Compliant)
+- All executable code (`libharmony_engine.so`, Hexagon `v85`/`v81`/`v79` LLM & Image DSP skeletons, bare-metal ARM64 Arabic OCR engine `libharmony_ocr_engine.so`, and offline audio engine `libharmony_audio_engine.so`) ships **exclusively** inside the signed Google Play `.aab` bundle (`useLegacyPackaging = false`, 16 KB page-aligned). Day-One Waraqa v1 Arabic OCR weights (`assets/waraqa/waraqa_v1_q8.q4ocr`, Apache-2.0) are also bundled directly inside the `.aab` for instant zero-download scanned PDF and book-photo OCR.
+- Optional downloaded model artifacts (`.q4rm`, `.q4e2`, `.q4t`, `.q4d`, `.q4v`, `.q4sc`, `.q4img`, and `.q4aud` Voice Bundle packs for Apache-2.0 `Cohere Transcribe 2.0 Nano`, independent hardware-quantized `Audar-TTS-V1-Flash + NeuCodec` under `AudarAI Open License v1.0` `https://www.audarai.com/license/audarai-open-license-v1.0/` + `Apache-2.0`, and compact Apache-2.0/MIT `SILMA TTS v1 + Vocos` fallback, plus `.json` tokenizers) are downloaded directly from public open-weight repositories on **Hugging Face Hub** (`huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81`) or GitHub Releases, SHA-256 verified, and strictly validated as **read-only neural network weight data** by `HarmonyBinaryValidator` (which unconditionally rejects ELF binaries `\x7fELF`, `.so`, `.dex`, and `.jar` files across all official and custom-model slots).
 
 ## 6. Hardened Offline WebView Sandbox (`LiveArtifactPreview.kt`)
 - Generated HTML/CSS/JS/SVG previews run inside a strictly isolated offline `WebView`:
@@ -43,4 +44,4 @@ This document summarizes how **`com.harmony.qwen4` (`v0.7.0`)** satisfies every 
   - Strict CSP injected into every rendered document (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none';`)
 
 ## 7. Zero-Download Reviewer Verification Path (`DEMO_REPLAY`)
-- Reviewers on any Android phone or emulator (including 4–6 GB Play Pre-Launch Pixel devices) can tap **Try Preview First** on the welcome screen to exercise streaming SSE, collapsible `<think>`, Live HTML Preview, Flag Output, and all three consent prompts in under 30 seconds with **zero 21 GB download**.
+- Reviewers on any Android phone or emulator (including `<= 8 GB` Play Pre-Launch devices) can tap **Try Interactive Demo** (or **Preview demo first**) on the welcome screen to exercise streaming SSE, collapsible `<think>`, Live HTML Preview, Flag & Redact, `ContentSafetyFilter`, Dedicated API Hub UI, and all three consent prompts in under 30 seconds with **zero 21 GB download**.

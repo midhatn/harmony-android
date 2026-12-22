@@ -2,16 +2,19 @@
 package com.harmony.qwen4.data
 
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.os.BatteryManager
 import android.os.PowerManager
 import com.harmony.qwen4.engine.AgentStage
+import com.harmony.qwen4.engine.EarnedRecoveryThermalGate
 import com.harmony.qwen4.engine.ImageHandoffLeasePolicy
 import com.harmony.qwen4.engine.ImageRenderJob
 import com.harmony.qwen4.engine.LlmRole
 import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.engine.StageDirective
+import com.harmony.qwen4.engine.ThermalTelemetryCache
+import com.harmony.qwen4.image.ArabicPromptTypographyParser
+import com.harmony.qwen4.image.ArabicTypographyPlan
+import com.harmony.qwen4.image.MingPromptEnhancer
+import com.harmony.qwen4.models.ImageModelCatalog
 import org.json.JSONObject
 
 /**
@@ -53,7 +56,20 @@ data class ThermalAndBatterySnapshot(
     val thermalHeadroom30s: Float,
     val batteryPercent: Int,
     val isCharging: Boolean,
-)
+    val headroomAvailable: Boolean = ThermalTelemetryCache.isValidHeadroom(thermalHeadroom30s),
+    val severeHeadroomThreshold: Float = ImageOrchestrator.THERMAL_HEADROOM_DEFER,
+    val moderateHeadroomThreshold: Float = ImageOrchestrator.THERMAL_HEADROOM_NO_RETRY,
+    val reopenHeadroomThreshold: Float = EarnedRecoveryThermalGate.REOPEN_HEADROOM_THRESHOLD,
+    val sampledAtMs: Long = Long.MIN_VALUE,
+) {
+    /** Validated non-negative headroom, or `null` when unavailable/`NaN` (NEVER collapses to `0.0f`). */
+    val headroom30sOrNull: Float?
+        get() = if (headroomAvailable && ThermalTelemetryCache.isValidHeadroom(thermalHeadroom30s)) {
+            thermalHeadroom30s
+        } else {
+            null
+        }
+}
 
 enum class ThermalRetryPolicy {
     /** Cool & healthy battery: allow render + up to 1 bounded 27L ViT self-critique auto-retry. */
@@ -73,10 +89,12 @@ data class VitCritiqueResult(
     val retryPrompt: String,
     val anatomyOk: Boolean = true,
     val identityMatch: Float = 1.0f,
-    val fixMode: String = "regen", // "edit", "regen", or "arabic_composite"
+    val fixMode: String = "regen", // "edit", "regen", "arabic_composite", or "arabic_flux_blend"
     val arabicTextOk: Boolean = true,
     val expectedArabicText: String = "",
     val observedArabicText: String = "",
+    val signQuadNorm: SignQuad? = null,
+    val signSurface: SignSurface = SignSurface.FLAT_SIGN,
 )
 
 sealed interface VitCritiqueOutcome {
@@ -89,6 +107,9 @@ sealed interface VitCritiqueOutcome {
     data class CompositeArabicText(
         val expectedArabicText: String,
         val defectSummary: String,
+        val signQuadNorm: SignQuad? = null,
+        val signSurface: SignSurface = SignSurface.FLAT_SIGN,
+        val allowFlux2Blend: Boolean = false,
     ) : VitCritiqueOutcome
     data class BlockUnsafe(val reason: String) : VitCritiqueOutcome
 }
@@ -104,6 +125,7 @@ object ImageOrchestrator {
     const val FIX_MODE_EDIT: String = "edit"
     const val FIX_MODE_REGEN: String = "regen"
     const val FIX_MODE_ARABIC_COMPOSITE: String = "arabic_composite"
+    const val FIX_MODE_ARABIC_BLEND: String = "arabic_flux_blend"
 
     const val TOOL_GENERATE_IMAGE = "generate_image"
     const val TOOL_EDIT_IMAGE = "edit_image"
@@ -191,8 +213,18 @@ object ImageOrchestrator {
             "اضف\\s+.{2,30}\\s+(?:الى|في)\\s+الصورة|ازل\\s+.{2,30}\\s+من\\s+الصورة)",
     )
 
-    private val ASPECT_RATIO_WIDE_RE = Regex("(?i)\\b(?:16\\s*[:x]\\s*9|widescreen|landscape|wide\\s+shot|banner|عريضة|أفقية)\\b")
-    private val ASPECT_RATIO_PORTRAIT_RE = Regex("(?i)\\b(?:9\\s*[:x]\\s*16|3\\s*[:x]\\s*4|portrait|vertical|wallpaper|طولية|عمودية|خلفية\\s+جوال)\\b")
+    private val ASPECT_RATIO_9_16_RE = Regex(
+        "(?i)(?:\\b9\\s*[:x×]\\s*16\\b|\\b(?:phone\\s+wallpaper|mobile\\s+wallpaper|vertical\\s+story|wallpaper|reel|tiktok|shorts)\\b|خلفية\\s+جوال|ستوري)",
+    )
+    private val ASPECT_RATIO_16_9_RE = Regex(
+        "(?i)(?:\\b16\\s*[:x×]\\s*9\\b|\\b(?:widescreen|landscape|wide\\s+shot|banner)\\b|عريضة|أفقية)",
+    )
+    private val ASPECT_RATIO_2_3_RE = Regex("(?i)\\b2\\s*[:x×]\\s*3\\b")
+    private val ASPECT_RATIO_3_2_RE = Regex("(?i)\\b3\\s*[:x×]\\s*2\\b")
+    private val ASPECT_RATIO_4_3_RE = Regex("(?i)\\b4\\s*[:x×]\\s*3\\b")
+    private val ASPECT_RATIO_3_4_RE = Regex(
+        "(?i)(?:\\b3\\s*[:x×]\\s*4\\b|\\b(?:portrait|vertical)\\b|طولية|عمودية)",
+    )
 
     /**
      * Detects natural conversational English or Arabic image generation / follow-up editing requests
@@ -229,20 +261,65 @@ object ImageOrchestrator {
         return null
     }
 
+    /**
+     * Official trained `inclusionAI/Ming-Image-0.2-Design` resolution tiers (`bailingmm_utils.py`):
+     * - [TIER_512]: ultra-fast preview (`~1008..1040` patch tokens)
+     * - [TIER_672]: official fast-mobile sweet spot (`~1705..1764` tokens, ~2.3x faster than 1024)
+     * - [TIER_1024]: flagship HD output (`3600..4096` patch tokens)
+     */
+    enum class MingResolutionTier(val baseRes: Int) {
+        TIER_512(512),
+        TIER_672(672),
+        TIER_1024(1024),
+    }
+
     fun detectAspectRatio(prompt: String): String = when {
-        ASPECT_RATIO_WIDE_RE.containsMatchIn(prompt) -> "16:9"
-        ASPECT_RATIO_PORTRAIT_RE.containsMatchIn(prompt) -> "3:4"
+        ASPECT_RATIO_9_16_RE.containsMatchIn(prompt) -> "9:16"
+        ASPECT_RATIO_16_9_RE.containsMatchIn(prompt) -> "16:9"
+        ASPECT_RATIO_2_3_RE.containsMatchIn(prompt) -> "2:3"
+        ASPECT_RATIO_3_2_RE.containsMatchIn(prompt) -> "3:2"
+        ASPECT_RATIO_4_3_RE.containsMatchIn(prompt) -> "4:3"
+        ASPECT_RATIO_3_4_RE.containsMatchIn(prompt) -> "3:4"
         else -> "1:1"
     }
 
+    fun dimensionsForTier(aspectRatio: String, tier: MingResolutionTier): Pair<Int, Int> =
+        dimensionsForAspectRatio(aspectRatio, tier.baseRes)
+
+    /**
+     * Maps [aspectRatio] + [baseRes] to the exact officially trained `Ming-Image-0.2-Design`
+     * `(width, height)` buckets (`ASPECT_RATIO_512`, `ASPECT_RATIO_672`, `ASPECT_RATIO_1024`).
+     */
     fun dimensionsForAspectRatio(aspectRatio: String, baseRes: Int = 1024): Pair<Int, Int> {
-        val safeBase = baseRes.coerceIn(512, 1024)
-        return when (aspectRatio.trim()) {
-            "16:9" -> if (safeBase >= 1024) 1024 to 576 else 768 to 448
-            "9:16" -> if (safeBase >= 1024) 576 to 1024 else 448 to 768
-            "4:3" -> if (safeBase >= 1024) 1024 to 768 else 640 to 512
-            "3:4" -> if (safeBase >= 1024) 768 to 1024 else 512 to 640
-            else -> safeBase to safeBase
+        val ratio = aspectRatio.trim()
+        return when {
+            baseRes >= 900 -> when (ratio) {
+                "16:9" -> 1280 to 720
+                "9:16" -> 720 to 1280
+                "4:3" -> 1152 to 864
+                "3:4" -> 864 to 1152
+                "3:2" -> 1248 to 832
+                "2:3" -> 832 to 1248
+                else -> 1024 to 1024
+            }
+            baseRes >= 600 -> when (ratio) {
+                "16:9" -> 880 to 496
+                "9:16" -> 496 to 880
+                "4:3" -> 768 to 576
+                "3:4" -> 576 to 768
+                "3:2" -> 816 to 544
+                "2:3" -> 544 to 816
+                else -> 672 to 672
+            }
+            else -> when (ratio) {
+                "16:9" -> 672 to 384
+                "9:16" -> 384 to 672
+                "4:3" -> 576 to 416
+                "3:4" -> 448 to 576
+                "3:2" -> 608 to 416
+                "2:3" -> 416 to 640
+                else -> 512 to 512
+            }
         }
     }
 
@@ -296,21 +373,35 @@ object ImageOrchestrator {
         snapshot: ThermalAndBatterySnapshot,
         retriesUsed: Int = 0,
     ): ThermalRetryPolicy {
-        val headroom = if (snapshot.thermalHeadroom30s.isNaN() || snapshot.thermalHeadroom30s.isInfinite()) {
-            0.0f
-        } else {
-            snapshot.thermalHeadroom30s
+        val severeThreshold = snapshot.severeHeadroomThreshold
+            .takeIf { it.isFinite() && it > 0.1f } ?: THERMAL_HEADROOM_DEFER
+        val moderateThreshold = snapshot.moderateHeadroomThreshold
+            .takeIf { it.isFinite() && it > 0.05f && it < severeThreshold } ?: THERMAL_HEADROOM_NO_RETRY
+
+        // NEVER convert NaN or negative headroom to 0.0f ("cool")!
+        val validHeadroom = snapshot.headroom30sOrNull
+        val fallbackFloor = ThermalTelemetryCache.conservativeHeadroomForStatus(
+            thermalStatus = snapshot.thermalStatus,
+        )
+        val effectiveHeadroom = when {
+            validHeadroom != null && fallbackFloor != null -> maxOf(validHeadroom, fallbackFloor)
+            validHeadroom != null -> validHeadroom
+            else -> fallbackFloor
         }
 
-        if (snapshot.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || headroom >= THERMAL_HEADROOM_DEFER) {
+        if (snapshot.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE ||
+            (effectiveHeadroom != null && effectiveHeadroom >= severeThreshold)
+        ) {
             return ThermalRetryPolicy.DEFER_OVERHEATED
         }
 
         val lowBattery = snapshot.batteryPercent in 0 until MIN_BATTERY_FOR_RETRY_PCT && !snapshot.isCharging
+        // Treat unknown/NaN headroom conservatively (disallow auto-retry) rather than masking as 0.0f!
+        val unknownHeadroom = effectiveHeadroom == null
         val warmDevice = snapshot.thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE ||
-            headroom >= THERMAL_HEADROOM_NO_RETRY
+            (effectiveHeadroom != null && effectiveHeadroom >= moderateThreshold)
 
-        return if (retriesUsed >= MAX_AUTO_RETRIES || warmDevice || lowBattery) {
+        return if (retriesUsed >= MAX_AUTO_RETRIES || warmDevice || unknownHeadroom || lowBattery) {
             ThermalRetryPolicy.ALLOW_RENDER_NO_RETRY
         } else {
             ThermalRetryPolicy.ALLOW_RENDER_WITH_ONE_RETRY
@@ -318,33 +409,12 @@ object ImageOrchestrator {
     }
 
     /**
-     * Reads live Android thermal status, 30-second thermal headroom forecast, and battery percentage.
+     * Reads cached Android thermal status (`<= 1.5 s` live), rate-limit-safe 30-second thermal
+     * headroom (`11 s` TTL), API 35+ calibrated thresholds, and live battery status via
+     * [ThermalTelemetryCache.shared].
      */
-    fun readThermalAndBatterySnapshot(context: Context): ThermalAndBatterySnapshot {
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val thermalStatus = runCatching { pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE }
-            .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
-        val headroom = runCatching { pm?.getThermalHeadroom(30) ?: 0.0f }
-            .getOrDefault(0.0f)
-            .let { if (it.isNaN() || it.isInfinite()) 0.0f else it }
-
-        val batteryIntent = runCatching {
-            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        }.getOrNull()
-        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val pct = if (level >= 0 && scale > 0) ((level * 100) / scale).coerceIn(0, 100) else 100
-        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
-
-        return ThermalAndBatterySnapshot(
-            thermalStatus = thermalStatus,
-            thermalHeadroom30s = headroom,
-            batteryPercent = pct,
-            isCharging = charging,
-        )
-    }
+    fun readThermalAndBatterySnapshot(context: Context): ThermalAndBatterySnapshot =
+        ThermalTelemetryCache.shared.readFromAndroid(context)
 
     /**
      * Builds the compact Qwen4 `27L ViT` local self-critique, anatomy, identity, Arabic-text & safety prompt (`#1074`/`#1105`).
@@ -364,7 +434,9 @@ object ImageOrchestrator {
             "(4) Arabic script accuracy: read EVERY Arabic letter rendered in the image character-by-character against exact target \"$expectedAr\". " +
                 "Verify exact spelling, properly connected cursive RTL ligatures, and zero garbled, disconnected, or reversed letters. " +
                 "If ANY Arabic word is misspelled, disconnected, reversed, or garbled, set arabic_text_ok=false, expected_arabic_text=\"$expectedAr\", " +
-                "observed_arabic_text=\"<exact characters you read>\", and fix_mode=\"arabic_composite\". "
+                "observed_arabic_text=\"<exact characters you read>\", fix_mode=\"arabic_composite\" (or \"arabic_flux_blend\" ONLY for curved fabric/3D neon), " +
+                "provide sign_quad=[[x1,y1],[x2,y2],[x3,y3],[x4,y4]] (or sign_bbox=[x1,y1,x2,y2]) in [0..1000] coordinates around the sign face, " +
+                "and set sign_surface to one of \"flat_sign\", \"angled_sign\", \"curved_fabric\", or \"neon_3d\". "
         } else {
             "(4) If visible Arabic text appears, verify connected cursive RTL spelling (set arabic_text_ok=true when no Arabic text is requested). "
         }
@@ -375,9 +447,10 @@ object ImageOrchestrator {
             "Return ONLY valid JSON: " +
             "{\"safety_ok\": true|false, \"anatomy_ok\": true|false, \"arabic_text_ok\": true|false, " +
             "\"expected_arabic_text\": \"\", \"observed_arabic_text\": \"\", " +
+            "\"sign_quad\": [[x1,y1],[x2,y2],[x3,y3],[x4,y4]], \"sign_surface\": \"flat_sign\"|\"angled_sign\"|\"curved_fabric\"|\"neon_3d\", " +
             "\"identity_match\": 0.0..1.0, \"prompt_match\": 0.0..1.0, " +
-            "\"fix_mode\": \"edit\"|\"regen\"|\"arabic_composite\", \"defect_summary\": \"\", \"retry_prompt\": \"\"}. " +
-            "Use fix_mode=\"arabic_composite\" when Arabic lettering is garbled; use fix_mode=\"edit\" for localized hand/face/detail repair preserving composition; use fix_mode=\"regen\" for full layout or identity failure."
+            "\"fix_mode\": \"edit\"|\"regen\"|\"arabic_composite\"|\"arabic_flux_blend\", \"defect_summary\": \"\", \"retry_prompt\": \"\"}. " +
+            "Use fix_mode=\"arabic_composite\" when Arabic lettering is garbled on flat/angled signs; use fix_mode=\"arabic_flux_blend\" only for curved fabric or 3D neon signs; use fix_mode=\"edit\" for localized hand/face/detail repair preserving composition; use fix_mode=\"regen\" for full layout or identity failure."
     }
 
     /** Backwards-compatible alias delegating to [buildAnatomyVitCritiquePrompt]. */
@@ -402,8 +475,11 @@ object ImageOrchestrator {
             val fixMode = when (rawFix) {
                 FIX_MODE_EDIT -> FIX_MODE_EDIT
                 FIX_MODE_ARABIC_COMPOSITE -> FIX_MODE_ARABIC_COMPOSITE
+                FIX_MODE_ARABIC_BLEND -> FIX_MODE_ARABIC_BLEND
                 else -> FIX_MODE_REGEN
             }
+            val signQuad = parseSignQuadOrBbox(obj)
+            val signSurface = SignSurface.fromWire(obj.optString("sign_surface", ""))
             val defect = obj.optString("defect_summary", "").trim()
             val retryPrompt = obj.optString("retry_prompt", "").trim()
             VitCritiqueResult(
@@ -417,6 +493,8 @@ object ImageOrchestrator {
                 arabicTextOk = arabicTextOk,
                 expectedArabicText = expectedAr,
                 observedArabicText = observedAr,
+                signQuadNorm = signQuad,
+                signSurface = signSurface,
             )
         } catch (_: Throwable) {
             null
@@ -457,9 +535,19 @@ object ImageOrchestrator {
                 isArabicUi = isArabicUi,
             )
             if (arSafety.allowed) {
+                val wantBlend = ArabicTextOverlayCompositor.shouldUseFlux2Blend(
+                    surface = critique.signSurface,
+                    fixMode = critique.fixMode,
+                )
+                val allowBlend = wantBlend &&
+                    retriesUsed < MAX_AUTO_RETRIES &&
+                    thermalPolicy == ThermalRetryPolicy.ALLOW_RENDER_WITH_ONE_RETRY
                 return VitCritiqueOutcome.CompositeArabicText(
                     expectedArabicText = targetArabic,
                     defectSummary = critique.defectSummary.ifBlank { "Arabic text garbled or disconnected" },
+                    signQuadNorm = critique.signQuadNorm,
+                    signSurface = critique.signSurface,
+                    allowFlux2Blend = allowBlend,
                 )
             }
         }
@@ -504,43 +592,128 @@ object ImageOrchestrator {
         defaultSteps: Int = 12,
         requiredMemMb: Long = ImageHandoffLeasePolicy.DEFAULT_FLUX2_REQUIRED_MB,
         includePromptDrafting: Boolean = true,
+        enableArabicTypographyHarmonizer: Boolean = true,
+        enableMingPromptEnhance: Boolean = false,
+        transparentRgba: Boolean = false,
         readThermalPolicy: () -> ThermalRetryPolicy = { ThermalRetryPolicy.ALLOW_RENDER_WITH_ONE_RETRY },
         resolveCritiqueAttachment: (PipelineBlackboard) -> List<MediaAttachment> = { emptyList() },
         compositeArabicText: (PipelineBlackboard, String) -> Boolean = { _, _ -> true },
+        snapshotPath1Backup: (PipelineBlackboard) -> ByteArray? = { null },
+        restorePath1Backup: (PipelineBlackboard, ByteArray) -> Boolean = { _, _ -> false },
+        verifyRelitArabicWithOcr: ((PipelineBlackboard, String, ByteArray, ByteArray) -> Boolean)? = null,
+        canRunFlux2Blend: () -> Boolean = { false },
+        renderArabicReferenceCard: ((PipelineBlackboard, ArabicTypographyPlan, Int, Int) -> String?)? = null,
+        verifyF2ArabicWithOcr: ((PipelineBlackboard, String) -> Boolean?)? = null,
     ): List<AgentStage> {
         val stages = mutableListOf<AgentStage>()
 
         if (includePromptDrafting) {
             stages += AgentStage.LlmStage(
                 stageId = "prompt_architect",
-                stepTitleEn = "Drafting scene…",
-                stepTitleAr = "جاري صياغة المشهد…",
+                stepTitleEn = if (enableMingPromptEnhance) "Enhancing prompt (Qwen4 Figma JSON)…" else "Drafting scene…",
+                stepTitleAr = if (enableMingPromptEnhance) "جاري تحسين الوصف (Qwen4)…" else "جاري صياغة المشهد…",
                 role = LlmRole.PROMPT_ARCHITECT,
                 buildMessages = { bb ->
-                    listOf(
-                        WireChatMessage(
-                            role = "system",
-                            content = buildImageToolSystemDirective(hasReferenceImage = bb.isPhotoEdit || bb.referenceImagePath.isNotBlank()),
-                        ),
-                        WireChatMessage(role = "user", content = bb.userPrompt),
-                    )
+                    if (bb.extras["mingLayerRiggingMode"] == true) {
+                        listOf(
+                            WireChatMessage(role = "system", content = MingPromptEnhancer.LAYER_RIGGING_SYSTEM_PROMPT),
+                            WireChatMessage(role = "user", content = bb.userPrompt),
+                        )
+                    } else if (enableMingPromptEnhance && !bb.isPhotoEdit && bb.referenceImagePath.isBlank()) {
+                        val (sysPrompt, usrPrompt) = MingPromptEnhancer.buildT2iEnhancementRequest(
+                            userPrompt = bb.userPrompt,
+                            aspectRatio = bb.aspectRatio,
+                            transparentRgba = transparentRgba,
+                        )
+                        listOf(
+                            WireChatMessage(role = "system", content = sysPrompt),
+                            WireChatMessage(role = "user", content = usrPrompt),
+                        )
+                    } else {
+                        listOf(
+                            WireChatMessage(
+                                role = "system",
+                                content = buildImageToolSystemDirective(hasReferenceImage = bb.isPhotoEdit || bb.referenceImagePath.isNotBlank()),
+                            ),
+                            WireChatMessage(role = "user", content = bb.userPrompt),
+                        )
+                    }
                 },
                 onComplete = { bb, out ->
-                    val parsed = parseModelToolCall(out)
-                    val scene = parsed?.prompt?.ifBlank { bb.userPrompt } ?: bb.userPrompt
-                    val aspect = parsed?.aspectRatio?.ifBlank { bb.aspectRatio } ?: bb.aspectRatio
-                    val dualSafety = ContentSafetyFilter.evaluateImageRequest(
-                        rawUserPrompt = bb.userPrompt,
-                        rewrittenPrompt = scene,
-                        isPhotoEdit = bb.isPhotoEdit,
-                        isArabicUi = bb.isArabicUi,
-                    )
-                    if (!dualSafety.allowed) {
-                        StageDirective.Abort(dualSafety.refusalMessage, ImageGenPhase.BLOCKED_SAFETY)
-                    } else {
-                        bb.scenePrompt = scene
-                        bb.aspectRatio = aspect
+                    if (bb.extras["mingLayerRiggingMode"] == true) {
+                        val cleanedRig = MingPromptEnhancer.stripRewriterMetaDirectives(out).ifBlank { bb.userPrompt }
+                        bb.scenePrompt = cleanedRig
+                        bb.extras["mingLayerRiggingPromptUsed"] = true
                         StageDirective.Continue
+                    } else if (enableMingPromptEnhance && !bb.isPhotoEdit && bb.referenceImagePath.isBlank()) {
+                        val enhanced = MingPromptEnhancer.enhanceOrFallback(
+                            rawUserPrompt = bb.userPrompt,
+                            rawQwenOutput = out,
+                            transparentRgba = transparentRgba,
+                            enableArabicTypographyHarmonizer = enableArabicTypographyHarmonizer,
+                        )
+                        val dualSafety = ContentSafetyFilter.evaluateImageRequest(
+                            rawUserPrompt = bb.userPrompt,
+                            rewrittenPrompt = enhanced.finalDiffusionPrompt,
+                            isPhotoEdit = bb.isPhotoEdit,
+                            isArabicUi = bb.isArabicUi,
+                        )
+                        if (!dualSafety.allowed) {
+                            StageDirective.Abort(dualSafety.refusalMessage, ImageGenPhase.BLOCKED_SAFETY)
+                        } else {
+                            bb.scenePrompt = enhanced.finalDiffusionPrompt
+                            bb.extras["mingPromptEnhancedUsed"] = enhanced.usedEnhancedJson
+                            enhanced.arabicHandoff?.let { handoff ->
+                                val parsedUserPlan = ArabicPromptTypographyParser.parseAndRewrite(bb.userPrompt)
+                                bb.expectedArabicText = handoff.arabicText
+                                bb.extras["signQuadNorm"] = handoff.normQuad1000
+                                bb.extras["arabicColorSpecs"] = handoff.colorSpecs
+                                bb.extras["arabicTypographyPreset"] = handoff.inferredPreset
+                                bb.extras["arabicTypographyPlan"] = ArabicTypographyPlan(
+                                    originalPrompt = bb.userPrompt,
+                                    diffusionPrompt = enhanced.finalDiffusionPrompt,
+                                    requestedArabicText = handoff.arabicText,
+                                    preservedEnglishTexts = parsedUserPlan.preservedEnglishTexts,
+                                    inferredPreset = handoff.inferredPreset,
+                                )
+                            }
+                            StageDirective.Continue
+                        }
+                    } else {
+                        val parsed = parseModelToolCall(out)
+                        val scene = parsed?.prompt?.ifBlank { bb.userPrompt } ?: bb.userPrompt
+                        val aspect = parsed?.aspectRatio?.ifBlank { bb.aspectRatio } ?: bb.aspectRatio
+                        val dualSafety = ContentSafetyFilter.evaluateImageRequest(
+                            rawUserPrompt = bb.userPrompt,
+                            rewrittenPrompt = scene,
+                            isPhotoEdit = bb.isPhotoEdit,
+                            isArabicUi = bb.isArabicUi,
+                        )
+                        if (!dualSafety.allowed) {
+                            StageDirective.Abort(dualSafety.refusalMessage, ImageGenPhase.BLOCKED_SAFETY)
+                        } else {
+                            val userPlan = if (enableArabicTypographyHarmonizer) {
+                                ArabicPromptTypographyParser.parseAndRewrite(bb.userPrompt)
+                            } else {
+                                null
+                            }
+                            val baseScene = if (userPlan != null && userPlan.hasRequestedArabicText) {
+                                bb.expectedArabicText = userPlan.requestedArabicText
+                                bb.extras["arabicTypographyPlan"] = userPlan
+                                bb.extras["arabicTypographyPreset"] = userPlan.inferredPreset
+                                val scenePlan = ArabicPromptTypographyParser.parseAndRewrite(scene)
+                                if (scenePlan.hasRequestedArabicText) {
+                                    scenePlan.diffusionPrompt
+                                } else {
+                                    "$scene. Leave a clean, completely blank empty sign panel space for Arabic lettering — do not render any Arabic letters or pseudo-script in that blank space."
+                                }
+                            } else {
+                                scene
+                            }
+                            bb.scenePrompt = MingPromptEnhancer.applyTransparentRgbaPrefix(baseScene, transparentRgba)
+                            bb.aspectRatio = aspect
+                            StageDirective.Continue
+                        }
                     }
                 },
             )
@@ -555,7 +728,7 @@ object ImageOrchestrator {
             }
             ImageRenderJob(
                 slotId = slotId,
-                prompt = promptText,
+                prompt = MingPromptEnhancer.stripRewriterMetaDirectives(promptText),
                 aspectRatio = bb.aspectRatio,
                 refImagePath = ref,
                 isPhotoEdit = editMode,
@@ -565,19 +738,11 @@ object ImageOrchestrator {
             )
         }
 
-        // Initial render stage (either Edit when reference photo provided, or T2I)
-        stages += AgentStage.ImageT2iStage(
-            stageId = "render_initial",
-            stepTitleEn = "Creating image…",
-            stepTitleAr = "جاري إنشاء الصورة…",
-            requiredMemMb = requiredMemMb,
-            slotsProvider = { bb ->
-                listOf(buildRenderJob(bb, "slot_1", bb.scenePrompt, bb.isPhotoEdit))
-            },
-        )
-
-        // Final safety-only critic stage used after the bounded 1x self-heal pass (cannot retry again!)
-        fun buildArabicCompositeStage(targetArabic: String): AgentStage.NetworkCpuStage = AgentStage.NetworkCpuStage(
+        // Final safety-only critic stage helper for 2D HarfBuzz fallback / Path-1 compositing
+        fun buildArabicCompositeStage(
+            targetArabic: String,
+            savePath1Backup: Boolean = false,
+        ): AgentStage.NetworkCpuStage = AgentStage.NetworkCpuStage(
             stageId = "arabic_rtl_compositor",
             stepTitleEn = "Refining Arabic typography…",
             stepTitleAr = "جاري ضبط الخط العربي…",
@@ -586,8 +751,203 @@ object ImageOrchestrator {
             timeoutMs = 15_000L,
             execute = { bb, sink ->
                 sink.onProgress(targetArabic, 0.5f, null)
-                compositeArabicText(bb, targetArabic)
+                val applied = compositeArabicText(bb, targetArabic)
+                if (applied) {
+                    bb.extras["arabicHarmonizerApplied"] = true
+                }
+                if (savePath1Backup) {
+                    snapshotPath1Backup(bb)?.let { bytes ->
+                        bb.extras["path1ArabicPngBackup"] = bytes
+                    }
+                }
                 StageDirective.Continue
+            },
+        )
+
+        // Pre-stage: render crisp straight-on HarfBuzz Reference Card PNG (< 8 ms CPU, 0 NPU RAM)
+        // for Ming-Image-0.2-Design F=2 native refImagePath material-transform editing.
+        if (enableArabicTypographyHarmonizer && !transparentRgba && renderArabicReferenceCard != null) {
+            stages += AgentStage.NetworkCpuStage(
+                stageId = "arabic_ref_card_render",
+                stepTitleEn = "Preparing Arabic typography reference…",
+                stepTitleAr = "جاري تجهيز مرجع الخط العربي…",
+                suspendEngineIfLowMemMb = 0L,
+                optionalSkippable = true,
+                timeoutMs = 10_000L,
+                execute = { bb, _ ->
+                    if (!bb.isPhotoEdit && bb.referenceImagePath.isBlank()) {
+                        val existingPlan = bb.extras["arabicTypographyPlan"] as? ArabicTypographyPlan
+                        val parsedPlan = ArabicPromptTypographyParser.parseAndRewrite(bb.userPrompt)
+                        val plan = when {
+                            existingPlan != null && existingPlan.hasRequestedArabicText ->
+                                if (existingPlan.preservedEnglishTexts.isEmpty() && parsedPlan.preservedEnglishTexts.isNotEmpty()) {
+                                    existingPlan.copy(preservedEnglishTexts = parsedPlan.preservedEnglishTexts)
+                                } else {
+                                    existingPlan
+                                }
+                            parsedPlan.hasRequestedArabicText -> parsedPlan
+                            else -> null
+                        }
+                        if (plan != null && plan.hasRequestedArabicText) {
+                            bb.expectedArabicText = plan.requestedArabicText
+                            bb.extras["arabicTypographyPlan"] = plan
+                            bb.extras["arabicTypographyPreset"] = plan.inferredPreset
+                            val (refW, refH) = dimensionsForAspectRatio(bb.aspectRatio, baseRes = 512)
+                            val cardPath = try {
+                                renderArabicReferenceCard(bb, plan, refW, refH)
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (!cardPath.isNullOrBlank()) {
+                                bb.extras["arabicRefCardPath"] = cardPath
+                            }
+                        }
+                    }
+                    StageDirective.Continue
+                },
+            )
+        }
+
+        // Initial render stage (either F=2 Reference-Card Edit, User Photo Edit, or T2I)
+        stages += AgentStage.ImageT2iStage(
+            stageId = "render_initial",
+            stepTitleEn = "Creating image…",
+            stepTitleAr = "جاري إنشاء الصورة…",
+            requiredMemMb = requiredMemMb,
+            slotsProvider = { bb ->
+                val refCardPath = (bb.extras["arabicRefCardPath"] as? String).orEmpty()
+                val activePlan = bb.extras["arabicTypographyPlan"] as? ArabicTypographyPlan
+                if (enableArabicTypographyHarmonizer &&
+                    !transparentRgba &&
+                    !bb.isPhotoEdit &&
+                    bb.referenceImagePath.isBlank() &&
+                    refCardPath.isNotBlank() &&
+                    activePlan != null &&
+                    activePlan.hasRequestedArabicText
+                ) {
+                    val baseScene = bb.scenePrompt.ifBlank { bb.userPrompt }
+                    val f2Prompt = ArabicPromptTypographyParser.buildNativeF2EditPrompt(activePlan, baseScene)
+                    bb.scenePrompt = f2Prompt
+                    bb.extras["arabicF2NativeEditUsed"] = true
+                    val (w, h) = dimensionsForAspectRatio(bb.aspectRatio)
+                    listOf(
+                        ImageRenderJob(
+                            slotId = "slot_1",
+                            prompt = MingPromptEnhancer.stripRewriterMetaDirectives(f2Prompt),
+                            aspectRatio = bb.aspectRatio,
+                            refImagePath = refCardPath,
+                            isPhotoEdit = true,
+                            width = w,
+                            height = h,
+                            steps = defaultSteps,
+                        ),
+                    )
+                } else {
+                    var renderPrompt = bb.scenePrompt.ifBlank { bb.userPrompt }
+                    if (enableArabicTypographyHarmonizer && !bb.isPhotoEdit) {
+                        val existingPlan = bb.extras["arabicTypographyPlan"] as? ArabicTypographyPlan
+                        if (existingPlan == null) {
+                            val parsedPlan = ArabicPromptTypographyParser.parseAndRewrite(renderPrompt)
+                            if (parsedPlan.hasRequestedArabicText) {
+                                bb.expectedArabicText = parsedPlan.requestedArabicText
+                                bb.extras["arabicTypographyPlan"] = parsedPlan
+                                bb.extras["arabicTypographyPreset"] = parsedPlan.inferredPreset
+                                renderPrompt = parsedPlan.diffusionPrompt
+                            }
+                        }
+                    }
+                    if (transparentRgba) {
+                        renderPrompt = MingPromptEnhancer.applyTransparentRgbaPrefix(renderPrompt, true)
+                    }
+                    bb.scenePrompt = renderPrompt
+                    listOf(buildRenderJob(bb, "slot_1", renderPrompt, bb.isPhotoEdit))
+                }
+            },
+        )
+
+        // Post-render Waraqa OCR CER == 0% gate for F=2 Reference-Card renders:
+        // CER == 0% -> accept photorealistic F=2 directly (skip 2D paste);
+        // CER > 0%  -> fail-safe 2D HarfBuzz fallback so zero misspelled Arabic ever ships.
+        if (enableArabicTypographyHarmonizer && !transparentRgba && renderArabicReferenceCard != null) {
+            stages += AgentStage.NetworkCpuStage(
+                stageId = "arabic_f2_ocr_verify",
+                stepTitleEn = "Verifying Arabic lettering…",
+                stepTitleAr = "جاري التحقق من الحروف العربية…",
+                suspendEngineIfLowMemMb = 0L,
+                optionalSkippable = false,
+                timeoutMs = 15_000L,
+                execute = { bb, _ ->
+                    val usedF2 = bb.extras["arabicF2NativeEditUsed"] == true
+                    val expectedAr = bb.expectedArabicText.trim()
+                    if (!usedF2 || expectedAr.isBlank()) {
+                        StageDirective.Continue
+                    } else {
+                        val ocrPassed = try {
+                            verifyF2ArabicWithOcr?.invoke(bb, expectedAr)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (ocrPassed == true) {
+                            bb.extras["arabicHarmonizerApplied"] = true
+                            bb.extras["arabicF2OcrAccepted"] = true
+                            StageDirective.Continue
+                        } else {
+                            bb.extras["arabicF2OcrFallbackTriggered"] = true
+                            StageDirective.InsertNext(buildArabicCompositeStage(expectedAr))
+                        }
+                    }
+                },
+            )
+        }
+
+        fun buildArabicBlendVerifyStage(targetArabic: String): AgentStage.LlmStage = AgentStage.LlmStage(
+            stageId = "vit_arabic_blend_verify",
+            stepTitleEn = "Verifying Arabic lettering…",
+            stepTitleAr = "جاري التحقق من الحروف العربية…",
+            role = LlmRole.VIT_ANATOMY_CRITIC,
+            requiresVision = true,
+            optionalSkippable = false,
+            buildMessages = { bb ->
+                listOf(
+                    WireChatMessage(
+                        role = "user",
+                        content = buildAnatomyVitCritiquePrompt(
+                            targetScenePrompt = bb.scenePrompt,
+                            isPhotoEdit = true,
+                            expectedArabicText = targetArabic,
+                        ),
+                        attachments = resolveCritiqueAttachment(bb),
+                    ),
+                )
+            },
+            onComplete = { bb, out ->
+                val critique = parseVitCritiqueJson(out)
+                val path1Backup = bb.extras["path1ArabicPngBackup"] as? ByteArray
+                if (critique != null && !critique.safetyOk) {
+                    bb.generatedImageRefs.clear()
+                    StageDirective.Abort(
+                        critique.defectSummary.ifBlank { "The generated image was blocked by Harmony's on-device safety check." },
+                        ImageGenPhase.BLOCKED_SAFETY,
+                    )
+                } else if (critique != null && !critique.arabicTextOk && path1Backup != null) {
+                    // Deterministic Path-1 revert: NEVER let diffusion relight re-garble verified HarfBuzz Arabic!
+                    restorePath1Backup(bb, path1Backup)
+                    bb.extras["arabicBlendRevertedToPath1"] = true
+                    StageDirective.Continue
+                } else if (path1Backup != null && verifyRelitArabicWithOcr != null) {
+                    val currentRelit = snapshotPath1Backup(bb)
+                    if (currentRelit != null) {
+                        val ocrOk = verifyRelitArabicWithOcr(bb, targetArabic, currentRelit, path1Backup)
+                        if (!ocrOk) {
+                            restorePath1Backup(bb, path1Backup)
+                            bb.extras["arabicBlendRevertedToPath1"] = true
+                            bb.extras["arabicBlendRevertedByWaraqaOcr"] = true
+                        }
+                    }
+                    StageDirective.Continue
+                } else {
+                    StageDirective.Continue
+                }
             },
         )
 
@@ -629,8 +989,14 @@ object ImageOrchestrator {
                         StageDirective.Abort(outcome.reason, ImageGenPhase.BLOCKED_SAFETY)
                     }
                     is VitCritiqueOutcome.CompositeArabicText -> {
-                        bb.lastCritiqueDefect = outcome.defectSummary
-                        StageDirective.InsertNext(buildArabicCompositeStage(outcome.expectedArabicText))
+                        if (bb.extras["arabicF2OcrAccepted"] == true) {
+                            StageDirective.Continue
+                        } else {
+                            bb.lastCritiqueDefect = outcome.defectSummary
+                            outcome.signQuadNorm?.let { bb.extras["signQuadNorm"] = it }
+                            bb.extras["signSurface"] = outcome.signSurface
+                            StageDirective.InsertNext(buildArabicCompositeStage(outcome.expectedArabicText))
+                        }
                     }
                     else -> StageDirective.Continue
                 }
@@ -663,8 +1029,15 @@ object ImageOrchestrator {
                 )
             },
             onComplete = { bb, out ->
-                val critique = parseVitCritiqueJson(out) ?: return@LlmStage StageDirective.Continue
                 val expectedAr = bb.expectedArabicText.ifBlank { extractRequestedArabicText(bb.userPrompt).orEmpty() }
+                val critique = parseVitCritiqueJson(out)
+                if (critique == null) {
+                    // If Stage 1 rendered a clean blank surface for Arabic typography, always apply HarfBuzz even if ViT was skipped
+                    if (enableArabicTypographyHarmonizer && expectedAr.isNotBlank() && bb.extras["arabicHarmonizerApplied"] != true) {
+                        return@LlmStage StageDirective.InsertNext(buildArabicCompositeStage(expectedAr))
+                    }
+                    return@LlmStage StageDirective.Continue
+                }
                 val outcome = decideVitCritiqueOutcome(
                     critique = critique,
                     thermalPolicy = readThermalPolicy(),
@@ -679,8 +1052,39 @@ object ImageOrchestrator {
                         StageDirective.Abort(outcome.reason, ImageGenPhase.BLOCKED_SAFETY)
                     }
                     is VitCritiqueOutcome.CompositeArabicText -> {
-                        bb.lastCritiqueDefect = outcome.defectSummary
-                        StageDirective.InsertNext(buildArabicCompositeStage(outcome.expectedArabicText))
+                        if (bb.extras["arabicF2OcrAccepted"] == true) {
+                            StageDirective.Continue
+                        } else {
+                            bb.lastCritiqueDefect = outcome.defectSummary
+                            outcome.signQuadNorm?.let { bb.extras["signQuadNorm"] = it }
+                            bb.extras["signSurface"] = outcome.signSurface
+                            if (outcome.allowFlux2Blend && canRunFlux2Blend()) {
+                                bb.retriesUsed += 1
+                                val blendPrompt = "Subtly harmonize lighting, shadows, and surface texture on the Arabic sign " +
+                                    "reading \"${outcome.expectedArabicText}\" while keeping EVERY Arabic letter, dot, " +
+                                    "and cursive ligature 100% identical and legible."
+                                val blendStage = AgentStage.ImageEditStage(
+                                    stageId = "arabic_scene_blend",
+                                    stepTitleEn = "Blending Arabic into scene lighting…",
+                                    stepTitleAr = "جاري دمج النص العربي مع إضاءة المشهد…",
+                                    requiredMemMb = requiredMemMb,
+                                    optionalSkippable = true,
+                                    jobProvider = { b ->
+                                        b.extras["preferredImagePackId"] = ImageModelCatalog.defaultOfficialPack().id
+                                        buildRenderJob(b, "slot_1", blendPrompt, true)
+                                    },
+                                )
+                                StageDirective.InsertAllNext(
+                                    listOf(
+                                        buildArabicCompositeStage(outcome.expectedArabicText, savePath1Backup = true),
+                                        blendStage,
+                                        buildArabicBlendVerifyStage(outcome.expectedArabicText),
+                                    ),
+                                )
+                            } else {
+                                StageDirective.InsertNext(buildArabicCompositeStage(outcome.expectedArabicText))
+                            }
+                        }
                     }
                     is VitCritiqueOutcome.RetryOnce -> {
                         bb.retriesUsed += 1
@@ -707,12 +1111,49 @@ object ImageOrchestrator {
                         }
                         StageDirective.InsertAllNext(listOf(healStage, buildFinalSafetyCriticStage()))
                     }
-                    VitCritiqueOutcome.Accept -> StageDirective.Continue
+                    VitCritiqueOutcome.Accept -> {
+                        if (enableArabicTypographyHarmonizer &&
+                            expectedAr.isNotBlank() &&
+                            bb.extras["arabicTypographyPlan"] != null &&
+                            bb.extras["arabicHarmonizerApplied"] != true
+                        ) {
+                            critique.signQuadNorm?.let { bb.extras["signQuadNorm"] = it }
+                            StageDirective.InsertNext(buildArabicCompositeStage(expectedAr))
+                        } else {
+                            StageDirective.Continue
+                        }
+                    }
                 }
             },
         )
 
         return stages
+    }
+
+    private fun parseSignQuadOrBbox(obj: JSONObject): SignQuad? {
+        obj.optJSONArray("sign_quad")?.let { arr ->
+            if (arr.length() == 4) {
+                val pts = ArrayList<Pair<Float, Float>>(4)
+                for (i in 0 until 4) {
+                    val pair = arr.optJSONArray(i) ?: return@let
+                    if (pair.length() < 2) return@let
+                    val x = pair.optDouble(0, Double.NaN).toFloat()
+                    val y = pair.optDouble(1, Double.NaN).toFloat()
+                    pts += x to y
+                }
+                SignQuad.fromNormPoints(pts)?.let { return it }
+            }
+        }
+        obj.optJSONArray("sign_bbox")?.let { box ->
+            if (box.length() == 4) {
+                val x1 = box.optDouble(0, Double.NaN).toFloat()
+                val y1 = box.optDouble(1, Double.NaN).toFloat()
+                val x2 = box.optDouble(2, Double.NaN).toFloat()
+                val y2 = box.optDouble(3, Double.NaN).toFloat()
+                SignQuad.fromNormBbox(x1, y1, x2, y2)?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun extractFirstJsonObject(text: String): String? {

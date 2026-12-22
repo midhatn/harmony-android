@@ -1,0 +1,1643 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.harmony.qwen4.agent.CrossDeviceWorkflowTemplate
+import com.harmony.qwen4.agent.HarmonyMcpQuickSetupGuide
+import com.harmony.qwen4.mcp.McpApprovalChoice
+import com.harmony.qwen4.mcp.McpAuthMode
+import com.harmony.qwen4.mcp.McpConfigImportResult
+import com.harmony.qwen4.mcp.McpDevicePresetKind
+import com.harmony.qwen4.mcp.McpElicitationAction
+import com.harmony.qwen4.mcp.McpElicitationRequest
+import com.harmony.qwen4.mcp.McpElicitationResponse
+import com.harmony.qwen4.mcp.McpHumanReadableFormatter
+import com.harmony.qwen4.mcp.McpPolicyFirewall
+import com.harmony.qwen4.mcp.McpPolicyProfile
+import com.harmony.qwen4.mcp.McpQrScannerBridge
+import com.harmony.qwen4.mcp.McpRiskTier
+import com.harmony.qwen4.mcp.McpServerConfig
+import com.harmony.qwen4.mcp.McpServerStore
+import com.harmony.qwen4.mcp.McpTofuVerificationResult
+import com.harmony.qwen4.mcp.McpToolApprovalRequest
+import com.harmony.qwen4.mcp.PcControlLiveState
+import org.json.JSONObject
+
+/**
+ * Settings section for Bidirectional Streamable-HTTP MCP Servers (PC Control & Tools),
+ * featuring the 1-click `Windows PC (gemini-pc-mcp)` preset, Policy Profile picker
+ * (`Read-Only` / `Balanced` / `Full`), OAuth 2.1 PKCE + 6-digit PIN / Bearer controls,
+ * and discovered tool count badges.
+ */
+@Composable
+fun McpServersSettingsSection(
+    state: HarmonyUiState,
+    vm: HarmonyViewModel,
+    onToast: (String) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val context = LocalContext.current
+    val mcp = strings.mcp
+    val aw = strings.audioWorkflow
+    val clipboard = LocalClipboardManager.current
+    var selectedPresetKind by remember { mutableStateOf(McpDevicePresetKind.PC) }
+    var pcHostInput by rememberSaveable { mutableStateOf("127.0.0.1") }
+    var pcUseHttps by rememberSaveable { mutableStateOf(false) }
+    var showAddCustomDialog by rememberSaveable { mutableStateOf(false) }
+    var showImportJsonDialog by rememberSaveable { mutableStateOf(false) }
+    var showPastePairUriDialog by rememberSaveable { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { vm.stopMcpLanMdnsScan() }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = mcp.sectionTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = mcp.sectionSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // 1-Click Windows PC (gemini-pc-mcp) Preset Card
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Computer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = mcp.pcPresetTitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = mcp.pcPresetSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        McpDevicePresetKind.entries.forEach { kind ->
+                            FilterChip(
+                                selected = selectedPresetKind == kind,
+                                onClick = { selectedPresetKind = kind },
+                                label = { Text("${kind.defaultHandle} · ${kind.displayName}", maxLines = 1, softWrap = false) },
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = pcHostInput,
+                        onValueChange = { pcHostInput = it },
+                        label = { Text(mcp.pcPresetHostLabel) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = pcUseHttps,
+                            onClick = { pcUseHttps = !pcUseHttps },
+                            label = { Text(if (pcUseHttps) "HTTPS :8765" else "HTTP :8765") },
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Button(
+                            onClick = {
+                                val added = vm.addMcpDevicePreset(
+                                    kind = selectedPresetKind,
+                                    host = pcHostInput,
+                                    port = selectedPresetKind.defaultPort,
+                                    useHttps = pcUseHttps,
+                                )
+                                onToast("${added.handle} (${added.name}) -> ${added.endpointUrl}")
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("${mcp.pcPresetConnectBtn} ${selectedPresetKind.defaultHandle}", maxLines = 1)
+                        }
+                    }
+                    // MCP-02 Zero-CAMERA QR Pairing + Deep-Link Fallback + LAN mDNS (_mcp._tcp) Discovery
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                McpQrScannerBridge.scanPairingQrZeroCamera(
+                                    context = context,
+                                    onScanned = { raw ->
+                                        vm.handleMcpPairDeepLink(raw) { _, msg -> onToast(msg) }
+                                    },
+                                    onFallbackRequired = { reason ->
+                                        onToast(reason)
+                                        showPastePairUriDialog = true
+                                    },
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (strings.isArabic) "مسح QR" else "Scan QR", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { showPastePairUriDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text(if (strings.isArabic) "لصق رابط الاقتران" else "Paste Pair URI", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (state.mcpLanScanning) vm.stopMcpLanMdnsScan() else vm.startMcpLanMdnsScan()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (state.mcpLanScanning) {
+                                    if (strings.isArabic) "إيقاف المسح" else "Stop LAN Scan"
+                                } else {
+                                    if (strings.isArabic) "اكتشاف LAN" else "Scan LAN (_mcp._tcp)"
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (state.mcpLanStatusMessage.isNotBlank() && (state.mcpLanScanning || state.mcpLanDiscoveredServices.isNotEmpty())) {
+                        Text(
+                            text = state.mcpLanStatusMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    state.mcpLanDiscoveredServices.forEach { svc ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${svc.handle} · ${svc.displayName}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = svc.endpointUrl,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        val added = vm.addDiscoveredLanMcpService(svc)
+                                        onToast("Added ${added.handle} (${added.endpointUrl})")
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text(if (strings.isArabic) "إضافة" else "Add", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Configured MCP Servers List
+            if (state.mcpServers.isEmpty()) {
+                Text(
+                    text = mcp.noServersHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                state.mcpServers.forEach { server ->
+                    McpServerEntryCard(
+                        server = server,
+                        isBusy = state.mcpBusyServerId == server.id,
+                        liveControl = state.pcControlStates[server.id],
+                        strings = mcp,
+                        isArabic = strings.isArabic,
+                        onToggleEnabled = { vm.setMcpServerEnabled(server.id, it) },
+                        onSelectProfile = { vm.setMcpServerPolicyProfile(server.id, it) },
+                        onSaveBearer = { tok ->
+                            vm.saveMcpBearerToken(server.id, tok)
+                            onToast("Saved encrypted Bearer token for ${server.name}")
+                        },
+                        onSaveCustomHeaders = { headers ->
+                            vm.saveMcpCustomHeaders(server.id, headers)
+                            onToast("Saved ${headers.size} encrypted custom header(s) for ${server.name}")
+                        },
+                        onPairPin = { pin ->
+                            vm.pairMcpServerWithPin(server.id, pin) { _, msg -> onToast(msg) }
+                        },
+                        onDiscover = {
+                            vm.discoverMcpServerTools(server.id) { _, msg -> onToast(msg) }
+                        },
+                        onToggleLiveEvents = {
+                            val live = state.pcControlStates[server.id]?.connected == true
+                            if (live) vm.stopPcControlEvents(server.id) else vm.startPcControlEvents(server.id)
+                        },
+                        onTogglePcPause = {
+                            vm.togglePcControlPause(server.id) { _, msg -> onToast(msg) }
+                        },
+                        onEmergencyStop = {
+                            vm.sendPcControlEmergencyStop(server.id) { _, msg -> onToast(msg) }
+                        },
+                        onRemove = {
+                            vm.stopPcControlEvents(server.id)
+                            vm.removeMcpServer(server.id)
+                            onToast("Removed ${server.name}")
+                        },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { showAddCustomDialog = true },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(mcp.addCustomBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = { showImportJsonDialog = true },
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Import JSON", maxLines = 1)
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Companion harmony_mcp v1.0.0 One-Line Quick Setup (Windows / macOS / Linux)
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = aw.mcpQuickSetupTitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = aw.mcpQuickSetupSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    HarmonyMcpQuickSetupGuide.PLATFORM_COMMANDS.forEach { cmd ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${cmd.osLabel} · ${cmd.binaryName}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = cmd.oneLineCommand,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(cmd.oneLineCommand))
+                                        onToast("${aw.mcpCopyCmdToastPrefix} ${cmd.osLabel}")
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy ${cmd.osLabel} command",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Harmony v3 Cross-Device Agent Workflows (Phone <-> Paired PC/Mac/Linux)
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.25f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = aw.workflowsCardTitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = aw.workflowsCardSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val workflowItems = listOf(
+                        Triple(CrossDeviceWorkflowTemplate.SCAN_AND_SEND_TO_PC, aw.wfScanToPcTitle, aw.wfScanToPcDesc),
+                        Triple(CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN, aw.wfVoiceToActionsTitle, aw.wfVoiceToActionsDesc),
+                        Triple(CrossDeviceWorkflowTemplate.DEEP_LOCAL_RESEARCH_TO_DESKTOP, aw.wfResearchToDesktopTitle, aw.wfResearchToDesktopDesc),
+                    )
+                    workflowItems.forEach { (template, title, desc) ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = desc,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.launchCrossDeviceWorkflow(
+                                            template = template,
+                                            targetHandle = selectedPresetKind.defaultHandle,
+                                            onFeedback = onToast,
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text(aw.wfRunBtn, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state.pendingCrossDeviceConfirmation?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { vm.resolveCrossDeviceConfirmation(pending.taskId, approved = false) },
+            title = { Text(aw.wfConfirmPushTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${aw.wfConfirmPushBodyPrefix} ${pending.targetHandle} (${pending.toolName}):",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = pending.contentPreview,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.padding(10.dp),
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { vm.resolveCrossDeviceConfirmation(pending.taskId, approved = false) },
+                ) {
+                    Text(aw.wfKeepLocalBtn)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { vm.resolveCrossDeviceConfirmation(pending.taskId, approved = true) },
+                ) {
+                    Text(aw.wfConfirmPushBtn)
+                }
+            },
+        )
+    }
+
+    if (showImportJsonDialog) {
+        ImportMcpJsonDialog(
+            cancelLabel = strings.cancelLabel,
+            onDismiss = { showImportJsonDialog = false },
+            onImport = { raw ->
+                val res = vm.importMcpServersJson(raw)
+                if (res.importedServers.isNotEmpty() && res.stdioSuggestions.isEmpty() && res.errors.isEmpty()) {
+                    onToast("Imported ${res.importedServers.size} MCP server(s)")
+                    showImportJsonDialog = false
+                }
+                res
+            },
+        )
+    }
+
+    if (showPastePairUriDialog) {
+        var pairUriInput by rememberSaveable { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPastePairUriDialog = false },
+            title = { Text(if (strings.isArabic) "اقتران عبر رابط harmony-mcp://pair" else "Pair via harmony-mcp://pair URI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (strings.isArabic) {
+                            "الصق رابط الاقتران المنسوخ من harmony-mcp على الحاسوب (يعمل دون صلاحية الكاميرا)."
+                        } else {
+                            "Paste the pairing URI copied from harmony-mcp on your desktop (zero CAMERA permission fallback)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = pairUriInput,
+                        onValueChange = { pairUriInput = it },
+                        label = { Text("harmony-mcp://pair?...") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pairUriInput.isNotBlank(),
+                    onClick = {
+                        val raw = pairUriInput.trim()
+                        showPastePairUriDialog = false
+                        vm.handleMcpPairDeepLink(raw) { _, msg -> onToast(msg) }
+                    },
+                ) {
+                    Text(mcp.pairWithPinBtn)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPastePairUriDialog = false }) {
+                    Text(strings.cancelLabel)
+                }
+            },
+        )
+    }
+
+    if (showAddCustomDialog) {
+        AddCustomMcpServerDialog(
+            strings = mcp,
+            cancelLabel = strings.cancelLabel,
+            saveLabel = strings.saveLabel,
+            onDismiss = { showAddCustomDialog = false },
+            onSave = { handle, name, url, authMode, profile, bearer, customHeadersRaw ->
+                val urlErr = McpPolicyFirewall.validateEndpointUrl(url)
+                if (urlErr != null) {
+                    onToast(urlErr)
+                } else {
+                    val normHandle = McpServerStore.normalizeHandle(handle.ifBlank { name.ifBlank { "mcp" } })
+                    val id = McpServerStore.sanitizeServerId(normHandle)
+                    val parsedHeaders = if (authMode == McpAuthMode.CUSTOM_HEADERS) {
+                        McpServerStore.parseCustomHeadersText(customHeadersRaw)
+                    } else {
+                        emptyMap()
+                    }
+                    vm.upsertMcpServer(
+                        config = McpServerConfig(
+                            id = id,
+                            handle = normHandle,
+                            name = name.trim().ifBlank { normHandle },
+                            endpointUrl = url.trim(),
+                            enabled = true,
+                            presetKind = McpServerConfig.PRESET_CUSTOM,
+                            authMode = authMode,
+                            policyProfile = profile,
+                        ),
+                        bearerToken = bearer.takeIf { authMode == McpAuthMode.BEARER && it.isNotBlank() },
+                        customHeaders = parsedHeaders,
+                    )
+                    showAddCustomDialog = false
+                    onToast("Saved MCP server $normHandle")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun McpServerEntryCard(
+    server: McpServerConfig,
+    isBusy: Boolean,
+    liveControl: PcControlLiveState?,
+    strings: McpStrings,
+    isArabic: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectProfile: (McpPolicyProfile) -> Unit,
+    onSaveBearer: (String) -> Unit,
+    onSaveCustomHeaders: (Map<String, String>) -> Unit,
+    onPairPin: (String) -> Unit,
+    onDiscover: () -> Unit,
+    onToggleLiveEvents: () -> Unit,
+    onTogglePcPause: () -> Unit,
+    onEmergencyStop: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var pinInput by remember(server.id) { mutableStateOf("") }
+    var bearerInput by remember(server.id) { mutableStateOf("") }
+    var customHeadersInput by remember(server.id) { mutableStateOf("") }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.40f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = server.handle,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = server.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = "${server.discoveredTools.size} ${strings.toolsBadgeSuffix}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (server.hasStoredCredentials) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = strings.pairedBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = server.endpointUrl,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Switch(
+                    checked = server.enabled,
+                    onCheckedChange = onToggleEnabled,
+                )
+                IconButton(onClick = onRemove) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
+            // Policy Profile Picker (Read-Only / Balanced / Full)
+            Text(
+                text = strings.policyProfileLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val profiles = listOf(
+                    McpPolicyProfile.READONLY to strings.policyReadOnlyLabel,
+                    McpPolicyProfile.BALANCED to strings.policyBalancedLabel,
+                    McpPolicyProfile.FULL to strings.policyFullLabel,
+                )
+                profiles.forEach { (prof, label) ->
+                    FilterChip(
+                        selected = server.policyProfile == prof,
+                        onClick = { onSelectProfile(prof) },
+                        label = { Text(label, maxLines = 1, softWrap = false) },
+                    )
+                }
+            }
+
+            // Auth controls (6-Digit Pairing PIN for OAuth 2.1 PKCE, or Bearer Token)
+            when (server.authMode) {
+                McpAuthMode.OAUTH_PKCE_PIN -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = pinInput,
+                            onValueChange = { next -> pinInput = next.filter { it.isDigit() }.take(6) },
+                            label = { Text(strings.pairingPinLabel) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = { onPairPin(pinInput) },
+                            enabled = !isBusy && pinInput.length == 6,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.pairWithPinBtn, maxLines = 1)
+                        }
+                    }
+                }
+                McpAuthMode.BEARER -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = bearerInput,
+                            onValueChange = { bearerInput = it },
+                            label = { Text(strings.bearerTokenLabel) },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onSaveBearer(bearerInput)
+                                bearerInput = ""
+                            },
+                            enabled = bearerInput.isNotBlank(),
+                        ) {
+                            Text("Save")
+                        }
+                    }
+                }
+                McpAuthMode.CUSTOM_HEADERS -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (server.customHeaderKeys.isNotEmpty()) {
+                            Text(
+                                text = "Encrypted headers: ${server.customHeaderKeys.sorted().joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        OutlinedTextField(
+                            value = customHeadersInput,
+                            onValueChange = { customHeadersInput = it },
+                            label = { Text("Header-Name: value (one per line)") },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                enabled = customHeadersInput.isNotBlank(),
+                                onClick = {
+                                    val parsed = McpServerStore.parseCustomHeadersText(customHeadersInput)
+                                    if (parsed.isNotEmpty()) {
+                                        onSaveCustomHeaders(parsed)
+                                        customHeadersInput = ""
+                                    }
+                                },
+                            ) {
+                                Text("Save Headers")
+                            }
+                        }
+                    }
+                }
+                McpAuthMode.NONE -> Unit
+            }
+
+            // Live harmony_mcp PC-Control SSE status (/api/v1/events) & 1-Tap Emergency Stop (/api/v1/control cancel_all)
+            if (server.hasStoredCredentials || liveControl != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val isLive = liveControl?.connected == true
+                        val isPaused = liveControl?.paused == true
+                        val statusSummary = when {
+                            liveControl == null -> if (isArabic) "التحكم المباشر بالحاسوب (غير متصل)" else "Live PC Control (idle)"
+                            isPaused -> if (isArabic) "الحاسوب متوقف مؤقتاً" else "PC Paused (${liveControl.activeJobs} active)"
+                            isLive -> if (isArabic) {
+                                "متصل مباشر · ${liveControl.activeJobs} مهام نشطة"
+                            } else {
+                                "Live SSE · ${liveControl.activeJobs} active job(s)"
+                            }
+                            liveControl.lastError.isNotBlank() -> liveControl.lastError
+                            else -> if (isArabic) "غير متصل" else "Disconnected"
+                        }
+                        Text(
+                            text = statusSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isPaused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!liveControl?.lastLabel.isNullOrBlank()) {
+                            Text(
+                                text = "${liveControl?.lastTool?.takeIf { it.isNotBlank() }?.let { "$it: " }.orEmpty()}${liveControl?.lastLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onToggleLiveEvents,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    if (isLive) {
+                                        if (isArabic) "إيقاف البث" else "Disconnect SSE"
+                                    } else {
+                                        if (isArabic) "بث الأحداث" else "Live Events"
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onTogglePcPause,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (isPaused) {
+                                        if (isArabic) "استئناف" else "Resume"
+                                    } else {
+                                        if (isArabic) "إيقاف مؤقت" else "Pause"
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
+                            Button(
+                                onClick = onEmergencyStop,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError,
+                                ),
+                            ) {
+                                Icon(Icons.Default.StopCircle, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isArabic) "إيقاف طارئ" else "Emergency Stop", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                OutlinedButton(
+                    onClick = onDiscover,
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isBusy) "…" else strings.discoverToolsBtn)
+                }
+            }
+
+            if (server.quarantinedTools.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Quarantined (schema changed): ${server.quarantinedTools.sorted().joinToString(", ")}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            if (server.lastError.isNotBlank()) {
+                Text(
+                    text = server.lastError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddCustomMcpServerDialog(
+    strings: McpStrings,
+    cancelLabel: String,
+    saveLabel: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String, String, McpAuthMode, McpPolicyProfile, String, String) -> Unit,
+) {
+    var handle by rememberSaveable { mutableStateOf("@notes") }
+    var name by rememberSaveable { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf("http://127.0.0.1:8765/mcp") }
+    var authMode by remember { mutableStateOf(McpAuthMode.BEARER) }
+    var profile by remember { mutableStateOf(McpPolicyProfile.BALANCED) }
+    var bearer by remember { mutableStateOf("") }
+    var customHeadersRaw by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.addCustomDialogTitle) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = handle,
+                    onValueChange = { handle = it },
+                    label = { Text(strings.serverHandleLabel) },
+                    placeholder = { Text(strings.serverHandleHint) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(strings.serverNameLabel) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text(strings.endpointUrlLabel) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(strings.authModeLabel, style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = authMode == McpAuthMode.NONE,
+                        onClick = { authMode = McpAuthMode.NONE },
+                        label = { Text(strings.authNoneLabel) },
+                    )
+                    FilterChip(
+                        selected = authMode == McpAuthMode.BEARER,
+                        onClick = { authMode = McpAuthMode.BEARER },
+                        label = { Text(strings.authBearerLabel) },
+                    )
+                    FilterChip(
+                        selected = authMode == McpAuthMode.OAUTH_PKCE_PIN,
+                        onClick = { authMode = McpAuthMode.OAUTH_PKCE_PIN },
+                        label = { Text(strings.authOauthPinLabel) },
+                    )
+                    FilterChip(
+                        selected = authMode == McpAuthMode.CUSTOM_HEADERS,
+                        onClick = { authMode = McpAuthMode.CUSTOM_HEADERS },
+                        label = { Text("Custom Headers") },
+                    )
+                }
+                if (authMode == McpAuthMode.BEARER) {
+                    OutlinedTextField(
+                        value = bearer,
+                        onValueChange = { bearer = it },
+                        label = { Text(strings.bearerTokenLabel) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (authMode == McpAuthMode.CUSTOM_HEADERS) {
+                    OutlinedTextField(
+                        value = customHeadersRaw,
+                        onValueChange = { customHeadersRaw = it },
+                        label = { Text("Header-Name: value (encrypted)") },
+                        placeholder = { Text("X-API-Key: your-secret") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Text(strings.policyProfileLabel, style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = profile == McpPolicyProfile.READONLY,
+                        onClick = { profile = McpPolicyProfile.READONLY },
+                        label = { Text(strings.policyReadOnlyLabel) },
+                    )
+                    FilterChip(
+                        selected = profile == McpPolicyProfile.BALANCED,
+                        onClick = { profile = McpPolicyProfile.BALANCED },
+                        label = { Text(strings.policyBalancedLabel) },
+                    )
+                    FilterChip(
+                        selected = profile == McpPolicyProfile.FULL,
+                        onClick = { profile = McpPolicyProfile.FULL },
+                        label = { Text(strings.policyFullLabel) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(handle, name, url, authMode, profile, bearer, customHeadersRaw) }) {
+                Text(saveLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(cancelLabel)
+            }
+        },
+    )
+}
+
+/**
+ * Inline ChatScreen risk-tier approval dialog (`Allow Once / Always Allow / Deny`) shown
+ * whenever Qwen4 invokes a guarded/destructive MCP tool under `balanced` or `full` policy.
+ */
+@Composable
+fun McpToolApprovalDialog(
+    request: McpToolApprovalRequest,
+    onChoose: (McpApprovalChoice) -> Unit,
+) {
+    val appStrings = LocalAppStrings.current
+    val strings = appStrings.mcp
+    val isArabic = appStrings.isArabic
+    val isDestructive = request.riskTier == McpRiskTier.DESTRUCTIVE ||
+        request.isRugPullQuarantined ||
+        request.isTaintEscalated
+    val riskLabel = when (request.riskTier) {
+        McpRiskTier.DESTRUCTIVE -> strings.riskDestructiveLabel
+        McpRiskTier.STANDARD_WRITE -> strings.riskWriteLabel
+        McpRiskTier.READ_ONLY -> strings.riskReadOnlyLabel
+    }
+    val summary = remember(request) {
+        McpHumanReadableFormatter.formatMcpApproval(
+            serverName = request.serverName,
+            toolName = request.toolName,
+            redactedArgsJson = request.redactedArgsJson,
+            riskTier = request.riskTier,
+            isRugPullQuarantined = request.isRugPullQuarantined,
+        )
+    }
+    var showRawJson by remember(request.requestId) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { onChoose(McpApprovalChoice.DENY) },
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Security,
+                contentDescription = null,
+                tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = { Text(strings.approvalTitle) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (isArabic) summary.headlineAr else summary.headlineEn,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "${strings.approvalServerLabel}: ${request.serverName} · ${request.toolName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                    color = if (isDestructive) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(
+                        text = buildString {
+                            append("${strings.approvalRiskLabel}: $riskLabel")
+                            if (request.isTaintEscalated) {
+                                append(
+                                    if (isArabic) {
+                                        " · تصعيد أمان (${request.taintLevel.wire})"
+                                    } else {
+                                        " · Taint Escalated (${request.taintLevel.wire})"
+                                    },
+                                )
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isDestructive) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                if (request.description.isNotBlank()) {
+                    Text(
+                        text = request.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val bullets = if (isArabic) summary.detailBulletsAr else summary.detailBulletsEn
+                        bullets.forEach { line ->
+                            Text(
+                                text = "• $line",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = { showRawJson = !showRawJson },
+                ) {
+                    Text(
+                        text = if (showRawJson) {
+                            if (isArabic) "إخفاء التفاصيل التقنية" else "Hide technical details"
+                        } else {
+                            if (isArabic) "عرض التفاصيل التقنية (JSON)" else "Show technical details (JSON)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                if (showRawJson) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 160.dp),
+                    ) {
+                        Text(
+                            text = summary.rawTechnicalJson.ifBlank { request.redactedArgsJson },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            ),
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(strings.approvalAlwaysAllowBtn, maxLines = 1, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = { onChoose(McpApprovalChoice.ALLOW_ONCE) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(strings.approvalAllowOnceBtn, maxLines = 1, fontSize = 12.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = { onChoose(McpApprovalChoice.DENY) }) {
+                Text(strings.approvalDenyBtn, color = MaterialTheme.colorScheme.error)
+            }
+        },
+    )
+}
+
+@Composable
+private fun ImportMcpJsonDialog(
+    cancelLabel: String,
+    onDismiss: () -> Unit,
+    onImport: (String) -> McpConfigImportResult,
+) {
+    var jsonInput by rememberSaveable { mutableStateOf("") }
+    var lastResult by remember { mutableStateOf<McpConfigImportResult?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Import mcpServers / servers JSON") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Paste Claude Desktop, Cursor, VS Code, or Gemini CLI mcpServers JSON. Desktop stdio entries automatically generate supergateway / mcp-proxy bridge commands.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = jsonInput,
+                    onValueChange = { jsonInput = it },
+                    label = { Text("JSON config") },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                lastResult?.let { res ->
+                    if (res.importedServers.isNotEmpty()) {
+                        Text(
+                            text = "Imported: ${res.importedServers.joinToString { it.config.handle }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    res.stdioSuggestions.forEach { s ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "${s.suggestedHandle} uses desktop stdio — bridge over HTTP with:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = s.supergatewayCommand,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp),
+                                )
+                                Text(
+                                    text = s.mcpProxyCommand,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp),
+                                )
+                            }
+                        }
+                    }
+                    res.errors.forEach { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { lastResult = onImport(jsonInput) },
+                enabled = jsonInput.isNotBlank(),
+            ) {
+                Text("Import")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(cancelLabel)
+            }
+        },
+    )
+}
+
+/**
+ * Explicit in-app user confirmation & input dialog for MCP `2026-07-28` `elicitation/create`
+ * requests (`Accept` / `Decline` / `Cancel`), rendering requested JSON schema fields safely.
+ */
+@Composable
+fun McpElicitationDialog(
+    request: McpElicitationRequest,
+    onRespond: (McpElicitationResponse) -> Unit,
+) {
+    val isArabic = LocalAppStrings.current.isArabic
+    val fieldKeys = remember(request.requestId, request.requestedSchemaJson) {
+        val props = request.requestedSchemaObject().optJSONObject("properties")
+        buildList {
+            if (props != null) {
+                val it = props.keys()
+                while (it.hasNext()) add(it.next())
+            }
+        }.sorted()
+    }
+    var fieldValues by remember(request.requestId) {
+        mutableStateOf(fieldKeys.associateWith { "" })
+    }
+
+    AlertDialog(
+        onDismissRequest = { onRespond(McpElicitationResponse(McpElicitationAction.CANCEL)) },
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Security,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = {
+            Text(
+                text = if (isArabic) "طلب تأكيد من خادم MCP" else "MCP Server Input Request",
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (request.serverName.isNotBlank()) {
+                    Text(
+                        text = request.serverName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = request.message.ifBlank {
+                        if (isArabic) "يطلب الخادم تأكيدك قبل المتابعة." else "The MCP server requests your confirmation to continue."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                val propsObj = remember(request.requestedSchemaJson) {
+                    request.requestedSchemaObject().optJSONObject("properties")
+                }
+                fieldKeys.forEach { key ->
+                    val propDesc = propsObj?.optJSONObject(key)?.optString("description", "").orEmpty()
+                    OutlinedTextField(
+                        value = fieldValues[key].orEmpty(),
+                        onValueChange = { next -> fieldValues = fieldValues + (key to next) },
+                        label = { Text(key) },
+                        supportingText = if (propDesc.isNotBlank()) {
+                            { Text(propDesc, style = MaterialTheme.typography.labelSmall) }
+                        } else {
+                            null
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val content = JSONObject().apply {
+                        for ((k, v) in fieldValues) put(k, v)
+                    }
+                    onRespond(McpElicitationResponse(McpElicitationAction.ACCEPT, content))
+                },
+            ) {
+                Text(if (isArabic) "موافقة" else "Accept")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = { onRespond(McpElicitationResponse(McpElicitationAction.CANCEL)) }) {
+                    Text(if (isArabic) "إلغاء" else "Cancel")
+                }
+                TextButton(onClick = { onRespond(McpElicitationResponse(McpElicitationAction.DECLINE)) }) {
+                    Text(if (isArabic) "رفض" else "Decline", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+    )
+}
+
+/**
+ * Explicit Trust-On-First-Use (TOFU) LAN TLS certificate mismatch warning dialog: blocks the
+ * connection by default until the user explicitly inspects and re-trusts the new SHA-256 digest.
+ */
+@Composable
+fun McpTofuRetrustDialog(
+    mismatch: McpTofuVerificationResult,
+    onRetrust: () -> Unit,
+    onBlock: () -> Unit,
+) {
+    val isArabic = LocalAppStrings.current.isArabic
+    AlertDialog(
+        onDismissRequest = onBlock,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Security,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = {
+            Text(
+                text = if (isArabic) "تغيّرت بصمة شهادة TLS المحلية" else "LAN TLS Certificate Changed",
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (isArabic) mismatch.messageAr else mismatch.messageEn,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Host: ${mismatch.hostPort}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        )
+                        Text(
+                            text = "Pinned: ${mismatch.expectedSha256.take(24)}…",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        )
+                        Text(
+                            text = "Observed: ${mismatch.observedSha256.take(24)}…",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            OutlinedButton(onClick = onRetrust) {
+                Text(if (isArabic) "الوثوق بالشهادة الجديدة" else "Trust New Certificate")
+            }
+        },
+        dismissButton = {
+            Button(onClick = onBlock) {
+                Text(if (isArabic) "حظر (آمن)" else "Block (Safe)")
+            }
+        },
+    )
+}

@@ -203,13 +203,18 @@ object ResumableHttpDownloader {
     fun hasSufficientFreeSpace(
         targetDir: File,
         requiredRemainingBytes: Long,
-        marginBytes: Long = 512L * 1024L * 1024L,
+        marginBytes: Long = StoragePreflight.DEFAULT_HEADROOM_BYTES,
     ): Boolean {
         return try {
             targetDir.mkdirs()
             val sf = StatFs(targetDir.absolutePath)
             val avail = sf.availableBytes
-            avail >= requiredRemainingBytes.coerceAtLeast(0L) + marginBytes
+            StoragePreflight.checkDownloadSpace(
+                requiredBytes = requiredRemainingBytes,
+                alreadyDownloadedBytes = 0L,
+                availableBytes = avail,
+                headroomBytes = marginBytes,
+            ).ok
         } catch (_: Throwable) {
             true
         }
@@ -634,72 +639,96 @@ object ResumableHttpDownloader {
             return Result(false, destFile, error = "Insufficient free F2FS storage for ${destFile.name}.")
         }
 
-        val reqBuilder = Request.Builder()
-            .url(sourceUrl)
-            .header("User-Agent", "HarmonyQwen4-Android/1.0")
-        if (existingBytes > 0L) {
-            reqBuilder.header("Range", "bytes=$existingBytes-")
-        }
+        var allow416Reset = true
+        while (true) {
+            val reqBuilder = Request.Builder()
+                .url(sourceUrl)
+                .header("User-Agent", "HarmonyQwen4-Android/1.0")
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+            }
 
-        try {
-            parallelClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 416 && existingBytes > 0L) {
-                    // Already full
-                } else if (!resp.isSuccessful) {
-                    return Result(false, destFile, error = "HTTP ${resp.code} while downloading ${destFile.name}")
-                } else {
-                    val appendMode = resp.code == 206 && existingBytes > 0L
-                    if (!appendMode && existingBytes > 0L) {
-                        partFile.delete()
-                        existingBytes = 0L
-                    }
-                    val body = resp.body ?: return Result(false, destFile, error = "Empty response body")
-                    val contentLen = body.contentLength()
-                    val totalBytes = when {
-                        contentLen > 0L && appendMode -> existingBytes + contentLen
-                        contentLen > 0L -> contentLen
-                        expectedSizeBytes > 0L -> expectedSizeBytes
-                        else -> 0L
-                    }
-                    if (totalBytes > existingBytes && !hasSufficientFreeSpace(parent, totalBytes - existingBytes)) {
-                        return Result(false, destFile, error = "Insufficient free disk space.")
-                    }
-
-                    val buf = ByteArray(1024 * 1024)
-                    var written = existingBytes
-                    var lastEmitMs = System.currentTimeMillis()
-                    var lastEmitBytes = written
-
-                    FileOutputStream(partFile, appendMode).use { fos ->
-                        body.byteStream().use { ins ->
-                            while (true) {
-                                if (isCancelled()) {
-                                    fos.flush()
-                                    return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+            var retryFromScratch = false
+            try {
+                parallelClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 416 && existingBytes > 0L) {
+                        when (
+                            StoragePreflight.resolveHttp416(
+                                existingPartBytes = existingBytes,
+                                contentRangeHeader = resp.header("Content-Range"),
+                                expectedSizeBytes = expectedSizeBytes,
+                            )
+                        ) {
+                            Http416Action.COMPLETE_AS_IS -> {
+                                // Exact byte-length match on disk -> proceed directly to SHA-256 verification.
+                            }
+                            Http416Action.RESET_AND_RETRY -> {
+                                if (!allow416Reset) {
+                                    return Result(false, destFile, error = "HTTP 416 persisted after reset for ${destFile.name}")
                                 }
-                                val read = ins.read(buf)
-                                if (read <= 0) break
-                                fos.write(buf, 0, read)
-                                written += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 350L) {
-                                    val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
-                                    val bps = ((written - lastEmitBytes) * 1000L) / dtMs
-                                    val eta = if (bps > 0L && totalBytes > written) (totalBytes - written) / bps else -1L
-                                    onProgress(Progress(written, totalBytes, bps, activeStreams = 1, maxStreams = 1, etaSeconds = eta))
-                                    lastEmitMs = now
-                                    lastEmitBytes = written
-                                }
+                                allow416Reset = false
+                                runCatching { partFile.delete() }
+                                existingBytes = 0L
+                                retryFromScratch = true
                             }
                         }
-                        fos.flush()
-                        fos.fd.sync()
+                    } else if (!resp.isSuccessful) {
+                        return Result(false, destFile, error = "HTTP ${resp.code} while downloading ${destFile.name}")
+                    } else {
+                        val appendMode = resp.code == 206 && existingBytes > 0L
+                        if (!appendMode && existingBytes > 0L) {
+                            partFile.delete()
+                            existingBytes = 0L
+                        }
+                        val body = resp.body ?: return Result(false, destFile, error = "Empty response body")
+                        val contentLen = body.contentLength()
+                        val totalBytes = when {
+                            contentLen > 0L && appendMode -> existingBytes + contentLen
+                            contentLen > 0L -> contentLen
+                            expectedSizeBytes > 0L -> expectedSizeBytes
+                            else -> 0L
+                        }
+                        if (totalBytes > existingBytes && !hasSufficientFreeSpace(parent, totalBytes - existingBytes)) {
+                            return Result(false, destFile, error = "Insufficient free disk space.")
+                        }
+
+                        val buf = ByteArray(1024 * 1024)
+                        var written = existingBytes
+                        var lastEmitMs = System.currentTimeMillis()
+                        var lastEmitBytes = written
+
+                        FileOutputStream(partFile, appendMode).use { fos ->
+                            body.byteStream().use { ins ->
+                                while (true) {
+                                    if (isCancelled()) {
+                                        fos.flush()
+                                        return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                                    }
+                                    val read = ins.read(buf)
+                                    if (read <= 0) break
+                                    fos.write(buf, 0, read)
+                                    written += read
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= 350L) {
+                                        val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
+                                        val bps = ((written - lastEmitBytes) * 1000L) / dtMs
+                                        val eta = if (bps > 0L && totalBytes > written) (totalBytes - written) / bps else -1L
+                                        onProgress(Progress(written, totalBytes, bps, activeStreams = 1, maxStreams = 1, etaSeconds = eta))
+                                        lastEmitMs = now
+                                        lastEmitBytes = written
+                                    }
+                                }
+                            }
+                            fos.flush()
+                            fos.fd.sync()
+                        }
+                        onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                     }
-                    onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                 }
+            } catch (t: Throwable) {
+                return Result(false, destFile, error = "Network error: ${t.message ?: t::class.java.simpleName}", usedUrl = sourceUrl)
             }
-        } catch (t: Throwable) {
-            return Result(false, destFile, error = "Network error: ${t.message ?: t::class.java.simpleName}", usedUrl = sourceUrl)
+            if (!retryFromScratch) break
         }
 
         return finalizeAndVerify(

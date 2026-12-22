@@ -321,7 +321,7 @@ class PerformanceAndArtifactsV060UnitTest {
         val androidNs = "http://schemas.android.com/apk/res/android"
         val forbidden = setOf(
             "android.permission.CAMERA",
-            "android.permission.RECORD_AUDIO",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.MANAGE_EXTERNAL_STORAGE",
             "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.WRITE_EXTERNAL_STORAGE",

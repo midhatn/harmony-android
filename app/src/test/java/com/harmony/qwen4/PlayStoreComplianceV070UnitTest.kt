@@ -141,7 +141,7 @@ class PlayStoreComplianceV070UnitTest {
         val androidNs = "http://schemas.android.com/apk/res/android"
         val forbidden = setOf(
             "android.permission.CAMERA",
-            "android.permission.RECORD_AUDIO",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.MANAGE_EXTERNAL_STORAGE",
             "android.permission.REQUEST_INSTALL_PACKAGES",
             "com.termux.permission.RUN_COMMAND",
@@ -149,10 +149,15 @@ class PlayStoreComplianceV070UnitTest {
             "android.permission.WRITE_EXTERNAL_STORAGE",
         )
         val perms = doc.getElementsByTagName("uses-permission")
+        val declaredPerms = mutableSetOf<String>()
         for (i in 0 until perms.length) {
             val name = (perms.item(i) as Element).getAttributeNS(androidNs, "name")
+            declaredPerms += name
             assertFalse("Forbidden permission declared in main manifest: $name", name in forbidden)
         }
+        assertTrue("Foreground-only RECORD_AUDIO must be declared for Full-Duplex Barge-In", "android.permission.RECORD_AUDIO" in declaredPerms)
+        assertTrue("Normal MODIFY_AUDIO_SETTINGS must be declared for hardware AEC", "android.permission.MODIFY_AUDIO_SETTINGS" in declaredPerms)
+        assertTrue(mainRaw.contains("android.hardware.microphone") && mainRaw.contains("android:required=\"false\""))
         val providers = doc.getElementsByTagName("provider")
         var hasFp = false
         for (i in 0 until providers.length) {
@@ -162,17 +167,18 @@ class PlayStoreComplianceV070UnitTest {
         }
         assertTrue("FileProvider must remain declared", hasFp)
 
-        // Defense-in-depth Play manifest explicitly removes CAMERA, RECORD_AUDIO, MANAGE_EXTERNAL_STORAGE, REQUEST_INSTALL_PACKAGES, RUN_COMMAND
+        // Defense-in-depth Play manifest explicitly removes CAMERA, FOREGROUND_SERVICE_MICROPHONE, MANAGE_EXTERNAL_STORAGE, REQUEST_INSTALL_PACKAGES, RUN_COMMAND
         val playManifestRaw = resolveAppFile("src/play/AndroidManifest.xml").readText()
         for (removedPerm in listOf(
             "android.permission.CAMERA",
-            "android.permission.RECORD_AUDIO",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.MANAGE_EXTERNAL_STORAGE",
             "android.permission.REQUEST_INSTALL_PACKAGES",
             "com.termux.permission.RUN_COMMAND",
         )) {
             assertTrue("Play manifest should explicitly tools:node=\"remove\" $removedPerm", playManifestRaw.contains(removedPerm))
         }
+        assertFalse("Play manifest must NOT remove RECORD_AUDIO for Day-1 Full-Duplex Barge-In", playManifestRaw.contains("android.permission.RECORD_AUDIO"))
     }
 
     // ---- 5. Edge-to-Edge Auto Style, Debug Symbols & v0.7.0 Version Bump ----

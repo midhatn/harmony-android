@@ -83,15 +83,16 @@ class Wave13_14_15IntegrationUnitTest {
     }
 
     @Test
-    fun defaultStateCacheEnabledIsFalseAndMaxMbIs2048() {
-        assertFalse(HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED)
+    fun defaultStateCacheEnabledIsTrueStorageGatedAndMaxMbIs2048() {
+        assertTrue(HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED)
         assertEquals(2048, HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB)
+        assertEquals(1024, HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB_128GB)
     }
 
     @Test
-    fun defaultTwoPassPrefillIsFalseAndKSuperIs512() {
-        assertFalse(HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL)
-        assertEquals(512, HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
+    fun defaultTwoPassPrefillIsTrueAndKSuperIs2048() {
+        assertTrue(HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL)
+        assertEquals(2048, HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
     }
 
     @Test
@@ -101,12 +102,12 @@ class Wave13_14_15IntegrationUnitTest {
     }
 
     @Test
-    fun clampTwoPassKSuperAccepts512And1024AndFallsBackTo512() {
+    fun clampTwoPassKSuperAccepts512_1024_2048AndFallsBackTo2048() {
         assertEquals(512, HarmonyPreferences.clampTwoPassKSuper(512))
         assertEquals(1024, HarmonyPreferences.clampTwoPassKSuper(1024))
-        assertEquals(512, HarmonyPreferences.clampTwoPassKSuper(256))
-        assertEquals(512, HarmonyPreferences.clampTwoPassKSuper(2048))
-        assertEquals(512, HarmonyPreferences.clampTwoPassKSuper(-1))
+        assertEquals(2048, HarmonyPreferences.clampTwoPassKSuper(2048))
+        assertEquals(2048, HarmonyPreferences.clampTwoPassKSuper(256))
+        assertEquals(2048, HarmonyPreferences.clampTwoPassKSuper(-1))
     }
 
     @Test
@@ -118,18 +119,20 @@ class Wave13_14_15IntegrationUnitTest {
     }
 
     @Test
-    fun startConfigDefaultValuesMatchWaveOptInDefaults() {
+    fun startConfigDefaultValuesMatchV300Defaults() {
         val cfg = sampleStartConfig()
-        assertFalse(cfg.stateCacheEnabled)
+        assertTrue(cfg.stateCacheEnabled)
         assertEquals("", cfg.stateCacheDir)
         assertEquals(2048, cfg.stateCacheMaxMb)
-        assertFalse(cfg.twoPassPrefillEnabled)
-        assertEquals(512, cfg.twoPassKSuper)
+        assertTrue(cfg.twoPassPrefillEnabled)
+        assertEquals(2048, cfg.twoPassKSuper)
     }
 
     @Test
-    fun buildWaveCliFlagsPreviewIsEmptyWhenDefaultsOff() {
-        val flags = HarmonyEngineService.buildWaveCliFlagsPreview(sampleStartConfig())
+    fun buildWaveCliFlagsPreviewIsEmptyWhenTwoPassExplicitlyDisabled() {
+        val flags = HarmonyEngineService.buildWaveCliFlagsPreview(
+            sampleStartConfig().copy(twoPassPrefillEnabled = false),
+        )
         assertTrue(flags.isEmpty())
     }
 
@@ -882,13 +885,14 @@ class Wave13_14_15IntegrationUnitTest {
     // ---- 6. Wave-15B .q4state v2, Wave-13B Two-Pass Env Plan & JNI ABI Guard (6 tests) ----
 
     @Test
-    fun v11EnvPlanUnsetsStateCacheAndTwoPassByDefault() {
+    fun v11EnvPlanEnablesTwoPassK2048AndGpuPassBAutoByDefault() {
         val plan = HarmonyEngineService.buildV11EnvPlan(sampleStartConfig(), memTotalMb = 15_872L)
         assertNull(plan[HarmonyEngineService.ENV_STATE_CACHE_DIR])
         assertNull(plan[HarmonyEngineService.ENV_STATE_CACHE_MAX_MB])
-        assertNull(plan[HarmonyEngineService.ENV_PREFILL_MODE])
-        assertNull(plan[HarmonyEngineService.ENV_K_SUPER])
-        assertEquals("55", plan[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+        assertEquals("two-pass", plan[HarmonyEngineService.ENV_PREFILL_MODE])
+        assertEquals("2048", plan[HarmonyEngineService.ENV_K_SUPER])
+        assertEquals("0", plan[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+        assertEquals("auto", plan[HarmonyEngineService.ENV_GPU_PASS_B])
     }
 
     @Test
@@ -897,12 +901,15 @@ class Wave13_14_15IntegrationUnitTest {
             stateCacheEnabled = true,
             stateCacheDir = "/tmp/app_cache/q4state",
             stateCacheMaxMb = 2048,
+            twoPassPrefillEnabled = false,
         )
         val plan = HarmonyEngineService.buildV11EnvPlan(cfg, memTotalMb = 15_872L)
         assertEquals("/tmp/app_cache/q4state", plan[HarmonyEngineService.ENV_STATE_CACHE_DIR])
         assertEquals("2048", plan[HarmonyEngineService.ENV_STATE_CACHE_MAX_MB])
         assertNull(plan[HarmonyEngineService.ENV_PREFILL_MODE])
         assertNull(plan[HarmonyEngineService.ENV_K_SUPER])
+        assertEquals("55", plan[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+        assertEquals("auto", plan[HarmonyEngineService.ENV_GPU_PASS_B])
     }
 
     @Test
@@ -982,12 +989,12 @@ class Wave13_14_15IntegrationUnitTest {
     // ---- 7. Wave-14C-2 Spine-Tree Speculation (draft_tree + tree_* telemetry) (9 tests) ----
 
     @Test
-    fun defaultDraftTreeIsFalseMatchingEngineDefault() {
-        assertFalse(HarmonyPreferences.DEFAULT_DRAFT_TREE)
+    fun defaultDraftTreeIsTrueMatchingV300EngineDefault() {
+        assertTrue(HarmonyPreferences.DEFAULT_DRAFT_TREE)
     }
 
     @Test
-    fun chatRequestJsonEmitsDraftTreeFalseByDefaultAndTrueWhenEnabled() {
+    fun chatRequestJsonEmitsDraftTreeTrueByDefaultAndFalseWhenDisabled() {
         val defRoot = JSONObject(
             HarmonyApiClient.buildChatRequestJson(
                 model = "qwen4-35b-a3b",
@@ -996,19 +1003,19 @@ class Wave13_14_15IntegrationUnitTest {
             ),
         )
         assertTrue(defRoot.has("draft_tree"))
-        assertFalse(defRoot.getBoolean("draft_tree"))
+        assertTrue(defRoot.getBoolean("draft_tree"))
 
-        val onRoot = JSONObject(
+        val offRoot = JSONObject(
             HarmonyApiClient.buildChatRequestJson(
                 model = "qwen4-35b-a3b",
                 messages = listOf(WireChatMessage("user", "Hello")),
                 reasoningEffort = "medium",
                 draftAdaptive = true,
-                draftTree = true,
+                draftTree = false,
             ),
         )
-        assertTrue(onRoot.getBoolean("draft_adaptive"))
-        assertTrue(onRoot.getBoolean("draft_tree"))
+        assertTrue(offRoot.getBoolean("draft_adaptive"))
+        assertFalse(offRoot.getBoolean("draft_tree"))
     }
 
     @Test

@@ -2,6 +2,9 @@
 package com.harmony.qwen4.engine
 
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
+import com.harmony.qwen4.agent.CuaExecutionMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AgentStepStatus
 import com.harmony.qwen4.data.ImageGenPhase
@@ -11,12 +14,18 @@ import com.harmony.qwen4.data.ThermalRetryPolicy
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
+import kotlin.math.exp
+import kotlin.math.max
 
 /**
  * Hardware exclusivity requirement for any sequential [AgentStage].
@@ -32,6 +41,18 @@ enum class LeaseRequirement {
     EXCLUSIVE_EPHEMERAL,
 }
 
+/**
+ * Lightweight CPU voice session telemetry registered with [HardwareLeaseScheduler] under
+ * [LeaseRequirement.NONE] (`GAP-A02`): records active CPU voice concurrency (`4..6T` on ARM64)
+ * for diagnostics & thermal awareness without ever suspending or evicting the resident Qwen4 NPU.
+ */
+data class CpuVoiceLeaseSnapshot(
+    val active: Boolean = false,
+    val threads: Int = 0,
+    val leaseRequirement: LeaseRequirement = LeaseRequirement.NONE,
+    val updatedAtMs: Long = 0L,
+)
+
 enum class LlmRole {
     PLANNER,
     PROMPT_ARCHITECT,
@@ -39,14 +60,20 @@ enum class LlmRole {
     CRITIC_TEXT,
     VIT_ANATOMY_CRITIC,
     HTML_DRAFTER,
+    CUA_PLANNER,
+    CUA_VISUAL_GROUNDER,
 }
 
 /**
- * Deterministic 7-state Single-Accelerator Lease FSM (`#1074`) plus terminal cleanup states.
+ * Deterministic Single-Accelerator Lease FSM with fail-closed `FAULT_RECONCILE` latch.
  *
  * Core operational cycle:
  *   `IDLE -> RUNNING_STAGE -> SUSPENDING -> VERIFYING_MEM_AVAIL -> RUNNING_EPHEMERAL
  *    -> AWAITING_PID_DEATH -> RESUMING -> RUNNING_STAGE | IDLE`
+ *
+ * Any uncertain teardown, mid-suspend failure, unconfirmed `:image` PID death, or unverified
+ * `:engine` release proof transitions to `FAULT_RECONCILE`, blocking all new dispatches until an
+ * explicit reconciliation probe confirms healthy hardware state.
  */
 enum class HardwareLeaseState(val wire: String) {
     IDLE("IDLE"),
@@ -58,7 +85,32 @@ enum class HardwareLeaseState(val wire: String) {
     RESUMING("RESUMING"),
     CANCELLED("CANCELLED"),
     FAILED("FAILED"),
+    FAULT_RECONCILE("FAULT_RECONCILE"),
 }
+
+/**
+ * Authoritative probe evidence required to unlock a latched `FAULT_RECONCILE` state back to `IDLE`.
+ */
+data class FaultReconcileProbe(
+    val workerPidGone: Boolean,
+    val memAvailMb: Long,
+    val minReboundMemMb: Long,
+    val engineHealthOk: Boolean,
+    val observedOwnerEpoch: Long = 0L,
+    val releaseProofComplete: Boolean = true,
+) {
+    val memRebounded: Boolean
+        get() = memAvailMb >= minReboundMemMb.coerceAtLeast(0L)
+
+    val isReconciled: Boolean
+        get() = workerPidGone && memRebounded && engineHealthOk && releaseProofComplete
+}
+
+data class FaultReconcileResult(
+    val unlockedToIdle: Boolean,
+    val probe: FaultReconcileProbe,
+    val reason: String = "",
+)
 
 object HardwareLeaseMachinePolicy {
     fun isValidTransition(from: HardwareLeaseState, to: HardwareLeaseState): Boolean = when (from) {
@@ -70,6 +122,7 @@ object HardwareLeaseMachinePolicy {
             HardwareLeaseState.IDLE,
             HardwareLeaseState.CANCELLED,
             HardwareLeaseState.FAILED,
+            HardwareLeaseState.FAULT_RECONCILE,
         )
         HardwareLeaseState.SUSPENDING -> to in setOf(
             HardwareLeaseState.VERIFYING_MEM_AVAIL,
@@ -77,31 +130,41 @@ object HardwareLeaseMachinePolicy {
             HardwareLeaseState.RESUMING,
             HardwareLeaseState.CANCELLED,
             HardwareLeaseState.FAILED,
+            HardwareLeaseState.FAULT_RECONCILE,
         )
         HardwareLeaseState.VERIFYING_MEM_AVAIL -> to in setOf(
             HardwareLeaseState.RUNNING_EPHEMERAL,
             HardwareLeaseState.RESUMING,
             HardwareLeaseState.CANCELLED,
             HardwareLeaseState.FAILED,
+            HardwareLeaseState.FAULT_RECONCILE,
         )
         HardwareLeaseState.RUNNING_EPHEMERAL -> to in setOf(
             HardwareLeaseState.AWAITING_PID_DEATH,
             HardwareLeaseState.CANCELLED,
             HardwareLeaseState.FAILED,
+            HardwareLeaseState.FAULT_RECONCILE,
         )
         HardwareLeaseState.AWAITING_PID_DEATH -> to in setOf(
             HardwareLeaseState.RESUMING,
             HardwareLeaseState.IDLE,
             HardwareLeaseState.CANCELLED,
             HardwareLeaseState.FAILED,
+            HardwareLeaseState.FAULT_RECONCILE,
         )
         HardwareLeaseState.RESUMING -> to in setOf(
             HardwareLeaseState.RUNNING_STAGE,
             HardwareLeaseState.IDLE,
             HardwareLeaseState.CANCELLED,
             HardwareLeaseState.FAILED,
+            HardwareLeaseState.FAULT_RECONCILE,
         )
-        HardwareLeaseState.CANCELLED, HardwareLeaseState.FAILED -> to == HardwareLeaseState.IDLE
+        HardwareLeaseState.CANCELLED, HardwareLeaseState.FAILED -> to in setOf(
+            HardwareLeaseState.IDLE,
+            HardwareLeaseState.FAULT_RECONCILE,
+        )
+        // Latch-closed: NEVER unlocks via normal transitionTo() — requires explicit reconcile probe!
+        HardwareLeaseState.FAULT_RECONCILE -> false
     }
 }
 
@@ -109,6 +172,13 @@ class HardwareLeaseMachine {
     @Volatile
     var state: HardwareLeaseState = HardwareLeaseState.IDLE
         private set
+
+    @Volatile
+    var lastFaultReason: String = ""
+        private set
+
+    val isFaultLatched: Boolean
+        get() = state == HardwareLeaseState.FAULT_RECONCILE
 
     private val _history = mutableListOf(HardwareLeaseState.IDLE)
     val history: List<HardwareLeaseState> get() = _history.toList()
@@ -121,11 +191,325 @@ class HardwareLeaseMachine {
         return true
     }
 
+    /**
+     * Latches the lease machine closed into `FAULT_RECONCILE`. Once latched, `resetToIdle()`
+     * and `transitionTo(...)` refuse all transitions until [unlockFromFaultReconcile] passes.
+     */
+    @Synchronized
+    fun latchFaultReconcile(reason: String) {
+        lastFaultReason = reason.trim().ifBlank { "Uncertain hardware lease teardown" }
+        if (state != HardwareLeaseState.FAULT_RECONCILE) {
+            state = HardwareLeaseState.FAULT_RECONCILE
+            _history += HardwareLeaseState.FAULT_RECONCILE
+        }
+    }
+
+    /**
+     * Explicitly unlocks `FAULT_RECONCILE -> IDLE` ONLY when [probe] proves worker PID death,
+     * `/proc/meminfo` `MemAvailable` rebound, and `:engine` health/release proof.
+     */
+    @Synchronized
+    fun unlockFromFaultReconcile(probe: FaultReconcileProbe): Boolean {
+        if (state != HardwareLeaseState.FAULT_RECONCILE) return true
+        if (!probe.isReconciled) return false
+        state = HardwareLeaseState.IDLE
+        lastFaultReason = ""
+        _history += HardwareLeaseState.IDLE
+        return true
+    }
+
     @Synchronized
     fun resetToIdle() {
+        // Fail-closed invariant: NEVER silently clear FAULT_RECONCILE back to IDLE!
+        if (state == HardwareLeaseState.FAULT_RECONCILE) return
         if (state != HardwareLeaseState.IDLE) {
             state = HardwareLeaseState.IDLE
             _history += HardwareLeaseState.IDLE
+        }
+    }
+}
+
+internal fun defaultMonotonicClockNs(): Long =
+    runCatching { SystemClock.elapsedRealtimeNanos() }.getOrElse { System.nanoTime() }
+
+internal fun defaultMonotonicClockMs(): Long = defaultMonotonicClockNs() / 1_000_000L
+
+/**
+ * Non-refundable monotonic cross-stage execution budget (`SystemClock.elapsedRealtimeNanos()` on
+ * Android, injectable clock for deterministic JVM unit tests).
+ *
+ * A single monotonic deadline spans ALL stages + retries: retries, thermal pauses, and suspend/resume
+ * handoffs NEVER refund elapsed wall time.
+ */
+class NonRefundableExecutionBudget(
+    val totalBudgetMs: Long,
+    private val clockNs: () -> Long = ::defaultMonotonicClockNs,
+) {
+    private val safeTotalMs: Long = totalBudgetMs.coerceAtLeast(0L)
+    private val startNs: Long = clockNs()
+    private var maxObservedElapsedNs: Long = 0L
+
+    @Synchronized
+    fun elapsedMs(): Long {
+        val rawDelta = (clockNs() - startNs).coerceAtLeast(0L)
+        if (rawDelta > maxObservedElapsedNs) {
+            maxObservedElapsedNs = rawDelta
+        }
+        return maxObservedElapsedNs / 1_000_000L
+    }
+
+    fun remainingMs(): Long = (safeTotalMs - elapsedMs()).coerceAtLeast(0L)
+
+    fun isExhausted(): Boolean = remainingMs() <= 0L
+
+    fun clampedStageTimeoutMs(stageCapMs: Long): Long =
+        remainingMs().coerceAtMost(stageCapMs.coerceAtLeast(0L))
+}
+
+data class ThermalGateSample(
+    val thermalStatus: Int,
+    val headroom30s: Float,
+    val sampledAtMs: Long,
+    val severeThreshold: Float = EarnedRecoveryThermalGate.BLOCK_HEADROOM_THRESHOLD,
+    val reopenThreshold: Float = EarnedRecoveryThermalGate.REOPEN_HEADROOM_THRESHOLD,
+)
+
+data class ThermalGateDecision(
+    val allowHeavyStage: Boolean,
+    val blockedReason: String = "",
+    val recoveryElapsedMs: Long = 0L,
+    val recoveryRequiredMs: Long = EarnedRecoveryThermalGate.EARNED_RECOVERY_WINDOW_MS,
+)
+
+/**
+ * Asymmetric 5 s Earned-Recovery Thermal Hysteresis Gate:
+ * - Immediately blocks heavy `EXCLUSIVE_EPHEMERAL` stages on thermal pressure (`headroom >= 1.0f`
+ *   or `SEVERE`+), stale samples (`ageMs > 1,500 ms`), or conflicting/decreasing clocks.
+ * - Requires earned reopening: `headroom <= 0.80f` sustained continuously for `>= 5,000 ms` of
+ *   fresh (`<= 1,500 ms`), monotonic samples before reopening.
+ */
+class EarnedRecoveryThermalGate(
+    private val clockMs: () -> Long = ::defaultMonotonicClockMs,
+) {
+    @Volatile
+    var isBlocked: Boolean = false
+        private set
+
+    private var lastAcceptedSampleMs: Long = Long.MIN_VALUE
+    private var recoveryStartMs: Long? = null
+
+    @Synchronized
+    fun evaluate(
+        sample: ThermalGateSample,
+        nowMs: Long = clockMs(),
+    ): ThermalGateDecision {
+        // 1. Reject decreasing or future-skewed conflicting clocks immediately
+        if (sample.sampledAtMs < lastAcceptedSampleMs || sample.sampledAtMs > nowMs + MAX_FUTURE_SKEW_MS) {
+            isBlocked = true
+            recoveryStartMs = null
+            return ThermalGateDecision(
+                allowHeavyStage = false,
+                blockedReason = "conflicting_or_non_monotonic_clock",
+            )
+        }
+
+        // 2. Reject stale thermal telemetry (> 1,500 ms old) immediately
+        val ageMs = nowMs - sample.sampledAtMs
+        if (ageMs > MAX_SAMPLE_AGE_MS) {
+            isBlocked = true
+            recoveryStartMs = null
+            return ThermalGateDecision(
+                allowHeavyStage = false,
+                blockedReason = "stale_thermal_sample",
+            )
+        }
+
+        lastAcceptedSampleMs = sample.sampledAtMs
+
+        // 3. Immediate block on invalid/negative headroom or severe thermal pressure (API 35+ calibrated thresholds)
+        val severeThreshold = sample.severeThreshold
+            .takeIf { it.isFinite() && it > 0.1f } ?: BLOCK_HEADROOM_THRESHOLD
+        val reopenThreshold = sample.reopenThreshold
+            .takeIf { it.isFinite() && it > 0.05f && it < severeThreshold } ?: REOPEN_HEADROOM_THRESHOLD
+        val invalidHeadroom = !ThermalTelemetryCache.isValidHeadroom(sample.headroom30s)
+        val highPressure = invalidHeadroom ||
+            sample.headroom30s >= severeThreshold ||
+            sample.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        if (highPressure) {
+            isBlocked = true
+            recoveryStartMs = null
+            return ThermalGateDecision(
+                allowHeavyStage = false,
+                blockedReason = "thermal_pressure",
+            )
+        }
+
+        // 4. Asymmetric earned recovery when previously blocked
+        if (isBlocked) {
+            val cooledEnough = sample.headroom30s <= reopenThreshold &&
+                sample.thermalStatus < PowerManager.THERMAL_STATUS_SEVERE
+            if (!cooledEnough) {
+                recoveryStartMs = null
+                return ThermalGateDecision(
+                    allowHeavyStage = false,
+                    blockedReason = "hysteresis_deadband",
+                )
+            }
+            val start = recoveryStartMs ?: sample.sampledAtMs.also { recoveryStartMs = it }
+            val sustained = (sample.sampledAtMs - start).coerceAtLeast(0L)
+            if (sustained >= EARNED_RECOVERY_WINDOW_MS) {
+                isBlocked = false
+                recoveryStartMs = null
+                return ThermalGateDecision(
+                    allowHeavyStage = true,
+                    recoveryElapsedMs = sustained,
+                )
+            }
+            return ThermalGateDecision(
+                allowHeavyStage = false,
+                blockedReason = "earned_recovery_pending",
+                recoveryElapsedMs = sustained,
+            )
+        }
+
+        return ThermalGateDecision(allowHeavyStage = true)
+    }
+
+    companion object {
+        const val BLOCK_HEADROOM_THRESHOLD: Float = 1.0f
+        const val REOPEN_HEADROOM_THRESHOLD: Float = 0.80f
+        const val MAX_SAMPLE_AGE_MS: Long = 1_500L
+        const val EARNED_RECOVERY_WINDOW_MS: Long = 5_000L
+        const val MAX_FUTURE_SKEW_MS: Long = 50L
+    }
+}
+
+/**
+ * Context-separated ETA key (`stageKind`, `modelId`, `resBucket` in `{512, 768, 1024}`)
+ * containing ZERO prompt text or user PII.
+ */
+data class StageEtaKey(
+    val stageKind: String,
+    val modelId: String,
+    val resBucket: Int,
+) {
+    companion object {
+        fun bucketResolution(width: Int, height: Int): Int {
+            val dim = max(width, height)
+            return when {
+                dim <= 640 -> 512
+                dim <= 896 -> 768
+                else -> 1024
+            }
+        }
+    }
+}
+
+/**
+ * In-RAM cold-start Peak-EWMA + empirical `p90` stage duration estimator (`0` prompt PII, `0` disk):
+ * - Keyed by `(stageKind, modelId, resBucket)` (`512`, `768`, `1024`).
+ * - Requires `minSamples = 3` non-expired (`ttlMs = 30 min`) successful observations before emitting an ETA.
+ * - Critical invariant: failures and cancellations **invalidate** the sample group rather than recording
+ *   a fast error duration (never reward fast failures with artificially short ETAs!).
+ */
+class StageEtaEstimator(
+    private val clockMs: () -> Long = ::defaultMonotonicClockMs,
+    val minSamples: Int = DEFAULT_MIN_SAMPLES,
+    val ttlMs: Long = DEFAULT_TTL_MS,
+    val maxWindowSamples: Int = 32,
+    val ewmaDecayMs: Long = 60_000L,
+) {
+    private data class TimedSample(val durationMs: Long, val recordedAtMs: Long)
+
+    private class BucketState {
+        val samples = ArrayDeque<TimedSample>()
+        var peakEwmaMs: Double = 0.0
+        var lastUpdateMs: Long = Long.MIN_VALUE
+    }
+
+    private val buckets = HashMap<StageEtaKey, BucketState>()
+
+    @Synchronized
+    fun recordSuccess(
+        key: StageEtaKey,
+        durationMs: Long,
+        nowMs: Long = clockMs(),
+    ) {
+        val safeDur = durationMs.coerceAtLeast(1L)
+        val b = buckets.getOrPut(key) { BucketState() }
+        pruneExpired(b, nowMs)
+        if (b.samples.isEmpty() || b.lastUpdateMs == Long.MIN_VALUE) {
+            b.peakEwmaMs = safeDur.toDouble()
+        } else {
+            val dt = (nowMs - b.lastUpdateMs).coerceAtLeast(0L).toDouble()
+            if (safeDur.toDouble() > b.peakEwmaMs) {
+                // Finagle Peak-EWMA: immediately jump upward on latency spikes
+                b.peakEwmaMs = safeDur.toDouble()
+            } else {
+                val weight = exp(-dt / ewmaDecayMs.coerceAtLeast(1L).toDouble())
+                b.peakEwmaMs = b.peakEwmaMs * weight + safeDur.toDouble() * (1.0 - weight)
+            }
+        }
+        b.lastUpdateMs = nowMs
+        b.samples.addLast(TimedSample(safeDur, nowMs))
+        while (b.samples.size > maxWindowSamples) {
+            b.samples.removeFirst()
+        }
+    }
+
+    /**
+     * Invalidates the sample group on failure or cancellation so fast errors NEVER pollute ETA.
+     */
+    @Synchronized
+    fun recordFailureOrCancel(key: StageEtaKey) {
+        buckets.remove(key)
+    }
+
+    @Synchronized
+    fun sampleCount(key: StageEtaKey, nowMs: Long = clockMs()): Int {
+        val b = buckets[key] ?: return 0
+        pruneExpired(b, nowMs)
+        return b.samples.size
+    }
+
+    @Synchronized
+    fun estimateTotalDurationMs(key: StageEtaKey, nowMs: Long = clockMs()): Long? {
+        val b = buckets[key] ?: return null
+        pruneExpired(b, nowMs)
+        if (b.samples.size < minSamples) return null
+        val sorted = b.samples.map { it.durationMs }.sorted()
+        val p90Idx = (ceil(0.90 * sorted.size).toInt() - 1).coerceIn(0, sorted.lastIndex)
+        val p90Ms = sorted[p90Idx]
+        return max(b.peakEwmaMs.toLong(), p90Ms)
+    }
+
+    fun estimateRemainingMs(
+        key: StageEtaKey,
+        elapsedMs: Long,
+        nowMs: Long = clockMs(),
+    ): Long? {
+        val total = estimateTotalDurationMs(key, nowMs) ?: return null
+        return (total - elapsedMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    private fun pruneExpired(b: BucketState, nowMs: Long) {
+        while (b.samples.isNotEmpty() && (nowMs - b.samples.first().recordedAtMs) > ttlMs) {
+            b.samples.removeFirst()
+        }
+        if (b.samples.isEmpty()) {
+            b.peakEwmaMs = 0.0
+            b.lastUpdateMs = Long.MIN_VALUE
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MIN_SAMPLES: Int = 3
+        const val DEFAULT_TTL_MS: Long = 30L * 60_000L
+
+        fun formatEtaLabel(remainingMs: Long?, isArabic: Boolean = false): String {
+            if (remainingMs == null || remainingMs <= 0L) return ""
+            val secs = ((remainingMs + 999L) / 1_000L).coerceAtLeast(1L)
+            return if (isArabic) "~$secs ث متبقية" else "~$secs s left"
         }
     }
 }
@@ -332,6 +716,26 @@ sealed interface AgentStage {
         override val requiredMemMb: Long = 0L
     }
 
+    /**
+     * Explicit Play-safe WebView CUA execution stage (autonomous approved or Teach / Guide Mode)
+     * with real low-memory engine suspend guard (`suspendEngineIfLowMemMb = 1_024L` default) so
+     * sandboxed WebView tabs never trigger LMKD kills when physical `MemAvailable` dips below 1 GiB.
+     */
+    data class CuaStepStage(
+        override val stageId: String,
+        override val stepTitleEn: String,
+        override val stepTitleAr: String,
+        val targetUrl: String,
+        val executionMode: CuaExecutionMode = CuaExecutionMode.AUTONOMOUS_APPROVED,
+        val suspendEngineIfLowMemMb: Long = HardwareLeaseScheduler.DEFAULT_CUA_LOW_MEM_SUSPEND_MB,
+        override val optionalSkippable: Boolean = false,
+        override val timeoutMs: Long = 35_000L,
+        val execute: suspend (PipelineBlackboard, StepProgressSink) -> StageDirective,
+    ) : AgentStage {
+        override val leaseReq: LeaseRequirement = LeaseRequirement.NONE
+        override val requiredMemMb: Long = 0L
+    }
+
     data class ImageT2iStage(
         override val stageId: String,
         override val stepTitleEn: String,
@@ -421,6 +825,73 @@ interface HardwareLeaseExecutor {
     fun readMemAvailableMb(): Long
 
     /**
+     * Timestamped thermal sample hook for [EarnedRecoveryThermalGate] freshness & monotonicity checks.
+     */
+    fun readThermalGateSample(nowMs: Long): ThermalGateSample {
+        val snap = readThermalAndBattery()
+        return thermalGateSampleFromSnapshot(snap, nowMs)
+    }
+
+    /**
+     * Set to `true` only by test fakes that override [readThermalGateSample] with synthetic samples.
+     * Production executors keep `false` so [HardwareLeaseScheduler.run] reuses a single
+     * [ThermalAndBatterySnapshot] across both policy and gate checks (zero duplicate thermal reads!).
+     */
+    val hasCustomThermalGateSample: Boolean get() = false
+
+    fun resolveThermalGateSample(
+        nowMs: Long,
+        preReadSnapshot: ThermalAndBatterySnapshot,
+    ): ThermalGateSample = if (hasCustomThermalGateSample) {
+        readThermalGateSample(nowMs)
+    } else {
+        thermalGateSampleFromSnapshot(preReadSnapshot, nowMs)
+    }
+
+    private fun thermalGateSampleFromSnapshot(
+        snap: ThermalAndBatterySnapshot,
+        nowMs: Long,
+    ): ThermalGateSample = ThermalGateSample(
+        thermalStatus = snap.thermalStatus,
+        headroom30s = snap.thermalHeadroom30s,
+        sampledAtMs = nowMs,
+        severeThreshold = snap.severeHeadroomThreshold,
+        reopenThreshold = snap.reopenHeadroomThreshold,
+    )
+
+    /**
+     * Verifies native `:engine` `owner_epoch` / `q4_release_proof_t` after `suspendEngine`.
+     * Implementations wired to `/v1/health` can validate `releaseProof.isComplete`.
+     */
+    suspend fun verifyEngineReleased(): Boolean = true
+
+    /**
+     * Health / FastRPC / `owner_epoch` probe executed during explicit `reconcileFault()`.
+     */
+    suspend fun probeEngineHealthForReconcile(): Pair<Boolean, Long> = true to 0L
+
+    /**
+     * Full reconciliation probe checking worker PID death, `/proc/meminfo` rebound, and engine health.
+     */
+    suspend fun probeFaultReconciliation(
+        workerProcessSuffix: String,
+        minReboundMemMb: Long,
+    ): FaultReconcileProbe {
+        val pidGone = runCatching { awaitEphemeralWorkerDeath(workerProcessSuffix) }.getOrDefault(false)
+        val memAvail = runCatching { readMemAvailableMb() }.getOrDefault(0L)
+        val (healthOk, epoch) = runCatching { probeEngineHealthForReconcile() }.getOrDefault(false to 0L)
+        val proofOk = runCatching { verifyEngineReleased() }.getOrDefault(false)
+        return FaultReconcileProbe(
+            workerPidGone = pidGone,
+            memAvailMb = memAvail,
+            minReboundMemMb = minReboundMemMb,
+            engineHealthOk = healthOk,
+            observedOwnerEpoch = epoch,
+            releaseProofComplete = proofOk,
+        )
+    }
+
+    /**
      * Suspends `:engine`. MUST pass `statePath = ""` (0-byte disk spill) when `isIncognito == true`.
      */
     suspend fun suspendEngine(isIncognito: Boolean): Boolean
@@ -464,6 +935,8 @@ data class PipelineRunResult(
     val success: Boolean,
     val cancelled: Boolean = false,
     val deferredThermal: Boolean = false,
+    val budgetExhausted: Boolean = false,
+    val faultReconcileLatched: Boolean = false,
     val abortedPhase: ImageGenPhase? = null,
     val errorMessage: String = "",
     val steps: List<AgentStep> = emptyList(),
@@ -473,18 +946,18 @@ data class PipelineRunResult(
 )
 
 /**
- * Unified Sequential-Agent Hardware-Lease Scheduler (`#1074`).
- *
- * Guarantees:
- * - Single exclusive hardware lease (`Mutex`) across ALL sequential LLM, Research, Image T2I/Edit,
- *   and future native worker stages.
- * - Pre-transition thermal & battery governance between every stage (skipping `optionalSkippable`
- *   retries on `MODERATE` / `headroom >= 0.85f` / battery `< 15%`, deferring heavy NPU renders on `SEVERE`).
- * - Monotonic `runId` cancellation safe at every stage boundary, always cleaning up & restoring `:engine` to `IDLE`.
+ * Unified Sequential-Agent Hardware-Lease Scheduler with fail-closed hardening:
+ * - Single exclusive hardware lease (`Mutex`) + `FAULT_RECONCILE` latch on uncertain teardown.
+ * - Non-refundable monotonic cross-stage execution budget (`120 s` Image+Critique+Retry, `180 s` Research+HTML).
+ * - Asymmetric 5 s earned-recovery thermal hysteresis + post-suspend `/proc/meminfo` freshness re-check.
+ * - Context-separated in-RAM Peak-EWMA + empirical `p90` stage ETA (`0` prompt PII, invalidates on error).
  * - Strict zero-disk Incognito discipline (`statePath = ""` suspend/resume + blackboard wipe).
  */
 class HardwareLeaseScheduler(
     private val executor: HardwareLeaseExecutor,
+    private val clockNs: () -> Long = ::defaultMonotonicClockNs,
+    val thermalGate: EarnedRecoveryThermalGate = EarnedRecoveryThermalGate(clockMs = { clockNs() / 1_000_000L }),
+    val stageEtaEstimator: StageEtaEstimator = StageEtaEstimator(clockMs = { clockNs() / 1_000_000L }),
 ) {
     private val leaseMutex = Mutex()
     private val runIdCounter = AtomicLong(0L)
@@ -492,7 +965,44 @@ class HardwareLeaseScheduler(
     private val activeCancelled = AtomicBoolean(false)
     val leaseMachine = HardwareLeaseMachine()
 
+    @Volatile
+    var lastPostSuspendMemAvailMb: Long = -1L
+        private set
+
+    /**
+     * `true` when no leased pipeline is running and the accelerator lease FSM is strictly `IDLE`
+     * (used by Hybrid Hexagon HMX Waraqa OCR to check whether cDSP is uncontested).
+     */
+    val isIdle: Boolean
+        get() = leaseMachine.state == HardwareLeaseState.IDLE && activeRunId.get() == 0L
+
     fun nextRunId(): Long = runIdCounter.incrementAndGet()
+
+    /**
+     * Explicitly reconciles a latched `FAULT_RECONCILE` state by probing worker PID death,
+     * `/proc/meminfo` `MemAvailable` rebound, and `:engine` health/FastRPC status.
+     */
+    suspend fun reconcileFault(
+        minReboundMemMb: Long = DEFAULT_RECONCILE_MIN_MEM_MB,
+        workerProcessSuffix: String = IMAGE_WORKER_SUFFIX,
+    ): FaultReconcileResult = leaseMutex.withLock {
+        val probe = executor.probeFaultReconciliation(workerProcessSuffix, minReboundMemMb)
+        if (!leaseMachine.isFaultLatched) {
+            return@withLock FaultReconcileResult(unlockedToIdle = true, probe = probe)
+        }
+        val unlocked = leaseMachine.unlockFromFaultReconcile(probe)
+        val reason = if (unlocked) {
+            ""
+        } else {
+            buildString {
+                if (!probe.workerPidGone) append("worker_pid_alive ")
+                if (!probe.memRebounded) append("mem_below_rebound(${probe.memAvailMb}<${probe.minReboundMemMb}) ")
+                if (!probe.engineHealthOk) append("engine_health_failed ")
+                if (!probe.releaseProofComplete) append("release_proof_incomplete ")
+            }.trim()
+        }
+        FaultReconcileResult(unlockedToIdle = unlocked, probe = probe, reason = reason)
+    }
 
     fun cancelRun(runId: Long) {
         if (activeRunId.get() == runId) {
@@ -513,12 +1023,25 @@ class HardwareLeaseScheduler(
         stages: List<AgentStage>,
         blackboard: PipelineBlackboard,
         onStepsUpdated: (List<AgentStep>) -> Unit = {},
+        totalBudgetMs: Long = DEFAULT_RESEARCH_ARTIFACT_BUDGET_MS,
     ): PipelineRunResult = leaseMutex.withLock {
         val runId = blackboard.runId
+        // Fail-closed: NEVER dispatch new stages while latched in FAULT_RECONCILE!
+        if (leaseMachine.isFaultLatched) {
+            return@withLock PipelineRunResult(
+                runId = runId,
+                success = false,
+                faultReconcileLatched = true,
+                abortedPhase = ImageGenPhase.FAILED,
+                errorMessage = "Hardware lease latched in FAULT_RECONCILE (${leaseMachine.lastFaultReason.ifBlank { "reconcile required" }})",
+                leaseHistory = leaseMachine.history,
+            )
+        }
         activeRunId.set(runId)
         activeCancelled.set(false)
         leaseMachine.resetToIdle()
 
+        val budget = NonRefundableExecutionBudget(totalBudgetMs = totalBudgetMs, clockNs = clockNs)
         val queue = ArrayDeque<AgentStage>(stages)
         val steps = stages.map { st ->
             AgentStep(
@@ -532,8 +1055,11 @@ class HardwareLeaseScheduler(
         val skippedIds = mutableListOf<String>()
         var engineSuspended = false
         var deferredThermal = false
+        var budgetExhausted = false
+        var activeWorkerSuffix = IMAGE_WORKER_SUFFIX
         var abortedPhase: ImageGenPhase? = null
         var errorMessage = ""
+        var activeStageEtaKey: StageEtaKey? = null
 
         fun publishSteps() {
             onStepsUpdated(steps.toList())
@@ -573,19 +1099,39 @@ class HardwareLeaseScheduler(
                     leaseMachine.transitionTo(HardwareLeaseState.CANCELLED)
                     break
                 }
+                if (leaseMachine.isFaultLatched) {
+                    errorMessage = errorMessage.ifBlank {
+                        "Hardware lease latched in FAULT_RECONCILE (${leaseMachine.lastFaultReason})"
+                    }
+                    abortedPhase = ImageGenPhase.FAILED
+                    break
+                }
+                if (budget.isExhausted()) {
+                    budgetExhausted = true
+                    abortedPhase = ImageGenPhase.FAILED
+                    errorMessage = "Execution budget exhausted (${totalBudgetMs / 1000L} s limit reached)"
+                    leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+                    break
+                }
 
                 val stage = queue.removeFirst()
 
-                // Mandatory inter-stage Thermal & Battery Governor check BEFORE every stage transition.
-                // Evaluate pure hardware thermal/battery headroom (retriesUsed = 0) so authorized
-                // retry stages aren't falsely shed on a cool device; MAX_AUTO_RETRIES is enforced by the critic.
+                // Mandatory inter-stage Thermal & Battery Governor + Asymmetric 5 s Earned-Recovery Hysteresis Gate
+                // Single-snapshot reuse avoids back-to-back <1 ms getThermalHeadroom(30) rate-limit trips.
+                val nowMs = clockNs() / 1_000_000L
                 val thermalSnap = executor.readThermalAndBattery()
                 val thermalPolicy = ImageOrchestrator.evaluateThermalAndBatteryPolicy(
                     snapshot = thermalSnap,
                     retriesUsed = 0,
                 )
+                val gateDecision = if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
+                    val sample = executor.resolveThermalGateSample(nowMs, thermalSnap)
+                    thermalGate.evaluate(sample, nowMs = nowMs)
+                } else {
+                    ThermalGateDecision(allowHeavyStage = true)
+                }
 
-                if (thermalPolicy == ThermalRetryPolicy.DEFER_OVERHEATED) {
+                if (thermalPolicy == ThermalRetryPolicy.DEFER_OVERHEATED || !gateDecision.allowHeavyStage) {
                     if (stage.optionalSkippable) {
                         skippedIds += stage.stageId
                         upsertStep(stage, AgentStepStatus.DONE, detail = "Skipped (device warm)")
@@ -609,7 +1155,24 @@ class HardwareLeaseScheduler(
                     continue
                 }
 
-                upsertStep(stage, AgentStepStatus.RUNNING, progressFraction = 0.05f)
+                val stageTimeoutMs = budget.clampedStageTimeoutMs(stage.timeoutMs)
+                if (stageTimeoutMs <= 0L) {
+                    budgetExhausted = true
+                    abortedPhase = ImageGenPhase.FAILED
+                    errorMessage = "Execution budget exhausted (${totalBudgetMs / 1000L} s limit reached)"
+                    upsertStep(stage, AgentStepStatus.FAILED, detail = errorMessage)
+                    leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+                    break
+                }
+
+                val stageStartMs = clockNs() / 1_000_000L
+                val stageEtaKey = etaKeyFor(stage, blackboard)
+                activeStageEtaKey = stageEtaKey
+                val initialEta = StageEtaEstimator.formatEtaLabel(
+                    stageEtaEstimator.estimateRemainingMs(stageEtaKey, 0L, stageStartMs),
+                    isArabic = blackboard.isArabicUi,
+                )
+                upsertStep(stage, AgentStepStatus.RUNNING, detail = initialEta, progressFraction = 0.05f)
                 executedIds += stage.stageId
 
                 val directive: StageDirective = when (stage) {
@@ -619,29 +1182,75 @@ class HardwareLeaseScheduler(
                             executor.readMemAvailableMb() < stage.suspendEngineIfLowMemMb
                         if (lowMemSuspend && !engineSuspended) {
                             leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
-                            if (executor.suspendEngine(blackboard.isIncognito)) {
+                            val suspended = runCatching { executor.suspendEngine(blackboard.isIncognito) }.getOrDefault(false)
+                            if (suspended) {
                                 engineSuspended = true
+                                leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                            } else {
+                                leaseMachine.latchFaultReconcile("Low-memory suspend failed before ${stage.stageId}")
                             }
-                            leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
                         }
-                        val sink = StepProgressSink { detail, frac, preview ->
-                            upsertStep(stage, AgentStepStatus.RUNNING, detail, frac, preview)
+                        if (leaseMachine.isFaultLatched) {
+                            StageDirective.Abort(leaseMachine.lastFaultReason, ImageGenPhase.FAILED)
+                        } else {
+                            val sink = StepProgressSink { detail, frac, preview ->
+                                upsertStep(stage, AgentStepStatus.RUNNING, detail, frac, preview)
+                            }
+                            withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
+                                stage.execute(blackboard, sink)
+                            }
                         }
-                        withTimeout(stage.timeoutMs) { stage.execute(blackboard, sink) }
+                    }
+
+                    is AgentStage.CuaStepStage -> {
+                        val lowMemSuspend = !executor.defersSuspendAndMemCheckToService &&
+                            stage.suspendEngineIfLowMemMb > 0L &&
+                            executor.readMemAvailableMb() < stage.suspendEngineIfLowMemMb
+                        if (lowMemSuspend && !engineSuspended) {
+                            leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
+                            val suspended = runCatching { executor.suspendEngine(blackboard.isIncognito) }.getOrDefault(false)
+                            if (suspended) {
+                                engineSuspended = true
+                                leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                            } else {
+                                leaseMachine.latchFaultReconcile("Low-memory suspend failed before CUA stage ${stage.stageId}")
+                            }
+                        }
+                        if (leaseMachine.isFaultLatched) {
+                            StageDirective.Abort(leaseMachine.lastFaultReason, ImageGenPhase.FAILED)
+                        } else {
+                            val sink = StepProgressSink { detail, frac, preview ->
+                                upsertStep(stage, AgentStepStatus.RUNNING, detail, frac, preview)
+                            }
+                            withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
+                                stage.execute(blackboard, sink)
+                            }
+                        }
                     }
 
                     is AgentStage.LlmStage -> {
                         if (engineSuspended) {
                             leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                            executor.resumeEngine(blackboard.isIncognito)
-                            engineSuspended = false
-                            leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                            val resumed = runCatching { executor.resumeEngine(blackboard.isIncognito) }.getOrDefault(false)
+                            if (!resumed) {
+                                leaseMachine.latchFaultReconcile("Engine resume failed before ${stage.stageId}")
+                                StageDirective.Abort("Could not resume engine before ${stage.stageId}", ImageGenPhase.FAILED)
+                            } else {
+                                engineSuspended = false
+                                leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                                val msgs = stage.buildMessages(blackboard)
+                                val out = withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
+                                    executor.runLlmStage(stage, msgs, blackboard)
+                                }
+                                stage.onComplete(blackboard, out)
+                            }
+                        } else {
+                            val msgs = stage.buildMessages(blackboard)
+                            val out = withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
+                                executor.runLlmStage(stage, msgs, blackboard)
+                            }
+                            stage.onComplete(blackboard, out)
                         }
-                        val msgs = stage.buildMessages(blackboard)
-                        val out = withTimeout(stage.timeoutMs) {
-                            executor.runLlmStage(stage, msgs, blackboard)
-                        }
-                        stage.onComplete(blackboard, out)
                     }
 
                     is AgentStage.ImageT2iStage -> {
@@ -649,22 +1258,32 @@ class HardwareLeaseScheduler(
                         if (jobs.isEmpty()) {
                             StageDirective.Continue
                         } else {
+                            activeWorkerSuffix = IMAGE_WORKER_SUFFIX
+                            val jobKey = etaKeyFor(stage, blackboard, jobs.first())
+                            activeStageEtaKey = jobKey
                             runExclusiveEphemeral(
                                 stage = stage,
                                 workerProcessSuffix = IMAGE_WORKER_SUFFIX,
                                 isIncognito = blackboard.isIncognito,
                                 alreadySuspended = engineSuspended,
                                 markSuspended = { engineSuspended = it },
+                                budget = budget,
                                 onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
-                            ) {
-                                val results = withTimeout(stage.timeoutMs) {
+                            ) { remTimeoutMs ->
+                                val results = withTimeout(remTimeoutMs) {
                                     executor.runEphemeralImageBatch(jobs, blackboard) { slotIdx, step, total, rgb, _, _ ->
                                         val frac = ((slotIdx.toFloat() + (step.toFloat() / total.coerceAtLeast(1))) / jobs.size.coerceAtLeast(1))
                                             .coerceIn(0.05f, 0.95f)
+                                        val curMs = clockNs() / 1_000_000L
+                                        val etaTxt = StageEtaEstimator.formatEtaLabel(
+                                            stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
+                                            isArabic = blackboard.isArabicUi,
+                                        )
+                                        val detail = if (etaTxt.isNotBlank()) "Step $step/$total · $etaTxt" else "Step $step/$total"
                                         upsertStep(
                                             stage = stage,
                                             status = AgentStepStatus.RUNNING,
-                                            detail = "Step $step/$total",
+                                            detail = detail,
                                             progressFraction = frac,
                                             previewBytes = rgb,
                                         )
@@ -677,21 +1296,31 @@ class HardwareLeaseScheduler(
 
                     is AgentStage.ImageEditStage -> {
                         val job = stage.jobProvider(blackboard)
+                        activeWorkerSuffix = IMAGE_WORKER_SUFFIX
+                        val jobKey = etaKeyFor(stage, blackboard, job)
+                        activeStageEtaKey = jobKey
                         runExclusiveEphemeral(
                             stage = stage,
                             workerProcessSuffix = IMAGE_WORKER_SUFFIX,
                             isIncognito = blackboard.isIncognito,
                             alreadySuspended = engineSuspended,
                             markSuspended = { engineSuspended = it },
+                            budget = budget,
                             onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
-                        ) {
-                            val results = withTimeout(stage.timeoutMs) {
+                        ) { remTimeoutMs ->
+                            val results = withTimeout(remTimeoutMs) {
                                 executor.runEphemeralImageBatch(listOf(job), blackboard) { _, step, total, rgb, _, _ ->
                                     val frac = (step.toFloat() / total.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                                    val curMs = clockNs() / 1_000_000L
+                                    val etaTxt = StageEtaEstimator.formatEtaLabel(
+                                        stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
+                                        isArabic = blackboard.isArabicUi,
+                                    )
+                                    val detail = if (etaTxt.isNotBlank()) "Step $step/$total · $etaTxt" else "Step $step/$total"
                                     upsertStep(
                                         stage = stage,
                                         status = AgentStepStatus.RUNNING,
-                                        detail = "Step $step/$total",
+                                        detail = detail,
                                         progressFraction = frac,
                                         previewBytes = rgb,
                                     )
@@ -706,21 +1335,23 @@ class HardwareLeaseScheduler(
                     is AgentStage.ExtensibleNativeStage -> {
                         val args = stage.buildArgs(blackboard)
                         if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
+                            activeWorkerSuffix = stage.workerProcessSuffix
                             runExclusiveEphemeral(
                                 stage = stage,
                                 workerProcessSuffix = stage.workerProcessSuffix,
                                 isIncognito = blackboard.isIncognito,
                                 alreadySuspended = engineSuspended,
                                 markSuspended = { engineSuspended = it },
+                                budget = budget,
                                 onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
-                            ) {
-                                val res = withTimeout(stage.timeoutMs) {
+                            ) { remTimeoutMs ->
+                                val res = withTimeout(remTimeoutMs) {
                                     executor.runExtensibleNativeStage(stage, args, blackboard)
                                 }
                                 stage.onResult(blackboard, res)
                             }
                         } else {
-                            val res = withTimeout(stage.timeoutMs) {
+                            val res = withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
                                 executor.runExtensibleNativeStage(stage, args, blackboard)
                             }
                             stage.onResult(blackboard, res)
@@ -729,16 +1360,23 @@ class HardwareLeaseScheduler(
                 }
 
                 if (activeCancelled.get()) {
+                    activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
                     upsertStep(stage, AgentStepStatus.FAILED, detail = "Cancelled")
-                    leaseMachine.transitionTo(HardwareLeaseState.CANCELLED)
+                    if (!leaseMachine.isFaultLatched) {
+                        leaseMachine.transitionTo(HardwareLeaseState.CANCELLED)
+                    }
                     break
                 }
 
+                val stageEndMs = clockNs() / 1_000_000L
+                val stageDurMs = (stageEndMs - stageStartMs).coerceAtLeast(1L)
                 when (directive) {
                     StageDirective.Continue -> {
+                        activeStageEtaKey?.let { stageEtaEstimator.recordSuccess(it, stageDurMs, stageEndMs) }
                         upsertStep(stage, AgentStepStatus.DONE, progressFraction = 1.0f)
                     }
                     is StageDirective.SkipTo -> {
+                        activeStageEtaKey?.let { stageEtaEstimator.recordSuccess(it, stageDurMs, stageEndMs) }
                         upsertStep(stage, AgentStepStatus.DONE, progressFraction = 1.0f)
                         while (queue.isNotEmpty() && queue.first().stageId != directive.stageId) {
                             val dropped = queue.removeFirst()
@@ -746,53 +1384,78 @@ class HardwareLeaseScheduler(
                         }
                     }
                     is StageDirective.InsertNext -> {
+                        activeStageEtaKey?.let { stageEtaEstimator.recordSuccess(it, stageDurMs, stageEndMs) }
                         upsertStep(stage, AgentStepStatus.DONE, progressFraction = 1.0f)
                         queue.addFirst(directive.stage)
                     }
                     is StageDirective.InsertAllNext -> {
+                        activeStageEtaKey?.let { stageEtaEstimator.recordSuccess(it, stageDurMs, stageEndMs) }
                         upsertStep(stage, AgentStepStatus.DONE, progressFraction = 1.0f)
                         for (s in directive.stages.asReversed()) {
                             queue.addFirst(s)
                         }
                     }
                     is StageDirective.Abort -> {
+                        // Invalidate ETA bucket on failure so fast errors never corrupt ETA!
+                        activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
                         errorMessage = directive.reason
                         abortedPhase = directive.phase
                         blackboard.abortedReason = directive.reason
                         blackboard.abortedPhase = directive.phase
                         upsertStep(stage, AgentStepStatus.FAILED, detail = directive.reason)
-                        leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+                        if (!leaseMachine.isFaultLatched) {
+                            leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+                        }
                         break
                     }
                 }
             }
         } catch (ce: CancellationException) {
+            activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
             activeCancelled.set(true)
-            leaseMachine.transitionTo(HardwareLeaseState.CANCELLED)
+            if (!leaseMachine.isFaultLatched) {
+                leaseMachine.transitionTo(HardwareLeaseState.CANCELLED)
+            }
         } catch (t: Throwable) {
+            activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
             errorMessage = t.message ?: "Pipeline stage failed"
             abortedPhase = ImageGenPhase.FAILED
             blackboard.abortedReason = errorMessage
-            leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+            if (!leaseMachine.isFaultLatched) {
+                leaseMachine.transitionTo(HardwareLeaseState.FAILED)
+            }
         } finally {
-            // Mandatory cleanup: guarantee `:engine` resumes cleanly and lease returns to IDLE
+            // Mandatory fail-closed teardown: if worker PID death or engine resume is NOT confirmed,
+            // latch FAULT_RECONCILE instead of silently resetting to IDLE!
             if (engineSuspended) {
-                runCatching {
-                    if (leaseMachine.state == HardwareLeaseState.RUNNING_EPHEMERAL) {
-                        leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
-                    }
-                    executor.awaitEphemeralWorkerDeath(IMAGE_WORKER_SUFFIX)
+                if (leaseMachine.state == HardwareLeaseState.RUNNING_EPHEMERAL) {
+                    leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
+                }
+                val pidGone = runCatching { executor.awaitEphemeralWorkerDeath(activeWorkerSuffix) }.getOrDefault(false)
+                val resumed = if (pidGone) {
                     leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                    executor.resumeEngine(blackboard.isIncognito)
+                    runCatching { executor.resumeEngine(blackboard.isIncognito) }.getOrDefault(false)
+                } else {
+                    false
+                }
+                if (!pidGone || !resumed) {
+                    val reason = if (!pidGone) {
+                        "Ephemeral worker ($activeWorkerSuffix) PID death unconfirmed"
+                    } else {
+                        "Engine resume failed during teardown"
+                    }
+                    leaseMachine.latchFaultReconcile(reason)
                 }
                 engineSuspended = false
             }
+            // resetToIdle() is a strict no-op when latched in FAULT_RECONCILE!
             leaseMachine.resetToIdle()
             activeRunId.compareAndSet(runId, 0L)
         }
 
         val wasCancelled = activeCancelled.get()
-        val ok = !wasCancelled && !deferredThermal && errorMessage.isBlank()
+        val faultLatched = leaseMachine.isFaultLatched
+        val ok = !wasCancelled && !deferredThermal && !budgetExhausted && !faultLatched && errorMessage.isBlank()
         // Fail-closed disk hygiene: purge ALL tracked PNGs on abort/BlockUnsafe/cancel,
         // and purge any superseded self-heal draft PNGs on success (keeping only accepted outputs).
         if (!ok) {
@@ -814,8 +1477,10 @@ class HardwareLeaseScheduler(
             success = ok,
             cancelled = wasCancelled,
             deferredThermal = deferredThermal,
+            budgetExhausted = budgetExhausted,
+            faultReconcileLatched = faultLatched,
             abortedPhase = abortedPhase,
-            errorMessage = errorMessage,
+            errorMessage = errorMessage.ifBlank { if (faultLatched) leaseMachine.lastFaultReason else "" },
             steps = steps.toList(),
             leaseHistory = leaseMachine.history,
             executedStageIds = executedIds.toList(),
@@ -829,55 +1494,141 @@ class HardwareLeaseScheduler(
         isIncognito: Boolean,
         alreadySuspended: Boolean,
         markSuspended: (Boolean) -> Unit,
+        budget: NonRefundableExecutionBudget,
         onError: (String) -> StageDirective,
-        block: suspend () -> StageDirective,
+        block: suspend (remTimeoutMs: Long) -> StageDirective,
     ): StageDirective {
         if (!alreadySuspended) {
             leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
-            val suspended = executor.suspendEngine(isIncognito)
+            val suspended = runCatching { executor.suspendEngine(isIncognito) }.getOrDefault(false)
             if (!suspended) {
+                leaseMachine.latchFaultReconcile("Mid-suspend error before ${stage.stageId}")
                 return onError("Could not suspend Qwen4 engine cleanly before ephemeral stage")
+            }
+            val released = runCatching { executor.verifyEngineReleased() }.getOrDefault(false)
+            if (!released) {
+                leaseMachine.latchFaultReconcile("Engine release proof unconfirmed after suspend")
+                return onError("Engine hardware release proof not confirmed")
             }
             markSuspended(true)
         }
 
+        // Post-await freshness re-check: ALWAYS re-read fresh /proc/meminfo AFTER SUSPENDING completes!
         leaseMachine.transitionTo(HardwareLeaseState.VERIFYING_MEM_AVAIL)
         if (!executor.defersSuspendAndMemCheckToService) {
-            val memAvail = executor.readMemAvailableMb()
+            val freshPostSuspendMemAvail = executor.readMemAvailableMb()
+            lastPostSuspendMemAvailMb = freshPostSuspendMemAvail
             val memCheck = ImageHandoffLeasePolicy.evaluateMemAvailable(
-                memAvailMb = memAvail,
+                memAvailMb = freshPostSuspendMemAvail,
                 requiredImageMb = stage.requiredMemMb,
             )
             if (!memCheck.allowed) {
                 leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                executor.resumeEngine(isIncognito)
+                val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
                 markSuspended(false)
+                if (!resumed) {
+                    leaseMachine.latchFaultReconcile("Engine resume failed after low post-suspend memory abort")
+                    return onError("Engine resume failed after low-memory abort")
+                }
                 leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
                 return onError(memCheck.reason)
             }
         }
 
+        val remTimeoutMs = budget.clampedStageTimeoutMs(stage.timeoutMs)
+        if (remTimeoutMs <= 0L) {
+            leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
+            val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
+            markSuspended(false)
+            if (!resumed) {
+                leaseMachine.latchFaultReconcile("Engine resume failed after budget exhaustion")
+            } else {
+                leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+            }
+            return onError("Execution budget exhausted before ${stage.stageId}")
+        }
+
         leaseMachine.transitionTo(HardwareLeaseState.RUNNING_EPHEMERAL)
         return try {
-            block()
+            block(remTimeoutMs)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             onError(t.message ?: "Ephemeral worker crashed unexpectedly")
         } finally {
-            // Unconditionally wait for ephemeral PID death and resume `:engine` so lease never wedges!
+            // Fail-closed teardown: confirm BOTH worker PID death AND engine resume, else latch FAULT_RECONCILE!
             leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
-            runCatching { executor.awaitEphemeralWorkerDeath(workerProcessSuffix) }
-            leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-            runCatching { executor.resumeEngine(isIncognito) }
-            markSuspended(false)
-            leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+            val pidGone = runCatching { executor.awaitEphemeralWorkerDeath(workerProcessSuffix) }.getOrDefault(false)
+            if (!pidGone) {
+                markSuspended(false)
+                leaseMachine.latchFaultReconcile("Ephemeral worker ($workerProcessSuffix) PID death unconfirmed")
+            } else {
+                leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
+                val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
+                markSuspended(false)
+                if (!resumed) {
+                    leaseMachine.latchFaultReconcile("Engine resume failed after $workerProcessSuffix teardown")
+                } else {
+                    leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                }
+            }
         }
+    }
+
+    private fun etaKeyFor(
+        stage: AgentStage,
+        blackboard: PipelineBlackboard,
+        job: ImageRenderJob? = null,
+    ): StageEtaKey {
+        val modelId = (blackboard.extras["preferredImagePackId"] as? String)
+            ?.takeIf { it.isNotBlank() }
+            ?: (blackboard.extras["activeModelId"] as? String)?.takeIf { it.isNotBlank() }
+            ?: "default"
+        val resBucket = if (job != null) {
+            StageEtaKey.bucketResolution(job.width, job.height)
+        } else {
+            val (w, h) = ImageOrchestrator.dimensionsForAspectRatio(blackboard.aspectRatio)
+            StageEtaKey.bucketResolution(w, h)
+        }
+        val kind = when (stage) {
+            is AgentStage.LlmStage -> "llm:${stage.role.name.lowercase()}"
+            is AgentStage.NetworkCpuStage -> "cpu:${stage.stageId}"
+            is AgentStage.CuaStepStage -> "cua:${stage.stageId}"
+            is AgentStage.ImageT2iStage -> "image:t2i"
+            is AgentStage.ImageEditStage -> "image:edit"
+            is AgentStage.ExtensibleNativeStage -> "ext:${stage.workerProcessSuffix}"
+        }
+        return StageEtaKey(stageKind = kind, modelId = modelId, resBucket = resBucket)
     }
 
     companion object {
         const val MAX_BATCHED_IMAGE_SLOTS: Int = 2
         const val IMAGE_WORKER_SUFFIX: String = ":image"
+        const val DEFAULT_IMAGE_PIPELINE_BUDGET_MS: Long = 120_000L
+        const val DEFAULT_RESEARCH_ARTIFACT_BUDGET_MS: Long = 180_000L
+        const val DEFAULT_RECONCILE_MIN_MEM_MB: Long = 2_048L
+        const val DEFAULT_CUA_LOW_MEM_SUSPEND_MB: Long = 1_024L
+
+        private val _cpuVoiceLease = MutableStateFlow(CpuVoiceLeaseSnapshot())
+        val cpuVoiceLeaseSnapshot: StateFlow<CpuVoiceLeaseSnapshot> = _cpuVoiceLease.asStateFlow()
+
+        /**
+         * Registers or releases a non-evicting CPU voice activity telemetry lease (`LeaseRequirement.NONE`)
+         * for `libharmony_audio_engine.so` (`Audar-TTS` / `Cohere ASR`). Never evicts Qwen4 NPU.
+         */
+        fun recordCpuVoiceSessionActive(
+            active: Boolean,
+            threads: Int = 0,
+            clockMs: Long = defaultMonotonicClockMs(),
+        ) {
+            val safeThreads = if (active) threads.coerceIn(1, 8) else 0
+            _cpuVoiceLease.value = CpuVoiceLeaseSnapshot(
+                active = active,
+                threads = safeThreads,
+                leaseRequirement = LeaseRequirement.NONE,
+                updatedAtMs = clockMs,
+            )
+        }
 
         private fun badgeFor(req: LeaseRequirement): String = when (req) {
             LeaseRequirement.NONE -> "CPU/Web"

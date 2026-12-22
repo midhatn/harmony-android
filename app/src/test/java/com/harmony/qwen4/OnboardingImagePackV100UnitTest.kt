@@ -30,30 +30,32 @@ class OnboardingImagePackV100UnitTest {
     }
 
     @Test
-    fun defaultOnboardingSelectsOnlyQwen4WithOptionalImagePackUnchecked() {
+    fun defaultOnboardingProvisionsAllInOneSuiteIncludingBuiltInImageStudio() {
         val initial = HarmonyUiState()
-        assertFalse(
-            "Harmony Image Studio optional pack MUST be unchecked by default on first launch",
+        assertTrue(
+            "Harmony Image Studio MUST be built-in and enabled by default on first launch (#1707)",
             initial.onboardingIncludeImagePack,
         )
         assertEquals(EngramChoice.Q4_FAST, initial.onboardingEngram)
         assertTrue(initial.onboardingIncludeVision)
         assertTrue(initial.onboardingIncludeDflash2)
 
-        val coreBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals(5, coreBundle.size)
-        assertTrue("Default Qwen4 bundle must never bundle IMAGE_PACK automatically", coreBundle.none { it.role == ModelRole.IMAGE_PACK })
+        val allInOneBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
+        assertEquals(14, allInOneBundle.size)
+        assertTrue(
+            "Default All-In-One bundle MUST include built-in Ming Image Studio artifacts",
+            allInOneBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME },
+        )
 
-        val qwenBytes = coreBundle.sumOf { it.sizeBytes }
+        val coreOnlyBytes = allInOneBundle.filter { it.role != ModelRole.IMAGE_PACK }.sumOf { it.sizeBytes }
         val plan = ImageModelCatalog.computeOnboardingDownloadPlan(
-            qwen4BundleBytes = qwenBytes,
+            qwen4BundleBytes = coreOnlyBytes,
             includeImagePack = false,
         )
         assertFalse(plan.includeImagePack)
-        assertEquals(qwenBytes, plan.qwen4Bytes)
+        assertEquals(coreOnlyBytes, plan.qwen4Bytes)
         assertEquals(0L, plan.imagePackBytes)
-        assertEquals(qwenBytes, plan.totalBytes)
-        assertEquals("~21 GB", plan.totalSizeLabel)
+        assertEquals(coreOnlyBytes, plan.totalBytes)
         assertTrue(plan.requiresWifiWarningOnCellular)
         assertTrue(NetworkMonitor.shouldConfirmMobileDataDownload(NetworkStatus.CELLULAR_OR_METERED, plan.totalBytes))
 
@@ -75,7 +77,9 @@ class OnboardingImagePackV100UnitTest {
 
     @Test
     fun togglingOptionalImagePackDynamicallyUpdatesTotalGbCtaAndWifiThreshold() {
-        val coreBytes = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).sumOf { it.sizeBytes }
+        val coreBytes = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
+            .filter { it.role != ModelRole.IMAGE_PACK }
+            .sumOf { it.sizeBytes }
         val defaultPack = ImageModelCatalog.defaultOfficialPack()
         val expectedDelta = "+${ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes)}"
         val expectedCombined = "~${ImageModelCatalog.formatPackSizeGb(coreBytes + defaultPack.totalDiskBytes)}"
@@ -106,8 +110,8 @@ class OnboardingImagePackV100UnitTest {
             totalSizeLabel = planOn.totalSizeLabel,
             default21GbCta = ArabicStrings.downloadAndStart21GbCta,
         )
-        assertEquals("Download Qwen4 + Image Studio ($expectedCombined)", enCtaOn)
-        assertEquals("تحميل Qwen4 + استوديو الصور ($expectedCombined)", arCtaOn)
+        assertEquals("Set Up All-In-One Harmony ($expectedCombined)", enCtaOn)
+        assertEquals("إعداد هارموني المتكامل ($expectedCombined)", arCtaOn)
 
         // Prove sizing is strictly dynamic (not hardcoded) using a custom-sized pack (12.0 GB)
         val customPack = defaultPack.copy(
@@ -139,20 +143,14 @@ class OnboardingImagePackV100UnitTest {
         val arIg = ArabicStrings.imageGen
 
         assertEquals("Harmony Image Studio", enIg.onboardingImagePackTitle)
-        assertEquals("Optional", enIg.onboardingImagePackBadge)
-        assertEquals(
-            "Optional extra download — skip now and add anytime later after trying Qwen4!",
-            enIg.onboardingImagePackSubtitle,
-        )
+        assertEquals("Built-In", enIg.onboardingImagePackBadge)
+        assertTrue(enIg.onboardingImagePackSubtitle.contains("Built-in from Day 1"))
         assertTrue(enIg.onboardingImagePackSelectedHint.isNotBlank())
         assertTrue(enIg.modelsImageStudioSectionTitle.contains("Harmony Image Studio"))
 
         assertEquals("استوديو صور هارموني", arIg.onboardingImagePackTitle)
-        assertEquals("اختياري", arIg.onboardingImagePackBadge)
-        assertEquals(
-            "تنزيل إضافي اختياري — يمكنك تخطيه الآن وإضافته لاحقاً بعد تجربة Qwen4!",
-            arIg.onboardingImagePackSubtitle,
-        )
+        assertEquals("مدمج", arIg.onboardingImagePackBadge)
+        assertTrue(arIg.onboardingImagePackSubtitle.contains("مدمج"))
         assertTrue(OfflineTtsController.containsArabicScript(arIg.onboardingImagePackTitle))
         assertTrue(OfflineTtsController.containsArabicScript(arIg.onboardingImagePackSubtitle))
         assertTrue(OfflineTtsController.containsArabicScript(arIg.onboardingImagePackSelectedHint))
@@ -163,24 +161,23 @@ class OnboardingImagePackV100UnitTest {
 
         // Verify dynamic EN & AR network notices embed the exact combined size
         for (status in NetworkStatus.entries) {
-            val enNet = enIg.onboardingNetworkNotice(isArabic = false, status = status, totalSizeLabel = "~29.0 GB")
-            val arNet = arIg.onboardingNetworkNotice(isArabic = true, status = status, totalSizeLabel = "~29.0 GB")
-            assertTrue(enNet.contains("~29.0 GB"))
+            val enNet = enIg.onboardingNetworkNotice(isArabic = false, status = status, totalSizeLabel = "~39.4 GB")
+            val arNet = arIg.onboardingNetworkNotice(isArabic = true, status = status, totalSizeLabel = "~39.4 GB")
+            assertTrue(enNet.contains("~39.4 GB"))
             assertTrue(enNet.contains("Wi-Fi"))
-            assertTrue(arNet.contains("~29.0 GB"))
+            assertTrue(arNet.contains("~39.4 GB"))
             assertTrue(OfflineTtsController.containsArabicScript(arNet))
         }
         assertTrue(enIg.installPackWifiHintFor(false, "7.1 GB").contains("7.1 GB"))
         assertTrue(arIg.installPackWifiHintFor(true, "7.1 GB").contains("7.1 GB"))
         assertTrue(OfflineTtsController.containsArabicScript(arIg.installPackWifiHintFor(true, "7.1 GB")))
 
-        // Verify live wiring across HarmonyApp, ModelsScreen, and ImageGenComponents
+        // Verify live All-In-One wiring across HarmonyApp, ModelsScreen, and ImageGenComponents (zero optional-pack switch on Screen #1!)
         val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
-        assertTrue(appSrc.contains("ImageModelCatalog.computeOnboardingDownloadPlan("))
-        assertTrue(appSrc.contains("onboardingIncludeImagePack"))
-        assertTrue(appSrc.contains("setOnboardingIncludeImagePack("))
-        assertTrue(appSrc.contains("onboardingImagePackSubtitle"))
+        assertTrue(appSrc.contains("ModelCatalog.mergeBuiltInDayOneDefaults("))
+        assertTrue(appSrc.contains("onboardingImagePackTitle"))
         assertTrue(appSrc.contains("onboardingDownloadCta("))
+        assertFalse("Screen #1 must not expose an optional Image Studio toggle switch", appSrc.contains("setOnboardingIncludeImagePack("))
 
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
         assertTrue(modelsSrc.contains("modelsImageStudioSectionTitle"))
@@ -227,7 +224,7 @@ class OnboardingImagePackV100UnitTest {
         )
         val resolved = ImageModelCatalog.catalogArtifactsForPack(pack, catalog)
         assertEquals(2, resolved.size)
-        assertEquals(setOf(pack.ditFilename, "mllm_tokenizer.json"), resolved.map { it.filename }.toSet())
+        assertEquals(setOf(pack.ditFilename, pack.tokenizerFilename), resolved.map { it.filename }.toSet())
 
         // Verify IMAGE_PACK downloads route into models/image/ so Engine v1.5.0 probe_sibling_tokenizer finds mllm_tokenizer.json
         val workerSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt").readText()

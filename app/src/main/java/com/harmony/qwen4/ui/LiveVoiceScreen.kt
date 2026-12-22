@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -71,11 +73,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.harmony.qwen4.data.FeatureConsentType
+import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaEncoder
+import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.OfflineSpeechPolicy
+import com.harmony.qwen4.data.TtsVoiceQualityMode
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -103,7 +112,9 @@ fun LiveVoiceDialog(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val strings = LocalAppStrings.current
+    val aw = strings.audioWorkflow
     val isArabic = LocalIsArabic.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
 
@@ -112,7 +123,64 @@ fun LiveVoiceDialog(
     var showCaptions by rememberSaveable { mutableStateOf(true) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var showCameraConsentDialog by rememberSaveable { mutableStateOf(false) }
+    var showFullDuplexMicConsentDialog by rememberSaveable { mutableStateOf(false) }
     var lastHandledSpeechNonce by remember { mutableIntStateOf(state.liveSpeechDoneNonce) }
+
+    val fdSnap = state.fullDuplexSnapshot
+    val hasRecordAudioPermission: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            vm.startFullDuplexLiveVoice()
+        } else {
+            // Zero-friction fallback to zero-permission RecognizerIntent + SAF audio import
+            vm.markFullDuplexPermissionDeclined()
+            onToast(aw.fullDuplexFallbackNotice)
+        }
+    }
+
+    val requestOrStartFullDuplex: () -> Unit = {
+        when {
+            hasRecordAudioPermission() -> {
+                vm.startFullDuplexLiveVoice()
+            }
+            state.fullDuplexMicConsentAccepted -> {
+                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            else -> {
+                showFullDuplexMicConsentDialog = true
+            }
+        }
+    }
+
+    // Strict Google Play foreground-only mic & 12 GB RAM coexistence boundary:
+    // release AudioRecord + AEC + AudioTrack AND munmap audio .q4aud weights immediately on ON_STOP!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                vm.stopFullDuplexLiveVoice()
+                vm.releaseAudioNativeSession()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.stopFullDuplexLiveVoice()
+            vm.releaseAudioNativeSession()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (hasRecordAudioPermission()) {
+            vm.startFullDuplexLiveVoice()
+        } else if (!state.fullDuplexMicConsentAccepted) {
+            showFullDuplexMicConsentDialog = true
+        }
+    }
 
     val voiceAvailable = remember(context) {
         val probe = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -190,6 +258,17 @@ fun LiveVoiceDialog(
         }
     }
 
+    // Zero-RECORD_AUDIO-permission SAF audio note import (offline Cohere Transcribe 2.0 Nano EN/AR)
+    val liveAudioNotePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.stopSpeaking()
+            if (state.isGenerating) vm.abortGeneration()
+            vm.importAudioNoteUri(uri, autoSend = true) { msg -> onToast(msg) }
+        }
+    }
+
     val launchLiveCameraNow: () -> Unit = {
         vm.stopSpeaking()
         if (state.isGenerating) vm.abortGeneration()
@@ -217,14 +296,16 @@ fun LiveVoiceDialog(
     DisposableEffect(Unit) {
         vm.setLiveVoiceActive(true)
         onDispose {
+            vm.stopFullDuplexLiveVoice()
+            vm.releaseAudioNativeSession()
             vm.setLiveVoiceActive(false)
             vm.stopSpeaking()
         }
     }
 
-    // Hands-free auto-loop: once the last streamed sentence finishes speaking, breathe 350 ms then listen again
-    LaunchedEffect(state.liveSpeechDoneNonce, autoListen) {
-        if (state.liveSpeechDoneNonce > lastHandledSpeechNonce) {
+    // Hands-free auto-loop (half-duplex RecognizerIntent fallback only; Full-Duplex stays continuously live)
+    LaunchedEffect(state.liveSpeechDoneNonce, autoListen, fdSnap.usingFullDuplex) {
+        if (!fdSnap.usingFullDuplex && state.liveSpeechDoneNonce > lastHandledSpeechNonce) {
             lastHandledSpeechNonce = state.liveSpeechDoneNonce
             if (autoListen && !isListening && !state.isGenerating && voiceAvailable) {
                 delay(350L)
@@ -235,11 +316,13 @@ fun LiveVoiceDialog(
         }
     }
 
-    val isSpeakingNow = state.speakingMessageId != null
+    val isSpeakingNow = state.speakingMessageId != null ||
+        fdSnap.state == FullDuplexState.THINKING_AND_SPEAKING ||
+        fdSnap.state == FullDuplexState.TENTATIVE_BARGE_IN
     val orbState = when {
-        isListening -> LiveOrbState.LISTENING
+        isListening || fdSnap.state == FullDuplexState.USER_SPEAKING -> LiveOrbState.LISTENING
         isSpeakingNow -> LiveOrbState.SPEAKING
-        state.isGenerating -> LiveOrbState.THINKING
+        state.isGenerating || fdSnap.state == FullDuplexState.TRANSCRIBING -> LiveOrbState.THINKING
         else -> LiveOrbState.IDLE_PAUSED
     }
 
@@ -290,6 +373,8 @@ fun LiveVoiceDialog(
 
     Dialog(
         onDismissRequest = {
+            vm.stopFullDuplexLiveVoice()
+            vm.releaseAudioNativeSession()
             vm.stopSpeaking()
             if (state.isGenerating) vm.abortGeneration()
             onDismiss()
@@ -349,6 +434,78 @@ fun LiveVoiceDialog(
                         }
                     }
 
+                    // Import Audio / Voice Note (SAF audio/* — zero RECORD_AUDIO permission!)
+                    Surface(
+                        color = Color(0xFF14171F),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, Color(0xFF242834)),
+                        onClick = {
+                            runCatching {
+                                liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
+                            }.onFailure {
+                                onToast("Audio picker unavailable on this device")
+                            }
+                        },
+                    ) {
+                        Text(
+                            text = if (isArabic) "ملف صوتي" else "Audio Note",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF38BDF8),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+
+                    // Built-in synthetic voice persona cycler (6 consent-safe Audar-TTS voices: M1..M3, F1..F3)
+                    Surface(
+                        color = Color(0xFF14171F),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, Color(0xFF242834)),
+                        onClick = {
+                            val next = vm.cycleNeuralVoicePreset()
+                            onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
+                        },
+                    ) {
+                        Text(
+                            text = state.neuralVoicePreset.shortPill,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF6EE7B7),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        )
+                    }
+
+                    // Conversational 10-step Sway vs Studio 16-step quality pill
+                    val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
+                    Surface(
+                        color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF242834),
+                        ),
+                        onClick = {
+                            val next = if (isStudioMode) {
+                                TtsVoiceQualityMode.CONVERSATIONAL_10
+                            } else {
+                                TtsVoiceQualityMode.STUDIO_16
+                            }
+                            vm.setTtsVoiceQualityMode(next)
+                            onToast(
+                                if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
+                                else aw.voiceQualityConversational,
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = if (isStudioMode) "16-step" else "10-step",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        )
+                    }
+
                     // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x)
                     Surface(
                         color = Color(0xFF14171F),
@@ -384,6 +541,49 @@ fun LiveVoiceDialog(
                                 contentDescription = if (showCaptions) "Hide captions" else "Show captions",
                                 tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF64748B),
                                 modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Live Full-Duplex Barge-In + Hardware AEC status strip (or half-duplex fallback)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (fdSnap.usingFullDuplex) {
+                        Surface(
+                            color = Color(0xFF0F2922),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.55f)),
+                        ) {
+                            val aecLabel = if (fdSnap.aecActive) {
+                                " · ${aw.hardwareAecBadge} ${fdSnap.playbackSampleRateHz / 1000}kHz"
+                            } else {
+                                " · ${fdSnap.playbackSampleRateHz / 1000}kHz"
+                            }
+                            Text(
+                                text = "${aw.fullDuplexBadge}$aecLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF6EE7B7),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            )
+                        }
+                    } else if (fdSnap.permissionDeclinedFallback) {
+                        Surface(
+                            color = Color(0xFF14171F),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            onClick = { requestOrStartFullDuplex() },
+                        ) {
+                            Text(
+                                text = aw.fullDuplexFallbackNotice,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF94A3B8),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                             )
                         }
                     }
@@ -433,8 +633,12 @@ fun LiveVoiceDialog(
                                     .size(orbDiameter)
                                     .clip(CircleShape)
                                     .clickable {
-                                        autoListen = true
-                                        launchListening()
+                                        if (fdSnap.usingFullDuplex) {
+                                            vm.triggerFullDuplexManualOverride()
+                                        } else {
+                                            autoListen = true
+                                            launchListening()
+                                        }
                                     },
                             ) {
                                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -477,7 +681,11 @@ fun LiveVoiceDialog(
                             }
                             Spacer(Modifier.height(if (useTwoPane) 8.dp else 14.dp))
                             Text(
-                                text = statusText,
+                                text = if (fdSnap.usingFullDuplex && orbState == LiveOrbState.IDLE_PAUSED) {
+                                    aw.liveTapToInterruptOrSend
+                                } else {
+                                    statusText
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = Color(0xFFE2E8F0),
@@ -582,6 +790,8 @@ fun LiveVoiceDialog(
                                 shape = CircleShape,
                                 border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
                                 onClick = {
+                                    vm.stopFullDuplexLiveVoice()
+                                    vm.releaseAudioNativeSession()
                                     vm.stopSpeaking()
                                     if (state.isGenerating) vm.abortGeneration()
                                     onDismiss()
@@ -657,6 +867,39 @@ fun LiveVoiceDialog(
     }
 
     OfflineSpeechGateDialogs(controller = liveVoiceGate)
+
+    if (showFullDuplexMicConsentDialog) {
+        val (title, body, confirm, cancel) = strings.consentCopy(FeatureConsentType.FULL_DUPLEX_MIC)
+        AlertDialog(
+            onDismissRequest = {
+                showFullDuplexMicConsentDialog = false
+                vm.markFullDuplexPermissionDeclined()
+            },
+            title = { Text(title) },
+            text = { Text(body) },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showFullDuplexMicConsentDialog = false
+                        vm.markFullDuplexPermissionDeclined()
+                    },
+                ) {
+                    Text(cancel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showFullDuplexMicConsentDialog = false
+                        vm.acceptFullDuplexMicConsent()
+                        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                ) {
+                    Text(confirm)
+                }
+            },
+        )
+    }
 
     if (showCameraConsentDialog) {
         val (title, body, confirm, cancel) = strings.consentCopy(FeatureConsentType.CAMERA)

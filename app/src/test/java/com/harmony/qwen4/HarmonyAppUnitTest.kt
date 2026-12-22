@@ -1064,7 +1064,8 @@ class HarmonyAppUnitTest {
         assertEquals(101_119L, comp.sizeBytes)
         assertTrue(ModelCatalog.isAllowedDownloadUrl(comp.downloadUrl))
 
-        // Default 1-tap onboarding bundle must NEVER include ModelRole.OVERLAY across any EngramChoice
+        // Default 1-tap All-In-One onboarding bundle excludes optional Swift reasoning overlays while
+        // automatically including V6-B W2_LMHEAD (`lm_head_2bit_fwht128_v6b.q4sc`) across all EngramChoices
         for (choice in EngramChoice.entries) {
             val bundle = ModelCatalog.resolveOnboardingBundle(
                 catalog = ModelCatalog.defaultArtifacts,
@@ -1073,8 +1074,12 @@ class HarmonyAppUnitTest {
                 includeVision = true,
             )
             assertFalse(
-                "Onboarding bundle for $choice must exclude optional OVERLAY",
-                bundle.any { it.role == ModelRole.OVERLAY },
+                "Onboarding bundle for $choice must exclude optional Swift reasoning overlays",
+                bundle.any { it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true) },
+            )
+            assertTrue(
+                "Onboarding bundle for $choice must include recommended V6-B W2_LMHEAD overlay",
+                bundle.any { it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME },
             )
         }
 
@@ -1164,12 +1169,14 @@ class HarmonyAppUnitTest {
             prefixCacheRamSlots = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
             moeTopK = 16,
             prefillGpuShare = 55,
+            twoPassPrefillEnabled = false,
         )
         val planMissingJson12Gb = HarmonyEngineService.buildV11EnvPlan(baseCfg, memTotalMb = 11_800L)
         assertNull("Missing .q4sc.json must fail-closed to unset", planMissingJson12Gb[HarmonyEngineService.ENV_DENSE_OVERLAY])
         assertNull("Auto RAM slots (-1) must unset env for native auto", planMissingJson12Gb[HarmonyEngineService.ENV_PREFIX_CACHE_RAM_SLOTS])
         assertNull("12 GB phone must block Top-16 and unset HARMONY_MOE_TOP_K", planMissingJson12Gb[HarmonyEngineService.ENV_MOE_TOP_K])
         assertEquals("55", planMissingJson12Gb[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+        assertEquals("auto", planMissingJson12Gb[HarmonyEngineService.ENV_GPU_PASS_B])
 
         // Once companion .q4sc.json is present + 16 GB RAM + explicit RAM slots = 2 -> all env vars populated!
         q4scJson.writeText("""{"tensors":[]}""")
@@ -1182,6 +1189,7 @@ class HarmonyAppUnitTest {
         assertEquals("2", planReady16Gb[HarmonyEngineService.ENV_PREFIX_CACHE_RAM_SLOTS])
         assertEquals("16", planReady16Gb[HarmonyEngineService.ENV_MOE_TOP_K])
         assertEquals("65", planReady16Gb[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+        assertEquals("auto", planReady16Gb[HarmonyEngineService.ENV_GPU_PASS_B])
 
         // Explicit Disk-Only (0) passes "0" cleanly
         val planDiskOnly = HarmonyEngineService.buildV11EnvPlan(
@@ -1192,6 +1200,7 @@ class HarmonyAppUnitTest {
         assertEquals("0", planDiskOnly[HarmonyEngineService.ENV_PREFIX_CACHE_RAM_SLOTS])
         assertNull(planDiskOnly[HarmonyEngineService.ENV_MOE_TOP_K])
         assertEquals("0", planDiskOnly[HarmonyEngineService.ENV_PREFILL_GPU_SHARE])
+        assertEquals("0", planDiskOnly[HarmonyEngineService.ENV_GPU_PASS_B])
     }
 
     @Test
@@ -1341,30 +1350,39 @@ class HarmonyAppUnitTest {
         val dir = tempFolder.newFolder("migration_eval_test")
         val fV4 = LocalModelFile(File(dir, ModelCatalog.V4_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
         val fV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
+        val fV6 = LocalModelFile(File(dir, ModelCatalog.V6B_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
 
-        // Fresh install without local V4 -> no migration banner
+        // Fresh install without local legacy trunk -> no migration banner
         assertFalse(ModelCatalog.evaluateV4Migration(emptyList(), ModelCatalog.defaultArtifacts).showBanner)
 
-        // V4 installed against built-in default catalog (V5-A SHA not live yet) -> non-blocking V4-active notice
-        val preRelease = ModelCatalog.evaluateV4Migration(listOf(fV4), ModelCatalog.defaultArtifacts)
+        // V4 installed against v3.0.0 default catalog -> live 1-tap upgrade CTA to Harmony V6-B!
+        val v4ToV6 = ModelCatalog.evaluateV4Migration(listOf(fV4), ModelCatalog.defaultArtifacts)
+        assertTrue(v4ToV6.showBanner)
+        assertTrue(v4ToV6.v5aLiveDownloadable)
+        assertEquals(ModelCatalog.V4_TRUNK_FILENAME, v4ToV6.installedV4Filename)
+        assertEquals(ModelCatalog.V6B_TRUNK_FILENAME, v4ToV6.v5aArtifact?.filename)
+
+        // V5-A installed without V6-B -> also offers live 1-tap upgrade CTA to V6-B!
+        val v5ToV6 = ModelCatalog.evaluateV4Migration(listOf(fV5), ModelCatalog.defaultArtifacts)
+        assertTrue(v5ToV6.showBanner)
+        assertTrue(v5ToV6.v5aLiveDownloadable)
+        assertEquals(ModelCatalog.V5A_TRUNK_FILENAME, v5ToV6.installedV4Filename)
+        assertEquals(ModelCatalog.V6B_TRUNK_FILENAME, v5ToV6.v5aArtifact?.filename)
+
+        // Pre-release catalog with blank V6-B SHA -> non-blocking notice (not yet live downloadable)
+        val preReleaseCatalog = ModelCatalog.defaultArtifacts.map { art ->
+            if (art.filename == ModelCatalog.V6B_TRUNK_FILENAME) art.copy(sha256 = "") else art
+        }
+        val preRelease = ModelCatalog.evaluateV4Migration(listOf(fV4), preReleaseCatalog)
         assertTrue(preRelease.showBanner)
         assertFalse(preRelease.v5aLiveDownloadable)
-        assertEquals(ModelCatalog.V4_TRUNK_FILENAME, preRelease.installedV4Filename)
-
-        // V4 installed after manifest.json publishes V5-A 64-char SHA-256 -> live 1-tap upgrade CTA
-        val liveCatalog = ModelCatalog.defaultArtifacts.map { art ->
-            if (art.filename == ModelCatalog.V5A_TRUNK_FILENAME) art.copy(sha256 = "9".repeat(64)) else art
-        }
-        val liveReady = ModelCatalog.evaluateV4Migration(listOf(fV4), liveCatalog)
-        assertTrue(liveReady.showBanner)
-        assertTrue(liveReady.v5aLiveDownloadable)
-        assertEquals(ModelCatalog.V5A_TRUNK_FILENAME, liveReady.v5aArtifact?.filename)
 
         // User dismissed -> suppressed
-        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4), liveCatalog, dismissed = true).showBanner)
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4), ModelCatalog.defaultArtifacts, dismissed = true).showBanner)
 
-        // Already has V5-A installed alongside V4 -> suppressed
-        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4, fV5), liveCatalog).showBanner)
+        // Already has V6-B installed alongside V4/V5-A -> suppressed
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4, fV6), ModelCatalog.defaultArtifacts).showBanner)
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV5, fV6), ModelCatalog.defaultArtifacts).showBanner)
     }
 
     @Test

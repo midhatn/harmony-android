@@ -12,7 +12,7 @@ import kotlin.math.ceil
  * downloading the full 35B model only to hit `lmkd` OOM or slow CPU-only generation.
  */
 enum class HardwareCompatibilityTier(val wire: String) {
-    /** `>= 12 GB` physical RAM + Tier-1 Hexagon NPU (`SM8850` / `SM8845` / `SM8750`). Zero friction. */
+    /** `>= 12 GB` physical RAM + Tier-1 Hexagon NPU (`SM8975` / `SM8950` / `SM8850` / `SM8845` / `SM8835` / `SM8750` / future `SM89xx`/`SM9xxx`). Zero friction. */
     TIER1_READY("TIER1_READY"),
 
     /** `>= 12 GB` physical RAM + non-Tier-1 SoC (runs on ARM64 CPU; requires confirmation before 21 GB download). */
@@ -55,8 +55,12 @@ object HardwareCompatibility {
     const val ADVERTISED_MIN_RAM_GB: Int = 12
 
     fun isTier1Npu(tier: DspSkelExtractor.SupportTier): Boolean = when (tier) {
+        DspSkelExtractor.SupportTier.BETA_SM8975,
+        DspSkelExtractor.SupportTier.BETA_SM8950,
         DspSkelExtractor.SupportTier.VERIFIED_SM8850,
         DspSkelExtractor.SupportTier.BETA_SM8845,
+        DspSkelExtractor.SupportTier.BETA_SM8835,
+        DspSkelExtractor.SupportTier.BETA_FUTURE_FLAGSHIP,
         DspSkelExtractor.SupportTier.BETA_SM8750,
         -> true
         DspSkelExtractor.SupportTier.UNSUPPORTED -> false
@@ -136,8 +140,12 @@ object HardwareCompatibility {
         val syntheticProfile = DspSkelExtractor.SocProfile(
             tier = socTier,
             targetArch = when (socTier) {
+                DspSkelExtractor.SupportTier.BETA_SM8975,
+                DspSkelExtractor.SupportTier.BETA_SM8950,
                 DspSkelExtractor.SupportTier.VERIFIED_SM8850,
                 DspSkelExtractor.SupportTier.BETA_SM8845,
+                DspSkelExtractor.SupportTier.BETA_SM8835,
+                DspSkelExtractor.SupportTier.BETA_FUTURE_FLAGSHIP,
                 -> "v81"
                 DspSkelExtractor.SupportTier.BETA_SM8750 -> "v79"
                 DspSkelExtractor.SupportTier.UNSUPPORTED -> null

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -17,6 +18,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.harmony.app.cua.SideloadCuaController
+import com.harmony.qwen4.data.IncomingIntentParser
+import com.harmony.qwen4.data.ParsedIncomingEntry
 import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.ui.HarmonyApp
 import com.harmony.qwen4.ui.HarmonyTheme
@@ -67,6 +71,14 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.setUiForeground(true)
+        vm.refreshSideloadCuaState()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (SideloadCuaController.isSupported) {
+            SideloadCuaController.onDispatchTouchEvent(ev)
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onStop() {
@@ -77,7 +89,7 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            vm.onUiMemoryTrim()
+            vm.onUiMemoryTrim(level)
         }
     }
 
@@ -90,34 +102,62 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val action = intent?.action ?: return
         when (action) {
-            Intent.ACTION_PROCESS_TEXT -> {
-                val selected = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
-                if (selected.isNotBlank()) {
-                    vm.handleIncomingProcessText(selected)
-                }
-            }
-            Intent.ACTION_SEND -> {
-                val mime = intent.type.orEmpty().lowercase()
-                val streamUri = extractStreamUri(intent)
-                when {
-                    mime.startsWith("image/") && streamUri != null -> {
-                        vm.attachImageUri(streamUri)
-                    }
-                    mime.startsWith("video/") && streamUri != null -> {
-                        vm.attachVideoUri(streamUri)
-                    }
-                    streamUri != null -> {
-                        vm.attachDocumentUri(streamUri, mimeHint = mime)
-                    }
-                    mime.startsWith("text/") -> {
-                        intent.getStringExtra(Intent.EXTRA_TEXT)?.let { vm.handleIncomingShareText(it) }
-                    }
-                }
-            }
             HarmonyViewModel.SHORTCUT_NEW_CHAT,
             HarmonyViewModel.SHORTCUT_PHOTO_QA,
             HarmonyViewModel.SHORTCUT_TOGGLE_API,
-            -> vm.handleShortcutAction(action)
+            -> {
+                vm.handleShortcutAction(action)
+                return
+            }
+            Intent.ACTION_VIEW -> {
+                val dataUri = intent.data
+                if (dataUri != null && dataUri.scheme.equals("harmony-mcp", ignoreCase = true)) {
+                    vm.handleMcpPairDeepLink(dataUri.toString())
+                    return
+                }
+            }
+        }
+
+        val parsed = IncomingIntentParser.parse(
+            action = action,
+            mimeType = intent.type,
+            processText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT),
+            processTextReadOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true),
+            extraText = intent.getStringExtra(Intent.EXTRA_TEXT),
+            extraSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT),
+            singleUriString = extractStreamUri(intent)?.toString(),
+            multipleUriStrings = extractMultipleStreamUris(intent).map { it.toString() },
+            assistPackage = intent.getStringExtra(Intent.EXTRA_ASSIST_PACKAGE),
+            assistLaunchVoice = intent.getBooleanExtra("harmony_assist_voice", false),
+        )
+
+        when (parsed) {
+            is ParsedIncomingEntry.AssistEntry -> vm.handleAssistLaunch(
+                queryText = parsed.queryText,
+                assistPackage = parsed.assistPackage,
+                launchVoice = parsed.launchVoice,
+            )
+            is ParsedIncomingEntry.ProcessText -> vm.handleIncomingProcessText(parsed.promptText)
+            is ParsedIncomingEntry.SharedText -> {
+                val combined = if (parsed.subject.isNotBlank() && !parsed.text.contains(parsed.subject)) {
+                    "${parsed.subject}\n${parsed.text}".trim()
+                } else {
+                    parsed.text
+                }
+                if (combined.isNotBlank()) vm.handleIncomingShareText(combined)
+            }
+            is ParsedIncomingEntry.SharedMediaUris -> {
+                val mime = parsed.mimeType
+                for (uriStr in parsed.uriStrings) {
+                    val uri = Uri.parse(uriStr)
+                    when {
+                        mime.startsWith("image/") -> vm.attachImageUri(uri)
+                        mime.startsWith("video/") -> vm.attachVideoUri(uri)
+                        else -> vm.attachDocumentUri(uri, mimeHint = mime)
+                    }
+                }
+            }
+            ParsedIncomingEntry.Ignored -> Unit
         }
     }
 
@@ -128,5 +168,16 @@ class MainActivity : ComponentActivity() {
         } else {
             intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractMultipleStreamUris(intent: Intent): List<Uri> {
+        if (intent.action != Intent.ACTION_SEND_MULTIPLE) return emptyList()
+        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+        }
+        return list?.filterNotNull().orEmpty()
     }
 }

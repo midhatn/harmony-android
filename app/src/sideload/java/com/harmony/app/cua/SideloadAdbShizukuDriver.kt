@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.app.cua
+
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Result of a bounded sideload shell execution (`ADB_TLS` or `SHIZUKU`).
+ */
+data class SideloadShellResult(
+    val exitCode: Int,
+    val stdout: String = "",
+    val stderr: String = "",
+    val timedOut: Boolean = false,
+) {
+    val ok: Boolean get() = exitCode == 0 && !timedOut
+}
+
+/**
+ * Pure JVM-testable shell runner interface with bounded execution timeout and instant cancel.
+ */
+interface SideloadShellRunner {
+    fun run(command: List<String>, timeoutMs: Long = SideloadAdbShizukuDriver.DEFAULT_TIMEOUT_MS): SideloadShellResult
+    fun cancelActive()
+}
+
+/**
+ * Real Android `ProcessBuilder` runner enforcing strict bounded timeouts and immediate child
+ * destruction on kill switch (`app/src/sideload/` ONLY — NEVER compiled into Play AAB).
+ */
+class ProcessSideloadShellRunner : SideloadShellRunner {
+    private val activeProcess = AtomicReference<Process?>(null)
+
+    override fun run(command: List<String>, timeoutMs: Long): SideloadShellResult {
+        if (command.isEmpty()) return SideloadShellResult(exitCode = -1, stderr = "empty command")
+        if (!isAndroidRuntime()) {
+            return SideloadShellResult(exitCode = -1, stderr = "host_jvm_shell_disabled")
+        }
+        return try {
+            val proc = ProcessBuilder(command).redirectErrorStream(false).start()
+            activeProcess.set(proc)
+            val safeTimeout = timeoutMs.coerceIn(250L, 15_000L)
+            val finished = proc.waitFor(safeTimeout, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                activeProcess.compareAndSet(proc, null)
+                return SideloadShellResult(exitCode = -124, stderr = "command timed out", timedOut = true)
+            }
+            val out = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val err = BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { it.readText() }
+            activeProcess.compareAndSet(proc, null)
+            SideloadShellResult(exitCode = proc.exitValue(), stdout = out.trim(), stderr = err.trim())
+        } catch (t: Throwable) {
+            SideloadShellResult(exitCode = -1, stderr = t.message ?: t.javaClass.simpleName)
+        } finally {
+            activeProcess.set(null)
+        }
+    }
+
+    override fun cancelActive() {
+        val p = activeProcess.getAndSet(null)
+        runCatching { p?.destroyForcibly() }
+    }
+
+    private fun isAndroidRuntime(): Boolean {
+        val vendor = System.getProperty("java.vendor").orEmpty()
+        val vm = System.getProperty("java.vm.name").orEmpty()
+        return vendor.contains("Android", ignoreCase = true) || vm.contains("Dalvik", ignoreCase = true)
+    }
+}
+
+/**
+ * Real Sideload-Only ADB-TLS / Shizuku OS-wide CUA action driver (`AND-05`):
+ * - Executes strictly allowlisted `input tap/swipe/text/keyevent`, `uiautomator dump`, and
+ *   `am start` commands with strict metacharacter sanitization and bounded timeouts.
+ * - Supports instant cancel (`cancelImmediate()`) triggered by hardware touch kill switch.
+ * - Strictly isolated inside `app/src/sideload/` (ZERO classes compiled into Play flavor DEX).
+ */
+class SideloadAdbShizukuDriver(
+    override val backend: SideloadCuaBackend = SideloadCuaBackend.ADB_TLS,
+    private val shellRunner: SideloadShellRunner = ProcessSideloadShellRunner(),
+    private val screenWidthPxProvider: () -> Int = { 1080 },
+    private val screenHeightPxProvider: () -> Int = { 2400 },
+    private val adbEndpointProvider: () -> String = { "" },
+    private val commandTimeoutMs: Long = DEFAULT_TIMEOUT_MS,
+) : SideloadCuaExecutionDriver {
+
+    @Volatile
+    var lastProbeOutput: String = ""
+        private set
+
+    fun buildShellPrefix(): List<String> = when (backend) {
+        SideloadCuaBackend.ADB_TLS -> {
+            val ep = adbEndpointProvider().trim()
+            if (ep.isNotEmpty() && SAFE_ADB_ENDPOINT_RE.matches(ep)) {
+                listOf("adb", "-s", ep, "shell")
+            } else {
+                listOf("adb", "shell")
+            }
+        }
+        SideloadCuaBackend.SHIZUKU -> listOf("rish", "-c")
+        SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> listOf("sh", "-c")
+    }
+
+    fun buildWrappedCommand(deviceArgs: List<String>): List<String> {
+        val prefix = buildShellPrefix()
+        return if (prefix.last() == "-c") {
+            prefix + listOf(deviceArgs.joinToString(" "))
+        } else {
+            prefix + deviceArgs
+        }
+    }
+
+    override fun isBackendReady(): Boolean {
+        val probeCmd = when (backend) {
+            SideloadCuaBackend.ADB_TLS -> listOf("adb", "get-state")
+            SideloadCuaBackend.SHIZUKU -> buildWrappedCommand(listOf("id"))
+            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> listOf("true")
+        }
+        val res = shellRunner.run(probeCmd, timeoutMs = PROBE_TIMEOUT_MS)
+        lastProbeOutput = res.stdout.ifBlank { res.stderr }
+        return when (backend) {
+            SideloadCuaBackend.ADB_TLS -> res.ok && res.stdout.contains("device", ignoreCase = true)
+            SideloadCuaBackend.SHIZUKU -> res.ok && (res.stdout.contains("uid=2000") || res.stdout.contains("uid=0"))
+            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> res.ok
+        }
+    }
+
+    fun normToScreenPx(normX: Int, normY: Int): Pair<Int, Int> {
+        val w = screenWidthPxProvider().coerceIn(320, 4096)
+        val h = screenHeightPxProvider().coerceIn(480, 4096)
+        val px = ((normX.coerceIn(0, 1000).toLong() * (w - 1).toLong()) / 1000L).toInt()
+        val py = ((normY.coerceIn(0, 1000).toLong() * (h - 1).toLong()) / 1000L).toInt()
+        return px to py
+    }
+
+    fun tap(xPx: Int, yPx: Int): SideloadShellResult =
+        shellRunner.run(
+            buildWrappedCommand(listOf("input", "tap", xPx.coerceAtLeast(0).toString(), yPx.coerceAtLeast(0).toString())),
+            timeoutMs = commandTimeoutMs,
+        )
+
+    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 260): SideloadShellResult =
+        shellRunner.run(
+            buildWrappedCommand(
+                listOf(
+                    "input",
+                    "swipe",
+                    x1.coerceAtLeast(0).toString(),
+                    y1.coerceAtLeast(0).toString(),
+                    x2.coerceAtLeast(0).toString(),
+                    y2.coerceAtLeast(0).toString(),
+                    durationMs.coerceIn(50, 3000).toString(),
+                ),
+            ),
+            timeoutMs = commandTimeoutMs,
+        )
+
+    fun inputText(rawText: String): SideloadShellResult {
+        val sanitized = sanitizeInputText(rawText)
+        if (sanitized.isEmpty()) {
+            return SideloadShellResult(exitCode = -2, stderr = "empty or unsafe input text")
+        }
+        return shellRunner.run(
+            buildWrappedCommand(listOf("input", "text", sanitized)),
+            timeoutMs = commandTimeoutMs,
+        )
+    }
+
+    fun keyEvent(keyCode: Int): SideloadShellResult {
+        if (keyCode !in 0..512) {
+            return SideloadShellResult(exitCode = -2, stderr = "invalid keyevent code")
+        }
+        return shellRunner.run(
+            buildWrappedCommand(listOf("input", "keyevent", keyCode.toString())),
+            timeoutMs = commandTimeoutMs,
+        )
+    }
+
+    fun dumpUiHierarchy(): SideloadShellResult =
+        shellRunner.run(
+            buildWrappedCommand(listOf("uiautomator", "dump", "/dev/tty")),
+            timeoutMs = commandTimeoutMs,
+        )
+
+    fun launchActivity(componentOrPackage: String): SideloadShellResult {
+        val clean = componentOrPackage.trim()
+        if (!SAFE_COMPONENT_RE.matches(clean)) {
+            return SideloadShellResult(exitCode = -2, stderr = "unsafe component/package '$clean'")
+        }
+        val args = if (clean.contains('/')) {
+            listOf("am", "start", "-n", clean)
+        } else {
+            listOf("monkey", "-p", clean, "-c", "android.intent.category.LAUNCHER", "1")
+        }
+        return shellRunner.run(buildWrappedCommand(args), timeoutMs = commandTimeoutMs)
+    }
+
+    override fun dispatchAction(actionSummary: String, normX: Int, normY: Int): Boolean {
+        val lower = actionSummary.trim().lowercase()
+        val (px, py) = normToScreenPx(normX, normY)
+        val res = when {
+            lower.startsWith("swipe:") -> {
+                val parts = lower.removePrefix("swipe:").split(",")
+                if (parts.size >= 4) {
+                    val x1 = parts[0].trim().toIntOrNull() ?: px
+                    val y1 = parts[1].trim().toIntOrNull() ?: py
+                    val x2 = parts[2].trim().toIntOrNull() ?: px
+                    val y2 = parts[3].trim().toIntOrNull() ?: py
+                    val dur = parts.getOrNull(4)?.trim()?.toIntOrNull() ?: 260
+                    swipe(x1, y1, x2, y2, dur)
+                } else {
+                    tap(px, py)
+                }
+            }
+            lower.startsWith("text:") -> inputText(actionSummary.substringAfter(':'))
+            lower.startsWith("keyevent:") -> keyEvent(actionSummary.substringAfter(':').trim().toIntOrNull() ?: -1)
+            lower.startsWith("dump_ui") -> dumpUiHierarchy()
+            lower.startsWith("am_start:") -> launchActivity(actionSummary.substringAfter(':').trim())
+            else -> tap(px, py)
+        }
+        return res.ok
+    }
+
+    override fun cancelImmediate() {
+        shellRunner.cancelActive()
+    }
+
+    companion object {
+        const val DEFAULT_TIMEOUT_MS: Long = 5_000L
+        const val PROBE_TIMEOUT_MS: Long = 1_500L
+
+        private val SAFE_ADB_ENDPOINT_RE = Regex("""^(127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+):\d{2,5}$""")
+        private val SAFE_COMPONENT_RE = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+(/[A-Za-z0-9_.$]+)?$""")
+        private val SHELL_META_RE = Regex("""[;&|`$<>\\'"\n\r\t\u0000]""")
+
+        fun sanitizeInputText(raw: String, maxLen: Int = 256): String {
+            val stripped = SHELL_META_RE.replace(raw, "").trim().take(maxLen)
+            return stripped.replace(" ", "%s")
+        }
+    }
+}

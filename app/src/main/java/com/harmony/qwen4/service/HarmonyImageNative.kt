@@ -75,6 +75,24 @@ object HarmonyImageNative {
         callback: ImageProgressCallback?,
     ): Int
 
+    /**
+     * Additive `IMG-01` JNI export matching `src_img/q4_img_jni.c:nativeImageGenerateLayered` 1:1:
+     * generates decomposed transparent RGBA PNG layers via `Ming-Image-0.2-Design-Layer` (`MIT`).
+     */
+    @JvmStatic
+    external fun nativeImageGenerateLayered(
+        prompt: String,
+        refImagePath: String,
+        width: Int,
+        height: Int,
+        steps: Int,
+        seed: Long,
+        layerCount: Int,
+        outputRgba: Boolean,
+        outPngPath: String,
+        callback: ImageProgressCallback?,
+    ): Int
+
     @JvmStatic
     external fun nativeImageCancel()
 
@@ -126,6 +144,44 @@ object HarmonyImageNative {
             RC_UNSUPPORTED_SYMBOL
         } catch (t: Throwable) {
             nativeLoadError = t.message ?: "nativeImageGenerate failed"
+            RC_EXCEPTION
+        }
+    }
+
+    /**
+     * `UnsatisfiedLinkError`-safe wrapper around [nativeImageGenerateLayered] (`IMG-01`).
+     */
+    fun safeImageGenerateLayered(
+        prompt: String,
+        refImagePath: String,
+        width: Int,
+        height: Int,
+        steps: Int,
+        seed: Long,
+        layerCount: Int,
+        outputRgba: Boolean,
+        outPngPath: String,
+        callback: ImageProgressCallback?,
+    ): Int {
+        if (!isNativeLoaded) return RC_NOT_LOADED
+        return try {
+            nativeImageGenerateLayered(
+                prompt = prompt,
+                refImagePath = refImagePath,
+                width = width,
+                height = height,
+                steps = steps,
+                seed = seed,
+                layerCount = layerCount,
+                outputRgba = outputRgba,
+                outPngPath = outPngPath,
+                callback = callback,
+            )
+        } catch (t: UnsatisfiedLinkError) {
+            nativeLoadError = t.message ?: "nativeImageGenerateLayered symbol unavailable"
+            RC_UNSUPPORTED_SYMBOL
+        } catch (t: Throwable) {
+            nativeLoadError = t.message ?: "nativeImageGenerateLayered failed"
             RC_EXCEPTION
         }
     }

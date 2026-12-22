@@ -15,14 +15,35 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
+ * Adaptive temporal sampling plan for Qwen4-35B-A3B `Q4V1` 3D M-RoPE video QA.
+ */
+data class VideoSamplingPlan(
+    val frameCount: Int,
+    val durationMs: Long,
+    val timestampsUs: List<Long>,
+    val effectiveFps: Double,
+    val temporalGridT: Int,
+)
+
+/**
  * Encodes user-picked photos, full-resolution camera captures (with EXIF auto-rotation),
- * and 4-frame videos into bounded base64 JPEG data URIs matching Harmony's native C
- * `http_server.c` multimodal parser.
+ * and adaptive multi-frame videos (`4..16` even frames via `OPTION_CLOSEST` for real temporal
+ * motion QA) into bounded base64 JPEG data URIs matching Harmony's native C `http_server.c`
+ * multimodal parser.
  */
 object MediaEncoder {
 
     private const val CAMERA_CAPTURE_DIR = "camera_captures"
     private const val STALE_CAPTURE_AGE_MS = 10L * 60L * 1000L
+
+    const val MIN_VIDEO_FRAMES: Int = 4
+    const val MAX_VIDEO_FRAMES: Int = 16
+    const val VIDEO_FRAMES_FAST: Int = 8
+    const val VIDEO_FRAMES_BALANCED: Int = 12
+    const val VIDEO_FRAMES_DETAILED: Int = 16
+
+    const val FRAME_EXTRACT_PRIMARY_OPTION: Int = MediaMetadataRetriever.OPTION_CLOSEST
+    const val FRAME_EXTRACT_FALLBACK_OPTION: Int = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
 
     /**
      * Creates a scoped cache file inside `<cacheDir>/camera_captures/` for
@@ -116,25 +137,94 @@ object MediaEncoder {
         }
     }
 
-    suspend fun encodeVideo4Frames(context: Context, uri: Uri, maxDim: Int = 768): Result<MediaAttachment> =
+    /**
+     * Computes an adaptive even-count temporal sampling plan (`4..16` frames -> `grid_t = 2..8`)
+     * tailored to clip duration and [VisionPreset] (`FAST=8`, `BALANCED=12`, `DETAILED=16`, with
+     * short clips `< 2s` cleanly clamped to `4..8` even frames) and exact midpoint timestamps so
+     * effective `fps = frameCount / durationSec` aligns `Q4V1` `<t seconds>` tokens with wall-clock time.
+     */
+    fun computeAdaptiveVideoSamplingPlan(
+        durationMs: Long,
+        preset: VisionPreset = VisionPreset.BALANCED,
+    ): VideoSamplingPlan {
+        val safeDurMs = durationMs.coerceAtLeast(500L)
+        val presetTarget = when (preset) {
+            VisionPreset.FAST -> VIDEO_FRAMES_FAST
+            VisionPreset.BALANCED -> VIDEO_FRAMES_BALANCED
+            VisionPreset.DETAILED -> VIDEO_FRAMES_DETAILED
+        }
+        val rawFrames = when {
+            safeDurMs < 1_000L -> MIN_VIDEO_FRAMES
+            safeDurMs < 1_500L -> minOf(presetTarget, 6)
+            safeDurMs < 2_000L -> minOf(presetTarget, 8)
+            else -> presetTarget
+        }
+        val evenFrames = ((rawFrames / 2) * 2).coerceIn(MIN_VIDEO_FRAMES, MAX_VIDEO_FRAMES)
+        val durUs = safeDurMs * 1_000L
+        val timestampsUs = List(evenFrames) { idx ->
+            val frac = (idx + 0.5) / evenFrames.toDouble()
+            (durUs.toDouble() * frac).toLong().coerceIn(0L, durUs)
+        }
+        val effectiveFps = computeEffectiveVideoFps(evenFrames, safeDurMs)
+        return VideoSamplingPlan(
+            frameCount = evenFrames,
+            durationMs = safeDurMs,
+            timestampsUs = timestampsUs,
+            effectiveFps = effectiveFps,
+            temporalGridT = evenFrames / 2,
+        )
+    }
+
+    /**
+     * Computes true effective `fps = extractedFrameCount / durationSec` (bounded safely to
+     * `0.05..30.0` so short 16-frame clips up to 8+ fps and long 60s clips both keep accurate
+     * wall-clock midpoint timestamps `<t seconds>`).
+     */
+    fun computeEffectiveVideoFps(extractedFrameCount: Int, durationMs: Long): Double {
+        val count = extractedFrameCount.coerceAtLeast(1).toDouble()
+        val durationSec = durationMs.coerceAtLeast(500L).toDouble() / 1_000.0
+        return (count / durationSec).coerceIn(0.05, 30.0)
+    }
+
+    /**
+     * Extracts a frame at [timeUs] using [MediaMetadataRetriever.OPTION_CLOSEST] FIRST so real
+     * inter-frame motion across 2–5s GOP phone MP4s is preserved (never returning duplicate
+     * I-frames!), falling back to [MediaMetadataRetriever.OPTION_CLOSEST_SYNC] ONLY when
+     * `OPTION_CLOSEST` returns null on a malformed clip.
+     */
+    internal fun <T> extractFrameWithClosestFallback(
+        timeUs: Long,
+        decodeAt: (timeUs: Long, option: Int?) -> T?,
+    ): T? {
+        return decodeAt(timeUs, FRAME_EXTRACT_PRIMARY_OPTION)
+            ?: decodeAt(timeUs, FRAME_EXTRACT_FALLBACK_OPTION)
+            ?: decodeAt(timeUs, null)
+    }
+
+    suspend fun encodeVideoFrames(
+        context: Context,
+        uri: Uri,
+        preset: VisionPreset = VisionPreset.BALANCED,
+        maxDim: Int = preset.maxDim,
+    ): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull()
-                    ?.coerceAtLeast(1000L)
+                    ?.coerceAtLeast(500L)
                     ?: 4000L
-                val frameCount = 4
-                val uris = mutableListOf<String>()
-                for (i in 0 until frameCount) {
-                    val frac = (i + 0.5) / frameCount.toDouble()
-                    val timeUs = (durMs * 1000.0 * frac).toLong()
-                    val bmp = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        ?: retriever.getFrameAtTime(timeUs)
+                val plan = computeAdaptiveVideoSamplingPlan(durMs, preset)
+                val jpegQuality = if (plan.frameCount >= 12) 78 else 80
+                val uris = ArrayList<String>(plan.frameCount)
+                for (timeUs in plan.timestampsUs) {
+                    val bmp = extractFrameWithClosestFallback(timeUs) { ts, opt ->
+                        if (opt != null) retriever.getFrameAtTime(ts, opt) else retriever.getFrameAtTime(ts)
+                    }
                     if (bmp != null) {
                         val scaled = scaleBitmap(bmp, maxDim)
-                        uris += bitmapToJpegDataUri(scaled, quality = 80)
+                        uris += bitmapToJpegDataUri(scaled, quality = jpegQuality)
                         if (scaled !== bmp) scaled.recycle()
                         bmp.recycle()
                     }
@@ -142,7 +232,7 @@ object MediaEncoder {
                 if (uris.isEmpty()) {
                     return@withContext Result.failure(IllegalStateException("Could not extract video frames"))
                 }
-                val fps = (uris.size.toDouble() / (durMs / 1000.0)).coerceIn(0.25, 4.0)
+                val fps = computeEffectiveVideoFps(uris.size, plan.durationMs)
                 Result.success(
                     MediaAttachment(
                         kind = MediaAttachment.Kind.VIDEO,
@@ -157,6 +247,13 @@ object MediaEncoder {
                 runCatching { retriever.release() }
             }
         }
+
+    suspend fun encodeVideo4Frames(
+        context: Context,
+        uri: Uri,
+        maxDim: Int = 768,
+        preset: VisionPreset = VisionPreset.BALANCED,
+    ): Result<MediaAttachment> = encodeVideoFrames(context, uri, preset = preset, maxDim = maxDim)
 
     suspend fun encodeBitmap(bitmap: Bitmap, label: String = "Photo", maxDim: Int = 1024): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {

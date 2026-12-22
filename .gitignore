@@ -10,10 +10,12 @@ app/build/
 local.properties
 captures/
 
-# Compiled native / Hexagon DSP blobs (staged via scripts/fetch_engine.{sh,ps1})
+# Compiled native / Hexagon DSP / Day-One Waraqa OCR blobs (staged via scripts/fetch_engine.{sh,ps1})
 app/src/main/jniLibs/
 app/src/main/assets/hexagon/
+app/src/main/assets/waraqa/*.q4ocr
 *.so
+*.q4ocr
 
 # Packaged Android binaries & release signing keys
 *.apk

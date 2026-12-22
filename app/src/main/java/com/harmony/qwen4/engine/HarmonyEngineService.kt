@@ -10,9 +10,11 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,8 +29,11 @@ import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
+import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.Q4pcCacheManager
 import com.harmony.qwen4.service.HarmonyImageService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -95,6 +100,9 @@ class HarmonyEngineService : Service() {
     private var keepLoaded: Boolean = false
 
     @Volatile
+    private var apiHubKeepAwake: Boolean = false
+
+    @Volatile
     private var attachedExternal: Boolean = false
 
     @Volatile
@@ -102,6 +110,7 @@ class HarmonyEngineService : Service() {
 
     private var lastNotifTitle: String = ""
     private var lastNotifText: String = ""
+    private var lastNotifProgress: AgentNotificationProgress? = null
 
     private val healthClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(400, TimeUnit.MILLISECONDS)
@@ -139,6 +148,17 @@ class HarmonyEngineService : Service() {
                 cancelActiveImageHandoff()
                 return START_NOT_STICKY
             }
+            ACTION_SET_API_HUB_KEEP_AWAKE -> {
+                val enabled = intent.getBooleanExtra(EXTRA_API_HUB_KEEP_AWAKE, false)
+                apiHubKeepAwake = enabled
+                val running = HarmonyNative.safeIsRunning() || attachedExternal
+                syncPowerLocks(
+                    busy = if (running) HarmonyNative.safeIsBusy() else false,
+                    lanMode = activeBindHost != "127.0.0.1",
+                    engineRunning = running,
+                )
+                return START_NOT_STICKY
+            }
             ACTION_START, null -> {
                 val cfg = StartConfig.fromIntent(intent, this)
                 lastStartConfig = cfg
@@ -146,11 +166,13 @@ class HarmonyEngineService : Service() {
                 activeBindHost = cfg.bindHost
                 activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
                 keepLoaded = cfg.keepEngineLoaded
+                apiHubKeepAwake = intent?.getBooleanExtra(EXTRA_API_HUB_KEEP_AWAKE, false) ?: false
                 lastError = ""
 
                 enterForeground(
                     title = "Harmony Engine Starting…",
                     text = "1/4 Preparing NPU runtime • ${cfg.bindHost}:${cfg.port}/v1",
+                    progress = AgentNotificationProgress(currentStep = 1, totalSteps = 4, stageLabel = "Preparing NPU runtime"),
                 )
                 launchEngine(cfg)
             }
@@ -244,15 +266,36 @@ class HarmonyEngineService : Service() {
             updateNotificationIfChanged(
                 title = "Loading $activeModelLabel…",
                 text = "3/4 Loading Qwen4 weights… (${preflight.recommendedRamBudgetMb} MiB budget)",
+                progress = AgentNotificationProgress(currentStep = 3, totalSteps = 4, stageLabel = "Loading weights"),
             )
             broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
 
             attachedExternal = false
+            // Android 16 FGS-only Q4PC maintenance: migrate legacy cacheDir/q4state -> noBackupFilesDir/q4pc_v2,
+            // sweep orphan *.tmp & >14d TTL entries, and enforce StatFs backpressure before engine startup.
+            runCatching { Q4pcCacheManager.migrateAndCleanLegacyCaches(noBackupFilesDir, cacheDir) }
+            val (availBytes, totalBytes) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
+            var effectiveCfg = cfg
             if (cfg.stateCacheEnabled && cfg.stateCacheDir.isNotBlank()) {
-                runCatching { File(cfg.stateCacheDir).mkdirs() }
+                val stateDirFile = File(cfg.stateCacheDir)
+                val maint = runCatching {
+                    Q4pcCacheManager.maintainCacheDir(
+                        q4pcDir = stateDirFile,
+                        availableBytes = availBytes,
+                        totalStorageBytes = totalBytes,
+                    )
+                }.getOrNull()
+                if (maint?.pauseDiskWrites == true) {
+                    effectiveCfg = cfg.copy(stateCacheEnabled = false, stateCacheDir = "")
+                } else {
+                    runCatching { stateDirFile.mkdirs() }
+                    val effectiveMaxMb = maint?.let { (it.effectiveCapBytes / (1024L * 1024L)).toInt() }
+                        ?.takeIf { it > 0 } ?: cfg.stateCacheMaxMb
+                    effectiveCfg = cfg.copy(stateCacheMaxMb = minOf(cfg.stateCacheMaxMb, effectiveMaxMb))
+                }
             }
             // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
-            applyV11Environment(cfg, memInfo.memTotalMb)
+            applyV11Environment(effectiveCfg, memInfo.memTotalMb)
             val rc = HarmonyNative.safeStartServer(
                 modelPath = modelFile.absolutePath,
                 engramPath = cfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
@@ -355,6 +398,14 @@ class HarmonyEngineService : Service() {
                     // 15-minute Idle Auto-Unload (monotonic clock, immune to NTP/timezone jumps)
                     val idleElapsedMs = SystemClock.elapsedRealtime() - lastActivityElapsedMs
                     if (!keepLoaded && !busy && idleElapsedMs >= IDLE_AUTO_UNLOAD_MS) {
+                        runCatching {
+                            val (availB, totalB) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
+                            Q4pcCacheManager.maintainCacheDir(
+                                q4pcDir = Q4pcCacheManager.canonicalCacheDir(this@HarmonyEngineService),
+                                availableBytes = availB,
+                                totalStorageBytes = totalB,
+                            )
+                        }
                         lastError = "Idle 15 min: unloaded model to free RAM (auto-reloads on next prompt)."
                         stopEngineAndSelf()
                         break
@@ -390,8 +441,35 @@ class HarmonyEngineService : Service() {
         }
     }
 
-    private fun syncPowerLocks(busy: Boolean, lanMode: Boolean) {
-        if (busy) {
+    private fun isDeviceCharging(): Boolean {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        if (bm != null) {
+            val chargingFlag = runCatching { bm.isCharging }.getOrNull()
+            if (chargingFlag != null) return chargingFlag
+        }
+        val batteryIntent = runCatching {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull() ?: return false
+        val status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val plugged = batteryIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL ||
+            plugged != 0
+    }
+
+    private fun syncPowerLocks(
+        busy: Boolean,
+        lanMode: Boolean,
+        engineRunning: Boolean = true,
+        charging: Boolean = isDeviceCharging(),
+    ) {
+        val holdWake = ApiHubConfig.shouldHoldPartialWakeLock(
+            engineRunning = engineRunning,
+            apiHubKeepAwakeEnabled = apiHubKeepAwake,
+            isBusy = busy,
+            isCharging = charging,
+        )
+        if (holdWake) {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
                 wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::InferenceWake")?.apply {
@@ -513,7 +591,7 @@ class HarmonyEngineService : Service() {
         val ditPath = intent.getStringExtra(EXTRA_IMAGE_DIT_PATH).orEmpty()
         val tePath = intent.getStringExtra(EXTRA_IMAGE_TE_PATH).orEmpty()
         val vaePath = intent.getStringExtra(EXTRA_IMAGE_VAE_PATH).orEmpty()
-        val modelLabel = intent.getStringExtra(EXTRA_IMAGE_MODEL_LABEL).orEmpty().ifBlank { "FLUX.2-klein-4B" }
+        val modelLabel = intent.getStringExtra(EXTRA_IMAGE_MODEL_LABEL).orEmpty().ifBlank { "Ming-Image-0.2-Design" }
         val width = intent.getIntExtra(EXTRA_IMAGE_WIDTH, 1024)
         val height = intent.getIntExtra(EXTRA_IMAGE_HEIGHT, 1024)
         val steps = intent.getIntExtra(EXTRA_IMAGE_STEPS, 4)
@@ -557,6 +635,16 @@ class HarmonyEngineService : Service() {
 
                 // Step 1: Suspend `:engine` cleanly if Qwen4 is currently running
                 if (hadLiveEngine) {
+                    if (!isIncognito) {
+                        runCatching {
+                            val (availB, totalB) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
+                            Q4pcCacheManager.maintainCacheDir(
+                                q4pcDir = Q4pcCacheManager.canonicalCacheDir(this@HarmonyEngineService),
+                                availableBytes = availB,
+                                totalStorageBytes = totalB,
+                            )
+                        }
+                    }
                     lease.transitionTo(HardwareLeaseState.SUSPENDING)
                     recordProcessBreadcrumb("phase=SUSPENDING;incog=$isIncognito")
                     broadcastImageProgress(jobId, ImageHandoffPhase.SUSPENDING_ENGINE.wire, 0, steps)
@@ -587,7 +675,11 @@ class HarmonyEngineService : Service() {
                     lease.transitionTo(HardwareLeaseState.RUNNING_EPHEMERAL)
                     recordProcessBreadcrumb("phase=RUNNING_EPHEMERAL;mem=${mem.memAvailMb}")
                     broadcastImageProgress(jobId, ImageHandoffPhase.RUNNING_IMAGE.wire, 0, steps)
-                    updateNotificationIfChanged("Creating image…", "Step 0/$steps")
+                    updateNotificationIfChanged(
+                        title = "Creating image…",
+                        text = "Step 0/$steps",
+                        progress = AgentNotificationProgress(currentStep = 0, totalSteps = steps.coerceAtLeast(1), stageLabel = "Image"),
+                    )
 
                     val connected = CompletableDeferred<IBinder?>()
                     val resultBundleDeferred = CompletableDeferred<Bundle?>()
@@ -604,7 +696,11 @@ class HarmonyEngineService : Service() {
                                     val preview = d.getByteArray(HarmonyImageService.KEY_PREVIEW_RGB)
                                     val pw = d.getInt(HarmonyImageService.KEY_PREVIEW_WIDTH, 0)
                                     val ph = d.getInt(HarmonyImageService.KEY_PREVIEW_HEIGHT, 0)
-                                    updateNotificationIfChanged("Creating image…", "Step $step/$total")
+                                    updateNotificationIfChanged(
+                                        title = "Creating image…",
+                                        text = "Step $step/$total",
+                                        progress = AgentNotificationProgress(currentStep = step, totalSteps = total, stageLabel = "Image"),
+                                    )
                                     broadcastImageProgress(
                                         jobId = jobId,
                                         phase = ImageHandoffPhase.RUNNING_IMAGE.wire,
@@ -713,7 +809,11 @@ class HarmonyEngineService : Service() {
                     lease.transitionTo(HardwareLeaseState.RESUMING)
                     recordProcessBreadcrumb("phase=RESUMING_ENGINE")
                     broadcastImageProgress(jobId, ImageHandoffPhase.RESUMING_ENGINE.wire, steps, steps)
-                    updateNotificationIfChanged("Resuming Qwen4…", "Restoring conversation state…")
+                    updateNotificationIfChanged(
+                        title = "Resuming Qwen4…",
+                        text = "Restoring conversation state…",
+                        progress = AgentNotificationProgress(currentStep = 0, totalSteps = 0, stageLabel = "Resuming", indeterminate = true),
+                    )
                     if (usedNativeSuspend) {
                         var resumed = false
                         for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
@@ -818,6 +918,7 @@ class HarmonyEngineService : Service() {
     }
 
     private fun stopEngineAndSelf() {
+        apiHubKeepAwake = false
         monitorJob?.cancel()
         startJob?.cancel()
         releaseWakeLock()
@@ -834,6 +935,7 @@ class HarmonyEngineService : Service() {
     }
 
     override fun onDestroy() {
+        apiHubKeepAwake = false
         monitorJob?.cancel()
         startJob?.cancel()
         probeJob?.cancel()
@@ -860,10 +962,15 @@ class HarmonyEngineService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun enterForeground(title: String, text: String) {
+    private fun enterForeground(
+        title: String,
+        text: String,
+        progress: AgentNotificationProgress? = null,
+    ) {
         lastNotifTitle = title
         lastNotifText = text
-        val notif = buildNotification(title, text)
+        lastNotifProgress = progress
+        val notif = buildNotification(title, text, progress)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -871,15 +978,24 @@ class HarmonyEngineService : Service() {
         }
     }
 
-    private fun updateNotificationIfChanged(title: String, text: String) {
-        if (title == lastNotifTitle && text == lastNotifText) return
+    private fun updateNotificationIfChanged(
+        title: String,
+        text: String,
+        progress: AgentNotificationProgress? = null,
+    ) {
+        if (title == lastNotifTitle && text == lastNotifText && progress == lastNotifProgress) return
         lastNotifTitle = title
         lastNotifText = text
+        lastNotifProgress = progress
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification(title, text))
+        nm.notify(NOTIF_ID, buildNotification(title, text, progress))
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    private fun buildNotification(
+        title: String,
+        text: String,
+        progress: AgentNotificationProgress? = null,
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -896,16 +1012,17 @@ class HarmonyEngineService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_tile_harmony)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, "Stop & Unload", stopIntent)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
+        return Android16NotificationProgressCompat.buildEngineNotification(
+            context = this,
+            channelId = CHANNEL_ID,
+            smallIconRes = R.drawable.ic_tile_harmony,
+            title = title,
+            text = text,
+            openIntent = openIntent,
+            stopActionLabel = "Stop & Unload",
+            stopIntent = stopIntent,
+            progress = progress,
+        )
     }
 
     private fun broadcastState(
@@ -957,6 +1074,7 @@ class HarmonyEngineService : Service() {
         val keepEngineLoaded: Boolean = false,
         val forceCpuFallback: Boolean = false,
         val denseOverlayPath: String = "",
+        val lmHeadW2Path: String = "",
         val prefixCacheRamSlots: Int = HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
         val moeTopK: Int = HarmonyPreferences.DEFAULT_MOE_TOP_K,
         val prefillGpuShare: Int = HarmonyPreferences.DEFAULT_PREFILL_GPU_SHARE,
@@ -969,16 +1087,23 @@ class HarmonyEngineService : Service() {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
                 val baseDir = File(context.noBackupFilesDir, "models")
-                val defaultModel = File(baseDir, "Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
+                val defaultModel = File(baseDir, "Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
+                    ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "V4_fitq_10g_base.q4rm").absolutePath
                 val defaultTok = File(baseDir, "tokenizer.q4t").absolutePath
                 val defaultEngram = File(baseDir, "engram_page4k_q4.q4e2").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "engram_page4k_i8.q4e2").absolutePath
-                val defaultDflash = File(baseDir, "dflash2_harmony_v5_ac_swift_w4q8.q4d").takeIf { it.isFile }?.absolutePath
+                val defaultDflash = File(baseDir, ModelCatalog.V6B_DFLASH2_FILENAME).takeIf { it.isFile }?.absolutePath
+                    ?: File(baseDir, ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME).takeIf { it.isFile }?.absolutePath
+                    ?: File(baseDir, "dflash2_harmony_v5_ac_swift_w4q8.q4d").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "dflash2_oceanz_hvx_w4q8.q4d").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "dflash2_hvx_w4q8.q4d").absolutePath
                 val defaultVision = File(baseDir, "qwen4_vision_q8.q4v").absolutePath
+                val defaultLmHeadW2 = File(baseDir, ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME)
+                    .takeIf { ModelRepository.isOverlayReady(it) }
+                    ?.absolutePath
+                    ?: ""
 
                 return StartConfig(
                     modelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel,
@@ -997,6 +1122,7 @@ class HarmonyEngineService : Service() {
                     keepEngineLoaded = intent?.getBooleanExtra(EXTRA_KEEP_LOADED, false) ?: false,
                     forceCpuFallback = intent?.getBooleanExtra(EXTRA_FORCE_CPU, false) ?: false,
                     denseOverlayPath = intent?.getStringExtra(EXTRA_DENSE_OVERLAY_PATH) ?: "",
+                    lmHeadW2Path = intent?.getStringExtra(EXTRA_LM_HEAD_W2_PATH) ?: defaultLmHeadW2,
                     prefixCacheRamSlots = HarmonyPreferences.clampPrefixCacheRamSlots(
                         intent?.getIntExtra(EXTRA_PREFIX_CACHE_RAM_SLOTS, HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO)
                             ?: HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO,
@@ -1047,7 +1173,15 @@ class HarmonyEngineService : Service() {
         const val ACTION_CANCEL_IMAGE_GENERATION = "com.harmony.qwen4.action.CANCEL_IMAGE_GENERATION"
         const val ACTION_RUN_EPHEMERAL_STAGE = "com.harmony.qwen4.action.RUN_EPHEMERAL_STAGE"
         const val ACTION_CANCEL_EPHEMERAL_STAGE = "com.harmony.qwen4.action.CANCEL_EPHEMERAL_STAGE"
+        const val ACTION_SET_API_HUB_KEEP_AWAKE = "com.harmony.qwen4.action.SET_API_HUB_KEEP_AWAKE"
+        const val EXTRA_API_HUB_KEEP_AWAKE = "extra_api_hub_keep_awake"
         const val ACTION_ENGINE_STATE_BROADCAST = "com.harmony.qwen4.action.ENGINE_STATE"
+
+        fun buildSetApiHubKeepAwakeIntent(context: Context, enabled: Boolean): Intent =
+            Intent(context, HarmonyEngineService::class.java).apply {
+                action = ACTION_SET_API_HUB_KEEP_AWAKE
+                putExtra(EXTRA_API_HUB_KEEP_AWAKE, enabled)
+            }
         const val ACTION_PROBE_RESULT_BROADCAST = "com.harmony.qwen4.action.PROBE_RESULT"
         const val ACTION_IMAGE_GEN_PROGRESS_BROADCAST = "com.harmony.qwen4.action.IMAGE_GEN_PROGRESS"
         const val ACTION_IMAGE_GEN_RESULT_BROADCAST = "com.harmony.qwen4.action.IMAGE_GEN_RESULT"
@@ -1125,6 +1259,7 @@ class HarmonyEngineService : Service() {
         const val EXTRA_KEEP_LOADED = "extra_keep_loaded"
         const val EXTRA_FORCE_CPU = "extra_force_cpu"
         const val EXTRA_DENSE_OVERLAY_PATH = "extra_dense_overlay_path"
+        const val EXTRA_LM_HEAD_W2_PATH = "extra_lm_head_w2_path"
         const val EXTRA_PREFIX_CACHE_RAM_SLOTS = "extra_prefix_cache_ram_slots"
         const val EXTRA_MOE_TOP_K = "extra_moe_top_k"
         const val EXTRA_PREFILL_GPU_SHARE = "extra_prefill_gpu_share"
@@ -1137,6 +1272,8 @@ class HarmonyEngineService : Service() {
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
         const val ENV_DENSE_OVERLAY = "HARMONY_DENSE_OVERLAY"
+        const val ENV_LM_HEAD_W2_PATH = "Q4_LM_HEAD_W2_PATH"
+        const val ENV_GPU_PASS_B = "Q4_GPU_PASS_B"
         const val ENV_PREFIX_CACHE_RAM_SLOTS = "HARMONY_PREFIX_CACHE_RAM_SLOTS"
         const val ENV_MOE_TOP_K = "HARMONY_MOE_TOP_K"
         const val ENV_PREFILL_GPU_SHARE = "HARMONY_PREFILL_GPU_SHARE"
@@ -1154,16 +1291,22 @@ class HarmonyEngineService : Service() {
             val validOverlay = cfg.denseOverlayPath.takeIf {
                 it.isNotBlank() && ModelRepository.isOverlayReady(File(it))
             }
+            val validLmHeadW2 = cfg.lmHeadW2Path.takeIf {
+                it.isNotBlank() && ModelRepository.isOverlayReady(File(it))
+            }
             val clampedRamSlots = HarmonyPreferences.clampPrefixCacheRamSlots(cfg.prefixCacheRamSlots)
             val ramSlotsVal = if (clampedRamSlots < 0) null else clampedRamSlots.toString()
             val effTopK = HarmonyPreferences.resolveEffectiveMoeTopK(cfg.moeTopK, memTotalMb)
             val topKVal = if (effTopK > HarmonyPreferences.DEFAULT_MOE_TOP_K) effTopK.toString() else null
-            // Wave-13B two-pass layer-major prefill runs Solo NPU (forces GPU share to 0% cleanly)
+            val clampedGpuShare = HarmonyPreferences.clampPrefillGpuShare(cfg.prefillGpuShare)
+            // Two-pass layer-major prefill uses Vulkan INT8 CoopMat Pass B (`Q4_GPU_PASS_B=auto`) for
+            // P >= 512 with thermal shedding, while legacy Pass A split stays at 0%.
             val gpuShareVal = if (cfg.twoPassPrefillEnabled) {
                 "0"
             } else {
-                HarmonyPreferences.clampPrefillGpuShare(cfg.prefillGpuShare).toString()
+                clampedGpuShare.toString()
             }
+            val gpuPassBVal = if (clampedGpuShare > 0) "auto" else "0"
             val cleanStateDir = cfg.stateCacheDir.trim()
             val stateDirVal = if (cfg.stateCacheEnabled && cleanStateDir.isNotBlank()) cleanStateDir else null
             val stateMaxMbVal = if (stateDirVal != null) {
@@ -1180,6 +1323,8 @@ class HarmonyEngineService : Service() {
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
+                ENV_LM_HEAD_W2_PATH to validLmHeadW2,
+                ENV_GPU_PASS_B to gpuPassBVal,
                 ENV_PREFIX_CACHE_RAM_SLOTS to ramSlotsVal,
                 ENV_MOE_TOP_K to topKVal,
                 ENV_PREFILL_GPU_SHARE to gpuShareVal,
@@ -1222,6 +1367,16 @@ class HarmonyEngineService : Service() {
                     }
                 }
             }
+            runCatching {
+                val lmW2 = plan[ENV_LM_HEAD_W2_PATH]
+                val gpuPassB = plan[ENV_GPU_PASS_B]
+                android.util.Log.i(
+                    "HarmonyEngineService",
+                    "v3.0 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
+                        "Q4_GPU_PASS_B=$gpuPassB, prefill=${plan[ENV_PREFILL_MODE] ?: "single"}, " +
+                        "k_super=${plan[ENV_K_SUPER] ?: "off"}",
+                )
+            }
         }
 
         fun buildStartIntent(context: Context, cfg: StartConfig): Intent {
@@ -1242,6 +1397,7 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_KEEP_LOADED, cfg.keepEngineLoaded)
                 putExtra(EXTRA_FORCE_CPU, cfg.forceCpuFallback)
                 putExtra(EXTRA_DENSE_OVERLAY_PATH, cfg.denseOverlayPath)
+                putExtra(EXTRA_LM_HEAD_W2_PATH, cfg.lmHeadW2Path)
                 putExtra(EXTRA_PREFIX_CACHE_RAM_SLOTS, cfg.prefixCacheRamSlots)
                 putExtra(EXTRA_MOE_TOP_K, cfg.moeTopK)
                 putExtra(EXTRA_PREFILL_GPU_SHARE, cfg.prefillGpuShare)

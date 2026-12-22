@@ -37,13 +37,18 @@ val LocalHarmonyDarkTheme = staticCompositionLocalOf { true }
 /**
  * Semantic SoC verification badge color (shown strictly inside Developer & Advanced views):
  *  - Emerald green strictly for live-silicon Verified SM8850 (Hexagon v81)
- *  - Crisp cyan for Tier 1 Zero-Day Beta SM8845 (Hexagon v81) & SM8750 (Hexagon v79)
+ *  - Crisp cyan for Tier 1 Zero-Day Beta (`SM8975`/`SM8950`/`SM8845`/`SM8835`/`SM8750`/future `SM89xx`/`SM9xxx`)
  *  - Warm amber for Unsupported / Roadmap NPU SoCs running ARM64 CPU fallback
  */
 fun socTierColor(tier: DspSkelExtractor.SupportTier): Color = when (tier) {
     DspSkelExtractor.SupportTier.VERIFIED_SM8850 -> Color(0xFF10B981)
-    DspSkelExtractor.SupportTier.BETA_SM8845 -> Color(0xFF0284C7)
-    DspSkelExtractor.SupportTier.BETA_SM8750 -> Color(0xFF0284C7)
+    DspSkelExtractor.SupportTier.BETA_SM8975,
+    DspSkelExtractor.SupportTier.BETA_SM8950,
+    DspSkelExtractor.SupportTier.BETA_SM8845,
+    DspSkelExtractor.SupportTier.BETA_SM8835,
+    DspSkelExtractor.SupportTier.BETA_FUTURE_FLAGSHIP,
+    DspSkelExtractor.SupportTier.BETA_SM8750,
+    -> Color(0xFF0284C7)
     DspSkelExtractor.SupportTier.UNSUPPORTED -> Color(0xFFD97706)
 }
 

@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI Verify
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  hygiene-and-manifest-static:
+    name: Hygiene, ENGINE_VERSION Schema & Zero-Binary Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ENGINE_VERSION.json schema, CRLF=0, SPDX, tracked binaries & hygiene leaks
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PYEOF'
+          import json
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          root = pathlib.Path(".").resolve()
+
+          # 1. Verify ENGINE_VERSION.json schema & pinned artifact hashes
+          ev_path = root / "ENGINE_VERSION.json"
+          if not ev_path.is_file():
+              print("ERROR: ENGINE_VERSION.json missing", file=sys.stderr)
+              sys.exit(1)
+          ev = json.loads(ev_path.read_text(encoding="utf-8"))
+          for key in (
+              "engine_release_tag",
+              "engine_commit",
+              "engine_release_url",
+              "engine_repo",
+              "android_repo",
+              "model_hub",
+          ):
+              val = ev.get(key)
+              if not isinstance(val, str) or not val.strip():
+                  print(f"ERROR: ENGINE_VERSION.json missing string field '{key}'", file=sys.stderr)
+                  sys.exit(1)
+
+          commit = ev["engine_commit"]
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              print(f"ERROR: ENGINE_VERSION.json engine_commit is not a 40-hex SHA: {commit!r}", file=sys.stderr)
+              sys.exit(1)
+
+          artifacts = ev.get("artifacts")
+          if not isinstance(artifacts, dict) or not artifacts:
+              print("ERROR: ENGINE_VERSION.json missing non-empty 'artifacts' object", file=sys.stderr)
+              sys.exit(1)
+
+          required_keys = (
+              "jni_arm64",
+              "img_jni_arm64",
+              "ocr_jni_arm64",
+              "dsp_v81",
+              "dsp_v79",
+              "img_dsp_v81",
+              "img_dsp_v79",
+              "waraqa_ocr_model",
+          )
+          for k in required_keys:
+              art = artifacts.get(k)
+              if not isinstance(art, dict):
+                  print(f"ERROR: ENGINE_VERSION.json missing artifact '{k}'", file=sys.stderr)
+                  sys.exit(1)
+              for sfield in ("filename", "stage_relpath"):
+                  if not isinstance(art.get(sfield), str) or not art[sfield].strip():
+                      print(f"ERROR: artifact '{k}' missing '{sfield}'", file=sys.stderr)
+                      sys.exit(1)
+              if not isinstance(art.get("size_bytes"), int) or art["size_bytes"] <= 0:
+                  print(f"ERROR: artifact '{k}' invalid size_bytes: {art.get('size_bytes')!r}", file=sys.stderr)
+                  sys.exit(1)
+              sha = art.get("sha256", "")
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha.lower()):
+                  print(f"ERROR: artifact '{k}' invalid sha256: {sha!r}", file=sys.stderr)
+                  sys.exit(1)
+              if not isinstance(art.get("required"), bool):
+                  print(f"ERROR: artifact '{k}' missing boolean 'required'", file=sys.stderr)
+                  sys.exit(1)
+
+          for ref_key in ("cli_reference", "img_cli_reference", "ocr_cli_reference"):
+              ref = ev.get(ref_key)
+              if not isinstance(ref, dict):
+                  print(f"ERROR: ENGINE_VERSION.json missing '{ref_key}'", file=sys.stderr)
+                  sys.exit(1)
+              if not isinstance(ref.get("filename"), str) or not ref["filename"].strip():
+                  print(f"ERROR: '{ref_key}' missing filename", file=sys.stderr)
+                  sys.exit(1)
+              if not isinstance(ref.get("size_bytes"), int) or ref["size_bytes"] <= 0:
+                  print(f"ERROR: '{ref_key}' invalid size_bytes", file=sys.stderr)
+                  sys.exit(1)
+              if not re.fullmatch(r"[0-9a-f]{64}", str(ref.get("sha256", "")).lower()):
+                  print(f"ERROR: '{ref_key}' invalid sha256", file=sys.stderr)
+                  sys.exit(1)
+
+          print(
+              f"ENGINE_VERSION_OK: tag={ev['engine_release_tag']} "
+              f"commit={commit[:12]} artifacts={len(artifacts)}"
+          )
+
+          # 2. Collect git-tracked files (plus untracked non-ignored files)
+          tracked = subprocess.check_output(
+              ["git", "ls-files"], cwd=root, text=True
+          ).splitlines()
+          untracked = subprocess.check_output(
+              ["git", "ls-files", "--others", "--exclude-standard"], cwd=root, text=True
+          ).splitlines()
+          repo_files = sorted(set(tracked) | set(untracked))
+
+          # 3. Verify 0 tracked binaries (.so, .q4*, .apk, .aab, .jks, .keystore)
+          bin_ext_re = re.compile(r"\.(?:so|apk|aab|jks|keystore|q4[a-z0-9]*)$", re.I)
+          tracked_bins = [f for f in repo_files if bin_ext_re.search(f)]
+          print(f"TRACKED_BINARIES={len(tracked_bins)}")
+          if tracked_bins:
+              for b in tracked_bins:
+                  print(f"  ERROR tracked binary: {b}", file=sys.stderr)
+              sys.exit(1)
+
+          # 4. Verify CRLF=0, SPDX headers, and HYGIENE_LEAKS=0
+          text_exts = {
+              ".kt", ".java", ".xml", ".kts", ".pro", ".ps1", ".sh",
+              ".md", ".yml", ".yaml", ".py", ".json", ".txt", ".properties",
+          }
+          spdx_exts = {
+              ".kt", ".java", ".xml", ".kts", ".pro", ".ps1", ".sh",
+              ".md", ".yml", ".yaml", ".py",
+          }
+          spdx_skip_names = {"gradlew", "gradlew.bat", "gradle.properties", "local.properties"}
+
+          local_path_re = re.compile(
+              r"(?:[A-Za-z]:\\(?:Users|AI)\\|" + "/" + r"Users/|" + "/" + r"home/[A-Za-z0-9._-]+/)",
+              re.I,
+          )
+          secret_re = re.compile(
+              "(?:-----" + "BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+              r"\bghp" + r"_[A-Za-z0-9]{20,}\b|\bgithub_pat" + r"_[A-Za-z0-9_]{20,}\b|\bhf" + r"_[A-Za-z0-9]{20,}\b)"
+          )
+          rfc1918_re = re.compile(
+              r"(?:192" + r"\.168\.|10" + r"\.0\.0\.|172" + r"\.(?:1[6-9]|2[0-9]|3[01])\.)"
+          )
+
+          crlf_files: list[str] = []
+          spdx_missing: list[str] = []
+          leaks: list[tuple[str, int, str]] = []
+
+          for rel in repo_files:
+              fp = root / rel
+              if not fp.is_file():
+                  continue
+              ext = fp.suffix.lower()
+              if ext not in text_exts:
+                  continue
+              raw = fp.read_bytes()
+              if b"\r\n" in raw:
+                  crlf_files.append(rel)
+              txt = raw.decode("utf-8", errors="replace")
+              if ext in spdx_exts and fp.name not in spdx_skip_names:
+                  if "SPDX-License-Identifier: Apache-2.0" not in txt[:500]:
+                      spdx_missing.append(rel)
+              is_unit_test = rel.startswith("app/src/test/")
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  if local_path_re.search(line):
+                      leaks.append((rel, lineno, "local_path"))
+                  if secret_re.search(line):
+                      leaks.append((rel, lineno, "secret_token"))
+                  if not is_unit_test and rel != ".github/workflows/android-ci.yml":
+                      if rfc1918_re.search(line):
+                          leaks.append((rel, lineno, "private_ip"))
+
+          print(
+              f"CRLF={len(crlf_files)} SPDX_MISSING={len(spdx_missing)} "
+              f"HYGIENE_LEAKS={len(leaks)} SCANNED={len(repo_files)}"
+          )
+          if crlf_files:
+              print(f"ERROR CRLF files: {crlf_files}", file=sys.stderr)
+              sys.exit(1)
+          if spdx_missing:
+              print(f"ERROR missing SPDX: {spdx_missing}", file=sys.stderr)
+              sys.exit(1)
+          if leaks:
+              for leak in leaks:
+                  print(f"  ERROR hygiene leak: {leak}", file=sys.stderr)
+              sys.exit(1)
+          print("STATIC_HYGIENE_GATE_PASS")
+          PYEOF
+
+  android-verify:
+    name: Dual-Flavor Unit Tests, Play Lint & Merged Manifest Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 with Gradle cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Run dual-flavor JVM unit tests, Play lintVital & merge Play manifest
+        run: |
+          ./gradlew \
+            testPlayDebugUnitTest \
+            testSideloadDebugUnitTest \
+            lintVitalPlayRelease \
+            :app:processPlayReleaseMainManifest \
+            --no-daemon \
+            --console=plain
+
+      - name: Verify FORBIDDEN_PERMS_COUNT=0 in merged Play manifest & summarize JUnit results
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PYEOF'
+          import glob
+          import os
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = pathlib.Path(".").resolve()
+          candidates = [
+              root / "app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml",
+              root / "app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml",
+          ]
+          manifest_path = next((p for p in candidates if p.is_file()), None)
+          if manifest_path is None:
+              matches = sorted(root.glob("app/build/intermediates/merged_manifest*/playRelease/**/AndroidManifest.xml"))
+              if matches:
+                  manifest_path = matches[0]
+          if manifest_path is None:
+              print("ERROR: Could not locate merged playRelease AndroidManifest.xml", file=sys.stderr)
+              sys.exit(1)
+
+          ns = "{http://schemas.android.com/apk/res/android}"
+          mroot = ET.parse(manifest_path).getroot()
+          perms = sorted(e.attrib.get(ns + "name", "") for e in mroot.findall("uses-permission"))
+          forbidden = {
+              "android.permission.MANAGE_EXTERNAL_STORAGE",
+              "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+              "android.permission.QUERY_ALL_PACKAGES",
+              "android.permission.READ_PHONE_STATE",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.CAMERA",
+              "com.termux.permission.RUN_COMMAND",
+          }
+          found_forbidden = sorted(p for p in perms if p in forbidden)
+          print(f"PLAY_RELEASE_MANIFEST={manifest_path.relative_to(root)}")
+          print(f"PLAY_RELEASE_PERMS={perms}")
+          print(f"FORBIDDEN_PERMS_COUNT={len(found_forbidden)}")
+          if found_forbidden:
+              print(f"ERROR: Forbidden permissions present in Play manifest: {found_forbidden}", file=sys.stderr)
+              sys.exit(1)
+
+          app_el = mroot.find("application")
+          if app_el is None:
+              print("ERROR: Missing <application> element in merged Play manifest", file=sys.stderr)
+              sys.exit(1)
+          if app_el.attrib.get(ns + "appCategory", "") == "game":
+              print("ERROR: android:appCategory='game' is forbidden", file=sys.stderr)
+              sys.exit(1)
+          if app_el.attrib.get(ns + "localeConfig", "") != "@xml/locales_config":
+              print("ERROR: android:localeConfig='@xml/locales_config' is missing", file=sys.stderr)
+              sys.exit(1)
+          if app_el.attrib.get(ns + "extractNativeLibs", "") != "false":
+              print("ERROR: android:extractNativeLibs='false' is required for 16 KB page alignment", file=sys.stderr)
+              sys.exit(1)
+          if app_el.attrib.get(ns + "allowBackup", "") != "false":
+              print("ERROR: android:allowBackup='false' is required for local-first privacy", file=sys.stderr)
+              sys.exit(1)
+
+          # Summarize JUnit results
+          summary_rows: list[str] = []
+          for variant in ("testPlayDebugUnitTest", "testSideloadDebugUnitTest"):
+              xml_files = sorted(glob.glob(str(root / "app/build/test-results" / variant / "TEST-*.xml")))
+              suites = len(xml_files)
+              tests = failures = errors = skipped = 0
+              for xf in xml_files:
+                  xr = ET.parse(xf).getroot()
+                  tests += int(xr.attrib.get("tests", 0))
+                  failures += int(xr.attrib.get("failures", 0))
+                  errors += int(xr.attrib.get("errors", 0))
+                  skipped += int(xr.attrib.get("skipped", 0))
+              print(f"{variant}: suites={suites} tests={tests} failures={failures} errors={errors} skipped={skipped}")
+              if tests == 0 or failures != 0 or errors != 0:
+                  print(f"ERROR: Unit test gate failed for {variant}", file=sys.stderr)
+                  sys.exit(1)
+              summary_rows.append(f"| `{variant}` | `{suites}` | `{tests}` | `{failures}` | `{errors}` | `{skipped}` |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  "## Harmony Android CI Verification",
+                  "",
+                  f"- Merged Play manifest: `FORBIDDEN_PERMS_COUNT=0` (`{len(perms)}` declared permissions)",
+                  "- `:app:lintVitalPlayRelease`: **PASS** (`0` fatal issues)",
+                  "",
+                  "| Test Task | Suites | Tests | Failures | Errors | Skipped |",
+                  "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                  *summary_rows,
+                  "",
+              ]
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines))
+          print("PLAY_MANIFEST_AND_JUNIT_AUDIT_PASS")
+          PYEOF

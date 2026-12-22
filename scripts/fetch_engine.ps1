@@ -48,7 +48,31 @@ function Verify-And-Stage {
     Write-Host "[fetch_engine] Verified & staged -> $DstRel ($len B, SHA256=$actualSha)"
 }
 
-$entries = @($Manifest.artifacts.PSObject.Properties | ForEach-Object { $_.Value })
+$entries = [System.Collections.ArrayList]@($Manifest.artifacts.PSObject.Properties | ForEach-Object { $_.Value })
+$seenStages = @{}
+foreach ($e in $entries) { $seenStages[$e.stage_relpath] = $true }
+# Day-One bare-metal Waraqa Arabic OCR engine + packed weights (fallback entries when manifest omits them)
+$waraqaFallbacks = @(
+    [PSCustomObject]@{
+        filename      = "libharmony_ocr_engine.so"
+        local_relpath = "src_ocr/build/libharmony_ocr_engine.so"
+        stage_relpath = "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so"
+        sha256        = "7d4835eed39ce7163f613cd860dd588db92417bdde92018bbbea633ea0e4d093"
+        required      = $false
+    },
+    [PSCustomObject]@{
+        filename      = "waraqa_v1_q8.q4ocr"
+        local_relpath = "hw_quant/ocr/out/waraqa_v1_q8.q4ocr"
+        stage_relpath = "app/src/main/assets/waraqa/waraqa_v1_q8.q4ocr"
+        sha256        = "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a"
+        required      = $false
+    }
+)
+foreach ($w in $waraqaFallbacks) {
+    if (-not $seenStages.ContainsKey($w.stage_relpath)) {
+        [void]$entries.Add($w)
+    }
+}
 
 if (-not [string]::IsNullOrWhiteSpace($EngineDir)) {
     $resolvedEngine = (Resolve-Path $EngineDir).Path

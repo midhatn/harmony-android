@@ -116,8 +116,28 @@ sealed interface ChatStreamEvent {
     data class TelemetryUpdate(val telemetry: EngineTelemetry) : ChatStreamEvent
     data class UsageUpdate(val promptTokens: Int, val completionTokens: Int, val totalTokens: Int) : ChatStreamEvent
     data object Done : ChatStreamEvent
-    data class Error(val message: String) : ChatStreamEvent
+    data class Error(
+        val message: String,
+        val httpCode: Int = 0,
+        val dispatched: Boolean = true,
+        val engineEpoch: Long = 0L,
+        val safeResourceWaiting: Boolean = false,
+    ) : ChatStreamEvent
 }
+
+/**
+ * Deterministic HTTP dispatch classification backed by native `X-Harmony-Dispatch: not-dispatched`
+ * and `X-Harmony-Engine-Epoch` headers. Only explicit `503` + `not-dispatched` is safe to treat as
+ * resource-waiting; mid-stream disconnects and all other errors assume `dispatched == true` and
+ * must NEVER be blind-replayed.
+ */
+data class HttpErrorDispatchClassification(
+    val httpCode: Int,
+    val dispatched: Boolean,
+    val engineEpoch: Long,
+    val errorCode: String,
+    val safeResourceWaiting: Boolean,
+)
 
 data class PrewarmResult(
     val httpCode: Int,
@@ -129,6 +149,8 @@ data class PrewarmResult(
     val diskBytesWritten: Long = 0L,
     val silentSkip: Boolean = false,
     val cancelled: Boolean = false,
+    val dispatched: Boolean = true,
+    val engineEpoch: Long = 0L,
 ) {
     val isSuccess: Boolean
         get() = httpCode == 200 && (status == "ok" || status == "already_cached")
@@ -260,7 +282,12 @@ class HarmonyApiClient {
                     override fun onResponse(call: Call, response: Response) {
                         val parsed = response.use { resp ->
                             val rawBody = runCatching { resp.body?.string() }.getOrNull()
-                            parsePrewarmResponse(resp.code, rawBody)
+                            parsePrewarmResponse(
+                                httpCode = resp.code,
+                                rawBody = rawBody,
+                                dispatchHeader = resp.header(HEADER_HARMONY_DISPATCH),
+                                engineEpochHeader = resp.header(HEADER_HARMONY_ENGINE_EPOCH),
+                            )
                         }
                         if (cont.isActive) {
                             cont.resume(parsed)
@@ -283,7 +310,8 @@ class HarmonyApiClient {
         includeLogprobs: Boolean = false,
         topLogprobs: Int = 3,
         draftAdaptive: Boolean = false,
-        draftTree: Boolean = false,
+        draftTree: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
+        priorityHeader: String? = null,
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -310,10 +338,14 @@ class HarmonyApiClient {
                 draftTree = draftTree,
                 includeHarmonyExtensions = endpoint.mode == EndpointMode.LOCAL_NPU,
             )
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(endpoint.chatCompletionsUrl)
                 .header("Accept", "text/event-stream")
                 .applyAuth(endpoint.apiKey)
+            if (!priorityHeader.isNullOrBlank()) {
+                reqBuilder.header(HEADER_HARMONY_PRIORITY, priorityHeader.trim())
+            }
+            val req = reqBuilder
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
@@ -327,7 +359,21 @@ class HarmonyApiClient {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val errBody = resp.body?.string()?.take(300).orEmpty()
-                        emit(ChatStreamEvent.Error("HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}"))
+                        val cls = classifyHttpErrorResponse(
+                            httpCode = resp.code,
+                            dispatchHeader = resp.header(HEADER_HARMONY_DISPATCH),
+                            engineEpochHeader = resp.header(HEADER_HARMONY_ENGINE_EPOCH),
+                            rawBody = errBody,
+                        )
+                        emit(
+                            ChatStreamEvent.Error(
+                                message = "HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}",
+                                httpCode = cls.httpCode,
+                                dispatched = cls.dispatched,
+                                engineEpoch = cls.engineEpoch,
+                                safeResourceWaiting = cls.safeResourceWaiting,
+                            ),
+                        )
                         return@flow
                     }
                     val body = resp.body ?: run {
@@ -348,7 +394,16 @@ class HarmonyApiClient {
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                emit(ChatStreamEvent.Error(t.message ?: t::class.java.simpleName))
+                // Mid-stream disconnect: assume dispatched == true (NEVER blind-replay!)
+                emit(
+                    ChatStreamEvent.Error(
+                        message = t.message ?: t::class.java.simpleName,
+                        httpCode = 0,
+                        dispatched = true,
+                        engineEpoch = 0L,
+                        safeResourceWaiting = false,
+                    ),
+                )
             } finally {
                 cancelHandle.dispose()
             }
@@ -473,7 +528,7 @@ class HarmonyApiClient {
             includeLogprobs: Boolean = false,
             topLogprobs: Int = 3,
             draftAdaptive: Boolean = false,
-            draftTree: Boolean = false,
+            draftTree: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
             includeHarmonyExtensions: Boolean = true,
         ): String {
             val msgsArr = JSONArray()
@@ -590,30 +645,82 @@ class HarmonyApiClient {
             }.toString()
         }
 
+        const val HEADER_HARMONY_DISPATCH = "X-Harmony-Dispatch"
+        const val HEADER_HARMONY_ENGINE_EPOCH = "X-Harmony-Engine-Epoch"
+        const val HEADER_HARMONY_PRIORITY = "X-Harmony-Priority"
+        const val DISPATCH_NOT_DISPATCHED = "not-dispatched"
+
         /**
-         * Parses `POST /api/prewarm` HTTP `200` and `202` JSON bodies without throwing.
-         * HTTP `202` (`busy`, `skipped`/`thermal`, `skipped`/`low_memory`, `cancelled`) is treated
-         * strictly as a silent non-error skip (`silentSkip = true`, zero error toast).
+         * Classifies a non-2xx HTTP response using native `X-Harmony-Dispatch: not-dispatched`
+         * and `X-Harmony-Engine-Epoch` headers + structured JSON `error.dispatched`.
+         * Strictly fail-closed: only explicit HTTP `503` with `not-dispatched` proof sets
+         * `dispatched = false` and `safeResourceWaiting = true`.
          */
-        fun parsePrewarmResponse(httpCode: Int, rawBody: String?): PrewarmResult {
+        fun classifyHttpErrorResponse(
+            httpCode: Int,
+            dispatchHeader: String?,
+            engineEpochHeader: String?,
+            rawBody: String?,
+        ): HttpErrorDispatchClassification {
+            val epoch = engineEpochHeader?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            val headerNotDispatched = dispatchHeader?.trim()?.equals(DISPATCH_NOT_DISPATCHED, ignoreCase = true) == true
+            var bodyNotDispatched = false
+            var errCode = ""
+            if (!rawBody.isNullOrBlank()) {
+                runCatching {
+                    val root = JSONObject(rawBody)
+                    val errObj = root.optJSONObject("error") ?: root
+                    errCode = errObj.optString("code", "").trim()
+                    if (errObj.has("dispatched") && !errObj.optBoolean("dispatched", true)) {
+                        bodyNotDispatched = true
+                    }
+                }
+            }
+            val safeWaiting = httpCode == 503 && (headerNotDispatched || bodyNotDispatched)
+            return HttpErrorDispatchClassification(
+                httpCode = httpCode,
+                dispatched = !safeWaiting,
+                engineEpoch = epoch,
+                errorCode = errCode,
+                safeResourceWaiting = safeWaiting,
+            )
+        }
+
+        /**
+         * Parses `POST /api/prewarm` HTTP `200`, `202`, and `503` (`X-Harmony-Dispatch: not-dispatched`)
+         * JSON bodies without throwing. HTTP `202` and `503 not-dispatched` are treated strictly as
+         * silent non-error resource-waiting skips (`silentSkip = true`, zero error toast).
+         */
+        fun parsePrewarmResponse(
+            httpCode: Int,
+            rawBody: String?,
+            dispatchHeader: String? = null,
+            engineEpochHeader: String? = null,
+        ): PrewarmResult {
+            val cls = classifyHttpErrorResponse(httpCode, dispatchHeader, engineEpochHeader, rawBody)
             val obj = try {
                 if (!rawBody.isNullOrBlank()) JSONObject(rawBody) else null
             } catch (_: Throwable) {
                 null
             }
-            val defaultStatus = when (httpCode) {
-                200 -> "ok"
-                202 -> "busy"
+            val defaultStatus = when {
+                httpCode == 200 -> "ok"
+                httpCode == 202 -> "busy"
+                cls.safeResourceWaiting -> cls.errorCode.ifBlank { "engine_suspended" }
                 else -> "http_$httpCode"
             }
             val status = obj?.optString("status", defaultStatus)?.ifBlank { defaultStatus } ?: defaultStatus
-            val reason = obj?.optString("reason", "") ?: ""
+            val reason = obj?.optString("reason", "")?.ifBlank { cls.errorCode } ?: cls.errorCode
             val warmed = obj?.optInt("warmed_tokens", 0)?.coerceAtLeast(0) ?: 0
             val target = obj?.optInt("target_tokens", 0)?.coerceAtLeast(0) ?: 0
             val matched = obj?.optInt("matched_tokens", 0)?.coerceAtLeast(0) ?: 0
             val diskBytes = obj?.optLong("disk_bytes_written", 0L)?.coerceAtLeast(0L) ?: 0L
             val isCancelled = status.equals("cancelled", ignoreCase = true)
-            val isSilent = httpCode == 202 || isCancelled || status.equals("skipped", ignoreCase = true) || status.equals("busy", ignoreCase = true)
+            val isSilent = httpCode == 202 ||
+                cls.safeResourceWaiting ||
+                isCancelled ||
+                status.equals("skipped", ignoreCase = true) ||
+                status.equals("busy", ignoreCase = true)
             return PrewarmResult(
                 httpCode = httpCode,
                 status = status,
@@ -624,6 +731,8 @@ class HarmonyApiClient {
                 diskBytesWritten = diskBytes,
                 silentSkip = isSilent,
                 cancelled = isCancelled,
+                dispatched = cls.dispatched,
+                engineEpoch = cls.engineEpoch,
             )
         }
 

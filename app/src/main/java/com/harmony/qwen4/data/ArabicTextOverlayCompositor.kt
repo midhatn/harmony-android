@@ -4,10 +4,15 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
@@ -17,9 +22,12 @@ import androidx.core.content.res.ResourcesCompat
 import com.harmony.qwen4.R
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin, zero-dependency Native Android RTL Arabic Typography Compositor (`#1105`).
@@ -42,6 +50,118 @@ enum class OverlayPlacement {
     TOP_BAND,
     CENTER_CARD,
     BOTTOM_BAND,
+}
+
+enum class SignSurface(val wire: String) {
+    FLAT_SIGN("flat_sign"),
+    ANGLED_SIGN("angled_sign"),
+    CURVED_FABRIC("curved_fabric"),
+    NEON_3D("neon_3d");
+
+    companion object {
+        fun fromWire(raw: String?): SignSurface {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == clean } ?: FLAT_SIGN
+        }
+    }
+}
+
+/**
+ * Four-corner polygon (`TL, TR, BR, BL`) either in normalized `[0..1000]` ViT coordinates or pixel space.
+ */
+data class SignQuad(
+    val x0: Float,
+    val y0: Float,
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float,
+    val x3: Float,
+    val y3: Float,
+) {
+    fun toFloatArray(): FloatArray = floatArrayOf(x0, y0, x1, y1, x2, y2, x3, y3)
+
+    fun area(): Float {
+        // Shoelace formula
+        val s1 = x0 * y1 + x1 * y2 + x2 * y3 + x3 * y0
+        val s2 = y0 * x1 + y1 * x2 + y2 * x3 + y3 * x0
+        return abs(s1 - s2) * 0.5f
+    }
+
+    fun minEdgeLength(): Float {
+        val e0 = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()).toFloat()
+        val e1 = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
+        val e2 = hypot((x3 - x2).toDouble(), (y3 - y2).toDouble()).toFloat()
+        val e3 = hypot((x0 - x3).toDouble(), (y0 - y3).toDouble()).toFloat()
+        return min(min(e0, e1), min(e2, e3))
+    }
+
+    fun averageWidth(): Float {
+        val top = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()).toFloat()
+        val bot = hypot((x2 - x3).toDouble(), (y2 - y3).toDouble()).toFloat()
+        return (top + bot) * 0.5f
+    }
+
+    fun averageHeight(): Float {
+        val left = hypot((x3 - x0).toDouble(), (y3 - y0).toDouble()).toFloat()
+        val right = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
+        return (left + right) * 0.5f
+    }
+
+    fun isStrictlyConvex(): Boolean {
+        val xs = floatArrayOf(x0, x1, x2, x3)
+        val ys = floatArrayOf(y0, y1, y2, y3)
+        var sign = 0
+        for (i in 0 until 4) {
+            val dx1 = xs[(i + 1) % 4] - xs[i]
+            val dy1 = ys[(i + 1) % 4] - ys[i]
+            val dx2 = xs[(i + 2) % 4] - xs[(i + 1) % 4]
+            val dy2 = ys[(i + 2) % 4] - ys[(i + 1) % 4]
+            val cross = dx1 * dy2 - dy1 * dx2
+            if (abs(cross) < 1e-3f) return false
+            val curSign = if (cross > 0f) 1 else -1
+            if (sign == 0) {
+                sign = curSign
+            } else if (sign != curSign) {
+                return false
+            }
+        }
+        return sign != 0
+    }
+
+    companion object {
+        fun fromNormBbox(x1: Float, y1: Float, x2: Float, y2: Float): SignQuad? {
+            if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) return null
+            if (x2 <= x1 || y2 <= y1) return null
+            return SignQuad(
+                x0 = x1,
+                y0 = y1,
+                x1 = x2,
+                y1 = y1,
+                x2 = x2,
+                y2 = y2,
+                x3 = x1,
+                y3 = y2,
+            )
+        }
+
+        fun fromNormPoints(points: List<Pair<Float, Float>>): SignQuad? {
+            if (points.size != 4) return null
+            for ((x, y) in points) {
+                if (!x.isFinite() || !y.isFinite()) return null
+            }
+            return SignQuad(
+                x0 = points[0].first,
+                y0 = points[0].second,
+                x1 = points[1].first,
+                y1 = points[1].second,
+                x2 = points[2].first,
+                y2 = points[2].second,
+                x3 = points[3].first,
+                y3 = points[3].second,
+            )
+        }
+    }
 }
 
 data class ArabicOverlaySpec(
@@ -71,6 +191,142 @@ object ArabicTextOverlayCompositor {
     // Unicode BiDi Right-to-Left Isolate (RLI ... PDI) prevents LTR digits/Latin from reordering Arabic words
     const val RLI: Char = '\u2067'
     const val PDI: Char = '\u2069'
+
+    const val MIN_SIGN_QUAD_AREA_FRACTION: Float = 0.02f
+    const val MAX_SIGN_QUAD_AREA_FRACTION: Float = 0.65f
+    const val MIN_SIGN_EDGE_PX: Float = 16f
+    const val AMBIENT_WARM_HIGHLIGHT_ARGB: Int = 0xFFFFF6E5.toInt()
+    const val AMBIENT_DARK_INK_ARGB: Int = 0xFF12161C.toInt()
+
+    /**
+     * Validates a normalized `[0..1000]` ViT sign quad against image dimensions, enforcing
+     * strict convexity, non-degenerate edges, and `2%..65%` image area bounds.
+     * Returns a pixel-space [SignQuad], or `null` when callers should fall back cleanly to
+     * [computeLayoutSpec] band placement.
+     */
+    fun validateConvexSignQuad(
+        normQuad: SignQuad?,
+        imageWidth: Int,
+        imageHeight: Int,
+    ): SignQuad? {
+        if (normQuad == null || imageWidth <= 0 || imageHeight <= 0) return null
+        val coords = normQuad.toFloatArray()
+        for (c in coords) {
+            if (!c.isFinite() || c < -5f || c > 1005f) return null
+        }
+        val sx = imageWidth / 1000f
+        val sy = imageHeight / 1000f
+        val px = SignQuad(
+            x0 = normQuad.x0.coerceIn(0f, 1000f) * sx,
+            y0 = normQuad.y0.coerceIn(0f, 1000f) * sy,
+            x1 = normQuad.x1.coerceIn(0f, 1000f) * sx,
+            y1 = normQuad.y1.coerceIn(0f, 1000f) * sy,
+            x2 = normQuad.x2.coerceIn(0f, 1000f) * sx,
+            y2 = normQuad.y2.coerceIn(0f, 1000f) * sy,
+            x3 = normQuad.x3.coerceIn(0f, 1000f) * sx,
+            y3 = normQuad.y3.coerceIn(0f, 1000f) * sy,
+        )
+        if (!px.isStrictlyConvex()) return null
+        if (px.minEdgeLength() < MIN_SIGN_EDGE_PX) return null
+        val imgArea = imageWidth.toFloat() * imageHeight.toFloat()
+        val areaFrac = px.area() / imgArea
+        if (areaFrac < MIN_SIGN_QUAD_AREA_FRACTION || areaFrac > MAX_SIGN_QUAD_AREA_FRACTION) return null
+        return px
+    }
+
+    private fun linearizeSrgbChannel(channelByte: Int): Float {
+        val s = (channelByte and 0xFF) / 255.0
+        return if (s <= 0.04045) {
+            (s / 12.92).toFloat()
+        } else {
+            Math.pow((s + 0.055) / 1.055, 2.4).toFloat()
+        }
+    }
+
+    /** Pure-JVM WCAG 2.1 sRGB gamma-linearized relative luminance (`0.0..1.0`). */
+    fun relativeLuminance(argb: Int): Float {
+        val r = linearizeSrgbChannel(argb ushr 16)
+        val g = linearizeSrgbChannel(argb ushr 8)
+        val b = linearizeSrgbChannel(argb)
+        return 0.2126f * r + 0.7152f * g + 0.0722f * b
+    }
+
+    /** Pure-JVM WCAG contrast ratio (`1.0..21.0`). */
+    fun contrastRatio(argbA: Int, argbB: Int): Float {
+        val l1 = relativeLuminance(argbA)
+        val l2 = relativeLuminance(argbB)
+        val hi = max(l1, l2)
+        val lo = min(l1, l2)
+        return (hi + 0.05f) / (lo + 0.05f)
+    }
+
+    /**
+     * Pure-JVM trimmed-median RGB estimator: sorts perimeter ring samples by luminance,
+     * discards the darkest & brightest [trimFraction] (default `20%`) outliers (rejecting
+     * garbled strokes & specular highlights), and returns the exact channel-wise median ARGB.
+     */
+    fun sampleTrimmedMedianRgb(argbSamples: IntArray, trimFraction: Float = 0.20f): Int {
+        if (argbSamples.isEmpty()) return 0xFF0A4D3C.toInt()
+        val sorted = argbSamples.sortedBy { relativeLuminance(it) }
+        val trimCount = (sorted.size * trimFraction.coerceIn(0f, 0.45f)).toInt()
+        val start = trimCount.coerceAtMost(sorted.lastIndex)
+        val endExclusive = (sorted.size - trimCount).coerceAtLeast(start + 1)
+        val trimmed = sorted.subList(start, endExclusive)
+        val rs = trimmed.map { (it ushr 16) and 0xFF }.sorted()
+        val gs = trimmed.map { (it ushr 8) and 0xFF }.sorted()
+        val bs = trimmed.map { it and 0xFF }.sorted()
+        val mid = trimmed.size / 2
+        return (0xFF shl 24) or (rs[mid] shl 16) or (gs[mid] shl 8) or bs[mid]
+    }
+
+    /** Pure-JVM linear RGB interpolation for clean-plate lighting gradients. */
+    fun lerpArgb(topArgb: Int, bottomArgb: Int, t: Float): Int {
+        val f = t.coerceIn(0f, 1f)
+        val r0 = (topArgb ushr 16) and 0xFF
+        val g0 = (topArgb ushr 8) and 0xFF
+        val b0 = topArgb and 0xFF
+        val r1 = (bottomArgb ushr 16) and 0xFF
+        val g1 = (bottomArgb ushr 8) and 0xFF
+        val b1 = bottomArgb and 0xFF
+        val r = (r0 + (r1 - r0) * f).roundToInt().coerceIn(0, 255)
+        val g = (g0 + (g1 - g0) * f).roundToInt().coerceIn(0, 255)
+        val b = (b0 + (b1 - b0) * f).roundToInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    /**
+     * Picks a WCAG-compliant (`>= 4.5:1`) ink color tinted subtly toward the ambient scene
+     * highlight (e.g. warm `#FFF6E5` on dark/colored signage, or deep charcoal on bright signs).
+     */
+    fun pickAmbientTintedInkColor(
+        bgArgb: Int,
+        sceneHighlightArgb: Int = AMBIENT_WARM_HIGHLIGHT_ARGB,
+    ): Int {
+        val warmLight = lerpArgb(0xFFFFFFFF.toInt(), sceneHighlightArgb, 0.65f)
+        val darkInk = AMBIENT_DARK_INK_ARGB
+        val lightContrast = contrastRatio(warmLight, bgArgb)
+        val darkContrast = contrastRatio(darkInk, bgArgb)
+        if (lightContrast >= 4.5f && lightContrast >= darkContrast) return warmLight
+        if (darkContrast >= 4.5f) return darkInk
+        return if (contrastRatio(0xFFFFFFFF.toInt(), bgArgb) >= contrastRatio(0xFF000000.toInt(), bgArgb)) {
+            0xFFFFFFFF.toInt()
+        } else {
+            0xFF000000.toInt()
+        }
+    }
+
+    /**
+     * Determines whether the optional Path-2 FLUX.2 multi-ref harmonizer should run after Path 1:
+     * strictly limited to `curved_fabric` / `neon_3d` surfaces or explicit `"arabic_flux_blend"` requests.
+     */
+    fun shouldUseFlux2Blend(
+        surface: SignSurface,
+        fixMode: String = "",
+        explicitUserBlend: Boolean = false,
+    ): Boolean = explicitUserBlend ||
+        surface == SignSurface.CURVED_FABRIC ||
+        surface == SignSurface.NEON_3D ||
+        fixMode.equals(ImageOrchestrator.FIX_MODE_ARABIC_BLEND, ignoreCase = true)
 
     private val ROAD_SIGN_RE = Regex(
         "(?i)(?:\\b(?:road\\s+sign|street\\s+sign|highway\\s+sign|traffic\\s+sign|exit\\s+sign|signpost|signboard)\\b|" +
@@ -344,9 +600,227 @@ object ArabicTextOverlayCompositor {
         return outBmp
     }
 
+    private fun bilinearPoint(q: SignQuad, u: Float, v: Float): Pair<Float, Float> {
+        val topX = q.x0 + (q.x1 - q.x0) * u
+        val topY = q.y0 + (q.y1 - q.y0) * u
+        val botX = q.x3 + (q.x2 - q.x3) * u
+        val botY = q.y3 + (q.y2 - q.y3) * u
+        return (topX + (botX - topX) * v) to (topY + (botY - topY) * v)
+    }
+
+    private fun sampleEdgeInnerRing(
+        bmp: Bitmap,
+        pxQuad: SignQuad,
+        isTopEdge: Boolean,
+    ): IntArray {
+        val w = bmp.width
+        val h = bmp.height
+        val quadH = pxQuad.averageHeight().coerceAtLeast(16f)
+        val vMin = (2f / quadH).coerceIn(0.01f, 0.08f)
+        val vMax = (6f / quadH).coerceIn(vMin + 0.01f, 0.14f)
+        val samples = ArrayList<Int>(64)
+        for (i in 0 until 20) {
+            val u = 0.06f + (0.88f * i / 19f)
+            for (ring in 0 until 3) {
+                val dv = vMin + (vMax - vMin) * (ring / 2f)
+                val v = if (isTopEdge) dv else (1f - dv)
+                val (px, py) = bilinearPoint(pxQuad, u, v)
+                val ix = px.roundToInt().coerceIn(0, w - 1)
+                val iy = py.roundToInt().coerceIn(0, h - 1)
+                samples += bmp.getPixel(ix, iy)
+            }
+        }
+        return samples.toIntArray()
+    }
+
     /**
-     * Composites RTL Arabic typography onto lossless PNG bytes and ALWAYS re-embeds CRC32-verified
-     * IPTC `trainedAlgorithmicMedia` XMP provenance via [PngProvenanceWriter].
+     * Path 1 (Default for `flat_sign` / `angled_sign`, `0` NPU cost, `< 40 ms` CPU):
+     * 1. Perimeter clean-plate garble removal (`2–6 px` inner ring trimmed-median RGB gradient + `2 px` feathered edge).
+     * 2. `2×` supersampled HarfBuzz RTL plate (`Fasila Sans` variable font `'wght' 700`, `StaticLayout(RTL)` + `RLI/PDI`).
+     * 3. `Matrix.setPolyToPoly` perspective warp onto [pxQuad] + ambient luminance shading + `~2%` luma micro-grain.
+     */
+    fun compositeInPlacePerspectiveOnBitmap(
+        context: Context,
+        sourceBitmap: Bitmap,
+        arabicText: String,
+        pxQuad: SignQuad,
+        subtitleEn: String = "",
+    ): Bitmap {
+        val outBmp = if (sourceBitmap.isMutable && sourceBitmap.config == Bitmap.Config.ARGB_8888) {
+            sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        } else {
+            sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        val canvas = Canvas(outBmp)
+
+        // 1. Sample 2–6 px perimeter inner rings for clean-plate top/bottom lighting gradient
+        val topSamples = sampleEdgeInnerRing(sourceBitmap, pxQuad, isTopEdge = true)
+        val botSamples = sampleEdgeInnerRing(sourceBitmap, pxQuad, isTopEdge = false)
+        val topBg = sampleTrimmedMedianRgb(topSamples, trimFraction = 0.20f)
+        val botBg = sampleTrimmedMedianRgb(botSamples, trimFraction = 0.20f)
+        val midBg = lerpArgb(topBg, botBg, 0.5f)
+        val inkColor = pickAmbientTintedInkColor(midBg, AMBIENT_WARM_HIGHLIGHT_ARGB)
+
+        // Inset clean-plate quad slightly (5%) so original sign frames, edges, and mounting poles stay intact
+        val (c0x, c0y) = bilinearPoint(pxQuad, 0.04f, 0.05f)
+        val (c1x, c1y) = bilinearPoint(pxQuad, 0.96f, 0.05f)
+        val (c2x, c2y) = bilinearPoint(pxQuad, 0.96f, 0.95f)
+        val (c3x, c3y) = bilinearPoint(pxQuad, 0.04f, 0.95f)
+        val cleanPath = Path().apply {
+            moveTo(c0x, c0y)
+            lineTo(c1x, c1y)
+            lineTo(c2x, c2y)
+            lineTo(c3x, c3y)
+            close()
+        }
+        val topMidX = (c0x + c1x) * 0.5f
+        val topMidY = (c0y + c1y) * 0.5f
+        val botMidX = (c3x + c2x) * 0.5f
+        val botMidY = (c3y + c2y) * 0.5f
+        val cleanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = LinearGradient(
+                topMidX,
+                topMidY,
+                botMidX,
+                botMidY,
+                topBg,
+                botBg,
+                Shader.TileMode.CLAMP,
+            )
+            maskFilter = BlurMaskFilter(2f, BlurMaskFilter.Blur.NORMAL)
+        }
+        canvas.drawPath(cleanPath, cleanPaint)
+
+        // 2. Render 2x supersampled HarfBuzz RTL plate with Fasila Sans variable font ('wght' 700)
+        val plateW = (pxQuad.averageWidth() * 2f).roundToInt().coerceIn(128, 2048)
+        val plateH = (pxQuad.averageHeight() * 2f).roundToInt().coerceIn(64, 2048)
+        val plateBmp = Bitmap.createBitmap(plateW, plateH, Bitmap.Config.ARGB_8888)
+        try {
+            val plateCanvas = Canvas(plateBmp)
+            val fasilaTypeface = runCatching {
+                ResourcesCompat.getFont(context, R.font.fasila_sans_variable)
+            }.getOrNull() ?: Typeface.DEFAULT_BOLD
+            val boldTypeface = runCatching {
+                Typeface.create(fasilaTypeface, Typeface.BOLD)
+            }.getOrDefault(fasilaTypeface)
+
+            val wrapped = wrapRtlIsolate(arabicText)
+            val padX = (plateW * 0.09f).roundToInt().coerceAtLeast(12)
+            val padY = (plateH * 0.12f).roundToInt().coerceAtLeast(8)
+            val availW = (plateW - padX * 2).coerceAtLeast(48)
+            val availH = (plateH - padY * 2).coerceAtLeast(24)
+
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = inkColor
+                typeface = boldTypeface
+                fontVariationSettings = "'wght' 700"
+                setShadowLayer(
+                    max(2f, plateH * 0.018f),
+                    0f,
+                    max(1f, plateH * 0.01f),
+                    if (relativeLuminance(inkColor) > 0.5f) 0x55000000 else 0x33FFFFFF,
+                )
+            }
+
+            var fontSize = (availH * 0.62f).coerceIn(18f, 220f)
+            var layout: StaticLayout
+            while (true) {
+                textPaint.textSize = fontSize
+                layout = StaticLayout.Builder.obtain(
+                    wrapped,
+                    0,
+                    wrapped.length,
+                    textPaint,
+                    availW,
+                )
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setTextDirection(TextDirectionHeuristics.RTL)
+                    .setIncludePad(false)
+                    .setLineSpacing(0f, 1.12f)
+                    .build()
+                val subExtra = if (subtitleEn.isNotBlank()) fontSize * 0.72f else 0f
+                if (layout.height + subExtra <= availH || fontSize <= 18f) break
+                fontSize *= 0.86f
+            }
+
+            val subExtraH = if (subtitleEn.isNotBlank()) fontSize * 0.72f else 0f
+            val startY = ((plateH - (layout.height + subExtraH)) * 0.5f).coerceAtLeast(padY.toFloat())
+            plateCanvas.save()
+            plateCanvas.translate(padX.toFloat(), startY)
+            layout.draw(plateCanvas)
+            plateCanvas.restore()
+
+            if (subtitleEn.isNotBlank()) {
+                val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = inkColor
+                    alpha = 220
+                    textSize = (fontSize * 0.48f).coerceAtLeast(14f)
+                    typeface = boldTypeface
+                    textAlign = Paint.Align.CENTER
+                }
+                plateCanvas.drawText(
+                    subtitleEn,
+                    plateW * 0.5f,
+                    startY + layout.height + subPaint.textSize * 1.15f,
+                    subPaint,
+                )
+            }
+
+            // Apply original luminance shading + deterministic ~2% luma grain to non-transparent glyphs
+            val topLuma = relativeLuminance(topBg)
+            val botLuma = relativeLuminance(botBg)
+            val avgLuma = ((topLuma + botLuma) * 0.5f).coerceAtLeast(0.15f)
+            val pixels = IntArray(plateW * plateH)
+            plateBmp.getPixels(pixels, 0, plateW, 0, 0, plateW, plateH)
+            for (y in 0 until plateH) {
+                val rowT = y.toFloat() / max(1, plateH - 1).toFloat()
+                val rowShade = ((topLuma + (botLuma - topLuma) * rowT) / avgLuma).coerceIn(0.86f, 1.12f)
+                val rowOff = y * plateW
+                for (x in 0 until plateW) {
+                    val p = pixels[rowOff + x]
+                    val a = (p ushr 24) and 0xFF
+                    if (a == 0) continue
+                    // Fast deterministic spatial hash -> ~2% sensor grain (-5..+5)
+                    val h = ((x * 73856093) xor (y * 19349663)) and 0xFF
+                    val grain = ((h % 11) - 5)
+                    val r = (((p ushr 16) and 0xFF) * rowShade + grain).roundToInt().coerceIn(0, 255)
+                    val g = (((p ushr 8) and 0xFF) * rowShade + grain).roundToInt().coerceIn(0, 255)
+                    val b = ((p and 0xFF) * rowShade + grain).roundToInt().coerceIn(0, 255)
+                    pixels[rowOff + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            plateBmp.setPixels(pixels, 0, plateW, 0, 0, plateW, plateH)
+
+            // 3. Perspective warp onto exact sign quad using Matrix.setPolyToPoly
+            val srcPts = floatArrayOf(
+                0f,
+                0f,
+                plateW.toFloat(),
+                0f,
+                plateW.toFloat(),
+                plateH.toFloat(),
+                0f,
+                plateH.toFloat(),
+            )
+            val dstPts = floatArrayOf(c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y)
+            val warpMatrix = Matrix()
+            val warpOk = warpMatrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)
+            if (warpOk) {
+                val warpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                canvas.drawBitmap(plateBmp, warpMatrix, warpPaint)
+            }
+        } finally {
+            plateBmp.recycle()
+        }
+        return outBmp
+    }
+
+    /**
+     * Composites RTL Arabic typography onto lossless PNG bytes — using Path-1 in-place perspective
+     * warping when [signQuadNorm] validates as a convex quad (`2%..65%` area), or falling back
+     * cleanly to [computeLayoutSpec] band placement — and ALWAYS re-embeds CRC32-verified IPTC
+     * `trainedAlgorithmicMedia` XMP provenance via [PngProvenanceWriter].
      */
     fun compositePngBytes(
         context: Context,
@@ -356,6 +830,7 @@ object ArabicTextOverlayCompositor {
         modelLabel: String = "",
         styleOverride: ArabicOverlayStyle? = null,
         subtitleEn: String = "",
+        signQuadNorm: SignQuad? = null,
     ): ByteArray {
         val cleaned = arabicText.trim()
         if (cleaned.isEmpty() || !PngProvenanceWriter.isPngBytes(pngBytes)) {
@@ -364,15 +839,26 @@ object ArabicTextOverlayCompositor {
         val decoded = runCatching { BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) }.getOrNull()
             ?: return PngProvenanceWriter.ensureTrainedAlgorithmicMediaIfPng(pngBytes, modelLabel = modelLabel)
         return try {
-            val spec = computeLayoutSpec(
-                imageWidth = decoded.width,
-                imageHeight = decoded.height,
-                arabicText = cleaned,
-                userPrompt = userPrompt,
-                styleOverride = styleOverride,
-                subtitleEn = subtitleEn,
-            )
-            val composited = compositeOnBitmap(context, decoded, spec)
+            val validPxQuad = validateConvexSignQuad(signQuadNorm, decoded.width, decoded.height)
+            val composited = if (validPxQuad != null) {
+                compositeInPlacePerspectiveOnBitmap(
+                    context = context,
+                    sourceBitmap = decoded,
+                    arabicText = cleaned,
+                    pxQuad = validPxQuad,
+                    subtitleEn = subtitleEn,
+                )
+            } else {
+                val spec = computeLayoutSpec(
+                    imageWidth = decoded.width,
+                    imageHeight = decoded.height,
+                    arabicText = cleaned,
+                    userPrompt = userPrompt,
+                    styleOverride = styleOverride,
+                    subtitleEn = subtitleEn,
+                )
+                compositeOnBitmap(context, decoded, spec)
+            }
             try {
                 val baos = ByteArrayOutputStream(pngBytes.size + 4096)
                 composited.compress(Bitmap.CompressFormat.PNG, 100, baos)
@@ -405,6 +891,7 @@ object ArabicTextOverlayCompositor {
         userPrompt: String = "",
         modelLabel: String = "",
         styleOverride: ArabicOverlayStyle? = null,
+        signQuadNorm: SignQuad? = null,
     ): Boolean {
         if (!pngFile.isFile || pngFile.length() <= 8L || arabicText.isBlank()) return false
         return runCatching {
@@ -415,6 +902,7 @@ object ArabicTextOverlayCompositor {
                 userPrompt = userPrompt,
                 modelLabel = modelLabel,
                 styleOverride = styleOverride,
+                signQuadNorm = signQuadNorm,
             )
             val tmp = File(pngFile.parentFile, "${pngFile.name}.ar.tmp")
             tmp.writeBytes(updated)

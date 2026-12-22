@@ -14,6 +14,10 @@ import android.os.ParcelFileDescriptor
 import android.os.ext.SdkExtensions
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
+import com.harmony.qwen4.ocr.WaraqaDocumentResult
+import com.harmony.qwen4.ocr.WaraqaOcrService
+import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
+import com.harmony.qwen4.ocr.WaraqaPageProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -129,6 +133,7 @@ object DocumentReader {
         context: Context,
         uri: Uri,
         mimeHint: String = "",
+        onOcrProgress: ((WaraqaPageProgress) -> Unit)? = null,
     ): Result<AttachedDocument> = withContext(Dispatchers.IO) {
         try {
             val cr = context.contentResolver
@@ -137,7 +142,7 @@ object DocumentReader {
             val kind = detectDocumentKind(displayName, resolvedMime)
 
             val doc = when (kind) {
-                DocumentKind.PDF -> readPdfFromUri(context, uri, displayName)
+                DocumentKind.PDF -> readPdfFromUri(context, uri, displayName, onOcrProgress)
                 DocumentKind.DOCX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.DOCX)
                 DocumentKind.XLSX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.XLSX)
                 DocumentKind.PPTX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.PPTX)
@@ -440,10 +445,93 @@ object DocumentReader {
         )
     }
 
+    /**
+     * Pure JVM-testable assembler deciding whether a PDF's OS-extracted text is sparse
+     * (`< 30` non-whitespace chars/page) and promoting offline Waraqa OCR output when available,
+     * falling back cleanly to Vision page images otherwise.
+     */
+    fun assemblePdfDocument(
+        displayName: String,
+        totalPages: Int,
+        extractedPageBlocks: List<String>,
+        extractedNonWsChars: Int,
+        scannedCount: Int,
+        scannedImages: List<MediaAttachment>,
+        runOfflineWaraqaOcr: (() -> WaraqaDocumentResult?)? = null,
+    ): AttachedDocument {
+        val safeTotalPages = totalPages.coerceAtLeast(1)
+        val shouldTryWaraqa = WaraqaOcrSessionManager.shouldTriggerScannedPdfOcr(
+            nonWhitespaceChars = extractedNonWsChars,
+            pageCount = safeTotalPages,
+        )
+        if (shouldTryWaraqa && runOfflineWaraqaOcr != null) {
+            val ocrRes = runOfflineWaraqaOcr()
+            if (ocrRes != null && ocrRes.isSuccess && ocrRes.markdown.isNotBlank()) {
+                val ocrText = ocrRes.markdown.trim()
+                val ocrWords = countWords(ocrText)
+                val ocrTokens = ContextMeter.estimateTokens(ocrText)
+                val badge = WaraqaOcrSessionManager.formatScannedPdfOcrBadge(
+                    pageCount = ocrRes.processedPages.coerceAtLeast(1),
+                    elapsedMs = ocrRes.totalElapsedMs,
+                )
+                val warning = if (ocrRes.truncatedByPageCap) {
+                    "Waraqa OCR processed first ${ocrRes.processedPages} of ${ocrRes.totalPdfPages} scanned pages offline."
+                } else {
+                    ""
+                }
+                return AttachedDocument(
+                    displayName = displayName,
+                    kind = DocumentKind.PDF,
+                    badgeText = badge,
+                    extractedText = ocrText,
+                    estimatedTokens = ocrTokens,
+                    pageOrSectionCount = safeTotalPages,
+                    wordCount = ocrWords,
+                    scannedPageImages = emptyList(),
+                    isLargeDocument = ocrTokens > SMALL_DOC_MAX_TOKENS,
+                    warningNote = warning,
+                )
+            }
+        }
+
+        val combinedText = extractedPageBlocks.joinToString("\n\n").trim()
+        if (combinedText.isEmpty() && scannedImages.isEmpty()) {
+            throw IllegalArgumentException("Could not read pages from \"$displayName\"")
+        }
+        val words = countWords(combinedText)
+        val tokens = ContextMeter.estimateTokens(combinedText)
+        val badge = buildBadgeText(
+            formatLabel = DocumentKind.PDF.label,
+            pageCount = safeTotalPages,
+            scannedCount = scannedImages.size.takeIf { scannedCount > 0 } ?: 0,
+            wordCount = words,
+        )
+        val warning = when {
+            scannedCount > MAX_SCANNED_VISION_PAGES ->
+                "Attached first $MAX_SCANNED_VISION_PAGES of $scannedCount scanned pages for Vision."
+            totalPages > MAX_PDF_TEXT_PAGES ->
+                "Indexed first $MAX_PDF_TEXT_PAGES of $totalPages pages."
+            else -> ""
+        }
+        return AttachedDocument(
+            displayName = displayName,
+            kind = DocumentKind.PDF,
+            badgeText = badge,
+            extractedText = combinedText,
+            estimatedTokens = tokens,
+            pageOrSectionCount = safeTotalPages,
+            wordCount = words,
+            scannedPageImages = scannedImages,
+            isLargeDocument = tokens > SMALL_DOC_MAX_TOKENS,
+            warningNote = warning,
+        )
+    }
+
     private suspend fun readPdfFromUri(
         context: Context,
         uri: Uri,
         displayName: String,
+        onOcrProgress: ((WaraqaPageProgress) -> Unit)? = null,
     ): AttachedDocument {
         val tmpDir = File(context.cacheDir, DOC_TMP_DIR).apply { mkdirs() }
         pruneStaleTmpFiles(tmpDir)
@@ -473,7 +561,7 @@ object DocumentReader {
 
             val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
             pfd.use { fd ->
-                return extractPdfFromPfd(fd, displayName)
+                return extractPdfFromPfd(context, fd, displayName, onOcrProgress)
             }
         } catch (se: SecurityException) {
             throw IllegalStateException("This PDF is password-protected and cannot be opened.")
@@ -484,16 +572,19 @@ object DocumentReader {
     }
 
     private suspend fun extractPdfFromPfd(
+        context: Context,
         pfd: ParcelFileDescriptor,
         displayName: String,
+        onOcrProgress: ((WaraqaPageProgress) -> Unit)? = null,
     ): AttachedDocument {
         val pageBlocks = ArrayList<String>()
         val scannedImages = ArrayList<MediaAttachment>()
         var totalPages = 0
         var scannedCount = 0
+        var extractedNonWsChars = 0
 
         if (Build.VERSION.SDK_INT >= 35) {
-            // Tier 1: Android 15/16 native PdfRenderer.Page.getTextContents() + scanned Vision fallback
+            // Tier 1: Android 15/16 native PdfRenderer.Page.getTextContents() + Waraqa/Vision fallback
             PdfRenderer(pfd).use { renderer ->
                 totalPages = renderer.pageCount
                 val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
@@ -504,6 +595,7 @@ object DocumentReader {
                         }.getOrDefault("")
                         val cleanText = normalizeArabicPresentationForms(rawText).trim()
                         val nonWsLen = cleanText.count { !it.isWhitespace() }
+                        extractedNonWsChars += nonWsLen
                         if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
                             pageBlocks += "[Page ${i + 1}]\n$cleanText"
                         } else {
@@ -539,6 +631,7 @@ object DocumentReader {
                         }.getOrDefault("")
                         val cleanText = normalizeArabicPresentationForms(rawText).trim()
                         val nonWsLen = cleanText.count { !it.isWhitespace() }
+                        extractedNonWsChars += nonWsLen
                         if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
                             pageBlocks += "[Page ${i + 1}]\n$cleanText"
                         } else {
@@ -560,7 +653,7 @@ object DocumentReader {
                 }
             }
         } else {
-            // Tier 3: Unpatched Android 12–14 -> render up to 4 pages via OS PdfRenderer into Qwen4 Vision
+            // Tier 3: Unpatched Android 12–14 -> Waraqa offline OCR when available, else Qwen4 Vision
             PdfRenderer(pfd).use { renderer ->
                 totalPages = renderer.pageCount
                 val limit = minOf(totalPages, MAX_SCANNED_VISION_PAGES)
@@ -579,36 +672,32 @@ object DocumentReader {
             }
         }
 
-        val combinedText = pageBlocks.joinToString("\n\n").trim()
-        if (combinedText.isEmpty() && scannedImages.isEmpty()) {
-            throw IllegalArgumentException("Could not read pages from \"$displayName\"")
+        // Day-One Waraqa offline CPU OCR for scanned / sparse PDFs (< 30 non-ws chars/page)
+        val waraqaResult: WaraqaDocumentResult? = if (
+            WaraqaOcrSessionManager.shouldTriggerScannedPdfOcr(extractedNonWsChars, totalPages) &&
+            WaraqaOcrService.isAvailable(context)
+        ) {
+            runCatching {
+                WaraqaOcrService.recognizePdf(
+                    context = context,
+                    pfd = pfd,
+                    maxPages = WaraqaOcrService.DEFAULT_MAX_PDF_PAGES,
+                    autoOrient = true,
+                    onPageProgress = onOcrProgress,
+                )
+            }.getOrNull()
+        } else {
+            null
         }
-        val words = countWords(combinedText)
-        val tokens = ContextMeter.estimateTokens(combinedText)
-        val badge = buildBadgeText(
-            formatLabel = DocumentKind.PDF.label,
-            pageCount = totalPages.coerceAtLeast(1),
-            scannedCount = scannedImages.size.takeIf { scannedCount > 0 } ?: 0,
-            wordCount = words,
-        )
-        val warning = when {
-            scannedCount > MAX_SCANNED_VISION_PAGES ->
-                "Attached first $MAX_SCANNED_VISION_PAGES of $scannedCount scanned pages for Vision."
-            totalPages > MAX_PDF_TEXT_PAGES ->
-                "Indexed first $MAX_PDF_TEXT_PAGES of $totalPages pages."
-            else -> ""
-        }
-        return AttachedDocument(
+
+        return assemblePdfDocument(
             displayName = displayName,
-            kind = DocumentKind.PDF,
-            badgeText = badge,
-            extractedText = combinedText,
-            estimatedTokens = tokens,
-            pageOrSectionCount = totalPages.coerceAtLeast(1),
-            wordCount = words,
-            scannedPageImages = scannedImages,
-            isLargeDocument = tokens > SMALL_DOC_MAX_TOKENS,
-            warningNote = warning,
+            totalPages = totalPages,
+            extractedPageBlocks = pageBlocks,
+            extractedNonWsChars = extractedNonWsChars,
+            scannedCount = scannedCount,
+            scannedImages = scannedImages,
+            runOfflineWaraqaOcr = { waraqaResult },
         )
     }
 

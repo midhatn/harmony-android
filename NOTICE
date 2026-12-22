@@ -23,9 +23,12 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
    - License:  Apache License, Version 2.0
-   - Role:     Produces `libharmony_engine.so` (ARM64 JNI + HTTP server) and
-               Hexagon DSP skeletons (`libq4_dsp_skel.so` for v81,
-               `libq4_dsp_skel_v79.so` for v79) pinned by SHA-256 in ENGINE_VERSION.json.
+   - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
+               `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
+               `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`) and
+               Hexagon DSP skeletons (`libq4_dsp_skel.so` v81,
+               `libq4_dsp_skel_v79.so` v79, `libq4_dsp_skel_v85.so` v85,
+               `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79).
 
 2. Harmony Official Model Weights Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
    - Source:   https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81
@@ -55,3 +58,50 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
      * Copyright 2016 The Inter Project Authors
      * Copyright 2022 The Noto Project Authors
      * Copyright 2025 Emran Alhaddad / Saudi-Riyal-Font
+
+6. Day-One Offline Arabic OCR (Waraqa v1)
+   - Waraqa
+   - Copyright 2026 iEasyBooks / Waraqa Contributors
+   - License:  Apache License, Version 2.0
+   - Source:   https://huggingface.co/ieasybooks-org/waraqa
+   - Upstream notices:
+     * Derived from and adapted for Arabic from Ketab OCR
+       (https://github.com/iw4p/ketab-ocr), Apache License, Version 2.0
+     * Text line detector: PaddleOCR PP-OCRv5 mobile detector (DBNet),
+       Apache License, Version 2.0
+     * Repacked into Day-One bundled `assets/waraqa/waraqa_v1_q8.q4ocr` and
+       executed locally on ARM64 CPU via bare-metal `libharmony_ocr_engine.so`
+
+7. Optional Offline Bilingual Voice Bundle (Cohere Transcribe 2.0 Nano, Audar-TTS-V1-Flash, NeuCodec & SILMA Fallback)
+   - Cohere Transcribe 2.0 Nano (CohereLabs/cohere-transcribe-2.0-nano)
+     * License:  Apache License, Version 2.0
+     * Source:   https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
+     * Role:     Default 12 GB-RAM-safe offline Voice Ears (`model_kind = 3`,
+                 `cohere_transcribe_2_nano_q4q8.q4aud`, `294,189,952 B`,
+                 SHA-256 `9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392`).
+   - Audar-TTS-V1-Flash (audarai/Audar-TTS-V1-Flash)
+     * License:  AudarAI Open License v1.0
+     * Full Text: app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt (bundled verbatim in APK/AAB)
+     * URL:      https://www.audarai.com/license/audarai-open-license-v1.0/
+     * Source:   https://huggingface.co/audarai/Audar-TTS-V1-Flash
+     * Attribution Notice (AudarAI Open License v1.0 Sections 5.1 / 5.2 / 5.3):
+       This application supports optional hardware-quantized `.q4aud` builds derived from
+       `audarai/Audar-TTS-V1-Flash` (`model_kind = 4`, paired with NeuCodec 24 kHz in
+       `audar_tts_v1_flash_neucodec_q8.q4aud`, `788,900,352 B`,
+       SHA-256 `32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b`) for
+       100% on-device Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects), English,
+       and EN<->AR code-switching speech synthesis with 6 built-in synthetic non-real voices.
+       Harmony is an independent open-source project and is NOT affiliated with, sponsored by,
+       or endorsed by AudarAI; quantized `.q4aud` conversions are independent builds and are
+       NOT official AudarAI releases. Any use or redistribution of Audar-TTS-V1-Flash weights
+       or quantized derivatives remains subject to the AudarAI Open License v1.0.
+   - NeuCodec (neuphonic/neucodec)
+     * License:  Apache License, Version 2.0
+     * Source:   https://huggingface.co/neuphonic/neucodec
+     * Role:     24 kHz RoFormer + Vocos + ISTFT neural audio decoder paired with
+                 Audar-TTS-V1-Flash (`model_kind = 4`).
+   - SILMA TTS v1 & Vocos 24 kHz (Accepted Ultra-Compact Fallback, `model_kind = 2`)
+     * SILMA TTS v1 (silma-ai/silma-tts — Apache License, Version 2.0)
+     * Vocos 24 kHz (charactr/vocos-mel-24khz — MIT License)
+     * Verified pack: `silma_tts_v1_vocos_q8.q4aud` (`186,738,368 B`,
+       SHA-256 `ab2b7ca20c1c9f87be7bc93207c020681da60b7f9ab040974967cfbd1430879a`).

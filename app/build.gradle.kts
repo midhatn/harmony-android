@@ -14,8 +14,8 @@ android {
         applicationId = "com.harmony.qwen4"
         minSdk = 31
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.0.1"
+        versionCode = 16
+        versionName = "3.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -69,14 +69,18 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // Unsigned release artifact can be signed via Play App Signing or local keystore env vars
-            val ksPath = System.getenv("HARMONY_KEYSTORE_PATH")
+            // Release signing configured strictly via env vars or Gradle -P properties (NEVER hardcoded or committed)
+            fun signingOpt(name: String): String? =
+                System.getenv(name)?.takeIf { it.isNotBlank() }
+                    ?: (project.findProperty(name) as? String)?.takeIf { it.isNotBlank() }
+
+            val ksPath = signingOpt("HARMONY_KEYSTORE_FILE") ?: signingOpt("HARMONY_KEYSTORE_PATH")
             if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
                 signingConfig = signingConfigs.create("releaseSigned") {
                     storeFile = file(ksPath)
-                    storePassword = System.getenv("HARMONY_KEYSTORE_PASSWORD") ?: ""
-                    keyAlias = System.getenv("HARMONY_KEY_ALIAS") ?: "harmony"
-                    keyPassword = System.getenv("HARMONY_KEY_PASSWORD") ?: ""
+                    storePassword = signingOpt("HARMONY_KEYSTORE_PASSWORD") ?: ""
+                    keyAlias = signingOpt("HARMONY_KEY_ALIAS") ?: "harmony"
+                    keyPassword = signingOpt("HARMONY_KEY_PASSWORD") ?: ""
                     enableV1Signing = false
                     enableV2Signing = true
                     enableV3Signing = true
@@ -132,8 +136,8 @@ android {
     }
 
     androidResources {
-        // Keep assets/hexagon/libq4_dsp_skel.so uncompressed for instant atomic extraction
-        noCompress += listOf("so")
+        // Keep Hexagon DSP skeletons and Day-One bundled Waraqa .q4ocr weights uncompressed for fast extraction
+        noCompress += listOf("so", "q4ocr")
     }
 
     testOptions {
@@ -161,6 +165,8 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Zero-CAMERA Google Play Services QR code scanner (IPC only; 0 CAMERA permission in merged Play manifest!)
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

@@ -1,74 +1,98 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Store Launch Checklist — Harmony: Offline Private AI (`v0.7.0`)
+# Google Play Store Launch Checklist & First-Time Personal Account Walkthrough (`v3.0.0`)
 
-Step-by-step release checklist for publishing **`com.harmony.qwen4`** (`versionCode = 7`, `versionName = "0.7.0"`) cleanly on Google Play with zero policy surprises.
+Complete step-by-step guide for publishing **`com.harmony.qwen4` (`v3.0.0`, `versionCode = 16`)** from a newly verified **personal Google Play Developer account** through **Closed Testing (`12 testers x 14 consecutive days`)** to **Production**.
 
 ---
 
-## 1. Upload Keystore & Play App Signing (Keep STRICTLY Outside Git!)
-1. In Google Play Console, enable **Play App Signing** (mandatory for all new apps).
-2. Generate your private upload keystore **outside** any Git repository (e.g., in an encrypted local vault or backup drive — **NEVER commit `.jks` or passwords to Git**):
+## 1. First-Time Personal Account Play Console Walkthrough (Step-by-Step)
+
+### Step A — Create the App in Play Console
+1. Sign in to [Google Play Console](https://play.google.com/console) -> click **Create app**.
+2. Fill initial app details:
+   - **App name:** `Harmony: Offline Private AI` (27 / 30 chars — trademark-safe)
+   - **Default language:** `English (United States)` *(add `Arabic (ar)` translation immediately under Store presence -> Main store listing -> Manage translations)*
+   - **App or game:** **App** *(never select Game)*
+   - **Free or paid:** **Free**
+3. Confirm the **Developer Program Policies** and **US export laws** declarations -> click **Create app**.
+
+### Step B — Enable Play App Signing & Generate/Back Up Your Upload Keystore (STRICTLY Outside Git!)
+1. In Play Console -> **Test and release -> Setup -> App signing**, verify **Play App Signing** is enabled (mandatory for all new apps — Google manages the final app signing key while you sign uploads with your private **upload key**).
+2. Generate your private upload keystore **outside** any Git repository (e.g., in an encrypted local password vault + offline USB backup — **NEVER commit `.jks` files or passwords to Git**):
    ```bash
    keytool -genkeypair -v \
      -keystore harmony-upload-key.jks \
      -alias harmony \
      -keyalg RSA -keysize 4096 -validity 10000
    ```
-3. Build the signed Play App Bundle (`.aab`) using environment variables (never hardcoded):
+3. **Immediately back up `harmony-upload-key.jks`, its keystore password, alias (`harmony`), and key password** in at least two secure offline locations (e.g., encrypted password manager + encrypted external drive). Losing the upload key requires a Play Console key-reset request.
+4. Build the signed Play App Bundle (`.aab`) and Sideload APK using environment variables or `-P` Gradle properties (never hardcoded in Gradle; `HARMONY_KEYSTORE_PATH` is also accepted as a fallback alias):
    ```powershell
-   $env:HARMONY_KEYSTORE_PATH = "<path-to-private-vault>/harmony-upload-key.jks"
+   $env:HARMONY_KEYSTORE_FILE = "<path-to-private-vault>/harmony-upload-key.jks"
    $env:HARMONY_KEYSTORE_PASSWORD = "<keystore-password>"
    $env:HARMONY_KEY_ALIAS = "harmony"
    $env:HARMONY_KEY_PASSWORD = "<key-password>"
-   .\gradlew.bat :app:bundlePlayRelease --no-daemon
+   .\gradlew.bat :app:bundlePlayRelease :app:assembleSideloadRelease --no-daemon --max-workers=1
    ```
-4. Verify native debug symbols (`debugSymbolLevel = "SYMBOL_TABLE"`) are automatically packaged inside `app/build/outputs/bundle/playRelease/app-play-release.aab` (`BUNDLE-METADATA/com.android.tools.build.debugsymbols/`), and verify 16 KB ELF/ZIP alignment passes cleanly.
+   Output bundle: `app/build/outputs/bundle/playRelease/app-play-release.aab` (automatically embeds `SYMBOL_TABLE` native debug symbols in `BUNDLE-METADATA/com.android.tools.build.debugsymbols/` and `16 KB` page-aligned `arm64-v8a` libraries).
 
----
-
-## 2. Mandatory Play Console Policy Declarations
-Complete every item under **App content** before submitting:
-
-- [ ] **Privacy Policy URL:** Set to `https://github.com/midhatn/harmony-android/blob/main/play-store/PRIVACY_POLICY.md` (must return HTTP 200 publicly).
-- [ ] **App Access:** Select **"All functionality is available without special access"** and paste `play-store/PLAY_REVIEWER_INSTRUCTIONS.md` into review notes.
+### Step C — Complete All Mandatory Policy Declarations (`Monitor and improve -> Policy and programmes -> App content`)
+Complete every section **before** sending your Closed Testing release for review:
+- [ ] **Privacy Policy URL:** `https://github.com/midhatn/harmony-android/blob/main/play-store/PRIVACY_POLICY.md` *(open in an incognito browser first to confirm HTTP 200 public access; or use your public GitHub Pages URL hosting the identical file)*.
+- [ ] **App Access:** Select **"All functionality is available without special access"** and paste `play-store/PLAY_REVIEWER_INSTRUCTIONS.md` into the review notes.
 - [ ] **Ads:** Select **No, my app does not contain ads**.
-- [ ] **Content Rating (IARC):** Complete questionnaire accurately (AI text/image assistant, user-prompted open-ended responses, on-device safety filter + per-message Flag & Redact). Expect **Teen / PEGI 12 / IARC 12+**.
+- [ ] **Content Rating (IARC):** Complete questionnaire truthfully (on-device AI text, vision, and optional image generator; user-prompted responses; on-device `ContentSafetyFilter` + per-output Flag & Hide locally). Expect **Teen / PEGI 12 / IARC 12+**.
 - [ ] **Target Audience & Content:** Select **13–15, 16–17, and 18 and over** (**NEVER select under 13** — avoids Families Policy scope).
-- [ ] **Data Safety:** Fill using `play-store/DATA_SAFETY_ANSWERS.md`.
-- [ ] **Foreground Service Permissions (`specialUse`):** Paste justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and upload the 45–60s screen recording showing Drawer → Settings → Developer & Engine Tools → Start Local API → Ongoing Notification → 1-tap Stop.
-- [ ] **Advertising ID:** Select **No** (zero ad/tracking SDKs).
-- [ ] **AI-Generated Content Declaration:** Confirm on-device safety guard (`ContentSafetyFilter`), first-launch disclosure, in-app Flag & local redaction (`FlagOutputDialog`), and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
-- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Reach and devices -> Device catalog**, exclude `< 12 GB` RAM devices (`< 12,288 MB`) following `play-store/DEVICE_CATALOG_TARGETING.md`. Verify in-app pre-download hardware gate (`HardwareCompatibility`) gracefully routes `< 12 GB` test/Pre-Launch devices to **Try Interactive Demo** (zero dead ends) and shows the **CPU-Only Mode** confirmation dialog on `>= 12 GB` non-Tier-1 SoCs.
+- [ ] **News / COVID-19 / Financial / Health / Government Apps:** Select **No** / Not applicable.
+- [ ] **Data Safety:** Fill strictly using `play-store/DATA_SAFETY_ANSWERS.md` (**No** developer data collection/sharing; TLS in transit; in-app deletion available).
+- [ ] **Advertising ID:** Select **No** (zero ad or tracking SDKs).
+- [ ] **Foreground Service Permissions (`specialUse`):** Paste the exact justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and attach the 45–60s continuous screen recording showing **API Hub -> Start Local Engine -> Ongoing Notification -> 1-tap Stop**.
+- [ ] **AI-Generated Content Declaration:** Confirm on-device `ContentSafetyFilter`, first-launch disclosure, per-message & per-image Flag & Hide (`FlagOutputDialog`), local-only open-weight downloads, and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
+- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `< 12 GB` RAM devices (`< 12,288 MB`) per `play-store/DEVICE_CATALOG_TARGETING.md`.
+
+### Step D — Complete Main Store Listing (EN + AR) & Visual Assets
+- [ ] **English (`en-US`) & Arabic (`ar`) Copy:** Paste Title, Short Description, Full Description, and What's New (`v3.0.0`) verbatim from `play-store/STORE_LISTING.md`.
+- [ ] **App Icon:** `512 x 512 px` 32-bit PNG (max 1 MB).
+- [ ] **Feature Graphic:** `1024 x 500 px` PNG or JPEG (max 15 MB).
+- [ ] **Phone Screenshots (minimum 2 required by Play; recommended 6–8, 16:9 or 9:16, min 320 px, max 3840 px):**
+  1. Clean Chat home screen ("Snap & Ask" + starter grid + Harmony V6-B badge)
+  2. Streaming reply with collapsible "Thought for Xs" & crisp Markdown
+  3. Optional Harmony Image Studio generating/editing an image 100% locally on-device
+  4. Dedicated API Hub showing USB Loopback / opt-in 128-bit token LAN + offline QR code + agent presets
+  5. Sandboxed Offline Live Web Preview running an interactive HTML app (`connect-src 'none'`)
+  6. Snap & Ask photo preview / PDF analysis + 1-tap quick prompts
+  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 Nano` Apache-2.0 `280.6 MiB` + `Audar-TTS-V1-Flash + NeuCodec` `Q8_0` AudarAI Open License v1.0 / Apache-2.0 `752.4 MiB` with 6 built-in synthetic voices & `SILMA TTS v1 + Vocos` fallback, `0 MB` RAM when closed)
+  8. Settings showing bilingual EN/AR support, Privacy, Permissions & Legal controls
+
+### Step E — Upload `app-play-release.aab` to **Closed Testing** (NOT Internal Testing!)
+> **CRITICAL FOR PERSONAL ACCOUNTS:** Google Play's mandatory tester countdown ONLY counts **Closed Testing** (NOT Internal Testing!). Do not confuse the two tracks.
+1. Go to **Test and release -> Testing -> Closed testing** -> click **Manage track** on the default **Alpha / Closed testing** track (or create a closed track).
+2. Under **Countries / regions**, select the countries where your testers live (or all supported countries).
+3. Under **Releases -> Create new release**, upload `app-play-release.aab` (`v3.0.0`, `versionCode = 16`), paste the `v3.0.0` What's New notes (EN + AR), click **Next -> Save -> Send changes for review**.
+4. Wait for Google Play review of the Closed Testing release (typically 1–3 days for a first-time personal account).
+
+### Step F — Complete the Exact **12 Testers x 14 Consecutive Days** Rule
+1. Under **Closed testing -> Testers**, choose **Google Groups** (strongly recommended over static email lists so you can add backup testers smoothly without re-editing lists) and invite **15–20 real testers** — **buffer above 12** so if 2–3 people uninstall or opt out early, the active count never dips below 12 and never resets the 14-day clock!
+2. Once the Closed Testing release is approved, copy the **Join on Android** or **Join on the web** opt-in link from Play Console and share it with your testers.
+3. Have every tester:
+   - Click the opt-in link while signed into their Google account and click **"Become a tester"**,
+   - Download & install Harmony from Google Play,
+   - Actually open the app, try **Interactive Demo** (or local 35B / Image Studio / API Hub on `>= 12 GB` Snapdragon flagships), and share real feedback.
+4. Keep at least **12 opted-in testers** continuously opted in for **14 consecutive calendar days** (the 14-day clock starts **only after** the 12th tester opts in and the closed release is live). Monitor **Android Vitals** and **Pre-Launch Report** during the 14 days and ship a minor update (`versionCode = 16`) if testers report any polish issue — shipping updates does **not** reset the 14-day timer!
+
+### Step G — Apply for **Production Access**
+1. After Play Console shows **14 days elapsed with >= 12 opted-in testers**, click **Apply for production** on the Dashboard.
+2. Answer Play Console's three short Production Access questions honestly and concretely:
+   - **About your closed test:** Explain how you recruited 15–20 real Android testers (including both `>= 12 GB` Snapdragon flagship owners and `< 12 GB` demo-mode testers) via your Google Group and tested across 14+ days.
+   - **About your app:** Summarize Harmony's privacy-first on-device LLM (`Harmony V6-B`), optional local Image Studio, Dedicated API Hub, and clear target audience (privacy-conscious Android flagship users & local AI developers).
+   - **About your production readiness:** Cite specific tester feedback acted on, `0` crashes/ANRs in Android Vitals & Pre-Launch Report, verified `16 KB` page alignment, and clean hardware compatibility gating on `< 12 GB` devices.
+3. Once Production Access is approved (typically 2–7 days), promote your verified Closed Testing bundle to **Production** (recommend a staged rollout: `20% -> 50% -> 100%`).
 
 ---
 
-## 3. Store Listing Assets
-- [ ] **App Title:** `Harmony: Offline Private AI` (27 chars — trademark-safe, zero third-party brand in title).
-- [ ] **Short Description (79 chars)** & **Full Description:** Copy from `play-store/STORE_LISTING.md` (includes independent non-affiliation notice at the top).
-- [ ] **App Icon:** `512 × 512 px` PNG (32-bit, no alpha transparency issues).
-- [ ] **Feature Graphic:** `1024 × 500 px` PNG/JPEG.
-- [ ] **Phone Screenshots (minimum 4, recommended 6–8):**
-  1. Clean empty Chat screen ("Snap & Ask" + 2×2 starter grid)
-  2. Snap & Ask photo preview with 1-tap quick chips ("What is this?", "Read & translate", "Explain")
-  3. Streaming reply with collapsible "Thought for Xs" & crisp Markdown
-  4. Harmony Live full-screen offline voice orb with live captions
-  5. Sandboxed Live Web Preview running an interactive HTML widget offline
-  6. Opt-in Web Search / Deep Research with collapsible steps & clickable Source cards
-  7. Settings showing Personalize Harmony + Privacy, Permissions & Legal controls
-
----
-
-## 4. Personal Developer Account — Mandatory Closed Testing Rule
-For personal Play Console accounts created after November 2023:
-- [ ] Upload `app-play-release.aab` (`v0.7.0`, `versionCode = 7`) to the **Closed Testing** track first.
-- [ ] Recruit **at least 12 opted-in testers** who remain opted in continuously for **at least 14 consecutive days**.
-- [ ] Collect feedback, verify zero crashes/ANRs in Android Vitals & Play Pre-Launch Report (confirming Pre-Launch Pixel devices pass cleanly via zero-download Preview Mode and RAM preflight guard!).
-- [ ] Apply for **Production Access** once the 14-day / 12-tester requirement completes.
-
----
-
-## 5. Final Pre-Upload Technical Verification
-- [ ] All unit tests PASS (`:app:testPlayDebugUnitTest` & `:app:testSideloadDebugUnitTest` — `0` failures, `0` warnings).
-- [ ] `zipalign -c -P 16 4` PASS on APKs; 16 KB page-alignment verified on all native `.so` payloads.
-- [ ] Merged `playRelease` manifest verified: **ZERO `CAMERA`**, **ZERO `RECORD_AUDIO`**, **ZERO `MANAGE_EXTERNAL_STORAGE`**, **ZERO `REQUEST_INSTALL_PACKAGES`**, **ZERO `RUN_COMMAND`**, **NO `android:extractNativeLibs`**.
-- [ ] `HYGIENE_LEAKS=0`, `TRACKED_BINARIES=0`, `CRLF=0`, `100%` SPDX headers, `100%` DCO `Signed-off-by`.
+## 2. Final Pre-Upload Technical Verification Gate
+- [ ] `:app:testPlayDebugUnitTest` & `:app:testSideloadDebugUnitTest` PASS (`0` failures, `0` errors, `0` warnings).
+- [ ] `:app:lintVitalPlayRelease` PASS (`0` fatal lint issues).
+- [ ] `16 KB` page alignment verified across all native `.so` payloads inside `app-play-release.aab` (`zipalign -c -P 16 4` on extracted APKs / bundletool verification).
+- [ ] Merged `playRelease` manifest verified: **`PLAY_PERMS = 11`, `FORBIDDEN_PERMS_COUNT = 0`** (foreground-only runtime opt-in `RECORD_AUDIO` with prominent disclosure + normal zero-prompt `MODIFY_AUDIO_SETTINGS` for hardware AEC; ZERO `FOREGROUND_SERVICE_MICROPHONE`, ZERO `CAMERA`, ZERO `ACCESS_FINE_LOCATION`, ZERO `ACCESS_COARSE_LOCATION`, ZERO `MANAGE_EXTERNAL_STORAGE`, ZERO `REQUEST_INSTALL_PACKAGES`, ZERO `RUN_COMMAND`; NO `android:extractNativeLibs="true"`).
+- [ ] `HYGIENE_LEAKS = 0`, `TRACKED_BINARIES = 0`, `CRLF = 0`, `100%` Apache-2.0 SPDX headers, `100%` DCO `Signed-off-by`.

@@ -93,7 +93,7 @@ object FlagReportStore {
         category = category,
         note = note,
         assistantOutput = "image:${imageRefOrPromptFingerprint}",
-        modelProfile = modelProfile.ifBlank { "flux2-klein-4b" },
+        modelProfile = modelProfile.ifBlank { "ming-image-0.2-design" },
         redactLocally = redactLocally,
         nowMs = nowMs,
     )

@@ -73,7 +73,9 @@ enum class SlashCommand(
 object Personalization {
 
     const val VOICE_MODE_DIRECTIVE =
-        "Respond in 1 to 3 short, natural spoken sentences with no markdown, bullet lists, or code symbols."
+        "Respond in 1 to 3 concise, natural spoken sentences with no markdown tables, bullet lists, URLs, or code fences. " +
+            "Spell out dates, numbers, and acronyms naturally for speech, and optionally use at most one expression tag " +
+            "([laughs], [curious], [excited], [whispers], or [sighs]) sparingly when fitting."
 
     /**
      * Composes all active system directives in deterministic order.

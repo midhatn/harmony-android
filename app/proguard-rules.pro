@@ -17,6 +17,31 @@
     public boolean onStepProgress(int, int, byte[], int, int);
 }
 
+# Keep exact JNI entrypoints and 50 Hz streaming PCM callback for libharmony_audio_engine.so
+-keep,includedescriptorclasses class com.harmony.qwen4.service.HarmonyAudioNative {
+    native <methods>;
+    public static <methods>;
+}
+-keep,includedescriptorclasses interface com.harmony.qwen4.service.PcmChunkCallback {
+    public boolean onPcmChunk(short[], int, boolean);
+}
+-keepclassmembers,includedescriptorclasses class * implements com.harmony.qwen4.service.PcmChunkCallback {
+    public boolean onPcmChunk(short[], int, boolean);
+}
+
+# Keep exact JNI entrypoints for Day-One bundled libharmony_ocr_engine.so (Waraqa v1 Arabic OCR,
+# including additive nativeSetUthmaniNormalize and waraqa#26 nativeExportSearchablePdf)
+-keep,includedescriptorclasses class com.harmony.qwen4.ocr.WaraqaNativeBridge {
+    native <methods>;
+    public static <methods>;
+}
+
+# Keep exact JNI entrypoints for Tier-0 Reflex ARM64 CPU engine (libharmony_reflex_engine.so)
+-keep,includedescriptorclasses class com.harmony.qwen4.reflex.ReflexNativeBridge {
+    native <methods>;
+    public static <methods>;
+}
+
 # Keep WorkManager worker constructor required for reflection instantiation
 -keep class com.harmony.qwen4.models.ModelDownloadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);

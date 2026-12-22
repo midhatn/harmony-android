@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.data
+
+import com.harmony.qwen4.engine.DeviceProbe
+import com.harmony.qwen4.engine.EngineCapabilities
+import com.harmony.qwen4.engine.EngineTelemetry
+import java.util.Locale
+
+/**
+ * Privacy-hardened `<= 160 KB` diagnostic report builder (zero user prompts/answers, UTF-16
+ * surrogate-safe truncation, deterministic redaction of API keys/tokens, file paths,
+ * `content://`/`file://` URIs, and non-loopback IPv4 addresses).
+ */
+object DiagnosticReportBuilder {
+
+    const val MAX_REPORT_BYTES: Int = 160 * 1024 // 160 KiB hard ceiling
+    private const val TRUNCATION_NOTICE = "\n...[truncated at 160 KB safety limit]"
+
+    private val AUTH_HEADER_RE = Regex(
+        """(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+|x-api-key\s*[:=]\s*|api[_-]?key\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})""",
+    )
+    private val KNOWN_SECRET_TOKEN_RE = Regex(
+        """\b(?:hrm_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9_-]{12,})\b""",
+    )
+    private val URI_RE = Regex("""(?i)\b(?:content|file)://[^\s"'<>)\]]+""")
+    private val UNIX_PATH_RE = Regex(
+        """(?<![A-Za-z0-9_])/(?:data|storage|sdcard|mnt|Users|home|private|var|tmp)/[^\s"'<>)\],;]+""",
+    )
+    private val WIN_PATH_RE = Regex("""(?i)\b[A-Z]:\\[^\s"'<>)\],;]+""")
+    private val IPV4_RE = Regex("""\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b""")
+
+    /**
+     * Redacts API keys/tokens, `content://`/`file://` URIs, filesystem paths, and non-loopback
+     * IPv4 addresses while preserving `127.0.0.1` and `0.0.0.0`.
+     */
+    fun redactSensitiveText(raw: String): String {
+        if (raw.isEmpty()) return ""
+        var out = AUTH_HEADER_RE.replace(raw) { m -> "${m.groupValues[1]}[REDACTED_TOKEN]" }
+        out = KNOWN_SECRET_TOKEN_RE.replace(out, "[REDACTED_TOKEN]")
+        out = URI_RE.replace(out, "[REDACTED_URI]")
+        out = UNIX_PATH_RE.replace(out, "[REDACTED_PATH]")
+        out = WIN_PATH_RE.replace(out, "[REDACTED_PATH]")
+        out = IPV4_RE.replace(out) { m ->
+            val a = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+            val b = m.groupValues[2].toIntOrNull() ?: return@replace m.value
+            val c = m.groupValues[3].toIntOrNull() ?: return@replace m.value
+            val d = m.groupValues[4].toIntOrNull() ?: return@replace m.value
+            if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) {
+                m.value
+            } else if ((a == 127 && b == 0 && c == 0 && d == 1) || (a == 0 && b == 0 && c == 0 && d == 0)) {
+                m.value
+            } else {
+                "[REDACTED_IP]"
+            }
+        }
+        return out
+    }
+
+    /**
+     * Truncates [text] so its UTF-8 byte length is strictly `<= maxBytes` without EVER splitting
+     * a UTF-16 surrogate pair (`Character.isHighSurrogate`) or multi-byte UTF-8 code point.
+     */
+    fun truncateUtf16SurrogateSafe(text: String, maxBytes: Int = MAX_REPORT_BYTES): String {
+        val safeMax = maxBytes.coerceAtLeast(64)
+        val rawBytes = text.toByteArray(Charsets.UTF_8)
+        if (rawBytes.size <= safeMax) return text
+
+        val noticeBytes = TRUNCATION_NOTICE.toByteArray(Charsets.UTF_8)
+        val budget = (safeMax - noticeBytes.size).coerceAtLeast(0)
+        val sb = StringBuilder()
+        var usedBytes = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val cpUtf8Len = utf8LengthForCodePoint(cp)
+            if (usedBytes + cpUtf8Len > budget) break
+            sb.appendCodePoint(cp)
+            usedBytes += cpUtf8Len
+            i += charCount
+        }
+        sb.append(TRUNCATION_NOTICE)
+        return sb.toString()
+    }
+
+    private fun utf8LengthForCodePoint(cp: Int): Int = when {
+        cp <= 0x7F -> 1
+        cp <= 0x7FF -> 2
+        cp <= 0xFFFF -> 3
+        else -> 4
+    }
+
+    /**
+     * Builds a complete, PII-free, redacted, `<= 160 KB` technical diagnostics snapshot.
+     * Deliberately accepts ZERO chat prompts or assistant responses.
+     */
+    fun buildRedactedReport(
+        appVersion: String,
+        androidSdk: Int,
+        supportedAbis: String,
+        probe: DeviceProbe,
+        telemetry: EngineTelemetry,
+        memAvailMb: Long,
+        installedCount: Int,
+        modelsUsedMb: Long,
+        storageFreeMb: Long,
+        socTier: String = "UNSUPPORTED (cpu)",
+        memTotalMb: Long = 0L,
+        swapTotalMb: Long = 0L,
+        fastRpcStage: String = "not_run",
+        capabilities: EngineCapabilities? = null,
+        extraLogLines: List<String> = emptyList(),
+        maxBytes: Int = MAX_REPORT_BYTES,
+    ): String {
+        val raw = buildString {
+            appendLine("=== Harmony: Chat with Qwen4 — Redacted Diagnostics (PII-Free) ===")
+            appendLine("App: $appVersion | Android API: $androidSdk | ABIs: $supportedAbis")
+            appendLine("SoC Tier: $socTier | PageSize: ${probe.pageSize} B | FastRPC libcdsprpc: ${probe.hasCdsprpc} ($fastRpcStage) | i8mm: ${probe.hasI8mm}")
+            appendLine("Engine: running=${telemetry.running} attached_external=${telemetry.attachedExternal} backend=${telemetry.backend}")
+            if (capabilities != null) {
+                appendLine("Engine Target: ${capabilities.engineFamily}")
+                appendLine("Model Source: ${capabilities.modelSourceStatus}")
+                appendLine("Capabilities: FITQ=${capabilities.fitqKernelStatus} | DFlash2=${capabilities.dflash2Status} | Swift=${capabilities.swiftOverlayStatus} | Q4PC=${capabilities.q4pcRamLruStatus}")
+            }
+            appendLine("Model: ${telemetry.modelProfile.ifBlank { "none" }} | Vision: ${telemetry.visionLoaded} | Engram O_DIRECT: ${telemetry.engramOdirect}")
+            appendLine("Memory: PhysicalMemTotal=${memTotalMb} MiB | MemAvail=${memAvailMb} MiB | SwapTotal=${swapTotalMb} MiB | VmRSS=${telemetry.vmRssMb.toInt()} MiB | DMA-BUF=${telemetry.dmaBufMb.toInt()} MiB")
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "Perf: write=%.2f tok/s | read=%.2f tok/s | zero_miss=%.2f tok/s",
+                    telemetry.lastWriteTps,
+                    telemetry.lastReadTps,
+                    telemetry.lastZeroMissTps,
+                ),
+            )
+            if (telemetry.hasAdaptiveStats) {
+                appendLine("Adaptive Spec: ${telemetry.formatAdaptiveDiagnostics()}")
+            }
+            if (telemetry.hasTreeStats) {
+                appendLine("Spine Tree: ${telemetry.formatTreeDiagnostics()}")
+            }
+            appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
+            if (extraLogLines.isNotEmpty()) {
+                appendLine("--- Recent Engine Events (Redacted) ---")
+                for (line in extraLogLines) {
+                    appendLine(line)
+                }
+            }
+        }
+        val redacted = redactSensitiveText(raw)
+        return truncateUtf16SurrogateSafe(redacted, maxBytes)
+    }
+}
