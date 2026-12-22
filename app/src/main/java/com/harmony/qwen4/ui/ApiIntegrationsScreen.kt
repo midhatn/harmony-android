@@ -77,6 +77,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -126,6 +127,7 @@ fun ApiIntegrationsScreen(
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val strings = LocalAppStrings.current
+    val isDark = LocalHarmonyDarkTheme.current
     var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
@@ -203,264 +205,7 @@ fun ApiIntegrationsScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 0. Quick Jump to Dedicated API Hub (USB-C / Opt-In LAN + QR Pairing + Agent Presets)
-            item {
-                OutlinedButton(
-                    onClick = onOpenApiHub,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.api_hub_settings_card_cta))
-                }
-            }
-
-            // 0b. Bidirectional MCP Servers (PC Control & Tools — gemini-pc-mcp 1-click preset + custom)
-            item {
-                McpServersSettingsSection(
-                    state = state,
-                    vm = vm,
-                    onToast = onToast,
-                )
-            }
-
-            // 0b2. AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
-            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled) {
-                item {
-                    val cua = state.sideloadCuaState
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = if (strings.isArabic) {
-                                    "التحكم الشامل بالنظام (إصدار Sideload · خيارات المطور)"
-                                } else {
-                                    "OS-Wide CUA (Sideload · Developer Options)"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = if (strings.isArabic) {
-                                    "متاح فقط في إصدار التحميل الجانبي عند تفعيل خيارات المطور. أي لمسة مادية من المستخدم تُلغي الخطوة النشطة فوراً."
-                                } else {
-                                    "Available only in Sideload builds with Developer Options enabled. Any physical user touch immediately aborts active CUA actions."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (strings.isArabic) "تفعيل التحكم بالموافقة الصريحة" else "Enable with explicit consent",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = if (strings.isArabic) {
-                                            "مؤشر Pearl Cursor · حالة: ${cua.pearlCursor.phase.wire}"
-                                        } else {
-                                            "Pearl Cursor · status: ${cua.pearlCursor.phase.wire}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = cua.enabledByUser,
-                                    onCheckedChange = { enable ->
-                                        val ok = vm.setSideloadCuaConsentAndEnabled(
-                                            enabled = enable,
-                                            consentGranted = enable,
-                                        )
-                                        onToast(
-                                            if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
-                                        )
-                                    },
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                SideloadCuaBackend.entries.forEach { backend ->
-                                    FilterChip(
-                                        selected = cua.selectedBackend == backend,
-                                        onClick = {
-                                            vm.selectSideloadCuaBackend(backend)
-                                            onToast(if (strings.isArabic) backend.labelAr else backend.labelEn)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = if (strings.isArabic) backend.labelAr else backend.labelEn,
-                                                maxLines = 1,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                FilterChip(
-                                    selected = cua.pipOverlayActive,
-                                    enabled = cua.enabledByUser,
-                                    onClick = { vm.setSideloadCuaPipOverlay(!cua.pipOverlayActive) },
-                                    label = {
-                                        Text(
-                                            if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
-                                            maxLines = 1,
-                                        )
-                                    },
-                                )
-                                OutlinedButton(
-                                    enabled = cua.enabledByUser,
-                                    onClick = {
-                                        val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
-                                        onToast(if (ok) "CUA step started" else "CUA step blocked")
-                                    },
-                                ) {
-                                    Text(if (strings.isArabic) "فحص الواجهة" else "Probe UI", maxLines = 1)
-                                }
-                                Spacer(Modifier.weight(1f))
-                                OutlinedButton(
-                                    onClick = {
-                                        vm.abortSideloadCuaSession("manual_stop")
-                                        onToast("Sideload CUA stopped")
-                                    },
-                                ) {
-                                    Text(if (strings.isArabic) "إيقاف فوري" else "Abort CUA", maxLines = 1)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 0c. Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FolderOpen,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Text(
-                                text = stringResource(R.string.saf_workspace_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.saf_workspace_subtitle),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = if (state.safWorkspace.isConfigured) {
-                                stringResource(R.string.saf_workspace_selected_prefix, state.safWorkspace.displayName)
-                            } else {
-                                stringResource(R.string.saf_workspace_empty)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = if (state.safWorkspace.isConfigured) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { safWorkspacePicker.launch(null) },
-                            ) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    stringResource(
-                                        if (state.safWorkspace.isConfigured) {
-                                            R.string.saf_workspace_change_btn
-                                        } else {
-                                            R.string.saf_workspace_pick_btn
-                                        },
-                                    ),
-                                )
-                            }
-                            if (state.safWorkspace.isConfigured) {
-                                TextButton(
-                                    onClick = {
-                                        vm.clearSafWorkspace()
-                                        onToast(safWorkspaceClearedToast)
-                                    },
-                                ) {
-                                    Text(stringResource(R.string.saf_workspace_clear_btn))
-                                }
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            val sbm = context.getSystemService(StatusBarManager::class.java)
-                                            sbm?.requestAddTileService(
-                                                ComponentName(context, HarmonyQuickTileService::class.java),
-                                                context.getString(R.string.tile_harmony_label),
-                                                AndroidIcon.createWithResource(context, R.drawable.ic_tile_harmony),
-                                                context.mainExecutor,
-                                            ) { res ->
-                                                val msg = when (res) {
-                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                                                        "Pinned \"${context.getString(R.string.tile_harmony_label)}\" to Quick Settings!"
-                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                                                        "\"${context.getString(R.string.tile_harmony_label)}\" tile is already in Quick Settings."
-                                                    else -> "Tile pin dismissed."
-                                                }
-                                                onToast(msg)
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Icon(Icons.Default.DashboardCustomize, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(stringResource(R.string.tile_harmony_pin_btn))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1. Everyday Settings (Clean Consumer M3 Tonal Card)
+            // 1. Everyday Settings (Clean Consumer M3 Tonal Card — placed FIRST at top of Settings!)
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -862,36 +607,36 @@ fun ApiIntegrationsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Text(
+                                    text = strings.audioWorkflow.neuralVoiceTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Surface(
+                                    color = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    },
+                                    shape = RoundedCornerShape(50),
                                 ) {
                                     Text(
-                                        text = strings.audioWorkflow.neuralVoiceTitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Surface(
-                                        color = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
-                                            MaterialTheme.colorScheme.primaryContainer
+                                        text = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                                            strings.audioWorkflow.neuralVoicePackReadyBadge
                                         } else {
-                                            MaterialTheme.colorScheme.surfaceVariant
+                                            strings.audioWorkflow.neuralVoiceFallbackBadge
                                         },
-                                        shape = RoundedCornerShape(50),
-                                    ) {
-                                        Text(
-                                            text = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
-                                                strings.audioWorkflow.neuralVoicePackReadyBadge
-                                            } else {
-                                                strings.audioWorkflow.neuralVoiceFallbackBadge
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                        )
-                                    }
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
                                 }
                                 Text(
                                     text = strings.audioWorkflow.neuralVoiceSubtitle,
@@ -1788,6 +1533,261 @@ fun ApiIntegrationsScreen(
                 }
             }
 
+            // 1D. Dedicated API Hub, Bidirectional MCP Servers, Sideload CUA & Optional Workspace Folder
+            item {
+                OutlinedButton(
+                    onClick = onOpenApiHub,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.api_hub_settings_card_cta))
+                }
+            }
+
+            item {
+                McpServersSettingsSection(
+                    state = state,
+                    vm = vm,
+                    onToast = onToast,
+                )
+            }
+
+            // AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
+            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled) {
+                item {
+                    val cua = state.sideloadCuaState
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "التحكم الشامل بالنظام (إصدار Sideload · خيارات المطور)"
+                                } else {
+                                    "OS-Wide CUA (Sideload · Developer Options)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "متاح فقط في إصدار التحميل الجانبي عند تفعيل خيارات المطور. أي لمسة مادية من المستخدم تُلغي الخطوة النشطة فوراً."
+                                } else {
+                                    "Available only in Sideload builds with Developer Options enabled. Any physical user touch immediately aborts active CUA actions."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (strings.isArabic) "تفعيل التحكم بالموافقة الصريحة" else "Enable with explicit consent",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = if (strings.isArabic) {
+                                            "مؤشر Pearl Cursor · حالة: ${cua.pearlCursor.phase.wire}"
+                                        } else {
+                                            "Pearl Cursor · status: ${cua.pearlCursor.phase.wire}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = cua.enabledByUser,
+                                    onCheckedChange = { enable ->
+                                        val ok = vm.setSideloadCuaConsentAndEnabled(
+                                            enabled = enable,
+                                            consentGranted = enable,
+                                        )
+                                        onToast(
+                                            if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
+                                        )
+                                    },
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SideloadCuaBackend.entries.forEach { backend ->
+                                    FilterChip(
+                                        selected = cua.selectedBackend == backend,
+                                        onClick = {
+                                            vm.selectSideloadCuaBackend(backend)
+                                            onToast(if (strings.isArabic) backend.labelAr else backend.labelEn)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = if (strings.isArabic) backend.labelAr else backend.labelEn,
+                                                maxLines = 1,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = cua.pipOverlayActive,
+                                    enabled = cua.enabledByUser,
+                                    onClick = { vm.setSideloadCuaPipOverlay(!cua.pipOverlayActive) },
+                                    label = {
+                                        Text(
+                                            if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
+                                            maxLines = 1,
+                                        )
+                                    },
+                                )
+                                OutlinedButton(
+                                    enabled = cua.enabledByUser,
+                                    onClick = {
+                                        val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
+                                        onToast(if (ok) "CUA step started" else "CUA step blocked")
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "فحص الواجهة" else "Probe UI", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.abortSideloadCuaSession("manual_stop")
+                                        onToast("Sideload CUA stopped")
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "إيقاف فوري" else "Abort CUA", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.saf_workspace_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.saf_workspace_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = if (state.safWorkspace.isConfigured) {
+                                stringResource(R.string.saf_workspace_selected_prefix, state.safWorkspace.displayName)
+                            } else {
+                                stringResource(R.string.saf_workspace_empty)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = if (state.safWorkspace.isConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { safWorkspacePicker.launch(null) },
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    stringResource(
+                                        if (state.safWorkspace.isConfigured) {
+                                            R.string.saf_workspace_change_btn
+                                        } else {
+                                            R.string.saf_workspace_pick_btn
+                                        },
+                                    ),
+                                )
+                            }
+                            if (state.safWorkspace.isConfigured) {
+                                TextButton(
+                                    onClick = {
+                                        vm.clearSafWorkspace()
+                                        onToast(safWorkspaceClearedToast)
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.saf_workspace_clear_btn))
+                                }
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val sbm = context.getSystemService(StatusBarManager::class.java)
+                                            sbm?.requestAddTileService(
+                                                ComponentName(context, HarmonyQuickTileService::class.java),
+                                                context.getString(R.string.tile_harmony_label),
+                                                AndroidIcon.createWithResource(context, R.drawable.ic_tile_harmony),
+                                                context.mainExecutor,
+                                            ) { res ->
+                                                val msg = when (res) {
+                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                                        "Pinned \"${context.getString(R.string.tile_harmony_label)}\" to Quick Settings!"
+                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                                        "\"${context.getString(R.string.tile_harmony_label)}\" tile is already in Quick Settings."
+                                                    else -> "Tile pin dismissed."
+                                                }
+                                                onToast(msg)
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.DashboardCustomize, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.tile_harmony_pin_btn))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2. Collapsible Developer & Engine Tools Toggle Card (collapsed by default!)
             item {
                 Card(
@@ -2596,10 +2596,13 @@ fun ApiIntegrationsScreen(
                                 if (urlErr != null && customUrlInput.isNotBlank()) {
                                     Text(urlErr, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                                 }
-                                Button(onClick = {
-                                    vm.setCustomEndpoint(customUrlInput, customKeyInput)
-                                    onToast("Saved Custom HTTPS endpoint")
-                                }) {
+                                Button(
+                                    enabled = urlErr == null && customUrlInput.isNotBlank(),
+                                    onClick = {
+                                        vm.setCustomEndpoint(customUrlInput, customKeyInput)
+                                        onToast("Saved Custom HTTPS endpoint")
+                                    },
+                                ) {
                                     Text("Save Custom Endpoint")
                                 }
                             }
@@ -2783,7 +2786,7 @@ fun ApiIntegrationsScreen(
                             Text(
                                 text = state.socProfile.badgeLabel,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = socTierColor(state.socProfile.tier),
+                                color = socTierColor(state.socProfile.tier, isDark = isDark),
                             )
                             Text(
                                 text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR_LABEL}) • " +

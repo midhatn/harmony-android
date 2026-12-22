@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -46,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,11 +59,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.agent.CrossDeviceWorkflowTemplate
@@ -90,6 +96,7 @@ import org.json.JSONObject
  * (`Read-Only` / `Balanced` / `Full`), OAuth 2.1 PKCE + 6-digit PIN / Bearer controls,
  * and discovered tool count badges.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun McpServersSettingsSection(
     state: HarmonyUiState,
@@ -221,11 +228,10 @@ fun McpServersSettingsSection(
                         }
                     }
                     // MCP-02 Zero-CAMERA QR Pairing + Deep-Link Fallback + LAN mDNS (_mcp._tcp) Discovery
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
                             onClick = {
@@ -244,13 +250,13 @@ fun McpServersSettingsSection(
                         ) {
                             Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (strings.isArabic) "مسح QR" else "Scan QR", maxLines = 1)
+                            Text(if (strings.isArabic) "مسح QR" else "Scan QR", maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = { showPastePairUriDialog = true },
                             shape = RoundedCornerShape(12.dp),
                         ) {
-                            Text(if (strings.isArabic) "لصق رابط الاقتران" else "Paste Pair URI", maxLines = 1)
+                            Text(if (strings.isArabic) "لصق رابط الاقتران" else "Paste Pair URI", maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = {
@@ -267,6 +273,7 @@ fun McpServersSettingsSection(
                                     if (strings.isArabic) "اكتشاف LAN" else "Scan LAN (_mcp._tcp)"
                                 },
                                 maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -372,24 +379,24 @@ fun McpServersSettingsSection(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
                     onClick = { showAddCustomDialog = true },
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(mcp.addCustomBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(mcp.addCustomBtn, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = { showImportJsonDialog = true },
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text("Import JSON", maxLines = 1)
+                    Text("Import JSON", maxLines = 1, softWrap = false)
                 }
             }
 
@@ -703,6 +710,7 @@ fun McpServersSettingsSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun McpServerEntryCard(
     server: McpServerConfig,
@@ -724,6 +732,7 @@ private fun McpServerEntryCard(
     var pinInput by remember(server.id) { mutableStateOf("") }
     var bearerInput by remember(server.id) { mutableStateOf("") }
     var customHeadersInput by remember(server.id) { mutableStateOf("") }
+    var showRemoveConfirmDialog by remember(server.id) { mutableStateOf(false) }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.40f),
@@ -800,10 +809,10 @@ private fun McpServerEntryCard(
                     checked = server.enabled,
                     onCheckedChange = onToggleEnabled,
                 )
-                IconButton(onClick = onRemove) {
+                IconButton(onClick = { showRemoveConfirmDialog = true }) {
                     Icon(
                         imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = null,
+                        contentDescription = if (isArabic) "إزالة خادم ${server.name}" else "Remove ${server.name}",
                         tint = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -967,11 +976,10 @@ private fun McpServerEntryCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             OutlinedButton(
                                 onClick = onToggleLiveEvents,
@@ -1062,6 +1070,46 @@ private fun McpServerEntryCard(
                 )
             }
         }
+    }
+
+    if (showRemoveConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showRemoveConfirmDialog = false },
+            title = {
+                Text(
+                    text = if (isArabic) "إزالة خادم MCP؟" else "Remove MCP Server?",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = if (isArabic) {
+                        "هل تريد إزالة ${server.name} (${server.handle}) وحذف جميع بيانات الاعتماد والرموز المشفّرة المحفوظة له نهائياً؟"
+                    } else {
+                        "Remove ${server.name} (${server.handle}) and permanently delete its stored encrypted credentials?"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRemoveConfirmDialog = false
+                        onRemove()
+                    },
+                ) {
+                    Text(
+                        text = if (isArabic) "إزالة" else "Remove",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveConfirmDialog = false }) {
+                    Text(if (isArabic) "إلغاء" else "Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -1324,23 +1372,26 @@ fun McpToolApprovalDialog(
                     )
                 }
                 if (showRawJson) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 160.dp),
-                    ) {
-                        Text(
-                            text = summary.rawTechnicalJson.ifBlank { request.redactedArgsJson },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                            ),
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
-                                .verticalScroll(rememberScrollState())
-                                .padding(10.dp),
-                        )
+                                .fillMaxWidth()
+                                .heightIn(max = 160.dp),
+                        ) {
+                            Text(
+                                text = summary.rawTechnicalJson.ifBlank { request.redactedArgsJson },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    textDirection = TextDirection.Ltr,
+                                ),
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(10.dp),
+                            )
+                        }
                     }
                 }
                 Row(

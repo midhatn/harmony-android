@@ -84,6 +84,12 @@ import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import java.io.File
 
+private data class PendingModelDeletion(
+    val title: String,
+    val sizeLabel: String,
+    val onConfirm: () -> Unit,
+)
+
 @Composable
 fun ModelsScreen(
     state: HarmonyUiState,
@@ -98,11 +104,13 @@ fun ModelsScreen(
     var pendingMobileDataCoreBundle by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataImageStudio by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataImagePackId by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~21 GB") }
+    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~39.4 GiB (42.3 GB)") }
+    var pendingDeletion by remember { mutableStateOf<PendingModelDeletion?>(null) }
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showMoreImagePacks by rememberSaveable { mutableStateOf(false) }
     val strings = LocalAppStrings.current
+    val isDark = LocalHarmonyDarkTheme.current
     val networkStatus = rememberLiveNetworkStatus()
     val clipboard = LocalClipboardManager.current
 
@@ -163,7 +171,7 @@ fun ModelsScreen(
         } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
             pendingMobileDataArtifactId = null
             pendingMobileDataCoreBundle = true
-            pendingMobileDataSizeLabel = "~21 GB"
+            pendingMobileDataSizeLabel = "~39.4 GiB (42.3 GB)"
             showMobileDataDownloadConfirm = true
         } else {
             onRequestNotifications()
@@ -200,7 +208,10 @@ fun ModelsScreen(
     val activeEngramFilename = pairedLocal.engram?.file?.name.orEmpty()
     val engramQ4Artifact = remember(state.catalog) {
         state.catalog.firstOrNull { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME }
-            ?: state.catalog.firstOrNull { it.role == ModelRole.ENGRAM && it.filename.contains("q4", ignoreCase = true) }
+            ?: state.catalog.firstOrNull {
+                it.role == ModelRole.ENGRAM &&
+                    it.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)
+            }
     }
     val engramI8Artifact = remember(state.catalog) {
         state.catalog.firstOrNull { it.filename == ModelCatalog.ENGRAM_I8_FILENAME }
@@ -298,17 +309,19 @@ fun ModelsScreen(
                                         contentDescription = null,
                                         tint = if (networkStatus == NetworkStatus.OFFLINE) {
                                             MaterialTheme.colorScheme.error
+                                        } else if (isDark) {
+                                            androidx.compose.ui.graphics.Color(0xFFFBBF24)
                                         } else {
-                                            androidx.compose.ui.graphics.Color(0xFFD97706)
+                                            androidx.compose.ui.graphics.Color(0xFFB45309)
                                         },
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Text(
-                                        text = if (networkStatus == NetworkStatus.OFFLINE) {
-                                            strings.networkOfflineNotice21Gb
-                                        } else {
-                                            strings.networkCellularWarning21Gb
-                                        },
+                                        text = strings.imageGen.onboardingNetworkNotice(
+                                            isArabic = strings.isArabic,
+                                            status = networkStatus,
+                                            totalSizeLabel = "~39.4 GiB (42.3 GB)",
+                                        ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
@@ -387,8 +400,15 @@ fun ModelsScreen(
                         )
                     },
                     onDeleteInactive = { file, label ->
-                        vm.deleteLocalArtifact(file)
-                        onToast("Removed $label (${formatBytes(file.length())} reclaimed)")
+                        val sizeStr = formatBytes(file.length())
+                        pendingDeletion = PendingModelDeletion(
+                            title = label,
+                            sizeLabel = sizeStr,
+                            onConfirm = {
+                                vm.deleteLocalArtifact(file)
+                                onToast("Removed $label ($sizeStr reclaimed)")
+                            },
+                        )
                     },
                 )
             }
@@ -585,8 +605,14 @@ fun ModelsScreen(
                                         ) {
                                             TextButton(
                                                 onClick = {
-                                                    vm.removeImagePack(pack)
-                                                    onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                    pendingDeletion = PendingModelDeletion(
+                                                        title = pack.displayName,
+                                                        sizeLabel = packGb,
+                                                        onConfirm = {
+                                                            vm.removeImagePack(pack)
+                                                            onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                        },
+                                                    )
                                                 },
                                             ) {
                                                 Icon(
@@ -744,8 +770,14 @@ fun ModelsScreen(
                                     }
                                     TextButton(
                                         onClick = {
-                                            vm.removeImagePack(pack)
-                                            onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                            pendingDeletion = PendingModelDeletion(
+                                                title = pack.displayName,
+                                                sizeLabel = packGb,
+                                                onConfirm = {
+                                                    vm.removeImagePack(pack)
+                                                    onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                },
+                                            )
                                         },
                                     ) {
                                         Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
@@ -778,8 +810,14 @@ fun ModelsScreen(
                                     if (isExtraInstalled) {
                                         TextButton(
                                             onClick = {
-                                                vm.removeImagePack(pack)
-                                                onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                pendingDeletion = PendingModelDeletion(
+                                                    title = pack.displayName,
+                                                    sizeLabel = packGb,
+                                                    onConfirm = {
+                                                        vm.removeImagePack(pack)
+                                                        onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                    },
+                                                )
                                             },
                                         ) {
                                             Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
@@ -1047,9 +1085,16 @@ fun ModelsScreen(
                         installed?.file?.let { vm.verifyLocalArtifact(it, artifact.sha256) }
                     },
                     onDelete = {
-                        installed?.file?.let {
-                            vm.deleteLocalArtifact(it)
-                            onToast("Removed ${friendlyArtifactTitle(artifact)}")
+                        installed?.file?.let { file ->
+                            val title = friendlyArtifactTitle(artifact)
+                            pendingDeletion = PendingModelDeletion(
+                                title = title,
+                                sizeLabel = formatBytes(file.length()),
+                                onConfirm = {
+                                    vm.deleteLocalArtifact(file)
+                                    onToast("Removed $title")
+                                },
+                            )
                         }
                     },
                 )
@@ -1097,7 +1142,7 @@ fun ModelsScreen(
                             Text(
                                 text = "${state.socProfile.badgeLabel} · ${ModelCatalog.HF_REPO_ID}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = socTierColor(state.socProfile.tier),
+                                color = socTierColor(state.socProfile.tier, isDark = isDark),
                             )
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1258,6 +1303,44 @@ fun ModelsScreen(
         )
     }
 
+    pendingDeletion?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeletion = null },
+            title = {
+                Text(
+                    text = if (strings.isArabic) "حذف ملف النموذج؟" else "Delete Downloaded Model?",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = if (strings.isArabic) {
+                        "سيؤدي هذا إلى حذف \"${target.title}\" (${target.sizeLabel}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
+                    } else {
+                        "Permanently delete \"${target.title}\" (${target.sizeLabel}) from this device? You will need to re-download it to use it again."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val action = target.onConfirm
+                        pendingDeletion = null
+                        action()
+                    },
+                ) {
+                    Text(strings.deleteLabel, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeletion = null }) {
+                    Text(strings.cancelLabel)
+                }
+            },
+        )
+    }
+
     if (showCellularConfirm) {
         AlertDialog(
             onDismissRequest = { showCellularConfirm = false },
@@ -1280,22 +1363,29 @@ fun ModelsScreen(
     }
 }
 
-private fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artifact.role) {
+internal fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artifact.role) {
     ModelRole.TRUNK -> when (artifact.generation) {
-        ModelGeneration.V6B -> "Qwen4 AI Core (V6-B · 10.22 GiB)"
+        ModelGeneration.V6B -> "Qwen4 AI Core (V6-B · 11.33 GiB)"
         ModelGeneration.V5A -> "Qwen4 AI Core (V5-A)"
         else -> "Qwen4 AI Core"
     }
-    ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
+    ModelRole.ENGRAM -> if (artifact.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)) {
         "Knowledge Memory · 10 GB (Recommended)"
     } else {
         "Knowledge Memory · 20 GB (Max Quality)"
     }
     ModelRole.VISION -> "Camera & Photo Vision"
-    ModelRole.DFLASH2 -> when (artifact.generation) {
-        ModelGeneration.V6B -> "Speed Booster (V6-B)"
-        ModelGeneration.V5A -> "Speed Booster (V5-A)"
-        else -> "Speed Booster"
+    ModelRole.DFLASH2 -> {
+        val fn = artifact.filename.lowercase()
+        when {
+            fn.contains("dfly2") && fn.contains("aktor") -> "Speed Booster · DFly2 Aktor 5L"
+            fn.contains("dfly2") -> "Speed Booster · DFly2 Primary (32K–128K)"
+            fn.contains("hmx") || fn.contains("fitq_t4") -> "Speed Booster · DFlash2 HMX"
+            artifact.generation == ModelGeneration.V6B -> "Speed Booster · DFlash2 Swift"
+            artifact.generation == ModelGeneration.V5A -> "Speed Booster · DFlash2 (V5-A)"
+            artifact.generation == ModelGeneration.V4 -> "Speed Booster · DFlash2 (V4)"
+            else -> "Speed Booster · ${artifact.name}"
+        }
     }
     ModelRole.OVERLAY -> when {
         artifact.filename.contains("lm_head", ignoreCase = true) -> "2-Bit FWHT-128 LM-Head Overlay (V6-B)"
@@ -1310,13 +1400,20 @@ private fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artif
 
 private fun friendlyArtifactSubtitle(artifact: ModelArtifact): String = when (artifact.role) {
     ModelRole.TRUNK -> "Core offline intelligence powering chat and reasoning"
-    ModelRole.ENGRAM -> if (artifact.filename.contains("q4", ignoreCase = true)) {
+    ModelRole.ENGRAM -> if (artifact.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)) {
         "95.49% full-model match · Downloads ~2× faster & saves 10.6 GB"
     } else {
         "96.02% full-model match (+0.53% higher for +10.6 GB storage)"
     }
     ModelRole.VISION -> "Included by default · Read signs, menus, documents & short video clips"
-    ModelRole.DFLASH2 -> "Included by default · Accelerates response generation speed on-device"
+    ModelRole.DFLASH2 -> {
+        val fn = artifact.filename.lowercase()
+        when {
+            fn.contains("dfly2") -> "Optional zero-KV long-context (32K–128K) companion drafter"
+            fn.contains("hmx") || fn.contains("fitq_t4") -> "Optional compact FITQ-t4 HMX20 drafter variant for Harmony V6-B"
+            else -> "Included by default · Accelerates response generation speed on-device"
+        }
+    }
     ModelRole.OVERLAY -> "Optional mode for faster, sharper replies"
     ModelRole.TOKENIZER -> "Text vocabulary and chat formatting"
     ModelRole.REFLEX -> "Optional Apache-2.0 CPU companion keeping UI triage alive during NPU handoffs"
@@ -2342,7 +2439,11 @@ private fun CustomSlotSection(
                     onClick = onDownloadUrl,
                     enabled = url.isNotBlank(),
                 ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(
+                        Icons.Default.CloudDownload,
+                        contentDescription = "Download from URL",
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
         }

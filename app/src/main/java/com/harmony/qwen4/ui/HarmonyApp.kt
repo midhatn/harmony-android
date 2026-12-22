@@ -2,6 +2,7 @@
 package com.harmony.qwen4.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -179,12 +181,14 @@ fun HarmonyApp(
         LocalIsArabic provides effectiveArabic,
         LocalLayoutDirection provides layoutDir,
     ) {
-        // Predictive-back for modal drawer and secondary destinations
+        // Predictive-back for secondary destinations and modal drawer.
+        // Compose BackHandler uses LIFO precedence: later handler runs first, so closing
+        // an open navigation drawer ALWAYS takes priority over returning dest to CHAT.
+        BackHandler(enabled = dest != AppDestination.CHAT && (adaptive.usePermanentDrawer || !drawerState.isOpen)) {
+            dest = AppDestination.CHAT
+        }
         BackHandler(enabled = !adaptive.usePermanentDrawer && drawerState.isOpen) {
             scope.launch { drawerState.close() }
-        }
-        BackHandler(enabled = dest != AppDestination.CHAT) {
-            dest = AppDestination.CHAT
         }
 
         // Contextual POST_NOTIFICATIONS launcher (triggered ONLY on user Download / Start tap, never on frame 1!)
@@ -286,7 +290,8 @@ fun HarmonyApp(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding),
                     contentAlignment = Alignment.TopCenter,
                 ) {
                     Box(
@@ -388,10 +393,13 @@ fun HarmonyApp(
         } else {
             if (!state.disclaimerAccepted) {
                 AlertDialog(
-                    onDismissRequest = {},
+                    onDismissRequest = { (context as? Activity)?.finish() },
                     title = { Text(strings.welcomeTitle) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(
+                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Text(strings.disclosureOffline)
                             Text(strings.disclosureConsents)
                             Text(strings.disclosureAccuracy)
@@ -501,11 +509,13 @@ fun FirstTimeModelSetupContent(
     val requiredBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
     val totalSizeLabel = remember(requiredBytes, bundle) {
         val displayBytes = if (requiredBytes > 0L) requiredBytes else bundle.sumOf { it.sizeBytes }
-        "~${ImageModelCatalog.formatPackSizeGb(displayBytes.coerceAtLeast(1L))}"
+        formatOnboardingDualSizeLabel(displayBytes.coerceAtLeast(1L))
     }
     val requiresWifiWarningOnCellular = requiredBytes >= ImageModelCatalog.WIFI_WARNING_THRESHOLD_BYTES
     val freeBytes = state.storageSummary.freeBytes
     val enoughSpace = state.storageSummary.hasRoomFor(requiredBytes)
+    val isDark = LocalHarmonyDarkTheme.current
+    val warningColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
 
     val activeDownloads = state.downloads.values.filter { it.state == "RUNNING" || it.state == "ENQUEUED" }
     val isDownloading = activeDownloads.isNotEmpty()
@@ -527,8 +537,9 @@ fun FirstTimeModelSetupContent(
         -1L
     }
 
-    val freeGb = freeBytes / (1024.0 * 1024.0 * 1024.0)
-    val reqGb = requiredBytes / (1024.0 * 1024.0 * 1024.0)
+    val freeGib = freeBytes / (1024.0 * 1024.0 * 1024.0)
+    val reqGib = requiredBytes / (1024.0 * 1024.0 * 1024.0)
+    val reqDecimalGb = requiredBytes / 1_000_000_000.0
 
     val triggerRecommendedDownload: () -> Unit = {
         if (networkStatus == NetworkStatus.OFFLINE) {
@@ -613,7 +624,7 @@ fun FirstTimeModelSetupContent(
         } else if (isCpuOnlySlow) {
             HardwareCompatibilityNoticeCard(
                 icon = Icons.Default.Speed,
-                iconTint = Color(0xFFD97706),
+                iconTint = warningColor,
                 containerColor = Color(0xFFF59E0B).copy(alpha = 0.14f),
                 borderColor = Color(0xFFF59E0B).copy(alpha = 0.55f),
                 title = strings.hwCpuSlowNoticeTitle,
@@ -633,14 +644,14 @@ fun FirstTimeModelSetupContent(
                     MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                     MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
                     Icons.Default.Wifi,
-                    Color(0xFF10B981),
+                    MaterialTheme.colorScheme.secondary,
                     dynamicNetText,
                 )
                 NetworkStatus.CELLULAR_OR_METERED -> Quintuple(
                     Color(0xFFF59E0B).copy(alpha = 0.14f),
                     Color(0xFFF59E0B).copy(alpha = 0.55f),
                     Icons.Default.Warning,
-                    Color(0xFFD97706),
+                    warningColor,
                     dynamicNetText,
                 )
                 NetworkStatus.OFFLINE -> Quintuple(
@@ -687,19 +698,31 @@ fun FirstTimeModelSetupContent(
                     .padding(horizontal = 2.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Default.CheckCircle,
+                    imageVector = if (enoughSpace) Icons.Default.CheckCircle else Icons.Default.Warning,
                     contentDescription = null,
-                    tint = if (enoughSpace) Color(0xFF34D399) else Color(0xFFF59E0B),
+                    tint = if (enoughSpace) MaterialTheme.colorScheme.secondary else warningColor,
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
                     text = if (enoughSpace) {
-                        String.format("%.0f GB available · %.0f GB needed", freeGb, reqGb.coerceAtLeast(1.0))
+                        String.format(
+                            Locale.US,
+                            "%.1f GiB available · %.1f GiB (%.1f GB) needed",
+                            freeGib,
+                            reqGib.coerceAtLeast(0.1),
+                            reqDecimalGb.coerceAtLeast(0.1),
+                        )
                     } else {
-                        String.format("Storage is tight: %.1f GB available · %.1f GB needed", freeGb, reqGb)
+                        String.format(
+                            Locale.US,
+                            "Storage is tight: %.1f GiB available · %.1f GiB (%.1f GB) needed",
+                            freeGib,
+                            reqGib,
+                            reqDecimalGb,
+                        )
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (enoughSpace) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24),
+                    color = if (enoughSpace) MaterialTheme.colorScheme.onSurfaceVariant else warningColor,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1155,6 +1178,13 @@ private fun IncludedFeatureBadge(
             )
         }
     }
+}
+
+internal fun formatOnboardingDualSizeLabel(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(1L)
+    val gib = safe / (1024.0 * 1024.0 * 1024.0)
+    val decimalGb = safe / 1_000_000_000.0
+    return String.format(Locale.US, "~%.1f GiB (%.1f GB)", gib, decimalGb)
 }
 
 private fun formatOnboardingEta(seconds: Long): String {
