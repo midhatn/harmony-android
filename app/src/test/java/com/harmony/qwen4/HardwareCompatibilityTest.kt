@@ -155,7 +155,7 @@ class HardwareCompatibilityTest {
         assertEquals("Try Interactive Demo", EnglishStrings.hwTryInteractiveDemoCta)
         assertEquals("Load a smaller custom model", EnglishStrings.hwLoadSmallerCustomModelLink)
         assertTrue(EnglishStrings.hwCpuSlowNoticeBody.contains("Snapdragon"))
-        assertTrue(EnglishStrings.hwCpuSlowDialogBody.contains("~21 GB"))
+        assertTrue(EnglishStrings.hwCpuSlowDialogBody.contains("~39.4 GiB"))
 
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.hwRamRequiredTitle))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.hwRamRequiredBody("~8 GB")))

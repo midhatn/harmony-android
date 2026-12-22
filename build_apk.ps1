@@ -28,7 +28,7 @@ if ([string]::IsNullOrWhiteSpace($env:JAVA_HOME) -or -not (Test-Path (Join-Path 
     if ($javaCmd) {
         $env:JAVA_HOME = Split-Path -Parent (Split-Path -Parent $javaCmd.Source)
     } else {
-        throw "JAVA_HOME is not set and java was not found in PATH. Install JDK 21 and set JAVA_HOME."
+        throw "JAVA_HOME is not set and java was not found in PATH. Install JDK 17 (or 21) and set JAVA_HOME."
     }
 }
 $env:PATH = (Join-Path $env:JAVA_HOME "bin") + ";" + $env:PATH
@@ -45,7 +45,7 @@ Set-Content -Path (Join-Path $RepoRoot "local.properties") -Value ("sdk.dir=" + 
 
 # 3. Stage verified engine binaries unless -CpuUiOnly
 if ($FetchEngine -and [string]::IsNullOrWhiteSpace($EngineTag) -and -not [string]::IsNullOrWhiteSpace($EngineDir) -and -not (Test-Path $EngineDir)) {
-    # Allow shorthand `build_apk.ps1 -FetchEngine v0.4.0-arm24a`
+    # Allow shorthand `build_apk.ps1 -FetchEngine v3.0.0`
     $EngineTag = $EngineDir
     $EngineDir = ""
 }

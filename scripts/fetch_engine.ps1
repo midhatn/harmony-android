@@ -57,7 +57,7 @@ $waraqaFallbacks = @(
         filename      = "libharmony_ocr_engine.so"
         local_relpath = "src_ocr/build/libharmony_ocr_engine.so"
         stage_relpath = "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so"
-        sha256        = "7d4835eed39ce7163f613cd860dd588db92417bdde92018bbbea633ea0e4d093"
+        sha256        = "bee0f3e74e0897a6e205f8db4480c672af568f3469ce336838e132dcd56b9865"
         required      = $false
     },
     [PSCustomObject]@{
@@ -108,3 +108,8 @@ if (-not [string]::IsNullOrWhiteSpace($EngineDir)) {
         Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
     }
 }
+
+$assetsEv = Join-Path $RepoRoot "app\src\main\assets\ENGINE_VERSION.json"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $assetsEv) | Out-Null
+Copy-Item -Force $ManifestPath $assetsEv
+Write-Host "[fetch_engine] Synced ENGINE_VERSION.json -> app/src/main/assets/ENGINE_VERSION.json"

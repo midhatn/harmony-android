@@ -359,7 +359,12 @@ class ParallelAgentOrchestrator(
                 } else {
                     store.updateTaskStatus(task.id, AgentTaskStatus.CANCELLED, nowMs = now)
                 }
-                activeJobs.remove(task.id)?.cancel()
+                val cancelCause = if (canPersist && task.uncertainCallId.isNullOrBlank()) {
+                    CancellationException("HARMONY_INTENTIONAL_PAUSE")
+                } else {
+                    null
+                }
+                activeJobs.remove(task.id)?.cancel(cancelCause)
                 taskMetaForeground.remove(task.id)
             }
         }
@@ -399,6 +404,7 @@ class ParallelAgentOrchestrator(
                 val cp = AgentRecoveryCheckpoint.fromJsonString(task.checkpointJson) ?: AgentRecoveryCheckpoint()
                 store.appendEvent(task.id, "AGENT_RESUMED", task.lane, "Continuing restored task from step ${cp.lastCompletedStepSeq}", now)
                 val job = scope.launch {
+                    val myJob = coroutineContext[Job]
                     val resumeStepSeq = cp.lastCompletedStepSeq + 1
                     val stepId = "${task.id}_s$resumeStepSeq"
                     try {
@@ -420,14 +426,20 @@ class ParallelAgentOrchestrator(
                         store.saveTaskCheckpoint(task.id, doneCp, statusOverride = AgentTaskStatus.COMPLETED, nowMs = clockMs())
                         store.appendEvent(task.id, "TASK_COMPLETED", task.lane, out, clockMs())
                     } catch (c: CancellationException) {
-                        if (!intentionallyPausedTaskIds.contains(task.id)) {
+                        val intentionalPause = c.message == "HARMONY_INTENTIONAL_PAUSE" || intentionallyPausedTaskIds.contains(task.id)
+                        val superseded = myJob != null && activeJobs[task.id]?.let { it !== myJob } == true
+                        if (!intentionalPause && !superseded) {
                             store.updateTaskStatus(task.id, AgentTaskStatus.CANCELLED, nowMs = clockMs())
                         }
                     } catch (t: Throwable) {
                         val msg = t.message ?: t.javaClass.simpleName
                         store.updateTaskStatus(task.id, AgentTaskStatus.FAILED, errorMessage = msg, nowMs = clockMs())
                     } finally {
-                        activeJobs.remove(task.id)
+                        if (myJob != null) {
+                            activeJobs.remove(task.id, myJob)
+                        } else {
+                            activeJobs.remove(task.id)
+                        }
                         publishSnapshot()
                     }
                 }
@@ -449,6 +461,7 @@ class ParallelAgentOrchestrator(
         taskMetaForeground[taskId] = isForegroundUserTask
         intentionallyPausedTaskIds.remove(taskId)
         val job = scope.launch {
+            val myJob = coroutineContext[Job]
             val task = store.getTask(taskId) ?: return@launch
             val savedCp = AgentRecoveryCheckpoint.fromJsonString(task.checkpointJson) ?: AgentRecoveryCheckpoint()
             val startSeq = (savedCp.lastCompletedStepSeq + 1).coerceAtLeast(1)
@@ -483,7 +496,9 @@ class ParallelAgentOrchestrator(
                 resumableStepRunners.remove(taskId)
             } catch (c: CancellationException) {
                 val cur = store.getTask(taskId)
-                if (cur?.status != AgentTaskStatus.RECONCILE_REQUIRED && !intentionallyPausedTaskIds.contains(taskId)) {
+                val intentionalPause = c.message == "HARMONY_INTENTIONAL_PAUSE" || intentionallyPausedTaskIds.contains(taskId)
+                val superseded = myJob != null && activeJobs[taskId]?.let { it !== myJob } == true
+                if (cur?.status != AgentTaskStatus.RECONCILE_REQUIRED && !intentionalPause && !superseded) {
                     store.updateTaskStatus(taskId, AgentTaskStatus.CANCELLED, nowMs = clockMs())
                     resumableStepRunners.remove(taskId)
                 }
@@ -496,8 +511,14 @@ class ParallelAgentOrchestrator(
                 }
                 resumableStepRunners.remove(taskId)
             } finally {
-                activeJobs.remove(taskId)
-                taskMetaForeground.remove(taskId)
+                if (myJob != null) {
+                    if (activeJobs.remove(taskId, myJob)) {
+                        taskMetaForeground.remove(taskId)
+                    }
+                } else {
+                    activeJobs.remove(taskId)
+                    taskMetaForeground.remove(taskId)
+                }
                 publishSnapshot()
             }
         }

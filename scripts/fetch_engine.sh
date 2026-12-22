@@ -63,7 +63,7 @@ for waraqa_art in (
         "filename": "libharmony_ocr_engine.so",
         "local_relpath": "src_ocr/build/libharmony_ocr_engine.so",
         "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so",
-        "sha256": "7d4835eed39ce7163f613cd860dd588db92417bdde92018bbbea633ea0e4d093",
+        "sha256": "bee0f3e74e0897a6e205f8db4480c672af568f3469ce336838e132dcd56b9865",
         "required": False,
     },
     {
@@ -102,4 +102,9 @@ else:
                 print(f"[fetch_engine] Optional artifact unavailable at {url}, skipping.")
                 continue
             verify_and_stage(dl, art["stage_relpath"], art["sha256"], bool(art["required"]))
+
+assets_ev = repo_root / "app/src/main/assets/ENGINE_VERSION.json"
+assets_ev.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2(Path(sys.argv[2]), assets_ev)
+print("[fetch_engine] Synced ENGINE_VERSION.json -> app/src/main/assets/ENGINE_VERSION.json")
 PY

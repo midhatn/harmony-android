@@ -20,10 +20,10 @@
     <string name="hw_gate_try_demo_cta">Try Interactive Demo</string>
     <string name="hw_gate_load_smaller_model_link">Load a smaller custom model</string>
     <string name="hw_gate_cpu_slow_title">CPU-Only Mode (Slower Replies)</string>
-    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite (including Gen 5, Gen 6 &amp; Extreme) or 8 Gen 5 AI chip is recommended. On this device, Harmony runs on the main processor and replies will be noticeably slower — try the interactive demo first before downloading ~21 GB.</string>
-    <string name="hw_gate_cpu_slow_dialog_title">Download ~21 GB for CPU Mode?</string>
-    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, generating answers on the main processor is significantly slower and uses more battery. Preview the interactive demo first, or continue downloading ~21 GB.</string>
-    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~21 GB)</string>
+    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite (including Gen 5, Gen 6 &amp; Extreme) or 8 Gen 5 AI chip is recommended. On this device, Harmony runs on the main processor and replies will be noticeably slower — try the interactive demo first before downloading the ~39.4 GiB (42.3 GB) All-In-One suite.</string>
+    <string name="hw_gate_cpu_slow_dialog_title">Download ~39.4 GiB for CPU Mode?</string>
+    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, generating answers on the main processor is significantly slower and uses more battery. Preview the interactive demo first, or continue downloading ~39.4 GiB (42.3 GB).</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~39.4 GiB)</string>
     <string name="attach_file_title">Attach File</string>
     <string name="attach_file_subtitle">PDF, Markdown, HTML, Word, Excel, PowerPoint, EPUB &amp; code</string>
     <string name="api_hub_title">API Hub</string>
@@ -88,7 +88,7 @@
     <string name="api_hub_mcp_stop">Stop /mcp Server</string>
     <string name="api_hub_mcp_endpoint_label">Streamable HTTP MCP URL</string>
     <string name="api_hub_mcp_copy_config">Copy MCP Client JSON</string>
-    <string name="api_hub_mcp_tools_label">Advertised Tools: harmony_chat · harmony_ocr_arabic · harmony_generate_image · harmony_status</string>
+    <string name="api_hub_mcp_tools_label">Advertised Tools (11): harmony_chat · harmony_ocr_arabic · harmony_generate_image · harmony_status · 7 @me local phone tools</string>
     <string name="multi_agent_panel_title">Parallel Agents</string>
     <string name="multi_agent_stop_all">Stop All</string>
     <string name="multi_agent_paused_locked">Paused while screen is locked</string>

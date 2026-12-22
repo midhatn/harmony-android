@@ -35,6 +35,7 @@ data class ImageModelPack(
     val recommended: Boolean = isDefault,
     val supportsMultiLayerRgba: Boolean = false,
     val maxLayerCount: Int = 1,
+    val availableForDownload: Boolean = true,
 )
 
 data class ResolvedImagePackPaths(
@@ -149,23 +150,26 @@ object ImageModelCatalog {
     )
 
     /**
-     * Optional Pro Photo-Edit Add-On (`Apache-2.0`, 8-step Lightning `W4_SVD_R128`, `0.95` ArcFace studio identity lock):
-     * Shares the `0.25 GB` WanVAE with Ming-Image-0.2-Design (`+12.6 GB`).
+     * Archived / BYOM-Only Photo-Edit Add-On (`Apache-2.0`, 8-step Lightning `W4_SVD_R128`):
+     * `firered_edit_11_dit_w4svd128.q4img` (`17,589,579,776 B`) is archived on HF, while the paired
+     * `qwen25vl_7b_te_w4g64.q4img` text encoder is not hosted (`availableForDownload = false` so no
+     * broken download option is shown in UI; local BYOM staging remains supported).
      */
     val FIRERED_EDIT_11_PACK = ImageModelPack(
         id = "firered_edit_11_svd128",
-        displayName = "FireRed-Image-Edit-1.1 (Pro Photo-Edit)",
+        displayName = "FireRed-Image-Edit-1.1 (Archived · BYOM Only)",
         licenseSpdx = "Apache-2.0",
         commercialAllowed = true,
         isDefault = false,
         defaultSteps = 8,
         peakStageRamMb = 5_400L, // Double-buffered 8 MiB O_DIRECT streaming keeps RAM <= 5.4 GB
-        totalDiskBytes = 13_529_146_982L, // 12.6 GB exact (W4_SVD_R128 DiT + TE + shared WanVAE)
+        totalDiskBytes = 17_843_875_840L, // Exact archived HF DiT (17,589,579,776 B) + shared WanVAE (254,296,064 B)
         ditFilename = "firered_edit_11_dit_w4svd128.q4img",
         teFilename = "qwen25vl_7b_te_w4g64.q4img",
         vaeFilename = "qwen_wan_vae_bf16.q4img",
-        description = "Studio real-photo identity-preserving editing (0.95 ArcFace lock, 8-step Lightning W4_SVD_R128, Apache-2.0, shares 0.25 GB WanVAE).",
-        tierBadge = "Pro Photo-Edit",
+        description = "Archived DiT-only photo-edit pack (Apache-2.0, 16.4 GiB DiT on HF + shared 0.25 GB WanVAE; paired Qwen2.5-VL TE is not hosted — BYOM local staging only).",
+        tierBadge = "Archived · BYOM Only",
+        availableForDownload = false,
     )
 
     /**
@@ -231,7 +235,7 @@ object ImageModelCatalog {
 
     val Z_IMAGE_TURBO_PACK = ImageModelPack(
         id = "z_image_turbo_qhigh",
-        displayName = "Z-Image-Turbo (Optional Add-On)",
+        displayName = "Z-Image-Turbo (BYOM Only)",
         licenseSpdx = "Apache-2.0",
         commercialAllowed = true,
         isDefault = false,
@@ -241,8 +245,9 @@ object ImageModelCatalog {
         ditFilename = "z_image_turbo_dit_w6g64.q4img",
         teFilename = "qwen3_4b_te27_q8row_fwht64.q4img",
         vaeFilename = "flux1_vae_bf16.q4img",
-        description = "8-step text-to-image model sharing Qwen3-4B text encoder (Apache-2.0, Q-High W6_G64 + Q8_G64 sensitive layers).",
-        tierBadge = "Optional Add-On",
+        description = "8-step text-to-image model sharing Qwen3-4B text encoder (Apache-2.0, BYOM local staging only — not hosted on official HF hub).",
+        tierBadge = "BYOM Only",
+        availableForDownload = false,
     )
 
     /**
@@ -485,7 +490,7 @@ object ImageModelCatalog {
         pack: ImageModelPack,
         catalog: List<ModelArtifact>,
     ): List<ModelArtifact> {
-        if (!isEligibleForOfficialDownload(pack)) return emptyList()
+        if (!isEligibleForOfficialDownload(pack) || !pack.availableForDownload) return emptyList()
         val wanted = buildSet {
             add(pack.ditFilename)
             add(pack.teFilename)

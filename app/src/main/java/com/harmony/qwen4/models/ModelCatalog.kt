@@ -54,14 +54,14 @@ enum class EngramChoice(
     val chipLabel: String,
 ) {
     Q4_FAST(
-        label = "Recommended · 10 GB Memory (~21 GB total)",
-        subtitle = "10.57 GB · 95.49% full-model match · Downloads ~2× faster & saves 10.6 GB",
-        chipLabel = "10 GB (~21 GB)",
+        label = "Recommended · 10 GB Memory (~39.4 GiB All-In-One)",
+        subtitle = "10.57 GB Engram · 95.49% full-model match · Downloads ~2× faster & saves 10.6 GB",
+        chipLabel = "10 GB (~39.4 GiB)",
     ),
     I8_MAX(
-        label = "Max Quality · 20 GB Memory (~32 GB total)",
-        subtitle = "21.14 GB · 96.02% match (+0.53% higher for +10.6 GB storage)",
-        chipLabel = "20 GB (~32 GB)",
+        label = "Max Quality · 20 GB Memory (~49.3 GiB All-In-One)",
+        subtitle = "21.14 GB Engram · 96.02% match (+0.53% higher for +10.6 GB storage)",
+        chipLabel = "20 GB (~49.3 GiB)",
     ),
     NONE(
         label = "Skip Engram (Smallest Download)",
@@ -289,7 +289,7 @@ object ModelCatalog {
             role = ModelRole.ENGRAM,
             sizeBytes = 10_570_530_816L,
             sha256 = "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38",
-            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~21 GB bundle): 95.49% full-model match, downloads ~2× faster and saves 10.6 GB vs 20 GB.",
+            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~39.4 GiB / 42.3 GB All-In-One Day-1 suite): 95.49% full-model match, downloads ~2× faster and saves 10.6 GB vs 20 GB.",
             required = false,
             recommended = true,
         ),
@@ -371,7 +371,7 @@ object ModelCatalog {
             role = ModelRole.ENGRAM,
             sizeBytes = 21_141_057_536L,
             sha256 = "088ed5d8e0b98e99ac7c8dc7fd7e9966d439db91b3b875781b130f5cbb08466e",
-            description = "Max-Quality 0-RAM UFS 4.1 O_DIRECT Engram (~32 GB bundle): 96.02% full-model match (+0.53% higher for +10.6 GB storage).",
+            description = "Max-Quality 0-RAM UFS 4.1 O_DIRECT Engram (~49.3 GiB / 52.9 GB All-In-One suite): 96.02% full-model match (+0.53% higher for +10.6 GB storage).",
             required = false,
             recommended = false,
         ),

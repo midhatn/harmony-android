@@ -41,10 +41,10 @@ Complete every section **before** sending your Closed Testing release for review
 - [ ] **Privacy Policy URL:** `https://github.com/midhatn/harmony-android/blob/main/play-store/PRIVACY_POLICY.md` *(open in an incognito browser first to confirm HTTP 200 public access; or use your public GitHub Pages URL hosting the identical file)*.
 - [ ] **App Access:** Select **"All functionality is available without special access"** and paste `play-store/PLAY_REVIEWER_INSTRUCTIONS.md` into the review notes.
 - [ ] **Ads:** Select **No, my app does not contain ads**.
-- [ ] **Content Rating (IARC):** Complete questionnaire truthfully (on-device AI text, vision, and optional image generator; user-prompted responses; on-device `ContentSafetyFilter` + per-output Flag & Hide locally). Expect **Teen / PEGI 12 / IARC 12+**.
+- [ ] **Content Rating (IARC):** Complete questionnaire truthfully (on-device AI text, vision, and image generator; user-prompted responses; on-device `ContentSafetyFilter` + per-output Flag & Hide locally). Expect **Teen / PEGI 12 / IARC 12+**.
 - [ ] **Target Audience & Content:** Select **13–15, 16–17, and 18 and over** (**NEVER select under 13** — avoids Families Policy scope).
 - [ ] **News / COVID-19 / Financial / Health / Government Apps:** Select **No** / Not applicable.
-- [ ] **Data Safety:** Fill strictly using `play-store/DATA_SAFETY_ANSWERS.md` (**No** developer data collection/sharing; TLS in transit; in-app deletion available).
+- [ ] **Data Safety:** Fill strictly using `play-store/DATA_SAFETY_ANSWERS.md` (**No** developer data collection/sharing; TLS in transit; in-app deletion available; zero-`CAMERA` Play Services Code Scanner disclosed).
 - [ ] **Advertising ID:** Select **No** (zero ad or tracking SDKs).
 - [ ] **Foreground Service Permissions (`specialUse`):** Paste the exact justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and attach the 45–60s continuous screen recording showing **API Hub -> Start Local Engine -> Ongoing Notification -> 1-tap Stop**.
 - [ ] **AI-Generated Content Declaration:** Confirm on-device `ContentSafetyFilter`, first-launch disclosure, per-message & per-image Flag & Hide (`FlagOutputDialog`), local-only open-weight downloads, and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
@@ -57,11 +57,11 @@ Complete every section **before** sending your Closed Testing release for review
 - [ ] **Phone Screenshots (minimum 2 required by Play; recommended 6–8, 16:9 or 9:16, min 320 px, max 3840 px):**
   1. Clean Chat home screen ("Snap & Ask" + starter grid + Harmony V6-B badge)
   2. Streaming reply with collapsible "Thought for Xs" & crisp Markdown
-  3. Optional Harmony Image Studio generating/editing an image 100% locally on-device
-  4. Dedicated API Hub showing USB Loopback / opt-in 128-bit token LAN + offline QR code + agent presets
+  3. Harmony Image Studio generating/editing an image 100% locally on-device (`Ming-Image-0.2-Design`)
+  4. Dedicated API Hub & `@me` 11-tool local MCP server showing USB Loopback / opt-in 128-bit token LAN + offline QR code + agent presets
   5. Sandboxed Offline Live Web Preview running an interactive HTML app (`connect-src 'none'`)
-  6. Snap & Ask photo preview / PDF analysis + 1-tap quick prompts
-  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 Nano` Apache-2.0 `280.6 MiB` + `Audar-TTS-V1-Flash + NeuCodec` `Q8_0` AudarAI Open License v1.0 / Apache-2.0 `752.4 MiB` with 6 built-in synthetic voices & `SILMA TTS v1 + Vocos` fallback, `0 MB` RAM when closed)
+  6. Snap & Ask photo preview / Day-One Waraqa Arabic OCR & searchable PDF export + 1-tap quick prompts
+  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 Nano` Apache-2.0 `280.6 MiB` + `Audar-TTS-V1-Flash + NeuCodec` `Q8_0` AudarAI Open License v1.0 / Apache-2.0 `752.4 MiB` with 6 built-in synthetic voices & `178.1 MiB` `SILMA TTS v1 + Vocos` fallback, `0 MB` RAM when closed)
   8. Settings showing bilingual EN/AR support, Privacy, Permissions & Legal controls
 
 ### Step E — Upload `app-play-release.aab` to **Closed Testing** (NOT Internal Testing!)
@@ -77,14 +77,14 @@ Complete every section **before** sending your Closed Testing release for review
 3. Have every tester:
    - Click the opt-in link while signed into their Google account and click **"Become a tester"**,
    - Download & install Harmony from Google Play,
-   - Actually open the app, try **Interactive Demo** (or local 35B / Image Studio / API Hub on `>= 12 GB` Snapdragon flagships), and share real feedback.
-4. Keep at least **12 opted-in testers** continuously opted in for **14 consecutive calendar days** (the 14-day clock starts **only after** the 12th tester opts in and the closed release is live). Monitor **Android Vitals** and **Pre-Launch Report** during the 14 days and ship a minor update (`versionCode = 16`) if testers report any polish issue — shipping updates does **not** reset the 14-day timer!
+   - Actually open the app, try **Interactive Demo** (or local 35B / Image Studio / Voice / API Hub on `>= 12 GB` Snapdragon flagships), and share real feedback.
+4. Keep at least **12 opted-in testers** continuously opted in for **14 consecutive calendar days** (the 14-day clock starts **only after** the 12th tester opts in and the closed release is live). Monitor **Android Vitals** and **Pre-Launch Report** during the 14 days and ship a minor update (`versionCode = 17`) if testers report any polish issue — shipping updates does **not** reset the 14-day timer!
 
 ### Step G — Apply for **Production Access**
 1. After Play Console shows **14 days elapsed with >= 12 opted-in testers**, click **Apply for production** on the Dashboard.
 2. Answer Play Console's three short Production Access questions honestly and concretely:
    - **About your closed test:** Explain how you recruited 15–20 real Android testers (including both `>= 12 GB` Snapdragon flagship owners and `< 12 GB` demo-mode testers) via your Google Group and tested across 14+ days.
-   - **About your app:** Summarize Harmony's privacy-first on-device LLM (`Harmony V6-B`), optional local Image Studio, Dedicated API Hub, and clear target audience (privacy-conscious Android flagship users & local AI developers).
+   - **About your app:** Summarize Harmony's privacy-first on-device LLM (`Harmony V6-B`), local Image Studio, Full-Duplex Voice, Waraqa Arabic OCR, Dedicated API Hub + `@me` MCP server, and clear target audience (privacy-conscious Android flagship users & local AI developers).
    - **About your production readiness:** Cite specific tester feedback acted on, `0` crashes/ANRs in Android Vitals & Pre-Launch Report, verified `16 KB` page alignment, and clean hardware compatibility gating on `< 12 GB` devices.
 3. Once Production Access is approved (typically 2–7 days), promote your verified Closed Testing bundle to **Production** (recommend a staged rollout: `20% -> 50% -> 100%`).
 

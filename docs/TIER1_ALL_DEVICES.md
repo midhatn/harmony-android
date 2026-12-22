@@ -4,17 +4,18 @@
 -->
 # Harmony Exhaustive Tier 1 Zero-Day Device Catalog (All Form Factors Worldwide)
 
-**Last Verified:** December 14, 2026  
-**Scope:** **EXHAUSTIVE worldwide catalog** of every commercially launched / reference hardware device across **all form factors** (Smartphones, Gaming Phones, Foldables & Flips, Tablets & Gaming Tablets, Android Gaming Handhelds, and Dev Kits / Embedded SOMs) running **Harmony Tier 1 Zero-Day Snapdragon SoCs** with **`>= 12 GB` LPDDR5X/5T RAM**.  
-**Tier 1 Zero-Day SoCs Covered:**
-- **`SM8850` family** (*Snapdragon 8 Elite Gen 5* — `SM8850-AC`, `SM8850-5-AC` 7-core, `SM8850-1-AD` for Galaxy / Leading Version, `SM8850-1-AB` V-Series 8-CU) -> **`Hexagon v81`** (`8 MiB` VTCM, `8×128B` HVX, `40-bit` VA, `arm30a_v5a_v81.so`)
-- **`SM8845`** (*Snapdragon 8 Gen 5*) -> **`Hexagon v81`** (`8 MiB` VTCM, `8×128B` HVX, `40-bit` VA, Adreno 829, `arm30a_v5a_v81.so`)
-- **`SM8750` family** (*Snapdragon 8 Elite* — `SM8750-AB`, `SM8750-3-AB` 7-core, `SM8750-AC` for Galaxy / Leading Version, plus modem-less **`Dragonwing Q-8750` / `Q8` / `CQ8750S`**) -> **`Hexagon v79`** (`8 MiB` VTCM, `6×128B` HVX, `32-bit` VA Tier-1 + Host RAM Tier-2, `arm30a_v5a_v79.so`)
+**Last Verified:** December 22, 2026  
+**Scope:** **EXHAUSTIVE worldwide catalog** of commercially launched / reference hardware devices across **all form factors** (Smartphones, Gaming Phones, Foldables & Flips, Tablets & Gaming Tablets, Android Gaming Handhelds, and Dev Kits / Embedded SOMs) running **Harmony Tier 1 Zero-Day Snapdragon SoCs** with **`>= 12 GB` LPDDR5X/5T RAM**.  
+**Tier 1 Zero-Day SoCs Covered (`v3.0.0`):**
+- **`SM8850` family** (*Snapdragon 8 Elite Gen 5* — `SM8850-AC`, `SM8850-5-AC` 7-core, `SM8850-1-AD` for Galaxy / Leading Version, `SM8850-1-AB` V-Series 8-CU) -> **`Hexagon v81` (Live-Silicon Verified)** (`8 MiB` VTCM, `8×128B` HVX, `40-bit` VA, `libq4_dsp_skel.so` + `libq4_img_skel.so`)
+- **`SM8845` / `SM8835`** (*Snapdragon 8 Gen 5* / *8s Gen 5*) -> **`Hexagon v81` (Zero-Day Beta — awaiting dedicated silicon validation)** (`8 MiB` VTCM, `8×128B` HVX, `40-bit` VA, `libq4_dsp_skel.so` + `libq4_img_skel.so`)
+- **`SM8750` family** (*Snapdragon 8 Elite* — `SM8750-AB`, `SM8750-3-AB` 7-core, `SM8750-AC` for Galaxy / Leading Version, plus modem-less **`Dragonwing Q-8750` / `Q8` / `CQ8750S`**) -> **`Hexagon v79` (Zero-Day Beta — ELF/asm-certified skeleton, awaiting dedicated silicon validation)** (`8 MiB` VTCM, `6×128B` HVX, `32-bit` VA Tier-1 + Host RAM Tier-2, `libq4_dsp_skel_v79.so` + `libq4_img_skel_v79.so`)
+- **`SM8950` / `SM8975`** (*Snapdragon 8 Elite Gen 6* / *8 Elite Extreme Gen 6*) -> **`Hexagon v85` (Tier-1 Zero-Day Beta — ELF/asm-certified `libq4_dsp_skel_v85.so` `12 MiB` VTCM + automatic `v81` fallback bundled in `v3.0.0`, awaiting dedicated silicon validation; see §6.6)**
 
 > **STRICT HARD EXCLUSIONS (ZERO EXCEPTIONS):**
 > 1. **NO `< 12 GB` RAM devices or trims.** Any device shipping exclusively with `<= 8 GB` RAM is excluded. Where a Tier 1 model also sells an `8 GB` base trim alongside `12 GB / 16 GB / 24 GB` trims, the **`8 GB` trim is permanently excluded** and explicitly flagged.
 > 2. **NO Tier 2 (`v75` / `v73`) SoCs** (`SM8650` 8 Gen 3, `SM8735` 8s Gen 4, `SM8550` 8 Gen 2, `SM8635` 8s Gen 3, `SM7675` 7+ Gen 3) — Tier 2 remains Future Roadmap.
-> 3. **NO Non-Tier-1 / Non-Qualcomm / Lookalike Silicon** (`MediaTek Dimensity`, `Samsung Exynos`, `Google Tensor`, `Xiaomi Xring`, `Snapdragon G3x / G3 Gen 3`, `Snapdragon XR2+ Gen 2`, `Snapdragon 7-series`, or unverified next-gen `SM8950`/`SM8975` Gen 6). All high-confusion lookalikes are cataloged in Section 6 so users never buy the wrong variant.
+> 3. **NO Non-Tier-1 / Non-Qualcomm / Lookalike Silicon** (`MediaTek Dimensity`, `Samsung Exynos`, `Google Tensor`, `Xiaomi Xring`, `Snapdragon G3x / G3 Gen 3`, `Snapdragon XR2+ Gen 2`, `Snapdragon 7-series`). All high-confusion lookalikes are cataloged in Section 6 so users never buy the wrong variant.
 > 4. **NO unshipped rumors or cancelled models** (e.g., cancelled ASUS ROG Phone 10 / Zenfone 13 and cancelled AYANEO Pocket S3 are strictly excluded).
 
 ---
@@ -47,7 +48,7 @@
 ## 2. `SM8850` Family — Snapdragon 8 Elite Gen 5 (`Hexagon v81`, Zero-Day Verified)
 
 **Silicon & Runtime Profile (`qc_schema` `socModel=87`, `HtpArch.V81`, `8 MiB` VTCM):**
-- **`SM8850-AC`** (Standard: `2×4.61 + 6×3.63 GHz`, Adreno 840 `12` CU `1200 MHz`, `84.8 GB/s` LPDDR5X) -> `arm30a_v5a_v81.so`
+- **`SM8850-AC`** (Standard: `2×4.61 + 6×3.63 GHz`, Adreno 840 `12` CU `1200 MHz`, `84.8 GB/s` LPDDR5X) -> `libq4_dsp_skel.so` (`v81`) + `libq4_img_skel.so` (`v81`)
 - **`SM8850-5-AC`** (7-core CPU foldable bin: `2×4.61 + 5×3.63 GHz`) -> retains full `8`-HVX `v81` NPU + `8 MiB` VTCM
 - **`SM8850-1-AD`** (*for Galaxy* / *Leading Version*: `2×4.74 + 6×3.63 GHz`, Adreno 840 `1300 MHz`) -> full `v81` NPU
 - **`SM8850-1-AB`** (*V-Series*: `2×4.61 + 6×3.63 GHz`, Adreno 840 `8` CU) -> full `v81` NPU; GPU Vulkan path scales cleanly
@@ -137,7 +138,7 @@
 ## 3. `SM8845` — Snapdragon 8 Gen 5 (`Hexagon v81`, Zero-Day Beta)
 
 **Silicon & Runtime Profile (`qc_schema` `socModel=97`, `HtpArch.V81`, `8 MiB` VTCM):**
-- **`SM8845`** (`2×3.80 + 6×3.32 GHz` Oryon, Adreno 829 `1225 MHz`, `76.8 GB/s` LPDDR5X `4800 MHz`) -> runs **`arm30a_v5a_v81.so` with `0` DSP changes** (`8`-HVX `v81` + `8 MiB` VTCM + `40-bit` VA; Adreno 829 Vulkan HPM falls back gracefully).
+- **`SM8845`** (`2×3.80 + 6×3.32 GHz` Oryon, Adreno 829 `1225 MHz`, `76.8 GB/s` LPDDR5X `4800 MHz`) -> runs **`libq4_dsp_skel.so` (`v81`) with `0` DSP changes** (`8`-HVX `v81` + `8 MiB` VTCM + `40-bit` VA; Adreno 829 Vulkan HPM falls back gracefully).
 
 ### 3.1 Smartphones (`SM8845` — 9 Entries)
 
@@ -187,7 +188,7 @@
 ## 4. `SM8750` Family — Snapdragon 8 Elite & Dragonwing Q-8750/Q8 (`Hexagon v79`, Zero-Day Beta)
 
 **Silicon & Runtime Profile (`qc_schema` `socModel=69`, `HtpArch.V79`, `8 MiB` VTCM):**
-- **`SM8750-AB`** (Standard: `2×4.32 + 6×3.53 GHz` Oryon, Adreno 830 `1100 MHz`, `84.8 GB/s` LPDDR5X) -> `arm30a_v5a_v79.so` (`6`-HVX, `8 MiB` VTCM, `32-bit` VA `~3.5 GiB` Tier-1 + Host RAM Tier-2)
+- **`SM8750-AB`** (Standard: `2×4.32 + 6×3.53 GHz` Oryon, Adreno 830 `1100 MHz`, `84.8 GB/s` LPDDR5X) -> `libq4_dsp_skel_v79.so` (`6`-HVX, `8 MiB` VTCM, `32-bit` VA `~3.5 GiB` Tier-1 + Host RAM Tier-2) + `libq4_img_skel_v79.so`
 - **`SM8750-3-AB`** (7-core CPU foldable bin: `2×4.32 + 5×3.53 GHz`) -> retains full `6`-HVX `v79` NPU + `8 MiB` VTCM
 - **`SM8750-AC`** (*for Galaxy* / *Leading Version*: `2×4.47 + 6×3.53 GHz`, Adreno 830 `1200 MHz`) -> full `v79` NPU
 - **`Dragonwing Q-8750` / `Q8` / `CQ8750S`** (Modem-less handheld & embedded sibling of `SM8750`) -> identical `v79` Hexagon NPU (`77` dense TOPS, `8 MiB` VTCM) + Adreno 830
@@ -333,8 +334,8 @@
 - **Cancelled Handheld:** **AYANEO Pocket S3** (not mass-produced due to component BOM cost).
 - **Android XR Trap:** **Samsung Galaxy XR (Project Moohan)** (`16 GB` RAM) uses **Snapdragon XR2+ Gen 2**, NOT `SM8750`/`SM8850` -> **EXCLUDED from Tier 1!**
 
-### 6.6 Next-Gen Watchlist (`SM8950` / `SM8975` Snapdragon 8 Elite Gen 6 — Out of Tier 1 Scope!)
-Launched September 22, 2026 on TSMC `2 nm` (`N2P`) with a re-engineered Hexagon NPU not yet enumerated in upstream ExecuTorch `qc_schema.py` or verified on Harmony's `v81` binary. **Do NOT advertise as Tier 1 Zero-Day until hardware-verified:**
+### 6.6 Tier-1 Zero-Day Beta (`SM8950` / `SM8975` Snapdragon 8 Elite Gen 6 · Bundled `Hexagon v85` Skeleton)
+Launched September 22, 2026 on TSMC `2 nm` (`N2P`). In `v3.0.0`, Harmony bundles an ELF/asm-certified native **`Hexagon v85`** (`12 MiB` VTCM) DSP skeleton (`libq4_dsp_skel_v85.so`) alongside an automatic `v81` (`libq4_dsp_skel.so`) fallback and classifies `SM8950` / `SM8975` (`>= 12 GB` RAM only) as **Tier-1 Zero-Day Beta (awaiting dedicated hardware silicon validation; fails closed cleanly to ARM64 CPU if FastRPC probe rejects)**:
 - **`SM8950` (Snapdragon 8 Elite Gen 6):** **Xiaomi 18**, **Xiaomi 18 Pro**.
 - **`SM8975` (Snapdragon 8 Elite Extreme Gen 6):** **Xiaomi 18 Pro Max**, **OnePlus 16**, **RedMagic 12 Pro / 12 Pro+**, **iQOO 16**, **iQOO Pad Ultra**, **Honor Magic9 Pro Max**, **Honor Win 2**, **Motorola Signature 27**.
 

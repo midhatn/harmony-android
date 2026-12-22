@@ -26,7 +26,7 @@ class ReleaseV080EngineV110UnitTest {
     }
 
     @Test
-    fun appBuildGradlePinsVersionCode15AndVersionName110() {
+    fun appBuildGradlePinsVersionCode16AndVersionName300() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
         assertTrue(gradle.contains("versionCode = 16"))
         assertTrue(gradle.contains("versionName = \"3.0.0\""))
@@ -37,7 +37,7 @@ class ReleaseV080EngineV110UnitTest {
     fun engineVersionManifestPinsExactEngineV300ReleaseUrlAndAllElevenArtifactSha256s() {
         val json = JSONObject(resolveRepoFile("ENGINE_VERSION.json").readText())
         assertEquals("v3.0.0", json.getString("engine_release_tag"))
-        assertEquals("9067774093dd15fd2351b4ddfe259ba6baef5da3", json.getString("engine_commit"))
+        assertEquals("ca625690cb3d5a5911a19a50d0d58e12851091d3", json.getString("engine_commit"))
         assertEquals(
             "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v3.0.0",
             json.getString("engine_release_url"),

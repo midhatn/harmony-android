@@ -20,10 +20,10 @@
     <string name="hw_gate_try_demo_cta">تجربة المعاينة التفاعلية</string>
     <string name="hw_gate_load_smaller_model_link">تحميل نموذج مخصص أصغر</string>
     <string name="hw_gate_cpu_slow_title">وضع المعالج فقط (ردود أبطأ)</string>
-    <string name="hw_gate_cpu_slow_body">يُنصح بجهاز مزوّد بشريحة Snapdragon 8 Elite (بما فيها Gen 5 وGen 6 وExtreme) أو 8 Gen 5 للذكاء الاصطناعي. على هذا الجهاز سيعمل هارموني على المعالج الرئيسي وستكون الردود أبطأ بشكل ملحوظ — جرّب المعاينة التفاعلية أولاً قبل تحميل ~21 GB.</string>
-    <string name="hw_gate_cpu_slow_dialog_title">تحميل ~21 GB لوضع المعالج؟</string>
-    <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع الذكاء الاصطناعي المدعوم من Snapdragon، سيكون توليد الإجابات على المعالج الرئيسي أبطأ بشكل ملحوظ ويستهلك طاقة أكبر. يمكنك تجربة المعاينة التفاعلية أولاً أو المتابعة لتحميل ~21 GB.</string>
-    <string name="hw_gate_cpu_slow_confirm_btn">متابعة التحميل (~21 GB)</string>
+    <string name="hw_gate_cpu_slow_body">يُنصح بجهاز مزوّد بشريحة Snapdragon 8 Elite (بما فيها Gen 5 وGen 6 وExtreme) أو 8 Gen 5 للذكاء الاصطناعي. على هذا الجهاز سيعمل هارموني على المعالج الرئيسي وستكون الردود أبطأ بشكل ملحوظ — جرّب المعاينة التفاعلية أولاً قبل تحميل الحزمة المتكاملة (~39.4 GiB / 42.3 GB).</string>
+    <string name="hw_gate_cpu_slow_dialog_title">تحميل ~39.4 GiB لوضع المعالج؟</string>
+    <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع الذكاء الاصطناعي المدعوم من Snapdragon، سيكون توليد الإجابات على المعالج الرئيسي أبطأ بشكل ملحوظ ويستهلك طاقة أكبر. يمكنك تجربة المعاينة التفاعلية أولاً أو المتابعة لتحميل ~39.4 GiB (42.3 GB).</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">متابعة التحميل (~39.4 GiB)</string>
     <string name="attach_file_title">إرفاق ملف</string>
     <string name="attach_file_subtitle">PDF وMarkdown وHTML وWord وExcel وPowerPoint وEPUB وكود</string>
     <string name="api_hub_title">مركز الواجهة البرمجية</string>
@@ -88,7 +88,7 @@
     <string name="api_hub_mcp_stop">إيقاف خادم /mcp</string>
     <string name="api_hub_mcp_endpoint_label">رابط MCP Streamable HTTP</string>
     <string name="api_hub_mcp_copy_config">نسخ إعداد عميل MCP</string>
-    <string name="api_hub_mcp_tools_label">الأدوات المتاحة: harmony_chat · harmony_ocr_arabic · harmony_generate_image · harmony_status</string>
+    <string name="api_hub_mcp_tools_label">الأدوات المتاحة (11): harmony_chat · harmony_ocr_arabic · harmony_generate_image · harmony_status · و7 أدوات هاتف محلية @me</string>
     <string name="multi_agent_panel_title">الوكلاء المتوازون</string>
     <string name="multi_agent_stop_all">إيقاف الكل</string>
     <string name="multi_agent_paused_locked">متوقف مؤقتاً أثناء قفل الشاشة</string>

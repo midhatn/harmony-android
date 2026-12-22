@@ -74,8 +74,11 @@ jobs:
               "jni_arm64",
               "img_jni_arm64",
               "ocr_jni_arm64",
+              "reflex_jni_arm64",
+              "audio_jni_arm64",
               "dsp_v81",
               "dsp_v79",
+              "dsp_v85",
               "img_dsp_v81",
               "img_dsp_v79",
               "waraqa_ocr_model",
@@ -100,7 +103,13 @@ jobs:
                   print(f"ERROR: artifact '{k}' missing boolean 'required'", file=sys.stderr)
                   sys.exit(1)
 
-          for ref_key in ("cli_reference", "img_cli_reference", "ocr_cli_reference"):
+          for ref_key in (
+              "cli_reference",
+              "img_cli_reference",
+              "ocr_cli_reference",
+              "reflex_cli_reference",
+              "audio_cli_reference",
+          ):
               ref = ev.get(ref_key)
               if not isinstance(ref, dict):
                   print(f"ERROR: ENGINE_VERSION.json missing '{ref_key}'", file=sys.stderr)
@@ -179,7 +188,7 @@ jobs:
               if ext in spdx_exts and fp.name not in spdx_skip_names:
                   if "SPDX-License-Identifier: Apache-2.0" not in txt[:500]:
                       spdx_missing.append(rel)
-              is_unit_test = rel.startswith("app/src/test/")
+              is_unit_test = rel.startswith("app/src/test/") or rel.startswith("app/src/testSideload/")
               for lineno, line in enumerate(txt.splitlines(), 1):
                   if local_path_re.search(line):
                       leaks.append((rel, lineno, "local_path"))
@@ -267,6 +276,11 @@ jobs:
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+              "android.permission.BIND_ACCESSIBILITY_SERVICE",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.POST_PROMOTED_NOTIFICATIONS",
               "android.permission.QUERY_ALL_PACKAGES",
               "android.permission.READ_PHONE_STATE",
               "android.permission.ACCESS_FINE_LOCATION",
@@ -277,7 +291,11 @@ jobs:
           found_forbidden = sorted(p for p in perms if p in forbidden)
           print(f"PLAY_RELEASE_MANIFEST={manifest_path.relative_to(root)}")
           print(f"PLAY_RELEASE_PERMS={perms}")
+          print(f"PLAY_PERMS={len(perms)}")
           print(f"FORBIDDEN_PERMS_COUNT={len(found_forbidden)}")
+          if len(perms) != 11:
+              print(f"ERROR: Expected PLAY_PERMS=11, got {len(perms)}: {perms}", file=sys.stderr)
+              sys.exit(1)
           if found_forbidden:
               print(f"ERROR: Forbidden permissions present in Play manifest: {found_forbidden}", file=sys.stderr)
               sys.exit(1)

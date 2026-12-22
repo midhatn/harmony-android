@@ -290,7 +290,8 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         assertEquals("Apache-2.0", fireRed.licenseSpdx)
         assertTrue(fireRed.commercialAllowed)
         assertFalse(fireRed.isDefault)
-        assertEquals("12.6 GB", ImageModelCatalog.formatPackSizeGb(fireRed.totalDiskBytes))
+        assertEquals("16.6 GB", ImageModelCatalog.formatPackSizeGb(fireRed.totalDiskBytes))
+        assertFalse("Archived DiT-only FireRed pack must not expose broken download", fireRed.availableForDownload)
         assertEquals(defaultPack.vaeFilename, fireRed.vaeFilename)
 
         // All official loader-registered packs pass Play Store Commercial License Guard & Wi-Fi threshold

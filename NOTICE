@@ -18,36 +18,67 @@ CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS
 ================================================================================
 
 This Android application repository is clean-room Apache-2.0 software with ZERO
-GPL, LGPL, AGPL, or proprietary tracking SDKs.
+GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
    - License:  Apache License, Version 2.0
    - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
                `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
-               `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`) and
+               `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`),
                Hexagon DSP skeletons (`libq4_dsp_skel.so` v81,
                `libq4_dsp_skel_v79.so` v79, `libq4_dsp_skel_v85.so` v85,
-               `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79).
+               `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79), and
+               bundled Day-One `waraqa_v1_q8.q4ocr`.
 
 2. Harmony Official Model Weights Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
    - Source:   https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81
-   - License:  Apache License, Version 2.0
-   - Role:     Single official Hugging Face catalog (`manifest.json`) for
-               Qwen4-35B-A3B FitQ trunks, Engram tables, DFlash2 drafters,
-               27L Vision encoder, and tokenizer artifacts.
+   - License:  Apache License, Version 2.0 (repo & tooling; individual upstream
+               checkpoints retain their respective Apache-2.0, MIT, and
+               AudarAI Open License v1.0 terms listed below)
+   - Role:     Single official Hugging Face catalog (`manifest.json` &
+               `SHA256SUMS`) for Qwen4-35B-A3B FitQ trunks, Engram tables,
+               DFlash2/DFly2 drafters, 27L Vision encoder, Tier-0 Reflex 0.8B,
+               Image Studio packs, Waraqa Turath H=96 OCR, and Voice Bundle
+               artifacts.
 
-3. Upstream Open-Weight Checkpoints & Formats
-   - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache-2.0)
-   - RadixArk/Qwen4-35B-A3B-Dflash2 (RadixArk — Apache-2.0)
+3. Harmony Desktop / Server MCP Companion (midhatn/harmony_mcp)
+   - Source:   https://github.com/midhatn/harmony_mcp
+   - License:  MIT License (derived from Waddah0-0/gemini-pc-mcp)
+   - Role:     Zero-CGo Go desktop/server MCP companion (`v1.1.0`) pairing over
+               LAN/Tailscale (128-bit Bearer + TLS TOFU `cert_sha256`) with
+               Harmony Android's local `@me` 11-tool MCP server for resumable
+               cross-device workflows.
+
+4. Upstream Open-Weight LLM, Drafter & Reflex Checkpoints
+   - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
+   - Qwen/Qwen3.5-0.8B (Tier-0 Reflex router — Apache License, Version 2.0)
+   - RadixArk/Qwen4-35B-A3B-Dflash2 (RadixArk — Apache License, Version 2.0)
+   - Shisuiki v2 (`R2-Lean-445M`) & Aktor 5L QSA (`DFly2` `Q4DY` speculative
+     drafter checkpoints — Apache License, Version 2.0)
    - FITQ (Morrowmake/fitq — Apache-2.0 / CC-BY-4.0)
 
-4. Android Open-Source Libraries
-   - AndroidX Core / Lifecycle / Activity / WorkManager / Jetpack Compose M3 (Apache-2.0)
-   - Kotlin Standard Library & Coroutines (Apache-2.0)
-   - Square OkHttp 4 (Apache-2.0)
+5. Upstream Open-Weight Image Studio Checkpoints
+   - Ming-Image-0.2-Design, Ming-Image-0.2-Design-Layer & Stage-1 ViT
+     (inclusionAI — MIT License)
+     * Role: Default Day-1 FP8_E4M3 Image Studio pack (`Ming-Image-0.2-Design`)
+       plus optional Pro multi-layer RGBA (`Design-Layer`) & Stage-1 ViT packs.
+   - FLUX.2-klein-4B (Black Forest Labs — Apache License, Version 2.0)
+     * Role: Optional Legacy Compact image pack.
+   - FireRed-Image-Edit-1.1 (FireRedTeam — Apache License, Version 2.0)
+     * Role: Optional BYOM photo-editing container format compatibility.
 
-5. Typography
+6. Android Open-Source Libraries & System Services
+   - AndroidX Core / Lifecycle / Activity / WorkManager / Jetpack Compose M3 /
+     AppFunctions (Apache License, Version 2.0)
+   - Kotlin Standard Library & Coroutines (Apache License, Version 2.0)
+   - Square OkHttp 4 (Apache License, Version 2.0)
+   - Google Play Services Code Scanner
+     (`com.google.android.gms:play-services-code-scanner:16.1.0`)
+     * Role: IPC-only, zero-`CAMERA`-permission system QR code scanner for LAN
+       API Hub & MCP pairing (zero telemetry or analytics collection).
+
+7. Typography
    - Fasila Sans (variable Arabic + Latin font with native Saudi Riyal U+20C1)
    - License:  SIL Open Font License, Version 1.1 (OFL-1.1)
    - Source:   https://github.com/MohAlkurdi/fasila
@@ -59,8 +90,8 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
      * Copyright 2022 The Noto Project Authors
      * Copyright 2025 Emran Alhaddad / Saudi-Riyal-Font
 
-6. Day-One Offline Arabic OCR (Waraqa v1)
-   - Waraqa
+8. Offline Arabic OCR (Waraqa v1 Day-One + Waraqa Turath H=96 Pro)
+   - Waraqa & Waraqa Turath H=96
    - Copyright 2026 iEasyBooks / Waraqa Contributors
    - License:  Apache License, Version 2.0
    - Source:   https://huggingface.co/ieasybooks-org/waraqa
@@ -70,22 +101,26 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
      * Text line detector: PaddleOCR PP-OCRv5 mobile detector (DBNet),
        Apache License, Version 2.0
      * Repacked into Day-One bundled `assets/waraqa/waraqa_v1_q8.q4ocr` and
-       executed locally on ARM64 CPU via bare-metal `libharmony_ocr_engine.so`
+       downloadable `waraqa_turath_h96_q8.q4ocr`, executed locally on ARM64 CPU
+       via bare-metal `libharmony_ocr_engine.so`.
 
-7. Optional Offline Bilingual Voice Bundle (Cohere Transcribe 2.0 Nano, Audar-TTS-V1-Flash, NeuCodec & SILMA Fallback)
-   - Cohere Transcribe 2.0 Nano (CohereLabs/cohere-transcribe-2.0-nano)
+9. Offline Bilingual Voice Bundle (Cohere Transcribe 2.0 Nano & 2B Pro, Audar-TTS-V1-Flash, NeuCodec & SILMA Fallback)
+   - Cohere Transcribe 2.0 Nano (`CohereLabs/cohere-transcribe-2.0-nano`) &
+     Cohere Transcribe 2.0 2B Pro (`CohereLabs/cohere-transcribe-2.0`)
      * License:  Apache License, Version 2.0
      * Source:   https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
+                 https://huggingface.co/CohereLabs/cohere-transcribe-2.0
      * Role:     Default 12 GB-RAM-safe offline Voice Ears (`model_kind = 3`,
                  `cohere_transcribe_2_nano_q4q8.q4aud`, `294,189,952 B`,
-                 SHA-256 `9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392`).
-   - Audar-TTS-V1-Flash (audarai/Audar-TTS-V1-Flash)
+                 SHA-256 `9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392`)
+                 plus optional 2B Pro ASR (`cohere_transcribe_2_2b_q4q8.q4aud`).
+   - Audar-TTS-V1-Flash (`audarai/Audar-TTS-V1-Flash`)
      * License:  AudarAI Open License v1.0
      * Full Text: app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt (bundled verbatim in APK/AAB)
      * URL:      https://www.audarai.com/license/audarai-open-license-v1.0/
      * Source:   https://huggingface.co/audarai/Audar-TTS-V1-Flash
      * Attribution Notice (AudarAI Open License v1.0 Sections 5.1 / 5.2 / 5.3):
-       This application supports optional hardware-quantized `.q4aud` builds derived from
+       This application supports hardware-quantized `.q4aud` builds derived from
        `audarai/Audar-TTS-V1-Flash` (`model_kind = 4`, paired with NeuCodec 24 kHz in
        `audar_tts_v1_flash_neucodec_q8.q4aud`, `788,900,352 B`,
        SHA-256 `32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b`) for
@@ -95,13 +130,13 @@ GPL, LGPL, AGPL, or proprietary tracking SDKs.
        or endorsed by AudarAI; quantized `.q4aud` conversions are independent builds and are
        NOT official AudarAI releases. Any use or redistribution of Audar-TTS-V1-Flash weights
        or quantized derivatives remains subject to the AudarAI Open License v1.0.
-   - NeuCodec (neuphonic/neucodec)
+   - NeuCodec (`neuphonic/neucodec`)
      * License:  Apache License, Version 2.0
      * Source:   https://huggingface.co/neuphonic/neucodec
      * Role:     24 kHz RoFormer + Vocos + ISTFT neural audio decoder paired with
                  Audar-TTS-V1-Flash (`model_kind = 4`).
    - SILMA TTS v1 & Vocos 24 kHz (Accepted Ultra-Compact Fallback, `model_kind = 2`)
-     * SILMA TTS v1 (silma-ai/silma-tts — Apache License, Version 2.0)
-     * Vocos 24 kHz (charactr/vocos-mel-24khz — MIT License)
-     * Verified pack: `silma_tts_v1_vocos_q8.q4aud` (`186,738,368 B`,
+     * SILMA TTS v1 (`silma-ai/silma-tts` — Apache License, Version 2.0)
+     * Vocos 24 kHz (`charactr/vocos-mel-24khz` — MIT License)
+     * Verified pack: `silma_tts_v1_vocos_q8.q4aud` (`186,738,368 B` / `178.1 MiB`,
        SHA-256 `ab2b7ca20c1c9f87be7bc93207c020681da60b7f9ab040974967cfbd1430879a`).

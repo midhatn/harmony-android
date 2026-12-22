@@ -17,11 +17,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
           cache: gradle
 
       - name: Make Gradle wrapper executable
@@ -56,29 +56,49 @@ jobs:
 
           root = Path(".")
 
-          # 1. Verify ENGINE_VERSION.json integrity
+          # 1. Verify ENGINE_VERSION.json integrity (all 10 native .so + bundled Waraqa OCR)
           eng = json.loads((root / "ENGINE_VERSION.json").read_text(encoding="utf-8"))
           assert eng.get("engine_release_tag"), "ENGINE_VERSION.json missing engine_release_tag"
-          for key in ("jni_arm64", "img_jni_arm64", "ocr_jni_arm64", "dsp_v81", "dsp_v79", "img_dsp_v81", "img_dsp_v79", "waraqa_ocr_model"):
+          for key in (
+              "jni_arm64",
+              "img_jni_arm64",
+              "ocr_jni_arm64",
+              "reflex_jni_arm64",
+              "audio_jni_arm64",
+              "dsp_v81",
+              "dsp_v79",
+              "dsp_v85",
+              "img_dsp_v81",
+              "img_dsp_v79",
+              "waraqa_ocr_model",
+          ):
               art = eng.get("artifacts", {}).get(key, {})
               assert art.get("filename") and art.get("stage_relpath"), f"ENGINE_VERSION.json malformed artifact {key}"
-              if art.get("required"):
-                  sha = art.get("sha256", "")
-                  assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower()), f"Invalid SHA-256 for {key}"
+              sha = art.get("sha256", "")
+              assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower()), f"Invalid SHA-256 for {key}"
 
-          # 2. Audit Play Release merged manifest
+          # 2. Audit Play Release merged manifest (PLAY_PERMS=11, FORBIDDEN_PERMS_COUNT=0)
           mpath = root / "app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml"
           mroot = ET.parse(mpath).getroot()
           AN = "{http://schemas.android.com/apk/res/android}"
           perms = sorted(e.attrib.get(AN + "name", "") for e in mroot.findall("uses-permission"))
           print("PLAY_RELEASE_PERMS:", perms)
+          assert len(perms) == 11, f"Expected PLAY_PERMS=11, got {len(perms)}: {perms}"
           banned = [
               "android.permission.MANAGE_EXTERNAL_STORAGE",
               "android.permission.REQUEST_INSTALL_PACKAGES",
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+              "android.permission.BIND_ACCESSIBILITY_SERVICE",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.POST_PROMOTED_NOTIFICATIONS",
+              "android.permission.QUERY_ALL_PACKAGES",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
               "com.termux.permission.RUN_COMMAND",
-              "android.permission.RECORD_AUDIO",
               "android.permission.CAMERA",
           ]
           for b in banned:
@@ -111,6 +131,8 @@ jobs:
               "AdaptiveAndHardeningV070UnitTest.kt",
               "ApiHubUnitTest.kt",
               "FreeJsReaderAndSearxngV071UnitTest.kt",
+              "McpClientAndServerV110UnitTest.kt",
+              "WaveV31Mcp04Aud02Img01UnitTest.kt",
               "android-ci.yml",
               "ci-verify.yml",
           }

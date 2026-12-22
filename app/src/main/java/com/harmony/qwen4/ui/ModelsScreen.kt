@@ -752,7 +752,7 @@ fun ModelsScreen(
                                     }
                                 }
                             }
-                            ImageModelCatalog.extraPacks.forEach { pack ->
+                            ImageModelCatalog.extraPacks.filter { it.availableForDownload || it.id in installedIds }.forEach { pack ->
                                 val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
                                 val isExtraInstalled = pack.id in installedIds
                                 Row(
@@ -1262,7 +1262,7 @@ fun ModelsScreen(
         AlertDialog(
             onDismissRequest = { showCellularConfirm = false },
             title = { Text("Allow Mobile Data Downloads?") },
-            text = { Text("Offline AI packs can be 10–21 GB. Allow downloads on metered cellular networks?") },
+            text = { Text("Offline AI packs can be up to ~39.4 GiB (42.3 GB). Allow downloads on metered cellular networks?") },
             confirmButton = {
                 TextButton(onClick = {
                     showCellularConfirm = false
