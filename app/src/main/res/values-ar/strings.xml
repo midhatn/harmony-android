@@ -4,6 +4,9 @@
     <string name="app_name">هارموني: ذكاء خاص بدون إنترنت</string>
     <string name="app_short_name">هارموني</string>
     <string name="tile_api_label">خادم هارموني</string>
+    <string name="tile_api_starting">جارٍ التشغيل…</string>
+    <string name="tile_api_stopping">جارٍ الإيقاف…</string>
+    <string name="tile_api_stopped">متوقف</string>
     <string name="process_text_label">اسأل هارموني</string>
     <string name="shortcut_new_chat_short">محادثة جديدة</string>
     <string name="shortcut_new_chat_long">بدء محادثة جديدة مع هارموني</string>
@@ -19,13 +22,13 @@
     <string name="hw_gate_ram_required_body">يحتوي جهازك على ذاكرة %1$s. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 12 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.</string>
     <string name="hw_gate_try_demo_cta">تجربة المعاينة التفاعلية</string>
     <string name="hw_gate_load_smaller_model_link">تحميل نموذج مخصص أصغر</string>
-    <string name="hw_gate_cpu_slow_title">وضع المعالج فقط (ردود أبطأ)</string>
-    <string name="hw_gate_cpu_slow_body">يُنصح بجهاز مزوّد بشريحة Snapdragon 8 Elite (بما فيها Gen 5 وGen 6 وExtreme) أو 8 Gen 5 للذكاء الاصطناعي. على هذا الجهاز سيعمل هارموني على المعالج الرئيسي وستكون الردود أبطأ بشكل ملحوظ — جرّب المعاينة التفاعلية أولاً قبل تحميل الحزمة المتكاملة (~39.4 GiB / 42.3 GB).</string>
-    <string name="hw_gate_cpu_slow_dialog_title">تحميل ~39.4 GiB لوضع المعالج؟</string>
-    <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع الذكاء الاصطناعي المدعوم من Snapdragon، سيكون توليد الإجابات على المعالج الرئيسي أبطأ بشكل ملحوظ ويستهلك طاقة أكبر. يمكنك تجربة المعاينة التفاعلية أولاً أو المتابعة لتحميل ~39.4 GiB (42.3 GB).</string>
-    <string name="hw_gate_cpu_slow_confirm_btn">متابعة التحميل (~39.4 GiB)</string>
+    <string name="hw_gate_cpu_slow_title">يُنصح بشريحة ذكاء Snapdragon</string>
+    <string name="hw_gate_cpu_slow_body">تتطلب محادثة ‎35B المحلية السريعة شريحة ‎\u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و\u2066Gen 6\u2069 و\u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل الحزمة الأساسية (\u2066~23.4 GiB / 25.1 GB\u2069 + استوديو الصور عند الطلب \u2066~16.1 GiB\u2069).</string>
+    <string name="hw_gate_cpu_slow_dialog_title">تنزيل الحزمة الأساسية \u2066~23.4 GiB\u2069؟</string>
+    <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع ذكاء \u2066Snapdragon\u2069 المدعوم، لن تتسارع محادثة \u206635B\u2069 المحلية على هذا الجهاز (جرّب المعاينة التفاعلية أو ورقة \u2066OCR\u2069 أو خادم \u2066HTTPS\u2069 المخصص). هل تريد المتابعة لتنزيل الحزمة الأساسية \u2066~23.4 GiB (25.1 GB)\u2069 (\u2066~39.4 GiB\u2069 مع استوديو الصور عند الطلب)؟</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">متابعة التنزيل (\u2066~23.4 GiB\u2069)</string>
     <string name="attach_file_title">إرفاق ملف</string>
-    <string name="attach_file_subtitle">PDF وMarkdown وHTML وWord وExcel وPowerPoint وEPUB وكود</string>
+    <string name="attach_file_subtitle">\u2066PDF\u2069 و\u2066Markdown\u2069 و\u2066HTML\u2069 و\u2066Word\u2069 و\u2066Excel\u2069 و\u2066PowerPoint\u2069 و\u2066EPUB\u2069 وكود</string>
     <string name="api_hub_title">مركز الواجهة البرمجية</string>
     <string name="api_hub_subtitle">خادم OpenAI محلي لوكلاء البرمجة</string>
     <string name="api_hub_back_cd">العودة إلى المحادثة</string>
@@ -56,6 +59,7 @@
     <string name="api_hub_qr_title">الاقتران السريع برمز QR</string>
     <string name="api_hub_qr_desc">امسح الرمز لاستيراد رابط الخادم واسم النموذج ورمز الوصول دون إنترنت.</string>
     <string name="api_hub_qr_lan_wait">اتصل بشبكة Wi-Fi لإنشاء رمز QR للشبكة المحلية.</string>
+    <string name="api_hub_qr_payload_too_large">تتجاوز بيانات الاقتران سعة رمز QR (\u2066271 B\u2069). استخدم زر نسخ بيانات الاقتران JSON بالأسفل أو ولّد رمزاً أقصر.</string>
     <string name="api_hub_qr_copy_payload">نسخ بيانات الاقتران JSON</string>
     <string name="api_hub_presets_title">إعدادات الوكلاء بنقرة واحدة</string>
     <string name="api_hub_presets_desc">انسخ إعدادات متوافقة مع OpenAI جاهزة للصق في وكيل البرمجة المحلي.</string>
@@ -80,15 +84,15 @@
     <string name="hybrid_vision_ocr_title">دمج الرؤية مع ورقة للقراءة العربية</string>
     <string name="hybrid_vision_ocr_subtitle">يعزّز صور النصوص العربية تلقائياً بقراءة ورقة دون إنترنت مع رؤية Qwen4 (يتخطى الصور غير العربية تلقائياً).</string>
     <string name="hybrid_vision_ocr_pill">رؤية + ورقة OCR (%1$s)</string>
-    <string name="api_hub_mcp_title">خادم MCP المحلي (@me · /mcp)</string>
-    <string name="api_hub_mcp_subtitle">توفير هذا الهاتف (@me) عبر بروتوكول MCP: محادثة هارموني وقراءة ورقة العربية وتوليد الصور وحالة المحرك.</string>
+    <string name="api_hub_mcp_title">خادم \u2066MCP\u2069 المحلي (\u2066@me\u2069 · \u2066/mcp\u2069)</string>
+    <string name="api_hub_mcp_subtitle">توفير هذا الهاتف (\u2066@me\u2069) عبر بروتوكول \u2066MCP\u2069: محادثة هارموني وقراءة ورقة العربية وتوليد الصور وحالة المحرك.</string>
     <string name="api_hub_mcp_running">خادم MCP يعمل</string>
     <string name="api_hub_mcp_stopped">خادم MCP متوقف</string>
-    <string name="api_hub_mcp_start">تشغيل خادم /mcp</string>
-    <string name="api_hub_mcp_stop">إيقاف خادم /mcp</string>
+    <string name="api_hub_mcp_start">تشغيل خادم \u2066/mcp\u2069</string>
+    <string name="api_hub_mcp_stop">إيقاف خادم \u2066/mcp\u2069</string>
     <string name="api_hub_mcp_endpoint_label">رابط MCP Streamable HTTP</string>
     <string name="api_hub_mcp_copy_config">نسخ إعداد عميل MCP</string>
-    <string name="api_hub_mcp_tools_label">الأدوات المتاحة (11): harmony_chat · harmony_ocr_arabic · harmony_generate_image · harmony_status · و7 أدوات هاتف محلية @me</string>
+    <string name="api_hub_mcp_tools_label">الأدوات المتاحة (11): \u2066harmony_chat\u2069 · \u2066harmony_ocr_arabic\u2069 · \u2066harmony_generate_image\u2069 · \u2066harmony_status\u2069 · و7 أدوات هاتف محلية \u2066@me\u2069</string>
     <string name="multi_agent_panel_title">الوكلاء المتوازون</string>
     <string name="multi_agent_stop_all">إيقاف الكل</string>
     <string name="multi_agent_paused_locked">متوقف مؤقتاً أثناء قفل الشاشة</string>
@@ -96,7 +100,7 @@
     <string name="tile_harmony_active_agents">%1$d نشط</string>
     <string name="tile_harmony_ready">جاهز</string>
     <string name="saf_workspace_title">مجلد مساحة العمل المحلي (اختياري)</string>
-    <string name="saf_workspace_subtitle">اختر مجلداً محلياً واحداً عبر مدير ملفات أندرويد لوكلاء هارموني وخادم @me MCP دون أي أذونات تخزين.</string>
+    <string name="saf_workspace_subtitle">اختر مجلداً محلياً واحداً عبر مدير ملفات أندرويد لوكلاء هارموني وخادم \u2066@me MCP\u2069 دون أي أذونات تخزين.</string>
     <string name="saf_workspace_pick_btn">اختيار مجلد</string>
     <string name="saf_workspace_change_btn">تغيير المجلد</string>
     <string name="saf_workspace_clear_btn">فصل المجلد</string>
@@ -112,6 +116,6 @@
     <string name="ming_prompt_enhance_title">تحسين الوصف (Qwen4)</string>
     <string name="image_transparent_rgba_title">صورة PNG شفافة (RGBA)</string>
     <string name="creative_studio_title">الاستوديو الإبداعي</string>
-    <string name="creative_studio_slide_to_pptx">شريحة ← PowerPoint قابل للتعديل (.pptx)</string>
+    <string name="creative_studio_slide_to_pptx">شريحة ← \u2066PowerPoint\u2069 قابل للتعديل (\u2066.pptx\u2069)</string>
     <string name="creative_studio_picture_to_code">صورة ← كود ويب تفاعلي (HTML/CSS/JS)</string>
 </resources>

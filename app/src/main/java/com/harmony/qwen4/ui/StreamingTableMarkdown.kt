@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,10 +22,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
@@ -77,8 +82,7 @@ object StreamingTableSplitter {
         val activeTable = isTailInsideGfmTable(committed)
         val looksLikeStreamingTableRow = activeTable && (
             tailTrim.startsWith('|') ||
-                tailTrim.contains('|') ||
-                tailTrim.isNotEmpty()
+                tailTrim.contains('|')
             )
         return if (looksLikeStreamingTableRow) {
             StreamingMarkdownSplit(
@@ -138,8 +142,36 @@ object StreamingTableSplitter {
 }
 
 /**
- * Stable, zero-twitch GFM table renderer using keyed rows, consistent column width (`120.dp`),
- * and optional isolated streaming tail row so streaming pipe tables never bounce scroll height.
+ * Pure JVM-testable dynamic column-width solver so narrow columns (like 1-digit line numbers)
+ * don't waste `120.dp` and clip trailing Arabic/code columns off-screen on phone viewports.
+ */
+internal fun computeTableColumnWidthsDp(
+    headers: List<String>,
+    rows: List<List<String>>,
+    colCount: Int,
+): List<Int> {
+    val safeCols = colCount.coerceAtLeast(1)
+    fun visibleLen(raw: String): Int =
+        raw.replace("**", "").replace("__", "").replace("`", "").replace("~~", "").trim().length
+    return List(safeCols) { c ->
+        val maxChars = maxOf(
+            visibleLen(headers.getOrElse(c) { "" }),
+            rows.maxOfOrNull { r -> visibleLen(r.getOrElse(c) { "" }) } ?: 0,
+        )
+        when {
+            maxChars <= 6 -> 64
+            maxChars <= 12 -> 96
+            maxChars <= 20 -> 128
+            maxChars <= 32 -> 164
+            else -> 204
+        }
+    }
+}
+
+/**
+ * Stable, zero-twitch GFM table renderer with parsed inline Markdown (`**bold**`, `*italic*`,
+ * `` `code` ``), dynamic column widths, explicit-width header & row dividers, and horizontal
+ * scroll edge affordance for wide tables.
  */
 @Composable
 fun ZeroTwitchMarkdownTable(
@@ -148,67 +180,118 @@ fun ZeroTwitchMarkdownTable(
     tableBg: Color,
     trailingLine: String = "",
     modifier: Modifier = Modifier,
+    inlineCodeBg: Color = MaterialTheme.colorScheme.surfaceVariant,
+    inlineCodeFg: Color = MaterialTheme.colorScheme.primary,
 ) {
     val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val colWidthsDp = remember(headers, rows, colCount) {
+        computeTableColumnWidthsDp(headers, rows, colCount)
+    }
+    val colSpacingDp = 12
+    val totalTableWidth: Dp = remember(colWidthsDp, colCount) {
+        (colWidthsDp.sum() + colSpacingDp * (colCount - 1).coerceAtLeast(0)).dp
+    }
+    val scrollState = rememberScrollState()
+
     Surface(
         color = tableBg,
         shape = RoundedCornerShape(10.dp),
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp)),
     ) {
-        Column(
-            modifier = Modifier
-                .horizontalScroll(rememberScrollState())
-                .padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.heightIn(min = 24.dp),
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .horizontalScroll(scrollState)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                for (c in 0 until colCount) {
-                    val cellText = headers.getOrElse(c) { "" }
-                    Text(
-                        text = cellText,
-                        style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.Content),
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.width(120.dp),
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
+                    modifier = Modifier.heightIn(min = 24.dp),
+                ) {
+                    for (c in 0 until colCount) {
+                        val cellText = headers.getOrElse(c) { "" }
+                        Text(
+                            text = buildInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg),
+                            style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.Content),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.width(colWidthsDp[c].dp),
+                        )
+                    }
                 }
-            }
-            Spacer(
-                Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(MaterialTheme.colorScheme.outline),
-            )
-            rows.forEachIndexed { rowIdx, row ->
-                key(rowIdx) {
+                // Explicit totalTableWidth prevents 0px collapse inside horizontalScroll!
+                Spacer(
+                    Modifier
+                        .width(totalTableWidth)
+                        .height(1.dp)
+                        .background(MaterialTheme.colorScheme.outline),
+                )
+                rows.forEachIndexed { rowIdx, row ->
+                    key(rowIdx) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
+                            modifier = Modifier.heightIn(min = 22.dp),
+                        ) {
+                            for (c in 0 until colCount) {
+                                val cell = row.getOrElse(c) { "" }
+                                Text(
+                                    text = buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg),
+                                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                                    modifier = Modifier.width(colWidthsDp[c].dp),
+                                )
+                            }
+                        }
+                        if (rowIdx < rows.lastIndex) {
+                            Spacer(
+                                Modifier
+                                    .width(totalTableWidth)
+                                    .height(0.5.dp)
+                                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                            )
+                        }
+                    }
+                }
+                if (trailingLine.isNotBlank()) {
+                    val tailCells = remember(trailingLine) {
+                        MarkdownParser.splitTableRow(trailingLine)
+                    }
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.heightIn(min = 22.dp),
+                        horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
+                        modifier = Modifier
+                            .heightIn(min = 22.dp)
+                            .padding(top = 2.dp),
                     ) {
                         for (c in 0 until colCount) {
-                            val cell = row.getOrElse(c) { "" }
+                            val cell = tailCells.getOrElse(c) { "" }
                             Text(
-                                text = cell,
+                                text = buildInlineMarkdown(
+                                    raw = cell,
+                                    inlineCodeBg = inlineCodeBg,
+                                    inlineCodeFg = inlineCodeFg,
+                                    isStreamingTail = true,
+                                ),
                                 style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
-                                modifier = Modifier.width(120.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.width(colWidthsDp[c].dp),
                             )
                         }
                     }
                 }
             }
-            if (trailingLine.isNotBlank()) {
-                Text(
-                    text = trailingLine.trim(),
-                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (scrollState.canScrollForward) {
+                Box(
                     modifier = Modifier
-                        .heightIn(min = 22.dp)
-                        .padding(top = 2.dp),
+                        .align(Alignment.CenterEnd)
+                        .width(24.dp)
+                        .height(48.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color.Transparent, tableBg.copy(alpha = 0.92f)),
+                            ),
+                        ),
                 )
             }
         }

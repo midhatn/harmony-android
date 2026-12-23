@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -184,38 +185,59 @@ fun McpServersSettingsSection(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         McpDevicePresetKind.entries.forEach { kind ->
                             FilterChip(
                                 selected = selectedPresetKind == kind,
                                 onClick = { selectedPresetKind = kind },
-                                label = { Text("${kind.defaultHandle} · ${kind.displayName}", maxLines = 1, softWrap = false) },
+                                label = {
+                                    Text(
+                                        "${isolateLtr(kind.defaultHandle)} · ${kind.displayName}",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
                             )
                         }
                     }
                     OutlinedTextField(
                         value = pcHostInput,
                         onValueChange = { pcHostInput = it },
-                        label = { Text(mcp.pcPresetHostLabel) },
+                        label = { Text(if (strings.isArabic) "عنوان الجهاز أو IP" else "Host / LAN IP") },
+                        supportingText = {
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "عنوان LAN أو Tailscale أو \u2066127.0.0.1\u2069"
+                                } else {
+                                    "LAN IP, Tailscale hostname, or 127.0.0.1"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         FilterChip(
                             selected = pcUseHttps,
                             onClick = { pcUseHttps = !pcUseHttps },
-                            label = { Text(if (pcUseHttps) "HTTPS :8765" else "HTTP :8765") },
+                            label = {
+                                Text(
+                                    isolateLtr(if (pcUseHttps) "HTTPS :8765" else "HTTP :8765"),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
                         )
-                        Spacer(Modifier.weight(1f))
                         Button(
                             onClick = {
                                 val added = vm.addMcpDevicePreset(
@@ -224,11 +246,15 @@ fun McpServersSettingsSection(
                                     port = selectedPresetKind.defaultPort,
                                     useHttps = pcUseHttps,
                                 )
-                                onToast("${added.handle} (${added.name}) -> ${added.endpointUrl}")
+                                onToast("${isolateLtr(added.handle)} (${added.name}) -> ${added.endpointUrl}")
                             },
                             shape = RoundedCornerShape(14.dp),
                         ) {
-                            Text("${mcp.pcPresetConnectBtn} ${selectedPresetKind.defaultHandle}", maxLines = 1)
+                            Text(
+                                "${mcp.pcPresetConnectBtn} ${isolateLtr(selectedPresetKind.defaultHandle)}",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                     // MCP-02 Zero-CAMERA QR Pairing + Deep-Link Fallback + LAN mDNS (_mcp._tcp) Discovery
@@ -304,19 +330,24 @@ fun McpServersSettingsSection(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${svc.handle} · ${svc.displayName}",
+                                        text = "${isolateLtr(svc.handle)} · ${svc.displayName}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    Text(
-                                        text = svc.endpointUrl,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                        Text(
+                                            text = svc.endpointUrl,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                textDirection = TextDirection.Ltr,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                                 Button(
                                     onClick = {
@@ -352,14 +383,29 @@ fun McpServersSettingsSection(
                         onSelectProfile = { vm.setMcpServerPolicyProfile(server.id, it) },
                         onSaveBearer = { tok ->
                             vm.saveMcpBearerToken(server.id, tok)
-                            onToast("Saved encrypted Bearer token for ${server.name}")
+                            onToast(
+                                if (strings.isArabic) {
+                                    "تم حفظ رمز Bearer المشفّر لـ ${server.name}"
+                                } else {
+                                    "Saved encrypted Bearer token for ${server.name}"
+                                },
+                            )
                         },
                         onSaveCustomHeaders = { headers ->
                             vm.saveMcpCustomHeaders(server.id, headers)
-                            onToast("Saved ${headers.size} encrypted custom header(s) for ${server.name}")
+                            onToast(
+                                if (strings.isArabic) {
+                                    "تم حفظ ${headers.size} ترويسات مشفّرة لـ ${server.name}"
+                                } else {
+                                    "Saved ${headers.size} encrypted custom header(s) for ${server.name}"
+                                },
+                            )
                         },
-                        onPairPin = { pin ->
-                            vm.pairMcpServerWithPin(server.id, pin) { _, msg -> onToast(msg) }
+                        onPairPin = { pin, onPairedSuccess ->
+                            vm.pairMcpServerWithPin(server.id, pin) { ok, msg ->
+                                if (ok) onPairedSuccess()
+                                onToast(msg)
+                            }
                         },
                         onDiscover = {
                             vm.discoverMcpServerTools(server.id) { _, msg -> onToast(msg) }
@@ -377,7 +423,7 @@ fun McpServersSettingsSection(
                         onRemove = {
                             vm.stopPcControlEvents(server.id)
                             vm.removeMcpServer(server.id)
-                            onToast("Removed ${server.name}")
+                            onToast(if (strings.isArabic) "تمت إزالة ${server.name}" else "Removed ${server.name}")
                         },
                     )
                 }
@@ -394,13 +440,17 @@ fun McpServersSettingsSection(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(mcp.addCustomBtn, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    Text(mcp.addCustomBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = { showImportJsonDialog = true },
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text("Import JSON", maxLines = 1, softWrap = false)
+                    Text(
+                        if (strings.isArabic) "استيراد \u2066JSON\u2069" else "Import JSON",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -454,32 +504,35 @@ fun McpServersSettingsSection(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${cmd.osLabel} · ${cmd.binaryName}",
+                                        text = "${cmd.osLabel} · ${isolateLtr(cmd.binaryName)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
-                                    Text(
-                                        text = cmd.oneLineCommand,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                        Text(
+                                            text = cmd.oneLineCommand,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                textDirection = TextDirection.Ltr,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = {
                                         clipboard.setText(AnnotatedString(cmd.oneLineCommand))
                                         onToast("${aw.mcpCopyCmdToastPrefix} ${cmd.osLabel}")
                                     },
-                                    modifier = Modifier.size(36.dp),
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.ContentCopy,
-                                        contentDescription = "Copy ${cmd.osLabel} command",
-                                        modifier = Modifier.size(16.dp),
+                                        contentDescription = if (strings.isArabic) "نسخ أمر ${cmd.osLabel}" else "Copy ${cmd.osLabel} command",
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }
@@ -726,7 +779,7 @@ private fun McpServerEntryCard(
     onSelectProfile: (McpPolicyProfile) -> Unit,
     onSaveBearer: (String) -> Unit,
     onSaveCustomHeaders: (Map<String, String>) -> Unit,
-    onPairPin: (String) -> Unit,
+    onPairPin: (String, () -> Unit) -> Unit,
     onDiscover: () -> Unit,
     onToggleLiveEvents: () -> Unit,
     onTogglePcPause: () -> Unit,
@@ -750,22 +803,28 @@ private fun McpServerEntryCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Surface(
                             color = MaterialTheme.colorScheme.tertiaryContainer,
                             shape = RoundedCornerShape(999.dp),
                         ) {
                             Text(
-                                text = server.handle,
+                                text = isolateLtr(server.handle),
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                             )
                         }
@@ -784,6 +843,8 @@ private fun McpServerEntryCard(
                                 text = "${server.discoveredTools.size} ${strings.toolsBadgeSuffix}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                             )
                         }
@@ -796,24 +857,36 @@ private fun McpServerEntryCard(
                                     text = strings.pairedBadge,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
                         }
                     }
-                    Text(
-                        text = server.endpointUrl,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = server.endpointUrl,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = TextDirection.Ltr,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
+                Spacer(Modifier.width(6.dp))
                 Switch(
                     checked = server.enabled,
                     onCheckedChange = onToggleEnabled,
                 )
-                IconButton(onClick = { showRemoveConfirmDialog = true }) {
+                Spacer(Modifier.width(8.dp))
+                IconButton(
+                    onClick = { showRemoveConfirmDialog = true },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Default.DeleteOutline,
                         contentDescription = if (isArabic) "إزالة خادم ${server.name}" else "Remove ${server.name}",
@@ -851,26 +924,32 @@ private fun McpServerEntryCard(
             // Auth controls (6-Digit Pairing PIN for OAuth 2.1 PKCE, or Bearer Token)
             when (server.authMode) {
                 McpAuthMode.OAUTH_PKCE_PIN -> {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedTextField(
                             value = pinInput,
                             onValueChange = { next -> pinInput = next.filter { it.isDigit() }.take(6) },
                             label = { Text(strings.pairingPinLabel) },
+                            visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
                         Button(
-                            onClick = { onPairPin(pinInput) },
+                            onClick = {
+                                val submittedPin = pinInput
+                                onPairPin(submittedPin) {
+                                    pinInput = ""
+                                }
+                            },
                             enabled = !isBusy && pinInput.length == 6,
                             shape = RoundedCornerShape(12.dp),
                         ) {
                             Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(strings.pairWithPinBtn, maxLines = 1)
+                            Text(strings.pairWithPinBtn, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -895,7 +974,7 @@ private fun McpServerEntryCard(
                             },
                             enabled = bearerInput.isNotBlank(),
                         ) {
-                            Text("Save")
+                            Text(if (isArabic) "حفظ" else "Save", maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -903,7 +982,11 @@ private fun McpServerEntryCard(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (server.customHeaderKeys.isNotEmpty()) {
                             Text(
-                                text = "Encrypted headers: ${server.customHeaderKeys.sorted().joinToString(", ")}",
+                                text = if (isArabic) {
+                                    "الترويسات المشفّرة: ${server.customHeaderKeys.sorted().joinToString(", ")}"
+                                } else {
+                                    "Encrypted headers: ${server.customHeaderKeys.sorted().joinToString(", ")}"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -911,7 +994,11 @@ private fun McpServerEntryCard(
                         OutlinedTextField(
                             value = customHeadersInput,
                             onValueChange = { customHeadersInput = it },
-                            label = { Text("Header-Name: value (one per line)") },
+                            label = {
+                                Text(
+                                    if (isArabic) "Header-Name: value (سطر لكل ترويسة)" else "Header-Name: value (one per line)",
+                                )
+                            },
                             minLines = 2,
                             maxLines = 4,
                             modifier = Modifier.fillMaxWidth(),
@@ -930,7 +1017,7 @@ private fun McpServerEntryCard(
                                     }
                                 },
                             ) {
-                                Text("Save Headers")
+                                Text(if (isArabic) "حفظ الترويسات" else "Save Headers", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -996,6 +1083,7 @@ private fun McpServerEntryCard(
                                         if (isArabic) "بث الأحداث" else "Live Events"
                                     },
                                     maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                             OutlinedButton(
@@ -1015,20 +1103,28 @@ private fun McpServerEntryCard(
                                         if (isArabic) "إيقاف مؤقت" else "Pause"
                                     },
                                     maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
-                            Button(
-                                onClick = onEmergencyStop,
-                                shape = RoundedCornerShape(10.dp),
-                                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError,
-                                ),
-                            ) {
-                                Icon(Icons.Default.StopCircle, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (isArabic) "إيقاف طارئ" else "Emergency Stop", maxLines = 1)
-                            }
+                        }
+                        Button(
+                            onClick = onEmergencyStop,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Default.StopCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (isArabic) "إيقاف طارئ (قطع فوري)" else "Emergency Stop (Kill-Switch)",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -1128,10 +1224,13 @@ private fun AddCustomMcpServerDialog(
     var handle by rememberSaveable { mutableStateOf("@notes") }
     var name by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf("http://127.0.0.1:8765/mcp") }
-    var authMode by remember { mutableStateOf(McpAuthMode.BEARER) }
-    var profile by remember { mutableStateOf(McpPolicyProfile.BALANCED) }
-    var bearer by remember { mutableStateOf("") }
-    var customHeadersRaw by remember { mutableStateOf("") }
+    var authModeName by rememberSaveable { mutableStateOf(McpAuthMode.BEARER.name) }
+    var profileName by rememberSaveable { mutableStateOf(McpPolicyProfile.BALANCED.name) }
+    var bearer by rememberSaveable { mutableStateOf("") }
+    var customHeadersRaw by rememberSaveable { mutableStateOf("") }
+    val authMode = McpAuthMode.entries.firstOrNull { it.name == authModeName } ?: McpAuthMode.BEARER
+    val profile = McpPolicyProfile.entries.firstOrNull { it.name == profileName } ?: McpPolicyProfile.BALANCED
+    val isArabic = LocalAppStrings.current.isArabic
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1172,23 +1271,23 @@ private fun AddCustomMcpServerDialog(
                 ) {
                     FilterChip(
                         selected = authMode == McpAuthMode.NONE,
-                        onClick = { authMode = McpAuthMode.NONE },
+                        onClick = { authModeName = McpAuthMode.NONE.name },
                         label = { Text(strings.authNoneLabel) },
                     )
                     FilterChip(
                         selected = authMode == McpAuthMode.BEARER,
-                        onClick = { authMode = McpAuthMode.BEARER },
+                        onClick = { authModeName = McpAuthMode.BEARER.name },
                         label = { Text(strings.authBearerLabel) },
                     )
                     FilterChip(
                         selected = authMode == McpAuthMode.OAUTH_PKCE_PIN,
-                        onClick = { authMode = McpAuthMode.OAUTH_PKCE_PIN },
+                        onClick = { authModeName = McpAuthMode.OAUTH_PKCE_PIN.name },
                         label = { Text(strings.authOauthPinLabel) },
                     )
                     FilterChip(
                         selected = authMode == McpAuthMode.CUSTOM_HEADERS,
-                        onClick = { authMode = McpAuthMode.CUSTOM_HEADERS },
-                        label = { Text("Custom Headers") },
+                        onClick = { authModeName = McpAuthMode.CUSTOM_HEADERS.name },
+                        label = { Text(if (isArabic) "ترويسات مخصصة" else "Custom Headers") },
                     )
                 }
                 if (authMode == McpAuthMode.BEARER) {
@@ -1219,17 +1318,17 @@ private fun AddCustomMcpServerDialog(
                 ) {
                     FilterChip(
                         selected = profile == McpPolicyProfile.READONLY,
-                        onClick = { profile = McpPolicyProfile.READONLY },
+                        onClick = { profileName = McpPolicyProfile.READONLY.name },
                         label = { Text(strings.policyReadOnlyLabel) },
                     )
                     FilterChip(
                         selected = profile == McpPolicyProfile.BALANCED,
-                        onClick = { profile = McpPolicyProfile.BALANCED },
+                        onClick = { profileName = McpPolicyProfile.BALANCED.name },
                         label = { Text(strings.policyBalancedLabel) },
                     )
                     FilterChip(
                         selected = profile == McpPolicyProfile.FULL,
-                        onClick = { profile = McpPolicyProfile.FULL },
+                        onClick = { profileName = McpPolicyProfile.FULL.name },
                         label = { Text(strings.policyFullLabel) },
                     )
                 }
@@ -1432,12 +1531,17 @@ private fun ImportMcpJsonDialog(
     onDismiss: () -> Unit,
     onImport: (String) -> McpConfigImportResult,
 ) {
+    val isArabic = LocalAppStrings.current.isArabic
     var jsonInput by rememberSaveable { mutableStateOf("") }
     var lastResult by remember { mutableStateOf<McpConfigImportResult?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Import mcpServers / servers JSON") },
+        title = {
+            Text(
+                if (isArabic) "استيراد ملف \u2066mcpServers JSON\u2069" else "Import mcpServers / servers JSON",
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -1507,7 +1611,7 @@ private fun ImportMcpJsonDialog(
                 onClick = { lastResult = onImport(jsonInput) },
                 enabled = jsonInput.isNotBlank(),
             ) {
-                Text("Import")
+                Text(if (isArabic) "استيراد" else "Import")
             }
         },
         dismissButton = {

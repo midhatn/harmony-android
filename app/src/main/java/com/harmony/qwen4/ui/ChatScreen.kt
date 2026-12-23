@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,11 +37,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -135,9 +139,11 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -170,7 +176,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -190,13 +198,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AgentStepStatus
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ContextMeter
+import com.harmony.qwen4.data.ConversationCompactor
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsentType
@@ -220,6 +231,7 @@ import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -228,6 +240,7 @@ fun ChatScreen(
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
+    showHistoryButton: Boolean = true,
     onOpenHistory: () -> Unit = {},
     onOpenModels: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
@@ -256,8 +269,28 @@ fun ChatScreen(
     var showCreativeStudioSheet by rememberSaveable { mutableStateOf(false) }
     var showBboxLayerDialog by rememberSaveable { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var dismissedStatusBanner by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastAttachCount by remember { mutableIntStateOf(state.pendingDocuments.size + state.pendingAttachments.size) }
+    var pendingIncognitoWipeAction by rememberSaveable { mutableStateOf<String?>(null) }
     var stickToBottom by remember { mutableStateOf(true) }
     var prevGenerating by remember { mutableStateOf(false) }
+
+    // Auto-dismiss stale file/image error banner whenever user attaches a new file or photo
+    LaunchedEffect(state.pendingDocuments.size, state.pendingAttachments.size) {
+        val total = state.pendingDocuments.size + state.pendingAttachments.size
+        if (total > lastAttachCount &&
+            (state.engineStatusBanner.startsWith("Could not read file", ignoreCase = true) ||
+                state.engineStatusBanner.startsWith("Image error", ignoreCase = true))
+        ) {
+            dismissedStatusBanner = state.engineStatusBanner
+        }
+        lastAttachCount = total
+    }
+    LaunchedEffect(state.engineStatusBanner) {
+        if (state.engineStatusBanner != dismissedStatusBanner) {
+            dismissedStatusBanner = null
+        }
+    }
 
     // Auto-dismiss delete Undo banner cleanly after 6 seconds and prune unreferenced disk media
     LaunchedEffect(state.pendingUndoDeleteTitle) {
@@ -481,10 +514,23 @@ fun ChatScreen(
             MinimalChatTopBar(
                 state = state,
                 swiftActive = state.swiftOverlayEnabled && overlayReady,
+                showHistoryButton = showHistoryButton,
                 onOpenHistory = onOpenHistory,
                 onOpenStyleSheet = { showAnswerStyleSheet = true },
-                onToggleIncognito = { vm.toggleIncognitoChat() },
-                onNewChat = { vm.newChat() },
+                onToggleIncognito = {
+                    if (state.isIncognito && state.messages.isNotEmpty()) {
+                        pendingIncognitoWipeAction = "exit"
+                    } else {
+                        vm.toggleIncognitoChat()
+                    }
+                },
+                onNewChat = {
+                    if (state.isIncognito && state.messages.isNotEmpty()) {
+                        pendingIncognitoWipeAction = "new"
+                    } else {
+                        vm.newChat()
+                    }
+                },
             )
 
             // Subtle Temporary / Incognito Chat pill (pure RAM — reads 0 memories, writes 0 SQLite rows)
@@ -612,10 +658,14 @@ fun ChatScreen(
 
             // Gentle cold-start pill ONLY while actively warming up (never raw 1/4..4/4 spam!)
             val showWarmingPill = state.engineStatusBanner.isNotBlank() &&
+                state.engineStatusBanner != dismissedStatusBanner &&
                 !(state.telemetry.running && state.engineStatusBanner.startsWith("4/4")) &&
                 !state.engineStatusBanner.startsWith("Stopping")
             if (showWarmingPill) {
-                GentleStatusPill(banner = state.engineStatusBanner)
+                GentleStatusPill(
+                    banner = state.engineStatusBanner,
+                    onDismiss = { dismissedStatusBanner = state.engineStatusBanner },
+                )
             }
 
             // Main Canvas: Onboarding | Spacious Starter Grid | Editorial Conversation Feed
@@ -793,6 +843,9 @@ fun ChatScreen(
                                 }
                             }
                         }
+                        item(key = "chat_bottom_sentinel", contentType = "sentinel") {
+                            Spacer(Modifier.height(1.dp))
+                        }
                     }
 
                     // Floating scroll-to-bottom pill when user scrolls up during long/streaming chats
@@ -801,8 +854,11 @@ fun ChatScreen(
                             onClick = {
                                 stickToBottom = true
                                 scope.launch {
-                                    if (state.messages.isNotEmpty()) {
-                                        listState.animateScrollToItem(state.messages.lastIndex)
+                                    val totalItems = listState.layoutInfo.totalItemsCount
+                                    if (totalItems > 0) {
+                                        listState.animateScrollToItem(totalItems - 1)
+                                    } else if (state.messages.isNotEmpty()) {
+                                        listState.scrollToItem(state.messages.lastIndex, scrollOffset = Int.MAX_VALUE)
                                     }
                                 }
                             },
@@ -813,7 +869,7 @@ fun ChatScreen(
                                 .align(Alignment.BottomEnd)
                                 .padding(8.dp),
                         ) {
-                            Icon(Icons.Default.ArrowDownward, contentDescription = "Scroll to bottom")
+                            Icon(Icons.Default.ArrowDownward, contentDescription = strings.scrollToBottomDesc)
                         }
                     }
                 }
@@ -901,11 +957,15 @@ fun ChatScreen(
                         }
                         SlashCommand.COMPACT -> {
                             vm.updateComposerText("")
-                            vm.compactConversationInPlace()
-                            onToast("Compacting conversation memory in place…")
+                            if (state.messages.size < ConversationCompactor.DEFAULT_KEEP_RECENT_COUNT + 2) {
+                                onToast(strings.alreadyCompactToast)
+                            } else {
+                                vm.compactConversationInPlace()
+                                onToast(strings.compactingToast)
+                            }
                         }
                         SlashCommand.WEBSITE -> {
-                            vm.updateComposerText("Build a clean, interactive single-file HTML/CSS/JS webpage for: ")
+                            vm.updateComposerText(strings.websiteSlashPrefix)
                             runCatching { composerFocusRequester.requestFocus() }
                         }
                         SlashCommand.TRANSLATE -> {
@@ -914,7 +974,7 @@ fun ChatScreen(
                                 stickToBottom = true
                                 vm.sendMessageWithPrompt(HarmonyViewModel.QUICK_PHOTO_TRANSLATE_PROMPT)
                             } else {
-                                vm.updateComposerText("Translate clearly to English:\n")
+                                vm.updateComposerText(strings.translateSlashPrefix)
                                 runCatching { composerFocusRequester.requestFocus() }
                             }
                         }
@@ -923,11 +983,107 @@ fun ChatScreen(
                         }
                     }
                 },
-                onNewChat = { vm.newChat() },
+                onNewChat = {
+                    if (state.isIncognito && state.messages.isNotEmpty()) {
+                        pendingIncognitoWipeAction = "new"
+                    } else {
+                        vm.newChat()
+                    }
+                },
                 onSelectImagePackMode = { packId -> vm.selectImagePackMode(packId) },
                 onSend = {
-                    stickToBottom = true
-                    vm.sendMessage()
+                    val parsedSlash = parseTypedSlashCommand(state.composerText)
+                    if (parsedSlash != null && state.pendingDocuments.isEmpty()) {
+                        val (cmd, arg) = parsedSlash
+                        when (cmd) {
+                            SlashCommand.LIVE -> {
+                                vm.updateComposerText("")
+                                requireVoiceConsent { vm.openLiveVoice() }
+                            }
+                            SlashCommand.SNAP -> {
+                                vm.updateComposerText("")
+                                launchFullResCamera()
+                            }
+                            SlashCommand.NEW -> {
+                                vm.updateComposerText("")
+                                if (state.isIncognito && state.messages.isNotEmpty()) {
+                                    pendingIncognitoWipeAction = "new"
+                                } else {
+                                    vm.newChat()
+                                }
+                            }
+                            SlashCommand.COMPACT -> {
+                                vm.updateComposerText("")
+                                if (state.messages.size < ConversationCompactor.DEFAULT_KEEP_RECENT_COUNT + 2) {
+                                    onToast(strings.alreadyCompactToast)
+                                } else {
+                                    vm.compactConversationInPlace()
+                                    onToast(strings.compactingToast)
+                                }
+                            }
+                            SlashCommand.SEARCH -> {
+                                vm.updateComposerText("")
+                                requireWebResearchConsent {
+                                    vm.setAgentMode(AgentMode.WEB_SEARCH)
+                                    if (arg.isNotBlank()) {
+                                        stickToBottom = true
+                                        vm.sendMessageWithPrompt(arg)
+                                    } else {
+                                        runCatching { composerFocusRequester.requestFocus() }
+                                    }
+                                }
+                            }
+                            SlashCommand.RESEARCH -> {
+                                vm.updateComposerText("")
+                                requireWebResearchConsent {
+                                    vm.setAgentMode(AgentMode.DEEP_RESEARCH)
+                                    if (arg.isNotBlank()) {
+                                        stickToBottom = true
+                                        vm.sendMessageWithPrompt(arg)
+                                    } else {
+                                        runCatching { composerFocusRequester.requestFocus() }
+                                    }
+                                }
+                            }
+                            SlashCommand.TEAM -> {
+                                vm.updateComposerText("")
+                                vm.setAgentMode(AgentMode.SERIAL_TEAM)
+                                if (arg.isNotBlank()) {
+                                    stickToBottom = true
+                                    vm.sendMessageWithPrompt(arg)
+                                } else {
+                                    runCatching { composerFocusRequester.requestFocus() }
+                                }
+                            }
+                            SlashCommand.WEBSITE -> {
+                                if (arg.isNotBlank()) {
+                                    vm.updateComposerText("")
+                                    stickToBottom = true
+                                    vm.sendMessageWithPrompt("${strings.websiteSlashPrefix}$arg")
+                                } else {
+                                    vm.updateComposerText(strings.websiteSlashPrefix)
+                                    runCatching { composerFocusRequester.requestFocus() }
+                                }
+                            }
+                            SlashCommand.TRANSLATE -> {
+                                if (arg.isNotBlank()) {
+                                    vm.updateComposerText("")
+                                    stickToBottom = true
+                                    vm.sendMessageWithPrompt("${strings.translateSlashPrefix}$arg")
+                                } else if (state.pendingAttachments.isNotEmpty()) {
+                                    vm.updateComposerText("")
+                                    stickToBottom = true
+                                    vm.sendMessageWithPrompt(HarmonyViewModel.QUICK_PHOTO_TRANSLATE_PROMPT)
+                                } else {
+                                    vm.updateComposerText(strings.translateSlashPrefix)
+                                    runCatching { composerFocusRequester.requestFocus() }
+                                }
+                            }
+                        }
+                    } else {
+                        stickToBottom = true
+                        vm.sendMessage()
+                    }
                 },
                 onAbort = { vm.abortGeneration() },
             )
@@ -1063,6 +1219,7 @@ fun ChatScreen(
             onDismissRequest = { showCreativeStudioSheet = false },
             sheetState = studioSheetState,
             containerColor = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.statusBarsPadding(),
         ) {
             CreativeStudioSheetContent(
                 state = state,
@@ -1098,7 +1255,7 @@ fun ChatScreen(
             onSubmit = { category, note, redact ->
                 vm.flagAssistantMessage(target.id, category, note, redact)
                 flaggingMessage = null
-                onToast("Flag saved locally (zero data uploaded)")
+                onToast(strings.flagSavedToast)
             },
         )
     }
@@ -1230,6 +1387,8 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1409,6 +1568,7 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1607,6 +1767,42 @@ fun ChatScreen(
         )
     }
 
+    pendingIncognitoWipeAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingIncognitoWipeAction = null },
+            title = {
+                Text(
+                    if (isArabic) "مسح المحادثة المؤقتة؟" else "Clear Temporary Chat?",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    if (isArabic) {
+                        "المحادثات المؤقتة لا تُحفظ على الجهاز. هل تريد مسح هذه المحادثة والمتابعة؟"
+                    } else {
+                        "Temporary chats are never saved to history. Clear this conversation and continue?"
+                    },
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingIncognitoWipeAction = null }) {
+                    Text(strings.cancelLabel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingIncognitoWipeAction = null
+                        if (action == "exit") vm.toggleIncognitoChat() else vm.newChat()
+                    },
+                ) {
+                    Text(strings.continueLabel, color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
+
     pendingConsentRequest?.let { (consentType, onAccepted) ->
         val (title, body, confirm, cancel) = strings.consentCopy(consentType)
         AlertDialog(
@@ -1637,6 +1833,7 @@ fun ChatScreen(
 private fun MinimalChatTopBar(
     state: HarmonyUiState,
     swiftActive: Boolean,
+    showHistoryButton: Boolean = true,
     onOpenHistory: () -> Unit,
     onOpenStyleSheet: () -> Unit,
     onToggleIncognito: () -> Unit,
@@ -1667,15 +1864,17 @@ private fun MinimalChatTopBar(
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(
-            onClick = onOpenHistory,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.Menu,
-                contentDescription = strings.menuDesc,
-                tint = MaterialTheme.colorScheme.onBackground,
-            )
+        if (showHistoryButton) {
+            IconButton(
+                onClick = onOpenHistory,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Menu,
+                    contentDescription = strings.menuDesc,
+                    tint = MaterialTheme.colorScheme.onBackground,
+                )
+            }
         }
 
         Box(
@@ -1727,6 +1926,8 @@ private fun MinimalChatTopBar(
             )
         }
 
+        Spacer(Modifier.width(4.dp))
+
         IconButton(
             onClick = onNewChat,
             modifier = Modifier.size(48.dp),
@@ -1777,7 +1978,11 @@ private fun OptInPerformanceHudPill(state: HarmonyUiState) {
 }
 
 @Composable
-private fun GentleStatusPill(banner: String) {
+private fun GentleStatusPill(
+    banner: String,
+    onDismiss: () -> Unit = {},
+) {
+    val strings = LocalAppStrings.current
     val stageNum = remember(banner) {
         when {
             banner.startsWith("1/4") -> 1
@@ -1787,9 +1992,12 @@ private fun GentleStatusPill(banner: String) {
             else -> 0
         }
     }
-    val friendlyText = when {
-        stageNum in 1..3 -> "Waking up Qwen4…"
-        else -> banner
+    val friendlyText = remember(banner, stageNum, strings.isArabic) {
+        if (stageNum in 1..3) {
+            if (strings.isArabic) "جارٍ تهيئة Qwen4…" else "Waking up Qwen4…"
+        } else {
+            formatGentleStatusBanner(banner, strings.isArabic)
+        }
     }
 
     Surface(
@@ -1801,14 +2009,33 @@ private fun GentleStatusPill(banner: String) {
             .padding(top = 6.dp),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(start = 12.dp, end = if (stageNum in 1..3) 12.dp else 4.dp, top = 6.dp, bottom = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = friendlyText,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = friendlyText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (stageNum !in 1..3) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = strings.closeLabel,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
             if (stageNum in 1..3) {
                 LinearProgressIndicator(
                     progress = { stageNum / 4f },
@@ -1858,14 +2085,15 @@ private fun EmptyChatStarterView(
         },
     )
     val cols = adaptive.starterColumns.coerceIn(1, 4)
+    val isNarrowScreen = LocalConfiguration.current.screenWidthDp < 360
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = if (adaptive.isCompactHeight) 10.dp else 24.dp),
+            .padding(vertical = if (adaptive.isCompactHeight || isNarrowScreen) 10.dp else 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = if (adaptive.isCompactHeight || isNarrowScreen) Arrangement.Top else Arrangement.Center,
     ) {
         if (!adaptive.isCompactHeight) {
             Surface(
@@ -1897,9 +2125,9 @@ private fun EmptyChatStarterView(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(if (adaptive.isCompactHeight) 14.dp else 28.dp))
+        Spacer(Modifier.height(if (adaptive.isCompactHeight || isNarrowScreen) 14.dp else 28.dp))
 
-        // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) starter grid
+        // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) equal-height starter grid
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -1907,7 +2135,9 @@ private fun EmptyChatStarterView(
             tiles.chunked(cols).forEach { rowItems ->
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                 ) {
                     rowItems.forEach { item ->
                         StarterActionTile(
@@ -1917,7 +2147,9 @@ private fun EmptyChatStarterView(
                             containerColor = cardBg,
                             borderColor = cardBorder,
                             onClick = item.onClick,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                         )
                     }
                 }
@@ -1998,6 +2230,7 @@ private fun AnswerStyleSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -2177,6 +2410,7 @@ private fun AttachMediaSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -2538,13 +2772,17 @@ private fun UnifiedComposerBar(
                                 .clickable { onSlashCommand(cmd) }
                                 .padding(horizontal = 14.dp, vertical = 9.dp),
                         ) {
-                            Text(
-                                text = cmd.command,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    text = isolateLtr(cmd.command),
+                                    style = MaterialTheme.typography.labelLarge.copy(textDirection = TextDirection.Ltr),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = cmdTitle,
@@ -2803,7 +3041,7 @@ private fun UnifiedComposerBar(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
-                                    contentDescription = "Remove photo",
+                                    contentDescription = strings.removePhotoDesc,
                                     tint = Color.White,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -2874,6 +3112,7 @@ private fun UnifiedComposerBar(
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
+                val isNarrowComposer = LocalConfiguration.current.screenWidthDp < 360
                 IncognitoKeyboardScope(enabled = state.isIncognito) {
                     BasicTextField(
                         state = composerFieldState,
@@ -2885,7 +3124,7 @@ private fun UnifiedComposerBar(
                         keyboardOptions = composerKeyboardOptions,
                         lineLimits = TextFieldLineLimits.MultiLine(
                             minHeightInLines = 1,
-                            maxHeightInLines = if (adaptive.isCompactHeight) 3 else 6,
+                            maxHeightInLines = if (adaptive.isCompactHeight || isNarrowComposer) 3 else 6,
                         ),
                         decorator = { innerTextField ->
                             Box(modifier = Modifier.fillMaxWidth()) {
@@ -2959,7 +3198,7 @@ private fun UnifiedComposerBar(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Add,
-                                contentDescription = "Add attachment",
+                                contentDescription = strings.addAttachmentDesc,
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -2982,7 +3221,7 @@ private fun UnifiedComposerBar(
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.PhotoCamera,
-                                contentDescription = "Take photo",
+                                contentDescription = strings.takePhotoDesc,
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(19.dp),
                             )
@@ -3006,7 +3245,7 @@ private fun UnifiedComposerBar(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Mic,
-                                contentDescription = "Voice input",
+                                contentDescription = strings.voiceInputDesc,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -3033,7 +3272,7 @@ private fun UnifiedComposerBar(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Stop,
-                                        contentDescription = "Stop generating",
+                                        contentDescription = strings.stopGeneratingDesc,
                                         tint = stopIcon,
                                         modifier = Modifier.size(19.dp),
                                     )
@@ -3059,7 +3298,7 @@ private fun UnifiedComposerBar(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.ArrowUpward,
-                                        contentDescription = "Send",
+                                        contentDescription = strings.sendLabel,
                                         tint = activeIcon,
                                         modifier = Modifier.size(20.dp),
                                     )
@@ -3086,7 +3325,7 @@ private fun UnifiedComposerBar(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.GraphicEq,
-                                        contentDescription = "Start Harmony Live voice",
+                                        contentDescription = strings.startLiveVoiceDesc,
                                         tint = liveIcon,
                                         modifier = Modifier.size(20.dp),
                                     )
@@ -3142,8 +3381,15 @@ internal fun ChatHistoryDrawerSheet(
     onOpenSettings: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
+    val adaptive = LocalHarmonyAdaptiveSpec.current
+    val fontScale = LocalDensity.current.fontScale
+    val scrollFooterWithHistory = adaptive.isCompactHeight || fontScale >= 1.3f
+    val drawerListState = rememberLazyListState()
+    val drawerScope = rememberCoroutineScope()
     val grouped = remember(state.conversations) {
-        ChatHistoryStore.groupByDateBucket(state.conversations)
+        ChatHistoryStore.groupByDateBucket(
+            state.conversations.filter { it.id.isNotBlank() && it.title.isNotBlank() },
+        )
     }
 
     @Composable
@@ -3151,6 +3397,7 @@ internal fun ChatHistoryDrawerSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .navigationBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -3208,7 +3455,7 @@ internal fun ChatHistoryDrawerSheet(
             )
 
             val hasLscHits = state.historySearchQuery.isNotBlank() && state.lscSearchHits.isNotEmpty()
-            if (grouped.isEmpty() && !hasLscHits) {
+            if (grouped.isEmpty() && !hasLscHits && !scrollFooterWithHistory) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -3224,9 +3471,23 @@ internal fun ChatHistoryDrawerSheet(
                 }
             } else {
                 LazyColumn(
+                    state = drawerListState,
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    if (grouped.isEmpty() && !hasLscHits) {
+                        item(key = "empty_saved_chats_compact") {
+                            Text(
+                                text = strings.noSavedChats,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 18.dp),
+                            )
+                        }
+                    }
                     if (hasLscHits) {
                         item(key = "hdr_lsc_fused_hits") {
                             Text(
@@ -3255,7 +3516,7 @@ internal fun ChatHistoryDrawerSheet(
                                 com.harmony.qwen4.data.LscSourceKind.CHAT_TURN ->
                                     if (strings.isArabic) "محادثة" else "Chat"
                             }
-                            val snippet = hit.record.text.replace('\n', ' ').trim()
+                            val snippet = stripMarkdownPreview(hit.record.text)
                             val canOpenConv = hit.record.conversationId.isNotBlank()
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -3320,12 +3581,12 @@ internal fun ChatHistoryDrawerSheet(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
                                 ) {
                                     if (conv.pinned) {
                                         Icon(
                                             imageVector = Icons.Default.PushPin,
-                                            contentDescription = "Pinned",
+                                            contentDescription = strings.bucketPinned,
                                             tint = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier
                                                 .size(14.dp)
@@ -3344,12 +3605,12 @@ internal fun ChatHistoryDrawerSheet(
                                     Box {
                                         IconButton(
                                             onClick = { menuExpanded = true },
-                                            modifier = Modifier.size(30.dp),
+                                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                         ) {
                                             Icon(
                                                 Icons.Default.MoreVert,
-                                                contentDescription = "Chat options",
-                                                modifier = Modifier.size(16.dp),
+                                                contentDescription = strings.chatOptionsDesc,
+                                                modifier = Modifier.size(18.dp),
                                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
@@ -3367,8 +3628,12 @@ internal fun ChatHistoryDrawerSheet(
                                                     )
                                                 },
                                                 onClick = {
+                                                    val willPin = !conv.pinned
                                                     menuExpanded = false
                                                     onTogglePin(conv.id)
+                                                    if (willPin) {
+                                                        drawerScope.launch { drawerListState.animateScrollToItem(0) }
+                                                    }
                                                 },
                                             )
                                             DropdownMenuItem(
@@ -3411,6 +3676,37 @@ internal fun ChatHistoryDrawerSheet(
                             }
                         }
                     }
+
+                    if (scrollFooterWithHistory) {
+                        item(key = "drawer_footer_scrollable") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                DrawerFooterNavRow(
+                                    icon = Icons.Default.Storage,
+                                    title = strings.modelsAndStorageTitle,
+                                    subtitle = if (modelsReady) strings.modelsReadySubtitle else strings.modelsNeededSubtitle,
+                                    onClick = onOpenModels,
+                                )
+                                DrawerFooterNavRow(
+                                    icon = Icons.Default.Terminal,
+                                    title = stringResource(R.string.api_hub_title),
+                                    subtitle = stringResource(R.string.api_hub_subtitle),
+                                    onClick = onOpenApiHub,
+                                )
+                                DrawerFooterNavRow(
+                                    icon = Icons.Default.Settings,
+                                    title = strings.settingsTitle,
+                                    subtitle = strings.settingsSubtitle,
+                                    onClick = onOpenSettings,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3422,7 +3718,7 @@ internal fun ChatHistoryDrawerSheet(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                     ) {
                         Text(
                             text = "${strings.deletedPrefix} \"${state.pendingUndoDeleteTitle}\"",
@@ -3444,40 +3740,42 @@ internal fun ChatHistoryDrawerSheet(
                         }
                         IconButton(
                             onClick = onDismissUndoDelete,
-                            modifier = Modifier.size(26.dp),
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                         ) {
                             Icon(
                                 Icons.Default.Close,
                                 contentDescription = strings.closeLabel,
                                 tint = MaterialTheme.colorScheme.inverseOnSurface,
-                                modifier = Modifier.size(15.dp),
+                                modifier = Modifier.size(16.dp),
                             )
                         }
                     }
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (!scrollFooterWithHistory) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Clean bottom navigation footer (replaces permanent bottom tab bar)
-            DrawerFooterNavRow(
-                icon = Icons.Default.Storage,
-                title = strings.modelsAndStorageTitle,
-                subtitle = if (modelsReady) strings.modelsReadySubtitle else strings.modelsNeededSubtitle,
-                onClick = onOpenModels,
-            )
-            DrawerFooterNavRow(
-                icon = Icons.Default.Terminal,
-                title = stringResource(R.string.api_hub_title),
-                subtitle = stringResource(R.string.api_hub_subtitle),
-                onClick = onOpenApiHub,
-            )
-            DrawerFooterNavRow(
-                icon = Icons.Default.Settings,
-                title = strings.settingsTitle,
-                subtitle = strings.settingsSubtitle,
-                onClick = onOpenSettings,
-            )
+                // Clean bottom navigation footer (replaces permanent bottom tab bar)
+                DrawerFooterNavRow(
+                    icon = Icons.Default.Storage,
+                    title = strings.modelsAndStorageTitle,
+                    subtitle = if (modelsReady) strings.modelsReadySubtitle else strings.modelsNeededSubtitle,
+                    onClick = onOpenModels,
+                )
+                DrawerFooterNavRow(
+                    icon = Icons.Default.Terminal,
+                    title = stringResource(R.string.api_hub_title),
+                    subtitle = stringResource(R.string.api_hub_subtitle),
+                    onClick = onOpenApiHub,
+                )
+                DrawerFooterNavRow(
+                    icon = Icons.Default.Settings,
+                    title = strings.settingsTitle,
+                    subtitle = strings.settingsSubtitle,
+                    onClick = onOpenSettings,
+                )
+            }
         }
     }
 
@@ -3630,11 +3928,13 @@ private fun ChatMessageCard(
                                 AsyncMediaThumbnail(
                                     refOrDataUri = source,
                                     contentDescription = label,
-                                    maxDim = 360,
+                                    maxDim = 512,
                                     fallbackLabel = label,
                                     fallbackBg = MaterialTheme.colorScheme.surfaceVariant,
+                                    contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .size(160.dp)
+                                        .widthIn(min = 120.dp, max = 260.dp)
+                                        .heightIn(min = 96.dp, max = 220.dp)
                                         .clip(RoundedCornerShape(14.dp))
                                         .clickable { onOpenPhoto(source) },
                                 )
@@ -3721,24 +4021,31 @@ private fun ChatMessageCard(
             }
 
             if (!isStreaming && !isGeneratingAny && msg.content.isNotBlank()) {
+                val userActionTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.92f)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(top = 2.dp, end = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp),
+                    modifier = Modifier.padding(top = 2.dp),
                 ) {
-                    IconButton(onClick = { onCopy(msg.content) }, modifier = Modifier.size(28.dp)) {
+                    IconButton(
+                        onClick = { onCopy(msg.content) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.ContentCopy,
-                            contentDescription = "Copy",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                            modifier = Modifier.size(14.dp),
+                            contentDescription = strings.copyLabel,
+                            tint = userActionTint,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
-                    IconButton(onClick = onEditUser, modifier = Modifier.size(28.dp)) {
+                    IconButton(
+                        onClick = onEditUser,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.Edit,
-                            contentDescription = "Edit & resend",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                            modifier = Modifier.size(14.dp),
+                            contentDescription = strings.editAndResendDesc,
+                            tint = userActionTint,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -3786,8 +4093,13 @@ private fun ChatMessageCard(
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(Modifier.width(7.dp))
+                        val secsIsolated = isolateLtr(secs)
                         Text(
-                            text = if (stillThinking) "Thinking… ($secs)" else "Thought for $secs",
+                            text = if (stillThinking) {
+                                "${strings.thinkingElapsedPrefix} ($secsIsolated)"
+                            } else {
+                                "${strings.thoughtForPrefix} $secsIsolated"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -3838,7 +4150,7 @@ private fun ChatMessageCard(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Tool Calls (${msg.toolCalls.size})",
+                            text = "${strings.toolCallsTitle} (${msg.toolCalls.size})",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -3879,7 +4191,7 @@ private fun ChatMessageCard(
 
         if (msg.redacted) {
             Text(
-                text = "[Response hidden locally: ${msg.flagCategory}]",
+                text = "[${strings.responseHiddenPrefix}: ${strings.localizeFlagCategory(msg.flagCategory)}]",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
@@ -3949,10 +4261,10 @@ private fun ChatMessageCard(
             }
         }
 
-        // Low-opacity clean action row (Copy / Listen / Retry / Branch / Share / Flag + opt-in tok/s)
+        // Accessible high-contrast action row (Copy / Listen / Retry / Branch / Share / Flag + opt-in tok/s)
         // Each IconButton enforces >= 48dp touch target for WCAG 2.2 / Material 3 accessibility.
         if (!isStreaming && !msg.redacted) {
-            val actionTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+            val actionTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.92f)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(0.dp),
@@ -3965,7 +4277,7 @@ private fun ChatMessageCard(
                     ) {
                         Icon(
                             Icons.Default.ContentCopy,
-                            contentDescription = "Copy",
+                            contentDescription = strings.copyLabel,
                             tint = actionTint,
                             modifier = Modifier.size(18.dp),
                         )
@@ -3976,7 +4288,7 @@ private fun ChatMessageCard(
                     ) {
                         Icon(
                             imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = if (isSpeaking) "Stop reading aloud" else "Read aloud",
+                            contentDescription = if (isSpeaking) strings.stopReadingAloudDesc else strings.readAloudDesc,
                             tint = if (isSpeaking) MaterialTheme.colorScheme.primary else actionTint,
                             modifier = Modifier.size(18.dp),
                         )
@@ -3989,7 +4301,7 @@ private fun ChatMessageCard(
                     ) {
                         Icon(
                             Icons.Default.Refresh,
-                            contentDescription = "Retry",
+                            contentDescription = strings.retryDesc,
                             tint = actionTint,
                             modifier = Modifier.size(18.dp),
                         )
@@ -4000,7 +4312,7 @@ private fun ChatMessageCard(
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.AltRoute,
-                            contentDescription = "Branch conversation here",
+                            contentDescription = strings.branchHereDesc,
                             tint = actionTint,
                             modifier = Modifier.size(18.dp),
                         )
@@ -4013,7 +4325,7 @@ private fun ChatMessageCard(
                     ) {
                         Icon(
                             Icons.Default.Share,
-                            contentDescription = "Share",
+                            contentDescription = strings.artifactShareLabel,
                             tint = actionTint,
                             modifier = Modifier.size(18.dp),
                         )
@@ -4025,7 +4337,7 @@ private fun ChatMessageCard(
                 ) {
                     Icon(
                         Icons.Default.Flag,
-                        contentDescription = "Flag output",
+                        contentDescription = strings.flagOutputDesc,
                         tint = if (msg.flagged) MaterialTheme.colorScheme.error else actionTint,
                         modifier = Modifier.size(18.dp),
                     )
@@ -4082,8 +4394,9 @@ private fun EditPromptDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     val isArabic = LocalIsArabic.current
-    var draft by remember(initialText) { mutableStateOf(initialText) }
+    var draft by rememberSaveable(initialText) { mutableStateOf(initialText) }
     val keyboardOptions = remember(isIncognito, isArabic) {
         ChatComposerImePolicy.buildComposerKeyboardOptions(
             isIncognito = isIncognito,
@@ -4092,7 +4405,7 @@ private fun EditPromptDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Edit message") },
+        title = { Text(strings.editMessageTitle) },
         text = {
             IncognitoKeyboardScope(enabled = isIncognito) {
                 OutlinedTextField(
@@ -4109,11 +4422,11 @@ private fun EditPromptDialog(
                 onClick = { onConfirm(draft) },
                 enabled = draft.isNotBlank(),
             ) {
-                Text("Send")
+                Text(strings.sendLabel)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(strings.cancelLabel) }
         },
     )
 }
@@ -4125,6 +4438,7 @@ private fun AsyncMediaThumbnail(
     maxDim: Int,
     fallbackLabel: String,
     fallbackBg: Color,
+    contentScale: ContentScale = ContentScale.Crop,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -4136,7 +4450,7 @@ private fun AsyncMediaThumbnail(
         Image(
             bitmap = bmp,
             contentDescription = contentDescription,
-            contentScale = ContentScale.Crop,
+            contentScale = contentScale,
             modifier = modifier,
         )
     } else {
@@ -4164,15 +4478,23 @@ private fun ResearchStepsCard(
     summaryLabel: String,
     isRunningBeforeAnswer: Boolean,
 ) {
+    val strings = LocalAppStrings.current
+    val isDark = LocalHarmonyDarkTheme.current
     var userToggled by remember(messageId) { mutableStateOf<Boolean?>(null) }
     val expanded = userToggled ?: (isRunningBeforeAnswer && steps.isNotEmpty())
     val activeStep = steps.firstOrNull { it.status == AgentStepStatus.RUNNING }
     val headerText = when {
         isRunningBeforeAnswer && activeStep != null -> activeStep.title
         summaryLabel.isNotBlank() -> summaryLabel
-        steps.isNotEmpty() -> "${steps.count { it.status == AgentStepStatus.DONE }}/${steps.size} steps completed"
-        else -> "Research summary"
+        steps.isNotEmpty() -> if (strings.isArabic) {
+            "اكتملت ${steps.count { it.status == AgentStepStatus.DONE }}/${steps.size} خطوات"
+        } else {
+            "${steps.count { it.status == AgentStepStatus.DONE }}/${steps.size} steps completed"
+        }
+        else -> if (strings.isArabic) "ملخص البحث" else "Research summary"
     }
+    val doneTint = if (isDark) Color(0xFF34D399) else Color(0xFF047857)
+    val failTint = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -4226,8 +4548,8 @@ private fun ResearchStepsCard(
                             when (step.status) {
                                 AgentStepStatus.DONE -> Icon(
                                     Icons.Default.Check,
-                                    contentDescription = "Done",
-                                    tint = Color(0xFF10B981),
+                                    contentDescription = if (strings.isArabic) "مكتمل" else "Done",
+                                    tint = doneTint,
                                     modifier = Modifier.size(14.dp),
                                 )
                                 AgentStepStatus.RUNNING -> SlowBlinkCursorDot(
@@ -4235,8 +4557,8 @@ private fun ResearchStepsCard(
                                 )
                                 AgentStepStatus.FAILED -> Icon(
                                     Icons.Default.Close,
-                                    contentDescription = "Unavailable",
-                                    tint = Color(0xFFF59E0B),
+                                    contentDescription = if (strings.isArabic) "غير متاح" else "Unavailable",
+                                    tint = failTint,
                                     modifier = Modifier.size(14.dp),
                                 )
                                 AgentStepStatus.PENDING -> Box(
@@ -4256,8 +4578,8 @@ private fun ResearchStepsCard(
                                 )
                                 if (step.detail.isNotBlank()) {
                                     Text(
-                                        text = step.detail,
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = stripMarkdownPreview(step.detail),
+                                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Content),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -4370,6 +4692,7 @@ private fun SourcePreviewSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -4573,6 +4896,15 @@ private fun PhotoLightboxDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        val dialogView = LocalView.current
+        SideEffect {
+            dialogWindow?.let { win ->
+                val ctrl = WindowCompat.getInsetsController(win, dialogView)
+                ctrl.isAppearanceLightStatusBars = false
+                ctrl.isAppearanceLightNavigationBars = false
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -4761,20 +5093,22 @@ private fun FlagOutputDialog(
 ) {
     val strings = LocalAppStrings.current
     val categories = if (isImageReport) FlagReportStore.IMAGE_CATEGORIES else FlagReportStore.CATEGORIES
-    var selectedCategory by remember(isImageReport) { mutableStateOf(categories.first()) }
-    var note by remember { mutableStateOf("") }
-    var redactLocally by remember { mutableStateOf(true) }
+    var selectedCategory by rememberSaveable(isImageReport) { mutableStateOf(categories.first()) }
+    var note by rememberSaveable(isImageReport) { mutableStateOf("") }
+    var redactLocally by rememberSaveable(isImageReport) { mutableStateOf(true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (isImageReport) strings.imageGen.reportImageDialogTitle else "Report AI Response") },
+        title = {
+            Text(if (isImageReport) strings.imageGen.reportImageDialogTitle else strings.reportResponseTitle)
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "Flags are saved privately on your device with zero uploads.",
+                    text = strings.reportPrivacySubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -4790,13 +5124,13 @@ private fun FlagOutputDialog(
                             selected = selectedCategory == cat,
                             onClick = { selectedCategory = cat },
                         )
-                        Text(cat, style = MaterialTheme.typography.bodySmall)
+                        Text(strings.localizeFlagCategory(cat), style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
-                    label = { Text("Optional note") },
+                    label = { Text(strings.optionalNoteLabel) },
                     maxLines = 2,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -4805,21 +5139,68 @@ private fun FlagOutputDialog(
                     modifier = Modifier.clickable { redactLocally = !redactLocally },
                 ) {
                     Checkbox(checked = redactLocally, onCheckedChange = { redactLocally = it })
-                    Text("Hide this response locally", style = MaterialTheme.typography.bodySmall)
+                    Text(strings.hideResponseLocallyLabel, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = { onSubmit(selectedCategory, note, redactLocally) }) {
-                Text("Save Flag")
+                Text(strings.saveFlagBtn)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text(strings.cancelLabel)
             }
         },
     )
+}
+
+internal fun parseTypedSlashCommand(raw: String): Pair<SlashCommand, String>? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("/")) return null
+    val splitIdx = trimmed.indexOfFirst { it.isWhitespace() }
+    val token = (if (splitIdx == -1) trimmed else trimmed.substring(0, splitIdx)).lowercase(Locale.ROOT)
+    val arg = if (splitIdx == -1) "" else trimmed.substring(splitIdx + 1).trim()
+    val cmd = SlashCommand.entries.firstOrNull { it.command.equals(token, ignoreCase = true) } ?: return null
+    return cmd to arg
+}
+
+internal fun stripMarkdownPreview(raw: String): String = raw
+    .replace(Regex("```[a-zA-Z0-9_+-]*"), " ")
+    .replace("```", " ")
+    .replace(Regex("(?m)^#{1,6}\\s+"), "")
+    .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
+    .replace(Regex("__([^_]+)__"), "$1")
+    .replace(Regex("`([^`]+)`"), "$1")
+    .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
+    .replace(Regex("\\s+"), " ")
+    .trim()
+
+internal fun formatGentleStatusBanner(banner: String, isArabic: Boolean): String {
+    val trimmed = banner.trim()
+    if (trimmed.startsWith("Could not read file", ignoreCase = true)) {
+        val afterColon = trimmed.substringAfter(":", "").trim()
+        val sanitized = afterColon
+            .replace(Regex("content://\\S+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (isArabic) {
+            if (sanitized.isBlank()) "تعذر قراءة الملف المحدد." else "تعذر قراءة الملف: $sanitized"
+        } else {
+            if (sanitized.isBlank()) "Could not read selected file." else "Could not read file: $sanitized"
+        }
+    }
+    if (trimmed.startsWith("Image error", ignoreCase = true)) {
+        val afterColon = trimmed.substringAfter(":", "").trim()
+        val sanitized = afterColon.replace(Regex("content://\\S+"), "").trim()
+        return if (isArabic) {
+            if (sanitized.isBlank()) "تعذر تحميل الصورة المحددة." else "خطأ في الصورة: $sanitized"
+        } else {
+            if (sanitized.isBlank()) "Could not load selected image." else "Image error: $sanitized"
+        }
+    }
+    return trimmed
 }
 
 @Composable

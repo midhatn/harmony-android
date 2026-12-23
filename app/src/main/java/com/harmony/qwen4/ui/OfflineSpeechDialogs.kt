@@ -10,7 +10,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Close
@@ -409,7 +412,10 @@ fun OfflineSpeechGateDialogs(
                 onDismissRequest = { controller.dismissDialog() },
                 title = { Text(title) },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         step.customHint?.takeIf { it.isNotBlank() }?.let { hint ->
                             Text(
                                 text = hint,
@@ -519,10 +525,12 @@ fun OfflineSpeechGateDialogs(
                 onDismissRequest = { controller.dismissDialog() },
                 title = { Text(vp.systemConsentTitle) },
                 text = {
-                    Text(
-                        text = vp.systemConsentBody,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(
+                            text = vp.systemConsentBody,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 },
                 dismissButton = {
                     TextButton(onClick = { controller.dismissDialog() }) {
@@ -576,13 +584,13 @@ fun SystemSpeechNoticeBanner(
             if (onDismiss != null) {
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(24.dp),
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = strings.closeLabel,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,11 +60,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -82,7 +86,11 @@ import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 private data class PendingModelDeletion(
     val title: String,
@@ -104,7 +112,7 @@ fun ModelsScreen(
     var pendingMobileDataCoreBundle by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataImageStudio by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataImagePackId by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~39.4 GiB (42.3 GB)") }
+    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~23.4 GiB (25.1 GB)") }
     var pendingDeletion by remember { mutableStateOf<PendingModelDeletion?>(null) }
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
@@ -113,6 +121,8 @@ fun ModelsScreen(
     val isDark = LocalHarmonyDarkTheme.current
     val networkStatus = rememberLiveNetworkStatus()
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val requestArtifactDownload: (ModelArtifact) -> Unit = { art ->
         if (networkStatus == NetworkStatus.OFFLINE) {
@@ -120,12 +130,15 @@ fun ModelsScreen(
         } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, art.sizeBytes)) {
             pendingMobileDataArtifactId = art.id
             pendingMobileDataCoreBundle = false
+            pendingMobileDataImageStudio = false
+            pendingMobileDataImagePackId = null
             pendingMobileDataSizeLabel = NetworkMonitor.formatApproximateDownloadSize(art.sizeBytes)
             showMobileDataDownloadConfirm = true
         } else {
             onRequestNotifications()
             vm.startArtifactDownload(art)
-            onToast("Downloading ${friendlyArtifactTitle(art)}…")
+            val label = friendlyArtifactTitle(art, strings.isArabic)
+            onToast(if (strings.isArabic) "جارٍ تنزيل $label…" else "Downloading $label…")
         }
     }
 
@@ -171,12 +184,14 @@ fun ModelsScreen(
         } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
             pendingMobileDataArtifactId = null
             pendingMobileDataCoreBundle = true
-            pendingMobileDataSizeLabel = "~39.4 GiB (42.3 GB)"
+            pendingMobileDataImageStudio = false
+            pendingMobileDataImagePackId = null
+            pendingMobileDataSizeLabel = "~23.4 GiB (25.1 GB)"
             showMobileDataDownloadConfirm = true
         } else {
             onRequestNotifications()
             vm.startRecommendedDownload(preferMaxQuality = false)
-            onToast("Downloading Qwen4 offline bundle…")
+            onToast(if (strings.isArabic) "جارٍ تنزيل الحزمة الأساسية لـ Qwen4…" else "Downloading Qwen4 offline core suite…")
         }
     }
     val safPicker = rememberLauncherForActivityResult(
@@ -184,6 +199,70 @@ fun ModelsScreen(
     ) { uri ->
         if (uri != null) {
             vm.importModelFromSaf(uri)
+        }
+    }
+
+    // Dedicated BYOM .q4img SAF importer (validates Q4IM header on Dispatchers.IO; never opens LLM dialog!)
+    val byomImagePackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val (ok, msg) = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val cr = context.contentResolver
+                        var rawName = "custom_byom_${System.currentTimeMillis()}.q4img"
+                        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) {
+                                val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (col >= 0) {
+                                    val candidate = c.getString(col).orEmpty().trim()
+                                    if (candidate.isNotBlank()) rawName = candidate
+                                }
+                            }
+                        }
+                        val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        val finalName = if (safeBase.endsWith(".q4img", ignoreCase = true)) safeBase else "$safeBase.q4img"
+                        val dir = ImageModelCatalog.imageModelsDir(context)
+                        val tmpFile = File(dir, "$finalName.importing.tmp")
+                        val destFile = File(dir, finalName)
+                        cr.openInputStream(uri)?.use { input ->
+                            tmpFile.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                        } ?: return@runCatching false to (
+                            if (strings.isArabic) "تعذر قراءة الملف المحدد" else "Could not open selected .q4img file"
+                        )
+                        val validation = ImageModelCatalog.validateByomPack(tmpFile)
+                        if (!validation.valid) {
+                            tmpFile.delete()
+                            return@runCatching false to validation.errorMessage.ifBlank {
+                                if (strings.isArabic) "ملف .q4img غير صالح" else "Invalid .q4img pack header"
+                            }
+                        }
+                        if (destFile.exists()) destFile.delete()
+                        if (!tmpFile.renameTo(destFile)) {
+                            tmpFile.copyTo(destFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        true to (
+                            if (strings.isArabic) {
+                                "تم استيراد حزمة الصور \u2066$finalName\u2069 بنجاح"
+                            } else {
+                                "Imported image pack $finalName"
+                            }
+                        )
+                    }.getOrElse { err ->
+                        false to (
+                            if (strings.isArabic) {
+                                "فشل استيراد ملف .q4img"
+                            } else {
+                                "Failed to import .q4img: ${err.message ?: "I/O error"}"
+                            }
+                        )
+                    }
+                }
+                if (ok) vm.refreshLocalModels()
+                onToast(msg)
+            }
         }
     }
 
@@ -233,8 +312,8 @@ fun ModelsScreen(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to chat")
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.backToChatDesc)
             }
             Text(
                 text = strings.modelsAndStorageTitle,
@@ -248,21 +327,22 @@ fun ModelsScreen(
                 onClick = {
                     vm.refreshRemoteManifest()
                     vm.refreshLocalModels()
-                    onToast("Refreshing storage & catalog…")
+                    onToast(if (strings.isArabic) "جارٍ تحديث التخزين والكتالوج…" else "Refreshing storage & catalog…")
                 },
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(48.dp),
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                Icon(Icons.Default.Refresh, contentDescription = strings.refreshDesc)
             }
         }
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .navigationBarsPadding()
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Storage & Status Hero Card (plain English)
+            // 1. Storage & Status Hero Card (plain English / Arabic with BiDi isolation)
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -288,7 +368,7 @@ fun ModelsScreen(
                             )
                         }
                         Text(
-                            text = String.format("%.1f GB used · %.0f GB free", usedGb, freeGb),
+                            text = formatModelsStorageSummary(usedGb, freeGb, strings.isArabic),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -323,7 +403,7 @@ fun ModelsScreen(
                                         text = strings.imageGen.onboardingNetworkNotice(
                                             isArabic = strings.isArabic,
                                             status = networkStatus,
-                                            totalSizeLabel = "~39.4 GiB (42.3 GB)",
+                                            totalSizeLabel = "~23.4 GiB (25.1 GB)",
                                         ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -338,7 +418,11 @@ fun ModelsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(strings.wifiOnlyLabel, style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    text = "Saves mobile data on large packs",
+                                    text = if (strings.isArabic) {
+                                        "يوفر بيانات الجوال عند تنزيل الحزم الكبيرة"
+                                    } else {
+                                        "Saves mobile data on large packs"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -362,12 +446,22 @@ fun ModelsScreen(
                             ) {
                                 Icon(Icons.Default.CloudDownload, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
-                                Text("Download Missing Core Files")
+                                Text(
+                                    if (strings.isArabic) {
+                                        "تنزيل الحزمة الأساسية (\u2066~23.4 GiB\u2069)"
+                                    } else {
+                                        "Download Missing Core Files (~23.4 GiB)"
+                                    },
+                                )
                             }
                         }
 
                         state.manifestNotice?.let { notice ->
-                            Text(notice, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                            Text(
+                                text = sanitizeManifestNotice(notice, strings.isArabic),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
                         }
                         state.importBanner?.let { banner ->
                             Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
@@ -379,41 +473,53 @@ fun ModelsScreen(
                 }
             }
 
-            // 1B. Knowledge Memory (10 GB vs 20 GB) Easy Switcher / Add Later Card
-            item {
-                KnowledgeMemorySwitcherCard(
-                    q4Artifact = engramQ4Artifact,
-                    i8Artifact = engramI8Artifact,
-                    q4Installed = engramQ4Artifact?.let { installedByName[it.filename] },
-                    i8Installed = engramI8Artifact?.let { installedByName[it.filename] },
-                    q4Download = engramQ4Artifact?.let { state.downloads[it.filename] },
-                    i8Download = engramI8Artifact?.let { state.downloads[it.filename] },
-                    activeEngramFilename = activeEngramFilename,
-                    engineRunning = state.telemetry.running,
-                    onDownload = requestArtifactDownload,
-                    onCancel = { fname -> vm.cancelArtifactDownload(fname) },
-                    onSwitchActive = { fname, label ->
-                        vm.selectActiveEngram(fname)
-                        onToast(
-                            if (state.telemetry.running) {
-                                "Active memory set to $label — restart engine in Settings to apply"
-                            } else {
-                                "Active memory switched to $label"
-                            },
-                        )
-                    },
-                    onDeleteInactive = { file, label ->
-                        val sizeStr = formatBytes(file.length())
-                        pendingDeletion = PendingModelDeletion(
-                            title = label,
-                            sizeLabel = sizeStr,
-                            onConfirm = {
-                                vm.deleteLocalArtifact(file)
-                                onToast("Removed $label ($sizeStr reclaimed)")
-                            },
-                        )
-                    },
+            // 1B. Knowledge Memory Switcher: shown ONLY when the legacy 20 GB INT8 Engram pack is already installed or actively downloading on disk
+            val i8InstalledOrDownloading = engramI8Artifact != null && (
+                installedByName[engramI8Artifact.filename] != null ||
+                    state.downloads[engramI8Artifact.filename]?.let { it.state == "RUNNING" || it.state == "ENQUEUED" } == true
                 )
+            if (i8InstalledOrDownloading) {
+                item {
+                    KnowledgeMemorySwitcherCard(
+                        q4Artifact = engramQ4Artifact,
+                        i8Artifact = engramI8Artifact,
+                        q4Installed = engramQ4Artifact?.let { installedByName[it.filename] },
+                        i8Installed = engramI8Artifact?.let { installedByName[it.filename] },
+                        q4Download = engramQ4Artifact?.let { state.downloads[it.filename] },
+                        i8Download = engramI8Artifact?.let { state.downloads[it.filename] },
+                        activeEngramFilename = activeEngramFilename,
+                        engineRunning = state.telemetry.running,
+                        onDownload = requestArtifactDownload,
+                        onCancel = { fname -> vm.cancelArtifactDownload(fname) },
+                        onSwitchActive = { fname, label ->
+                            vm.selectActiveEngram(fname)
+                            onToast(
+                                if (state.telemetry.running) {
+                                    if (strings.isArabic) {
+                                        "تم تعيين الذاكرة إلى $label — أعد تشغيل المحرك من الإعدادات للتطبيق"
+                                    } else {
+                                        "Active memory set to $label — restart engine in Settings to apply"
+                                    }
+                                } else {
+                                    if (strings.isArabic) "تم تبديل الذاكرة إلى $label" else "Active memory switched to $label"
+                                },
+                            )
+                        },
+                        onDeleteInactive = { file, label ->
+                            val sizeStr = formatBytes(file.length(), strings.isArabic)
+                            pendingDeletion = PendingModelDeletion(
+                                title = label,
+                                sizeLabel = sizeStr,
+                                onConfirm = {
+                                    vm.deleteLocalArtifact(file)
+                                    onToast(
+                                        if (strings.isArabic) "تم حذف $label ($sizeStr)" else "Removed $label ($sizeStr reclaimed)",
+                                    )
+                                },
+                            )
+                        },
+                    )
+                }
             }
 
             // 1C. Dual-Mode Harmony Image Studio Card (Fast default + Studio Max optional, collapsed More Packs)
@@ -472,9 +578,13 @@ fun ModelsScreen(
                             ) {
                                 Text(
                                     text = when {
-                                        installedName != null -> "${ig.modelsImageStudioInstalledBadge} · $activeLicense"
+                                        installedName != null -> "${ig.modelsImageStudioInstalledBadge} · ${isolateLtr(activeLicense)}"
                                         defaultPackDownloading -> if (strings.isArabic) "جارٍ التنزيل…" else "Downloading…"
-                                        else -> "+$defaultImagePackGb"
+                                        else -> if (strings.isArabic) {
+                                            "عند الطلب · ${isolateLtr("+$defaultImagePackGb")}"
+                                        } else {
+                                            "On-Demand · +$defaultImagePackGb"
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
@@ -489,9 +599,11 @@ fun ModelsScreen(
                         }
                         Text(
                             text = if (installedName != null) {
-                                "$installedName · $activeLicense"
+                                "$installedName · ${isolateLtr(activeLicense)}"
+                            } else if (strings.isArabic) {
+                                "حزمة اختيارية عند الطلب (\u2066~$defaultImagePackGb\u2069) — أنشئ وعدّل صوراً واقعية محلياً 100% على جهازك."
                             } else {
-                                ig.onboardingImagePackSubtitle
+                                "Optional on-demand pack (~$defaultImagePackGb) — create & edit photorealistic images 100% locally on your phone."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -860,6 +972,7 @@ fun ModelsScreen(
                             ImageModelCatalog.extraPacks.filter { it.availableForDownload || it.id in installedIds }.forEach { pack ->
                                 val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
                                 val isExtraInstalled = pack.id in installedIds
+                                val isExtraActive = isExtraInstalled && pack.id == activePackId
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -881,6 +994,17 @@ fun ModelsScreen(
                                         )
                                     }
                                     if (isExtraInstalled) {
+                                        if (!isExtraActive) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    vm.selectImagePackMode(pack.id)
+                                                    onToast("${pack.displayName} · ${ig.packStatusActive}")
+                                                },
+                                                shape = RoundedCornerShape(20.dp),
+                                            ) {
+                                                Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
                                         TextButton(
                                             onClick = {
                                                 pendingDeletion = PendingModelDeletion(
@@ -905,8 +1029,90 @@ fun ModelsScreen(
                                     }
                                 }
                             }
+                            // Optional Pro Multi-Layer RGBA packs (e.g., Ming-Image-0.2-Design-Layer)
+                            ImageModelCatalog.optionalLayerPacks.filter { it.availableForDownload || it.id in installedIds }.forEach { pack ->
+                                val deltaGb = if (defaultImagePack.id in installedIds) {
+                                    ImageModelCatalog.formatPackSizeGb(ImageModelCatalog.MING_LAYER_DIT_SIZE_BYTES)
+                                } else {
+                                    ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
+                                }
+                                val isLayerInstalled = pack.id in installedIds
+                                val isLayerActive = isLayerInstalled && pack.id == activePackId
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = pack.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${pack.licenseSpdx} · +$deltaGb · ${pack.tierBadge}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (isLayerActive) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary,
+                                            shape = RoundedCornerShape(999.dp),
+                                        ) {
+                                            Text(
+                                                text = ig.packStatusActive,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    } else if (isLayerInstalled) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                vm.selectImagePackMode(pack.id)
+                                                onToast("${pack.displayName} · ${ig.packStatusActive}")
+                                            },
+                                            shape = RoundedCornerShape(20.dp),
+                                        ) {
+                                            Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                pendingDeletion = PendingModelDeletion(
+                                                    title = pack.displayName,
+                                                    sizeLabel = deltaGb,
+                                                    onConfirm = {
+                                                        vm.removeImagePack(pack)
+                                                        onToast("${ig.packActionRemove}: ${pack.displayName}")
+                                                    },
+                                                )
+                                            },
+                                        ) {
+                                            Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { requestImagePackDownload(pack) },
+                                            shape = RoundedCornerShape(20.dp),
+                                        ) {
+                                            Text("+$deltaGb", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
                             OutlinedButton(
-                                onClick = { showCustomModelDialog = true },
+                                onClick = {
+                                    runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
+                                        .onFailure {
+                                            onToast(
+                                                if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
+                                            )
+                                        }
+                                },
                                 shape = RoundedCornerShape(20.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -984,46 +1190,135 @@ fun ModelsScreen(
                             }
                             val title = if (pack.kind.isAsr) aw.voiceEarsLabel else aw.voiceMouthLabel
                             val detail = if (pack.kind.isAsr) aw.voiceEarsDetail else aw.voiceMouthDetail
+                            val audioDl = state.downloads[pack.filename]
+                            val isAudioDownloading = audioDl != null && (audioDl.state == "RUNNING" || audioDl.state == "ENQUEUED")
+                            val matchingArt = catalogByName[pack.filename] ?: ModelArtifact(
+                                id = pack.id,
+                                name = pack.displayName,
+                                filename = pack.filename,
+                                role = ModelRole.AUDIO_PACK,
+                                sizeBytes = pack.sizeBytes,
+                                sha256 = pack.expectedSha256,
+                                description = pack.description,
+                            )
+                            val localAudioFile = installedByName[pack.filename]?.file
+                                ?: File(AudioModelCatalog.audioModelsDir(context), pack.filename).takeIf { it.isFile }
                             Surface(
                                 color = MaterialTheme.colorScheme.surface,
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Text(
-                                            text = title,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                        Text(
-                                            text = detail,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    Surface(
-                                        color = if (installed) {
-                                            MaterialTheme.colorScheme.primaryContainer
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                text = detail,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (isAudioDownloading) {
+                                            OutlinedButton(
+                                                onClick = { vm.cancelArtifactDownload(pack.filename) },
+                                                shape = RoundedCornerShape(20.dp),
+                                            ) {
+                                                Text(
+                                                    if (strings.isArabic) "إيقاف" else "Pause",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
+                                            }
+                                        } else if (installed) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                                    shape = RoundedCornerShape(50),
+                                                ) {
+                                                    Text(
+                                                        text = aw.voiceBundleInstalledBadge,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                                if (localAudioFile != null) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            val sz = formatBytes(localAudioFile.length(), strings.isArabic)
+                                                            pendingDeletion = PendingModelDeletion(
+                                                                title = title,
+                                                                sizeLabel = sz,
+                                                                onConfirm = {
+                                                                    vm.deleteLocalArtifact(localAudioFile)
+                                                                    onToast(
+                                                                        if (strings.isArabic) "تمت إزالة $title" else "Removed $title",
+                                                                    )
+                                                                },
+                                                            )
+                                                        },
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Delete,
+                                                            contentDescription = if (strings.isArabic) "إزالة $title" else "Remove $title",
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         } else {
-                                            MaterialTheme.colorScheme.surfaceVariant
-                                        },
-                                        shape = RoundedCornerShape(50),
-                                    ) {
+                                            OutlinedButton(
+                                                onClick = { requestArtifactDownload(matchingArt) },
+                                                shape = RoundedCornerShape(20.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.CloudDownload,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    if (strings.isArabic) "تنزيل" else "Download",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (audioDl != null && (audioDl.state == "RUNNING" || audioDl.state == "ENQUEUED")) {
+                                        LinearProgressIndicator(
+                                            progress = { (audioDl.percent / 100f).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
                                         Text(
-                                            text = if (installed) aw.voiceBundleInstalledBadge else aw.voiceBundleOptionalBadge,
+                                            text = isolateLtr(
+                                                String.format(
+                                                    Locale.US,
+                                                    "%d%% · %.1f MB/s",
+                                                    audioDl.percent,
+                                                    audioDl.speedBps / (1024.0 * 1024.0),
+                                                ),
+                                            ),
                                             style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            color = MaterialTheme.colorScheme.primary,
                                         )
                                     }
                                 }
@@ -1102,7 +1397,19 @@ fun ModelsScreen(
                 )
             }
 
-            items(state.catalog, key = { it.id }) { artifact ->
+            val visibleCatalog = state.catalog.filter { art ->
+                val isHiddenEngramI8 = art.filename == ModelCatalog.ENGRAM_I8_FILENAME
+                val isHiddenUnwiredVit = art.filename == ImageModelCatalog.MING_VIT_STAGE1_FILENAME
+                if (!isHiddenEngramI8 && !isHiddenUnwiredVit) {
+                    true
+                } else {
+                    installedByName[art.filename] != null ||
+                        partialByName[art.filename] != null ||
+                        state.downloads[art.filename]?.let { it.state == "RUNNING" || it.state == "ENQUEUED" } == true
+                }
+            }
+
+            items(visibleCatalog, key = { it.id }) { artifact ->
                 val installed = installedByName[artifact.filename]
                 val partial = partialByName[artifact.filename]
                 val dl = state.downloads[artifact.filename]
@@ -1361,15 +1668,16 @@ fun ModelsScreen(
                 onRequestNotifications()
                 if (runCore) {
                     vm.startRecommendedDownload(preferMaxQuality = false)
-                    onToast("Downloading Qwen4 offline bundle…")
+                    onToast(if (strings.isArabic) "جارٍ تنزيل الحزمة الأساسية لـ Qwen4…" else "Downloading Qwen4 offline core suite…")
                 } else if (runImgStudio) {
-                    val chosenPack = ImageModelCatalog.officialPacks.firstOrNull { it.id == targetPackId }
+                    val chosenPack = targetPackId?.let { ImageModelCatalog.packById(it) }
                         ?: defaultImagePack
                     onToast(vm.startOptionalImagePackDownload(chosenPack))
                 } else if (artId != null) {
                     state.catalog.firstOrNull { it.id == artId }?.let { art ->
                         vm.startArtifactDownload(art)
-                        onToast("Downloading ${friendlyArtifactTitle(art)}…")
+                        val title = friendlyArtifactTitle(art, strings.isArabic)
+                        onToast(if (strings.isArabic) "جارٍ تنزيل $title…" else "Downloading $title…")
                     }
                 }
             },
@@ -1417,80 +1725,135 @@ fun ModelsScreen(
     if (showCellularConfirm) {
         AlertDialog(
             onDismissRequest = { showCellularConfirm = false },
-            title = { Text("Allow Mobile Data Downloads?") },
-            text = { Text("Offline AI packs can be up to ~39.4 GiB (42.3 GB). Allow downloads on metered cellular networks?") },
+            title = {
+                Text(
+                    if (strings.isArabic) "السماح بالتنزيل عبر بيانات الجوال؟" else "Allow Mobile Data Downloads?",
+                )
+            },
+            text = {
+                Text(
+                    if (strings.isArabic) {
+                        "تبلغ الحزمة الأساسية لـ Qwen4 نحو \u2066~23.4 GiB (25.1 GB)\u2069 (وتصل الحزمة الكاملة مع استوديو الصور عند الطلب إلى \u2066~39.4 GiB\u2069). هل تسمح بالتنزيل عبر بيانات الجوال؟"
+                    } else {
+                        "Offline Day-1 Core packs are ~23.4 GiB (25.1 GB) (up to ~39.4 GiB with optional Image Studio). Allow downloads on metered cellular networks?"
+                    },
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showCellularConfirm = false
                     vm.setWifiOnlyDownloads(false)
                 }) {
-                    Text("Allow Mobile Data")
+                    Text(if (strings.isArabic) "السماح ببيانات الجوال" else "Allow Mobile Data")
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showCellularConfirm = false }) {
-                    Text("Keep Wi-Fi Only")
+                    Text(if (strings.isArabic) "إبقاء Wi-Fi فقط" else "Keep Wi-Fi Only")
                 }
             },
         )
     }
 }
 
-internal fun friendlyArtifactTitle(artifact: ModelArtifact): String = when (artifact.role) {
+internal fun sanitizeManifestNotice(raw: String, isArabic: Boolean): String {
+    val t = raw.trim()
+    val isNetException = t.contains("UnknownHostException", ignoreCase = true) ||
+        t.contains("Unable to resolve host", ignoreCase = true) ||
+        t.contains("ConnectException", ignoreCase = true) ||
+        t.contains("SocketTimeoutException", ignoreCase = true) ||
+        t.contains("No address associated with hostname", ignoreCase = true) ||
+        t.contains("IOException", ignoreCase = true)
+    if (!isNetException) return t
+    return if (isArabic) {
+        "وضع عدم الاتصال — يتم استخدام قائمة الحزم المدمجة الموثّقة."
+    } else {
+        "Offline — using verified built-in catalog."
+    }
+}
+
+internal fun formatModelsStorageSummary(usedGb: Double, freeGb: Double, isArabic: Boolean): String {
+    val usedStr = isolateLtr(String.format(Locale.US, "%.1f GB", usedGb))
+    val freeStr = isolateLtr(String.format(Locale.US, "%.0f GB", freeGb))
+    return if (isArabic) {
+        "$usedStr مستخدم · $freeStr متاح"
+    } else {
+        "$usedStr used · $freeStr free"
+    }
+}
+
+internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = false): String = when (artifact.role) {
     ModelRole.TRUNK -> when (artifact.generation) {
-        ModelGeneration.V6B -> "Qwen4 AI Core (V6-B · 11.33 GiB)"
-        ModelGeneration.V5A -> "Qwen4 AI Core (V5-A)"
-        else -> "Qwen4 AI Core"
+        ModelGeneration.V6B -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V6-B · 11.33 GiB)\u2069" else "Qwen4 AI Core (V6-B · 11.33 GiB)"
+        ModelGeneration.V5A -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V5-A)\u2069" else "Qwen4 AI Core (V5-A)"
+        else -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4\u2069" else "Qwen4 AI Core"
     }
     ModelRole.ENGRAM -> if (artifact.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)) {
-        "Knowledge Memory · 10 GB (Recommended)"
+        if (isArabic) "الذاكرة المعرفية · \u206610 GB\u2069 (موصى به)" else "Knowledge Memory · 10 GB (Recommended)"
     } else {
-        "Knowledge Memory · 20 GB (Max Quality)"
+        if (isArabic) "الذاكرة المعرفية · \u206620 GB\u2069 (أعلى دقة)" else "Knowledge Memory · 20 GB (Max Quality)"
     }
-    ModelRole.VISION -> "Camera & Photo Vision"
+    ModelRole.VISION -> if (isArabic) "رؤية الكاميرا والصور" else "Camera & Photo Vision"
     ModelRole.DFLASH2 -> {
         val fn = artifact.filename.lowercase()
         when {
-            fn.contains("dfly2") && fn.contains("aktor") -> "Speed Booster · DFly2 Aktor 5L"
-            fn.contains("dfly2") -> "Speed Booster · DFly2 Primary (32K–128K)"
-            fn.contains("hmx") || fn.contains("fitq_t4") -> "Speed Booster · DFlash2 HMX"
-            artifact.generation == ModelGeneration.V6B -> "Speed Booster · DFlash2 Swift"
-            artifact.generation == ModelGeneration.V5A -> "Speed Booster · DFlash2 (V5-A)"
-            artifact.generation == ModelGeneration.V4 -> "Speed Booster · DFlash2 (V4)"
-            else -> "Speed Booster · ${artifact.name}"
+            fn.contains("dfly2") && fn.contains("aktor") -> if (isArabic) "مسرّع الاستجابة · \u2066DFly2 Aktor 5L\u2069" else "Speed Booster · DFly2 Aktor 5L"
+            fn.contains("dfly2") -> if (isArabic) "مسرّع الاستجابة · \u2066DFly2 Primary (32K–128K)\u2069" else "Speed Booster · DFly2 Primary (32K–128K)"
+            fn.contains("hmx") || fn.contains("fitq_t4") -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 HMX\u2069" else "Speed Booster · DFlash2 HMX"
+            artifact.generation == ModelGeneration.V6B -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 Swift\u2069" else "Speed Booster · DFlash2 Swift"
+            artifact.generation == ModelGeneration.V5A -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 (V5-A)\u2069" else "Speed Booster · DFlash2 (V5-A)"
+            artifact.generation == ModelGeneration.V4 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 (V4)\u2069" else "Speed Booster · DFlash2 (V4)"
+            else -> if (isArabic) "مسرّع الاستجابة · ${artifact.name}" else "Speed Booster · ${artifact.name}"
         }
     }
     ModelRole.OVERLAY -> when {
-        artifact.filename.contains("lm_head", ignoreCase = true) -> "2-Bit FWHT-128 LM-Head Overlay (V6-B)"
-        artifact.generation == ModelGeneration.V6B -> "Swift Reasoning Mode (V6-B)"
-        else -> "Swift Reasoning Mode"
+        artifact.filename.contains("lm_head", ignoreCase = true) ->
+            if (isArabic) "طبقة تسريع \u20662-Bit FWHT-128 LM-Head (V6-B)\u2069" else "2-Bit FWHT-128 LM-Head Overlay (V6-B)"
+        artifact.generation == ModelGeneration.V6B -> if (isArabic) "الوضع السريع \u2066(V6-B)\u2069" else "Swift Reasoning Mode (V6-B)"
+        else -> if (isArabic) "الوضع السريع" else "Swift Reasoning Mode"
     }
-    ModelRole.TOKENIZER -> "Language Tokenizer"
-    ModelRole.REFLEX -> "Tier-0 Reflex 0.8B (Instant CPU Triage)"
-    ModelRole.OCR_PACK -> "Waraqa Turath H=96 Classical Arabic OCR"
+    ModelRole.TOKENIZER -> if (isArabic) "محلّل اللغة (\u2066Tokenizer\u2069)" else "Language Tokenizer"
+    ModelRole.REFLEX -> if (isArabic) "مساعد \u2066Reflex 0.8B\u2069 الفوري على المعالج" else "Tier-0 Reflex 0.8B (Instant CPU Triage)"
+    ModelRole.OCR_PACK -> if (isArabic) "حزمة ورقة التراثية \u2066H=96\u2069 للقراءة العربية" else "Waraqa Turath H=96 Classical Arabic OCR"
     else -> artifact.name
 }
 
-private fun friendlyArtifactSubtitle(artifact: ModelArtifact): String = when (artifact.role) {
-    ModelRole.TRUNK -> "Core offline intelligence powering chat and reasoning"
-    ModelRole.ENGRAM -> if (artifact.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)) {
-        "95.49% full-model match · Downloads ~2× faster & saves 10.6 GB"
+private fun friendlyArtifactSubtitle(artifact: ModelArtifact, isArabic: Boolean = false): String = when (artifact.role) {
+    ModelRole.TRUNK -> if (isArabic) {
+        "الذكاء الأساسي بدون إنترنت للمحادثة والاستدلال"
     } else {
-        "96.02% full-model match (+0.53% higher for +10.6 GB storage)"
+        "Core offline intelligence powering chat and reasoning"
     }
-    ModelRole.VISION -> "Included by default · Read signs, menus, documents & short video clips"
+    ModelRole.ENGRAM -> if (artifact.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)) {
+        if (isArabic) {
+            "تطابق \u206695.49%\u2069 مع النموذج الكامل · تنزيل أسرع بمرتين ويوفر \u206610.6 GB\u2069"
+        } else {
+            "95.49% full-model match · Downloads ~2× faster & saves 10.6 GB"
+        }
+    } else {
+        if (isArabic) {
+            "تطابق \u206696.02%\u2069 مع النموذج الكامل (\u2066+0.53%\u2069 مقابل \u2066+10.6 GB\u2069 مساحة إضافية)"
+        } else {
+            "96.02% full-model match (+0.53% higher for +10.6 GB storage)"
+        }
+    }
+    ModelRole.VISION -> if (isArabic) {
+        "مشمول افتراضياً · قراءة اللوحات والقوائم والمستندات ومقاطع الفيديو القصيرة"
+    } else {
+        "Included by default · Read signs, menus, documents & short video clips"
+    }
     ModelRole.DFLASH2 -> {
         val fn = artifact.filename.lowercase()
         when {
-            fn.contains("dfly2") -> "Optional zero-KV long-context (32K–128K) companion drafter"
-            fn.contains("hmx") || fn.contains("fitq_t4") -> "Optional compact FITQ-t4 HMX20 drafter variant for Harmony V6-B"
-            else -> "Included by default · Accelerates response generation speed on-device"
+            fn.contains("dfly2") -> if (isArabic) "مسرّع اختياري للسياق الطويل (\u206632K–128K\u2069)" else "Optional zero-KV long-context (32K–128K) companion drafter"
+            fn.contains("hmx") || fn.contains("fitq_t4") -> if (isArabic) "نسخة مسرّع مدمجة اختيارية لـ \u2066Harmony V6-B\u2069" else "Optional compact FITQ-t4 HMX20 drafter variant for Harmony V6-B"
+            else -> if (isArabic) "مشمول افتراضياً · يسرّع توليد الردود محلياً على الجهاز" else "Included by default · Accelerates response generation speed on-device"
         }
     }
-    ModelRole.OVERLAY -> "Optional mode for faster, sharper replies"
-    ModelRole.TOKENIZER -> "Text vocabulary and chat formatting"
-    ModelRole.REFLEX -> "Optional Apache-2.0 CPU companion keeping UI triage alive during NPU handoffs"
-    ModelRole.OCR_PACK -> "Optional ~35 MB Classical Arabic & full-tashkeel H=96 OCR pack (Apache-2.0)"
+    ModelRole.OVERLAY -> if (isArabic) "وضع اختياري لإجابات أسرع وأكثر دقة" else "Optional mode for faster, sharper replies"
+    ModelRole.TOKENIZER -> if (isArabic) "مفردات اللغة وتنسيق المحادثة" else "Text vocabulary and chat formatting"
+    ModelRole.REFLEX -> if (isArabic) "مرافق اختياري (\u2066Apache-2.0\u2069) يُبقي الواجهة فورية أثناء تبديل \u2066NPU\u2069" else "Optional Apache-2.0 CPU companion keeping UI triage alive during NPU handoffs"
+    ModelRole.OCR_PACK -> if (isArabic) "حزمة اختيارية (\u2066~35 MB\u2069) للنصوص التراثية والتشكيل الكامل (\u2066Apache-2.0\u2069)" else "Optional ~35 MB Classical Arabic & full-tashkeel H=96 OCR pack (Apache-2.0)"
     else -> artifact.description
 }
 
@@ -1726,8 +2089,10 @@ private fun ModelArtifactCard(
     onVerify: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val displayTitle = friendlyArtifactTitle(artifact)
-    val displaySub = friendlyArtifactSubtitle(artifact)
+    val strings = LocalAppStrings.current
+    val isArabic = strings.isArabic
+    val displayTitle = friendlyArtifactTitle(artifact, isArabic)
+    val displaySub = friendlyArtifactSubtitle(artifact, isArabic)
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1745,9 +2110,9 @@ private fun ModelArtifactCard(
                     )
                     Text(
                         text = if (showTechnicalDetails) {
-                            "${artifact.filename} · ${formatBytes(artifact.sizeBytes)}"
+                            "${isolateLtr(artifact.filename)} · ${formatBytes(artifact.sizeBytes, isArabic)}"
                         } else {
-                            formatBytes(installedBytes ?: artifact.sizeBytes)
+                            formatBytes(installedBytes ?: artifact.sizeBytes, isArabic)
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1756,7 +2121,7 @@ private fun ModelArtifactCard(
                 if (installedFile != null) {
                     Icon(
                         Icons.Default.CheckCircle,
-                        contentDescription = "Installed",
+                        contentDescription = if (isArabic) "مثبّت" else "Installed",
                         tint = MaterialTheme.colorScheme.secondary,
                     )
                 }
@@ -1775,16 +2140,20 @@ private fun ModelArtifactCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isOverlayReady) "Swift Mode Active" else "Setup file incomplete",
+                            text = if (isOverlayReady) {
+                                if (isArabic) "الوضع السريع نشط" else "Swift Mode Active"
+                            } else {
+                                if (isArabic) "ملف الإعداد غير مكتمل" else "Setup file incomplete"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isOverlayReady) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
                         )
                         Text(
                             text = if (isOverlayReady) {
-                                "Faster, sharper replies"
+                                if (isArabic) "إجابات أسرع وأكثر دقة" else "Faster, sharper replies"
                             } else {
-                                "Tap Finish Download below to enable Swift Mode."
+                                if (isArabic) "اضغط إكمال التنزيل بالأسفل لتفعيل الوضع السريع." else "Tap Finish Download below to enable Swift Mode."
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1807,7 +2176,7 @@ private fun ModelArtifactCard(
                 val etaText = formatDownloadEta(downloadState.etaSeconds)
                 val etaInfo = if (etaText.isNotEmpty()) " · $etaText" else ""
                 Text(
-                    text = String.format("%d%% · %.1f MB/s%s", downloadState.percent, speedMb, etaInfo),
+                    text = isolateLtr(String.format(Locale.US, "%d%% · %.1f MB/s%s", downloadState.percent, speedMb, etaInfo)),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -1823,7 +2192,11 @@ private fun ModelArtifactCard(
                     shape = RoundedCornerShape(10.dp),
                 ) {
                     Text(
-                        text = "Paused at ${formatBytes(partialBytes)} — ready to resume",
+                        text = if (isArabic) {
+                            "متوقف مؤقتاً عند ${formatBytes(partialBytes, true)} — جاهز للاستئناف"
+                        } else {
+                            "Paused at ${formatBytes(partialBytes, false)} — ready to resume"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
@@ -1838,7 +2211,7 @@ private fun ModelArtifactCard(
             ) {
                 if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
                     OutlinedButton(onClick = onCancel) {
-                        Text("Pause")
+                        Text(if (isArabic) "إيقاف مؤقت" else "Pause")
                     }
                 } else if (installedFile == null) {
                     val awaitingV5aRelease = artifact.generation == ModelGeneration.V5A && artifact.sha256.length != 64
@@ -1850,9 +2223,9 @@ private fun ModelArtifactCard(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             when {
-                                awaitingV5aRelease -> "Coming Soon"
-                                partialBytes != null -> "Resume"
-                                else -> "Download"
+                                awaitingV5aRelease -> if (isArabic) "قريباً" else "Coming Soon"
+                                partialBytes != null -> if (isArabic) "استئناف" else "Resume"
+                                else -> if (isArabic) "تنزيل" else "Download"
                             },
                         )
                     }
@@ -1860,40 +2233,40 @@ private fun ModelArtifactCard(
                     if (artifact.role == ModelRole.TRUNK) {
                         if (isSelectedTrunk) {
                             OutlinedButton(onClick = {}, enabled = false) {
-                                Text("Active")
+                                Text(if (isArabic) "نشط" else "Active")
                             }
                         } else {
                             Button(onClick = onSelectTrunk) {
-                                Text("Use")
+                                Text(if (isArabic) "استخدام" else "Use")
                             }
                         }
                     } else if (artifact.role == ModelRole.ENGRAM) {
                         if (isSelectedEngram) {
                             OutlinedButton(onClick = {}, enabled = false) {
-                                Text("Active")
+                                Text(if (isArabic) "نشط" else "Active")
                             }
                         } else {
                             Button(onClick = onSelectEngram) {
-                                Text("Switch Active")
+                                Text(if (isArabic) "تفعيل" else "Switch Active")
                             }
                         }
                     } else if (artifact.role == ModelRole.OVERLAY && !isOverlayReady) {
                         Button(onClick = onDownload) {
-                            Text("Finish Download")
+                            Text(if (isArabic) "إكمال التنزيل" else "Finish Download")
                         }
                     }
                     if (showTechnicalDetails) {
                         OutlinedButton(onClick = onVerify) {
                             Icon(Icons.Default.VerifiedUser, contentDescription = null)
                             Spacer(Modifier.width(4.dp))
-                            Text("Verify")
+                            Text(if (isArabic) "تحقق" else "Verify")
                         }
                     }
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = onDelete) {
                         Icon(
                             Icons.Default.Delete,
-                            contentDescription = "Remove component",
+                            contentDescription = if (isArabic) "حذف المكون" else "Remove component",
                             tint = MaterialTheme.colorScheme.error,
                         )
                     }
@@ -1916,13 +2289,13 @@ internal fun formatDownloadEta(etaSeconds: Long): String {
     }
 }
 
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "pending"
+private fun formatBytes(bytes: Long, isArabic: Boolean = false): String {
+    if (bytes <= 0L) return if (isArabic) "قيد التحديد" else "pending"
     val gib = bytes / (1024.0 * 1024.0 * 1024.0)
-    if (gib >= 1.0) return String.format("%.1f GB", gib)
+    if (gib >= 1.0) return isolateLtr(String.format(Locale.US, "%.1f GB", gib))
     val mib = bytes / (1024.0 * 1024.0)
-    if (mib >= 1.0) return String.format("%.0f MB", mib)
-    return "${bytes / 1024L} KB"
+    if (mib >= 1.0) return isolateLtr(String.format(Locale.US, "%.0f MB", mib))
+    return isolateLtr("${bytes / 1024L} KB")
 }
 
 @Composable
@@ -2077,29 +2450,29 @@ private fun LoadCustomModelDialog(
     onToast: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val draftProfileId = remember { CustomModelProfile.newProfileId() }
-    var profileName by remember { mutableStateOf("") }
+    val draftProfileId = rememberSaveable { CustomModelProfile.newProfileId() }
+    var profileName by rememberSaveable { mutableStateOf("") }
 
-    var trunkPath by remember { mutableStateOf("") }
-    var trunkUrl by remember { mutableStateOf("") }
+    var trunkPath by rememberSaveable { mutableStateOf("") }
+    var trunkUrl by rememberSaveable { mutableStateOf("") }
     var trunkValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
 
-    var useOfficialEngram by remember { mutableStateOf(true) }
-    var engramPath by remember { mutableStateOf("") }
-    var engramUrl by remember { mutableStateOf("") }
+    var useOfficialEngram by rememberSaveable { mutableStateOf(true) }
+    var engramPath by rememberSaveable { mutableStateOf("") }
+    var engramUrl by rememberSaveable { mutableStateOf("") }
     var engramValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
 
-    var useOfficialTokenizer by remember { mutableStateOf(true) }
-    var tokenizerPath by remember { mutableStateOf("") }
+    var useOfficialTokenizer by rememberSaveable { mutableStateOf(true) }
+    var tokenizerPath by rememberSaveable { mutableStateOf("") }
     var tokenizerValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
 
-    var drafterPath by remember { mutableStateOf("") }
+    var drafterPath by rememberSaveable { mutableStateOf("") }
     var drafterValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
 
-    var overlayPath by remember { mutableStateOf("") }
+    var overlayPath by rememberSaveable { mutableStateOf("") }
     var overlayValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
 
-    var pendingPickRole by remember { mutableStateOf(ModelRole.TRUNK) }
+    var pendingPickRoleName by rememberSaveable { mutableStateOf(ModelRole.TRUNK.name) }
     var ggufAlert by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
     var engineLockError by remember { mutableStateOf<String?>(null) }
 
@@ -2156,7 +2529,7 @@ private fun LoadCustomModelDialog(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            val role = pendingPickRole
+            val role = ModelRole.entries.firstOrNull { it.name == pendingPickRoleName } ?: ModelRole.TRUNK
             vm.importCustomFileForDraft(uri, draftProfileId, role) { file, res ->
                 applyValidation(role, file, res)
             }
@@ -2282,12 +2655,15 @@ private fun LoadCustomModelDialog(
                 CustomSlotSection(
                     title = "1. Model Trunk (.q4rm · Required)",
                     path = trunkPath,
-                    onPathChange = { trunkPath = it },
+                    onPathChange = {
+                        trunkPath = it
+                        trunkValidation = null
+                    },
                     url = trunkUrl,
                     onUrlChange = { trunkUrl = it },
                     validation = trunkValidation,
                     onPickSaf = {
-                        pendingPickRole = ModelRole.TRUNK
+                        pendingPickRoleName = ModelRole.TRUNK.name
                         customSafPicker.launch(arrayOf("*/*"))
                     },
                     onValidatePath = {
@@ -2299,6 +2675,7 @@ private fun LoadCustomModelDialog(
                         val dl = vm.enqueueCustomUrlDownload(trunkUrl, draftProfileId, ModelRole.TRUNK)
                         dl.onSuccess { dest ->
                             trunkPath = dest.absolutePath
+                            trunkValidation = null
                             onToast("Downloading ${dest.name} via 8-stream HTTPS… tap Verify Path when complete.")
                         }.onFailure { err ->
                             trunkValidation = HarmonyBinaryValidator.ValidationResult(
@@ -2330,12 +2707,15 @@ private fun LoadCustomModelDialog(
                     CustomSlotSection(
                         title = "Custom Engram (.q4e / .q4e2)",
                         path = engramPath,
-                        onPathChange = { engramPath = it },
+                        onPathChange = {
+                            engramPath = it
+                            engramValidation = null
+                        },
                         url = engramUrl,
                         onUrlChange = { engramUrl = it },
                         validation = engramValidation,
                         onPickSaf = {
-                            pendingPickRole = ModelRole.ENGRAM
+                            pendingPickRoleName = ModelRole.ENGRAM.name
                             customSafPicker.launch(arrayOf("*/*"))
                         },
                         onValidatePath = {
@@ -2347,6 +2727,7 @@ private fun LoadCustomModelDialog(
                             val dl = vm.enqueueCustomUrlDownload(engramUrl, draftProfileId, ModelRole.ENGRAM)
                             dl.onSuccess { dest ->
                                 engramPath = dest.absolutePath
+                                engramValidation = null
                                 onToast("Downloading ${dest.name} via 8-stream HTTPS… tap Verify Path when complete.")
                             }.onFailure { err ->
                                 engramValidation = HarmonyBinaryValidator.ValidationResult(
@@ -2379,12 +2760,15 @@ private fun LoadCustomModelDialog(
                     CustomSlotSection(
                         title = "Custom Tokenizer (.q4t)",
                         path = tokenizerPath,
-                        onPathChange = { tokenizerPath = it },
+                        onPathChange = {
+                            tokenizerPath = it
+                            tokenizerValidation = null
+                        },
                         url = "",
                         onUrlChange = null,
                         validation = tokenizerValidation,
                         onPickSaf = {
-                            pendingPickRole = ModelRole.TOKENIZER
+                            pendingPickRoleName = ModelRole.TOKENIZER.name
                             customSafPicker.launch(arrayOf("*/*"))
                         },
                         onValidatePath = {
@@ -2401,12 +2785,15 @@ private fun LoadCustomModelDialog(
                 CustomSlotSection(
                     title = "4. Optional DFlash2 Drafter (.q4d)",
                     path = drafterPath,
-                    onPathChange = { drafterPath = it },
+                    onPathChange = {
+                        drafterPath = it
+                        drafterValidation = null
+                    },
                     url = "",
                     onUrlChange = null,
                     validation = drafterValidation,
                     onPickSaf = {
-                        pendingPickRole = ModelRole.DFLASH2
+                        pendingPickRoleName = ModelRole.DFLASH2.name
                         customSafPicker.launch(arrayOf("*/*"))
                     },
                     onValidatePath = {
@@ -2419,12 +2806,15 @@ private fun LoadCustomModelDialog(
                 CustomSlotSection(
                     title = "5. Optional Dense Overlay (.q4sc + .q4sc.json)",
                     path = overlayPath,
-                    onPathChange = { overlayPath = it },
+                    onPathChange = {
+                        overlayPath = it
+                        overlayValidation = null
+                    },
                     url = "",
                     onUrlChange = null,
                     validation = overlayValidation,
                     onPickSaf = {
-                        pendingPickRole = ModelRole.OVERLAY
+                        pendingPickRoleName = ModelRole.OVERLAY.name
                         customSafPicker.launch(arrayOf("*/*"))
                     },
                     onValidatePath = {
@@ -2439,6 +2829,32 @@ private fun LoadCustomModelDialog(
             Button(
                 enabled = canSave,
                 onClick = {
+                    // Fail-closed re-validation on save so manual path edits cannot bypass magic-byte checks
+                    val recheckTrunk = vm.validateLocalCustomPath(trunkPath, ModelRole.TRUNK)
+                    applyValidation(ModelRole.TRUNK, if (recheckTrunk.valid) File(trunkPath.trim()) else null, recheckTrunk)
+                    if (!recheckTrunk.valid) return@Button
+
+                    if (!useOfficialEngram && engramPath.isNotBlank()) {
+                        val recheckEngram = vm.validateLocalCustomPath(engramPath, ModelRole.ENGRAM)
+                        applyValidation(ModelRole.ENGRAM, if (recheckEngram.valid) File(engramPath.trim()) else null, recheckEngram)
+                        if (!recheckEngram.valid) return@Button
+                    }
+                    if (!useOfficialTokenizer && tokenizerPath.isNotBlank()) {
+                        val recheckTok = vm.validateLocalCustomPath(tokenizerPath, ModelRole.TOKENIZER)
+                        applyValidation(ModelRole.TOKENIZER, if (recheckTok.valid) File(tokenizerPath.trim()) else null, recheckTok)
+                        if (!recheckTok.valid) return@Button
+                    }
+                    if (drafterPath.isNotBlank()) {
+                        val recheckDraft = vm.validateLocalCustomPath(drafterPath, ModelRole.DFLASH2)
+                        applyValidation(ModelRole.DFLASH2, if (recheckDraft.valid) File(drafterPath.trim()) else null, recheckDraft)
+                        if (!recheckDraft.valid) return@Button
+                    }
+                    if (overlayPath.isNotBlank()) {
+                        val recheckOverlay = vm.validateLocalCustomPath(overlayPath, ModelRole.OVERLAY)
+                        applyValidation(ModelRole.OVERLAY, if (recheckOverlay.valid) File(overlayPath.trim()) else null, recheckOverlay)
+                        if (!recheckOverlay.valid) return@Button
+                    }
+
                     val cleanName = profileName.trim().ifBlank { File(trunkPath.trim()).nameWithoutExtension }
                     val profile = CustomModelProfile(
                         id = draftProfileId,
@@ -2450,7 +2866,7 @@ private fun LoadCustomModelDialog(
                         useOfficialTokenizer = useOfficialTokenizer,
                         drafterPath = drafterPath.trim(),
                         overlayPath = overlayPath.trim(),
-                        trunkBadge = trunkValidation?.badgeLabel.orEmpty().ifBlank { "Q4RM Trunk" },
+                        trunkBadge = recheckTrunk.badgeLabel.ifBlank { "Q4RM Trunk" },
                         engramBadge = engramValidation?.badgeLabel.orEmpty(),
                     )
                     vm.saveCustomProfile(profile, activate = true)

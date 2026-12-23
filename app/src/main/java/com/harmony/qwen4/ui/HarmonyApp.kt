@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -86,6 +87,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
@@ -289,7 +291,13 @@ fun HarmonyApp(
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
                 contentWindowInsets = WindowInsets.safeDrawing,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        // Anchor snackbars cleanly above the bottom composer bar in Chat so they never obscure +, Camera, Mic, or Send!
+                        modifier = Modifier.padding(bottom = if (dest == AppDestination.CHAT) 96.dp else 0.dp),
+                    )
+                },
             ) { innerPadding ->
                 Box(
                     modifier = Modifier
@@ -313,6 +321,7 @@ fun HarmonyApp(
                                 vm = vm,
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
+                                showHistoryButton = !adaptive.usePermanentDrawer || !sidebarVisible,
                                 onOpenHistory = toggleHistoryDrawer,
                                 onOpenModels = { dest = AppDestination.MODELS },
                                 onOpenSettings = { dest = AppDestination.SETTINGS },
@@ -383,7 +392,9 @@ fun HarmonyApp(
                                     Intent(Intent.ACTION_VIEW, Uri.parse(FeatureConsent.PRIVACY_POLICY_URL)),
                                 )
                             }.onFailure {
-                                showToast("Unable to open Privacy Policy")
+                                showToast(
+                                    if (effectiveArabic) "تعذّر فتح سياسة الخصوصية" else "Unable to open Privacy Policy",
+                                )
                             }
                         },
                         onToast = showToast,
@@ -422,7 +433,9 @@ fun HarmonyApp(
                                         Intent(Intent.ACTION_VIEW, Uri.parse(FeatureConsent.PRIVACY_POLICY_URL)),
                                     )
                                 }.onFailure {
-                                    showToast("Unable to open Privacy Policy")
+                                    showToast(
+                                        if (effectiveArabic) "تعذّر فتح سياسة الخصوصية" else "Unable to open Privacy Policy",
+                                    )
                                 }
                             },
                         ) {
@@ -507,24 +520,40 @@ fun FirstTimeModelSetupContent(
             catalog = ModelCatalog.mergeBuiltInDayOneDefaults(state.catalog),
         )
     }
+    // Day-1 Core Suite (Core 35B Brain + Vision + Full-Duplex Voice + Reflex + Arabic OCR = ~23.4 GiB / 25.1 GB);
+    // Image Studio (~16.1 GiB) is cleanly On-Demand in Models & Storage.
+    val dayOneCoreBundle = remember(bundle) {
+        bundle.filter { it.role != ModelRole.IMAGE_PACK }
+    }
     val installedByName = remember(state.localFiles) {
         state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
     }
-    val requiredBytes = bundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
-    val totalSizeLabel = remember(requiredBytes, bundle) {
-        val displayBytes = if (requiredBytes > 0L) requiredBytes else bundle.sumOf { it.sizeBytes }
+    val totalCoreBytes = remember(dayOneCoreBundle) {
+        dayOneCoreBundle.sumOf { it.sizeBytes }.coerceAtLeast(1L)
+    }
+    val requiredBytes = dayOneCoreBundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
+    val totalSizeLabel = remember(requiredBytes, totalCoreBytes, strings.isArabic) {
+        formatOnboardingRemainingOrTotalSizeLabel(
+            remainingBytes = requiredBytes,
+            totalBytes = totalCoreBytes,
+            isArabic = strings.isArabic,
+        )
+    }
+    val ctaSizeLabel = remember(requiredBytes, totalCoreBytes) {
+        val displayBytes = if (requiredBytes > 0L) requiredBytes else totalCoreBytes
         formatOnboardingDualSizeLabel(displayBytes.coerceAtLeast(1L))
     }
     val requiresWifiWarningOnCellular = requiredBytes >= ImageModelCatalog.WIFI_WARNING_THRESHOLD_BYTES
     val freeBytes = state.storageSummary.freeBytes
     val enoughSpace = state.storageSummary.hasRoomFor(requiredBytes)
     val isDark = LocalHarmonyDarkTheme.current
+    val adaptive = LocalHarmonyAdaptiveSpec.current
     val warningColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
 
     val activeDownloads = state.downloads.values.filter { it.state == "RUNNING" || it.state == "ENQUEUED" }
     val isDownloading = activeDownloads.isNotEmpty()
-    val totalBundleBytes = bundle.sumOf { it.sizeBytes }.coerceAtLeast(1L)
-    val doneBundleBytes = bundle.sumOf { art ->
+    val totalBundleBytes = dayOneCoreBundle.sumOf { it.sizeBytes }.coerceAtLeast(1L)
+    val doneBundleBytes = dayOneCoreBundle.sumOf { art ->
         val inst = installedByName[art.filename]
         val dl = state.downloads[art.filename]
         when {
@@ -560,19 +589,23 @@ fun FirstTimeModelSetupContent(
         }
     }
 
+    val compactLayout = adaptive.isCompactHeight || !showComplianceFooter
+
     Column(
         modifier = modifier
             .navigationBarsPadding()
-            .padding(top = 12.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(top = if (compactLayout) 4.dp else 10.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compactLayout) 10.dp else 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Header: HarmonyEmblem + "All-In-One Harmony Setup" + built-in offline privacy subtitle
-        Spacer(Modifier.height(12.dp))
-        HarmonyEmblem(modifier = Modifier.size(60.dp))
+        // Header: compact so primary Download / Preview Demo CTAs always stay visible above the fold!
+        if (!adaptive.isCompactHeight) {
+            Spacer(Modifier.height(if (compactLayout) 2.dp else 8.dp))
+            HarmonyEmblem(modifier = Modifier.size(if (compactLayout) 44.dp else 56.dp))
+        }
         Text(
             text = strings.onboardingTitle,
-            style = MaterialTheme.typography.headlineMedium,
+            style = if (compactLayout) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onBackground,
             textAlign = TextAlign.Center,
@@ -580,42 +613,11 @@ fun FirstTimeModelSetupContent(
         )
         Text(
             text = strings.onboardingSubtitle,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
-
-        // Compact "Built-In From Day 1" Strip (non-interactive badges — ZERO optional-pack choices!)
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = strings.includedAutomaticallyLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    IncludedFeatureBadge(icon = Icons.Default.Psychology, label = strings.includedCoreAiChip)
-                    IncludedFeatureBadge(icon = Icons.Default.GraphicEq, label = strings.includedVoiceChip)
-                    IncludedFeatureBadge(icon = Icons.Default.AutoAwesome, label = strings.imageGen.onboardingImagePackTitle)
-                    IncludedFeatureBadge(icon = Icons.Outlined.PhotoCamera, label = strings.includedVisionChip)
-                    IncludedFeatureBadge(icon = Icons.Default.Bolt, label = strings.includedFastBoostChip)
-                }
-            }
-        }
 
         // Pre-download hardware compatibility notice (zero friction on TIER1_READY!)
         if (isInsufficientRam && !isDownloading) {
@@ -638,8 +640,211 @@ fun FirstTimeModelSetupContent(
             )
         }
 
+        // Primary CTA buttons placed prominently ABOVE secondary details so Download & Preview Demo are NEVER clipped below the fold!
+        if (isDownloading) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LinearProgressIndicator(
+                        progress = { aggFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                    )
+                    val speedMb = aggSpeedBps / (1024.0 * 1024.0)
+                    Text(
+                        text = if (strings.isArabic) {
+                            "جارٍ التنزيل… \u2066${(aggFraction * 100f).toInt()}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)} · ${formatOnboardingEta(aggEtaSec)}\u2069"
+                        } else {
+                            String.format(
+                                Locale.US,
+                                "Downloading… %.0f%% · %.1f MB/s · %s left",
+                                aggFraction * 100f,
+                                speedMb,
+                                formatOnboardingEta(aggEtaSec),
+                            )
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        for (art in dayOneCoreBundle) {
+                            val done = art.filename in installedByName
+                            val dl = state.downloads[art.filename]
+                            val roleLabel = when (art.role) {
+                                ModelRole.TRUNK -> strings.includedCoreAiChip
+                                ModelRole.ENGRAM -> if (strings.isArabic) "ذاكرة \u206610 GB\u2069" else "10 GB Memory"
+                                ModelRole.VISION -> strings.includedVisionChip
+                                ModelRole.DFLASH2 -> strings.includedFastBoostChip
+                                ModelRole.OVERLAY -> if (strings.isArabic) "\u2066W2 LM-Head\u2069" else "W2 LM-Head"
+                                ModelRole.REFLEX -> if (strings.isArabic) "\u2066Reflex 0.8B\u2069" else "Reflex 0.8B"
+                                ModelRole.AUDIO_PACK -> strings.includedVoiceChip
+                                ModelRole.IMAGE_PACK -> strings.imageGen.onboardingImagePackTitle
+                                ModelRole.OCR_PACK -> if (strings.isArabic) "ورقة \u2066OCR Pro\u2069" else "Arabic OCR Pro"
+                                else -> if (strings.isArabic) "مقسّم النصوص" else "Tokenizer"
+                            }
+                            val pctText = when {
+                                done -> "✓"
+                                dl != null -> "${dl.percent}%"
+                                else -> "…"
+                            }
+                            Surface(
+                                color = if (done) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = "$roleLabel · \u2066$pctText\u2069",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (done) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { vm.pauseOnboardingDownloads() },
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Default.Pause, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (strings.isArabic) "إيقاف التنزيل مؤقتاً" else "Pause Download")
+                    }
+                }
+            }
+        } else if (isInsufficientRam) {
+            Button(
+                onClick = onPreviewDemo,
+                shape = RoundedCornerShape(26.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = strings.hwTryInteractiveDemoCta,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            TextButton(
+                onClick = onOpenCustomModels,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = strings.hwLoadSmallerCustomModelLink,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        } else {
+            if (isCpuOnlySlow) {
+                Button(
+                    onClick = onPreviewDemo,
+                    shape = RoundedCornerShape(26.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = strings.tryPreviewFirstCta,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { showCpuSlowConfirm = true },
+                    enabled = enoughSpace,
+                    shape = RoundedCornerShape(26.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    val primaryCtaLabel = strings.imageGen.onboardingDownloadCta(
+                        isArabic = strings.isArabic,
+                        includeImagePack = true,
+                        totalSizeLabel = isolateLtr(ctaSizeLabel),
+                        default21GbCta = strings.downloadAndStart21GbCta,
+                    )
+                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = primaryCtaLabel,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            } else {
+                Button(
+                    onClick = triggerRecommendedDownload,
+                    enabled = enoughSpace,
+                    shape = RoundedCornerShape(26.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                ) {
+                    val primaryCtaLabel = strings.imageGen.onboardingDownloadCta(
+                        isArabic = strings.isArabic,
+                        includeImagePack = true,
+                        totalSizeLabel = isolateLtr(ctaSizeLabel),
+                        default21GbCta = strings.downloadAndStart21GbCta,
+                    )
+                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = primaryCtaLabel,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                if (hwCompat.allowsDirectDownload) {
+                    OutlinedButton(
+                        onClick = onPreviewDemo,
+                        shape = RoundedCornerShape(26.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = strings.tryPreviewFirstCta,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
         if (!isInsufficientRam || isDownloading) {
-            // Always-visible live dynamic Wi-Fi / Mobile Data / Offline awareness banner
+            // Always-visible live dynamic Wi-Fi / Mobile Data / Offline awareness banner (matching exact remaining/total Day-1 Core size!)
             val dynamicNetText = strings.imageGen.onboardingNetworkNotice(
                 isArabic = strings.isArabic,
                 status = networkStatus,
@@ -695,7 +900,7 @@ fun FirstTimeModelSetupContent(
                 }
             }
 
-            // Plain storage check + compact Wi-Fi toggle
+            // Plain storage check (localized in Arabic with strict LTR BiDi isolation!) + compact Wi-Fi toggle
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -710,23 +915,13 @@ fun FirstTimeModelSetupContent(
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = if (enoughSpace) {
-                        String.format(
-                            Locale.US,
-                            "%.1f GiB available · %.1f GiB (%.1f GB) needed",
-                            freeGib,
-                            reqGib.coerceAtLeast(0.1),
-                            reqDecimalGb.coerceAtLeast(0.1),
-                        )
-                    } else {
-                        String.format(
-                            Locale.US,
-                            "Storage is tight: %.1f GiB available · %.1f GiB (%.1f GB) needed",
-                            freeGib,
-                            reqGib,
-                            reqDecimalGb,
-                        )
-                    },
+                    text = formatOnboardingStorageLine(
+                        freeGib = freeGib,
+                        reqGib = reqGib.coerceAtLeast(0.1),
+                        reqDecimalGb = reqDecimalGb.coerceAtLeast(0.1),
+                        enoughSpace = enoughSpace,
+                        isArabic = strings.isArabic,
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = if (enoughSpace) MaterialTheme.colorScheme.onSurfaceVariant else warningColor,
                     modifier = Modifier.weight(1f),
@@ -742,6 +937,19 @@ fun FirstTimeModelSetupContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = state.wifiOnlyDownloads,
+                            role = Role.Switch,
+                            onValueChange = { checked ->
+                                if (!checked) {
+                                    pendingDownloadAfterCellular = false
+                                    showCellularConfirm = true
+                                } else {
+                                    vm.setWifiOnlyDownloads(true)
+                                }
+                            },
+                        )
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -752,220 +960,67 @@ fun FirstTimeModelSetupContent(
                     )
                     Switch(
                         checked = state.wifiOnlyDownloads,
-                        onCheckedChange = { checked ->
-                            if (!checked) {
-                                pendingDownloadAfterCellular = false
-                                showCellularConfirm = true
-                            } else {
-                                vm.setWifiOnlyDownloads(true)
-                            }
-                        },
+                        onCheckedChange = null,
                     )
                 }
             }
         }
 
-        // ONE Primary CTA Button ("Download & Start (~21 GB)" OR "Try Interactive Demo" on < 12 GB RAM)
-        if (isDownloading) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    LinearProgressIndicator(
-                        progress = { aggFraction },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                    )
-                    val speedMb = aggSpeedBps / (1024.0 * 1024.0)
-                    Text(
-                        text = String.format(
-                            "Downloading… %.0f%% · %.1f MB/s · %s left",
-                            aggFraction * 100f,
-                            speedMb,
-                            formatOnboardingEta(aggEtaSec),
-                        ),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        for (art in bundle) {
-                            val done = art.filename in installedByName
-                            val dl = state.downloads[art.filename]
-                            val roleLabel = when (art.role) {
-                                ModelRole.TRUNK -> strings.includedCoreAiChip
-                                ModelRole.ENGRAM -> "10 GB Memory"
-                                ModelRole.VISION -> strings.includedVisionChip
-                                ModelRole.DFLASH2 -> strings.includedFastBoostChip
-                                ModelRole.OVERLAY -> "W2 LM-Head"
-                                ModelRole.REFLEX -> "Reflex 0.8B"
-                                ModelRole.AUDIO_PACK -> strings.includedVoiceChip
-                                ModelRole.IMAGE_PACK -> strings.imageGen.onboardingImagePackTitle
-                                ModelRole.OCR_PACK -> "Arabic OCR Pro"
-                                else -> "Tokenizer"
-                            }
-                            val pctText = when {
-                                done -> "✓"
-                                dl != null -> "${dl.percent}%"
-                                else -> "…"
-                            }
-                            Surface(
-                                color = if (done) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    text = "$roleLabel · $pctText",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (done) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = { vm.pauseOnboardingDownloads() },
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Default.Pause, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Pause Download")
-                    }
-                }
-            }
-        } else if (isInsufficientRam) {
-            Button(
-                onClick = onPreviewDemo,
-                shape = RoundedCornerShape(26.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp),
-            ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = strings.hwTryInteractiveDemoCta,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            TextButton(
-                onClick = onOpenCustomModels,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(
-                    text = strings.hwLoadSmallerCustomModelLink,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-        } else {
-            if (isCpuOnlySlow) {
-                OutlinedButton(
-                    onClick = onPreviewDemo,
-                    shape = RoundedCornerShape(26.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = strings.tryPreviewFirstCta,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-            Button(
-                onClick = {
-                    if (isCpuOnlySlow) {
-                        showCpuSlowConfirm = true
-                    } else {
-                        triggerRecommendedDownload()
-                    }
-                },
-                enabled = enoughSpace,
-                shape = RoundedCornerShape(26.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp),
-            ) {
-                val primaryCtaLabel = strings.imageGen.onboardingDownloadCta(
-                    isArabic = strings.isArabic,
-                    includeImagePack = true,
-                    totalSizeLabel = totalSizeLabel,
-                    default21GbCta = strings.downloadAndStart21GbCta,
-                )
-                Icon(Icons.Default.CloudDownload, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = primaryCtaLabel,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-
-        // Subtle Play Store Compliance Footer (Preview Demo + Privacy Policy + Non-Affiliation)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 2.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        // Compact "Day-1 Core + On-Demand Image Studio" capability strip
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (hwCompat.allowsDirectDownload) {
-                    TextButton(
-                        onClick = onPreviewDemo,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            text = strings.tryPreviewFirstCta,
-                            style = MaterialTheme.typography.labelLarge,
-                        )
+                Text(
+                    text = strings.includedAutomaticallyLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    IncludedFeatureBadge(icon = Icons.Default.Psychology, label = strings.includedCoreAiChip)
+                    IncludedFeatureBadge(icon = Icons.Default.GraphicEq, label = strings.includedVoiceChip)
+                    IncludedFeatureBadge(icon = Icons.Outlined.PhotoCamera, label = strings.includedVisionChip)
+                    IncludedFeatureBadge(icon = Icons.Default.Bolt, label = strings.includedFastBoostChip)
+                    val imageStudioChipLabel = if (strings.isArabic) {
+                        "${strings.imageGen.onboardingImagePackTitle} (عند الطلب · \u2066~16.1 GiB\u2069)"
+                    } else {
+                        "${strings.imageGen.onboardingImagePackTitle} (On-Demand · ~16.1 GiB)"
                     }
-                }
-                if (showComplianceFooter) {
-                    TextButton(
-                        onClick = onOpenPrivacyPolicy,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            text = strings.privacyPolicyLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    IncludedFeatureBadge(icon = Icons.Default.AutoAwesome, label = imageStudioChipLabel)
                 }
             }
-            if (showComplianceFooter) {
+        }
+
+        // Subtle Play Store Compliance Footer (Privacy Policy + Non-Affiliation)
+        if (showComplianceFooter) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                TextButton(
+                    onClick = onOpenPrivacyPolicy,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = strings.privacyPolicyLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Text(
                     text = strings.disclosureNonAffiliation,
                     style = MaterialTheme.typography.bodySmall,
@@ -1191,6 +1246,49 @@ internal fun formatOnboardingDualSizeLabel(bytes: Long): String {
     val gib = safe / (1024.0 * 1024.0 * 1024.0)
     val decimalGb = safe / 1_000_000_000.0
     return String.format(Locale.US, "~%.1f GiB (%.1f GB)", gib, decimalGb)
+}
+
+internal fun formatOnboardingRemainingOrTotalSizeLabel(
+    remainingBytes: Long,
+    totalBytes: Long,
+    isArabic: Boolean,
+): String {
+    val safeTotal = totalBytes.coerceAtLeast(1L)
+    if (remainingBytes in 1L until safeTotal) {
+        val rem = isolateLtr(formatOnboardingDualSizeLabel(remainingBytes))
+        val tot = isolateLtr(formatOnboardingDualSizeLabel(safeTotal))
+        return if (isArabic) {
+            "المتبقي $rem من أصل $tot"
+        } else {
+            "${formatOnboardingDualSizeLabel(remainingBytes)} remaining of ${formatOnboardingDualSizeLabel(safeTotal)}"
+        }
+    }
+    val label = formatOnboardingDualSizeLabel(safeTotal)
+    return if (isArabic) isolateLtr(label) else label
+}
+
+internal fun formatOnboardingStorageLine(
+    freeGib: Double,
+    reqGib: Double,
+    reqDecimalGb: Double,
+    enoughSpace: Boolean,
+    isArabic: Boolean,
+): String {
+    val freeStr = String.format(Locale.US, "%.1f GiB", freeGib)
+    val reqStr = String.format(Locale.US, "%.1f GiB (%.1f GB)", reqGib, reqDecimalGb)
+    return if (isArabic) {
+        if (enoughSpace) {
+            "متاح ${isolateLtr(freeStr)} · المطلوب ${isolateLtr(reqStr)}"
+        } else {
+            "المساحة محدودة: متاح ${isolateLtr(freeStr)} · المطلوب ${isolateLtr(reqStr)}"
+        }
+    } else {
+        if (enoughSpace) {
+            "$freeStr available · $reqStr needed"
+        } else {
+            "Storage is tight: $freeStr available · $reqStr needed"
+        }
+    }
 }
 
 private fun formatOnboardingEta(seconds: Long): String {

@@ -13,6 +13,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -57,6 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -69,18 +72,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import com.harmony.qwen4.image.LayerBboxTarget
 import com.harmony.qwen4.image.MingPromptEnhancer
 import com.harmony.qwen4.studio.PreviewViewportPreset
-import com.harmony.qwen4.studio.WebProjectZipExporter
 import com.harmony.qwen4.studio.WebUiProjectBundle
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Base64
 
 @Immutable
 data class CreativeStudioUiState(
@@ -122,7 +127,9 @@ fun CreativeStudioSheetContent(
     var selectedViewport by rememberSaveable { mutableStateOf(PreviewViewportPreset.MOBILE) }
     var jsConsoleErrors by remember { mutableStateOf<List<String>>(emptyList()) }
     var riggingSubjectHint by rememberSaveable { mutableStateOf("") }
-    var bboxTargetLabel by rememberSaveable { mutableStateOf("main foreground subject") }
+    var bboxTargetLabel by rememberSaveable {
+        mutableStateOf(if (strings.isArabic) "العنصر الأمامي الرئيسي" else "main foreground subject")
+    }
     var bboxX1 by rememberSaveable { mutableStateOf("180") }
     var bboxY1 by rememberSaveable { mutableStateOf("120") }
     var bboxX2 by rememberSaveable { mutableStateOf("820") }
@@ -154,7 +161,7 @@ fun CreativeStudioSheetContent(
             }
             context.startActivity(Intent.createChooser(send, chooserTitle))
         }.onFailure { err ->
-            onToast(err.message ?: "Share unavailable")
+            onToast(err.message ?: if (strings.isArabic) "المشاركة غير متاحة" else "Share unavailable")
         }
     }
 
@@ -162,6 +169,7 @@ fun CreativeStudioSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -172,7 +180,10 @@ fun CreativeStudioSheetContent(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
                     text = st.studioTitle,
                     style = MaterialTheme.typography.titleMedium,
@@ -242,6 +253,37 @@ fun CreativeStudioSheetContent(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+
+        // Honest AI vs offline layout-fallback transparency notice when local Vision/Image engines are inactive
+        val qwenLive = state.telemetry.running && !isApiHubPreviewDemo(state.endpointMode, state.telemetry)
+        val mingInstalled = state.installedImagePackIds.isNotEmpty()
+        if (!qwenLive || (activeTab == 1 && visualFirstMode && !mingInstalled)) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (strings.isArabic) {
+                        if (activeTab == 1 && visualFirstMode && !mingInstalled) {
+                            "ملاحظة: حزمة Ming-Image غير مثبّتة — سيتم استخدام معاينة تصميم محلية بدون إنترنت حتى تثبيتها من النماذج والتخزين."
+                        } else {
+                            "ملاحظة: محرك Qwen4 المحلي متوقف حالياً — سيتم استخدام التحليل الهيكلي وقراءة ورقة OCR محلياً. شغّل Qwen4 للتفهم البصري بالذكاء الاصطناعي."
+                        }
+                    } else {
+                        if (activeTab == 1 && visualFirstMode && !mingInstalled) {
+                            "Note: Ming-Image pack is not installed — visual-first mode will generate an offline layout preview until you download Image Studio in Models & Storage."
+                        } else {
+                            "Note: Local Qwen4 Vision engine is currently stopped — Studio will use offline Waraqa OCR & layout extraction until Qwen4 is running."
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
         }
@@ -424,9 +466,9 @@ fun CreativeStudioSheetContent(
                             }
                         }
 
-                        // Sandboxed WebView live preview (allowFileAccess=false, in-memory data-URI assets!)
+                        // Safe standalone HTML builder (literal replacement: immune to JS template literals `${...}` and backslashes!)
                         val previewHtml = remember(bundle) {
-                            WebProjectZipExporter.buildSandboxedWebViewPreviewHtml(bundle)
+                            StudioWebViewSandbox.buildSafeStandalonePreviewHtml(bundle)
                         }
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -443,8 +485,9 @@ fun CreativeStudioSheetContent(
                         }
 
                         if (jsConsoleErrors.isNotEmpty()) {
+                            val consolePrefix = if (strings.isArabic) "وحدة تحكم JS:" else "JS Console:"
                             Text(
-                                text = "JS Console: ${jsConsoleErrors.last()}",
+                                text = "$consolePrefix ${isolateLtr(jsConsoleErrors.last())}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -457,7 +500,8 @@ fun CreativeStudioSheetContent(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString(bundle.indexHtml))
+                                    // Copy complete self-contained previewHtml (with inlined CSS, JS & data-URI assets!)
+                                    clipboard.setText(AnnotatedString(previewHtml))
                                     onToast(st.copiedCodeToast)
                                 },
                             ) {
@@ -570,17 +614,17 @@ fun CreativeStudioSheetContent(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         FilterChip(
-                            selected = bboxX1 == "180" && bboxX2 == "820",
+                            selected = isBboxPresetExactMatch(bboxX1, bboxY1, bboxX2, bboxY2, "180", "120", "820", "880"),
                             onClick = { bboxX1 = "180"; bboxY1 = "120"; bboxX2 = "820"; bboxY2 = "880" },
                             label = { Text(if (isAr) "الوسط" else "Center", style = MaterialTheme.typography.labelSmall) },
                         )
                         FilterChip(
-                            selected = bboxX1 == "40" && bboxX2 == "480",
+                            selected = isBboxPresetExactMatch(bboxX1, bboxY1, bboxX2, bboxY2, "40", "120", "480", "900"),
                             onClick = { bboxX1 = "40"; bboxY1 = "120"; bboxX2 = "480"; bboxY2 = "900" },
                             label = { Text(if (isAr) "اليسار" else "Left", style = MaterialTheme.typography.labelSmall) },
                         )
                         FilterChip(
-                            selected = bboxX1 == "520" && bboxX2 == "960",
+                            selected = isBboxPresetExactMatch(bboxX1, bboxY1, bboxX2, bboxY2, "520", "120", "960", "900"),
                             onClick = { bboxX1 = "520"; bboxY1 = "120"; bboxX2 = "960"; bboxY2 = "900" },
                             label = { Text(if (isAr) "اليمين" else "Right", style = MaterialTheme.typography.labelSmall) },
                         )
@@ -592,38 +636,48 @@ fun CreativeStudioSheetContent(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = bboxX1,
-                            onValueChange = { bboxX1 = it.filter(Char::isDigit).take(3) },
-                            label = { Text("x1") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = bboxY1,
-                            onValueChange = { bboxY1 = it.filter(Char::isDigit).take(3) },
-                            label = { Text("y1") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = bboxX2,
-                            onValueChange = { bboxX2 = it.filter(Char::isDigit).take(3) },
-                            label = { Text("x2") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = bboxY2,
-                            onValueChange = { bboxY2 = it.filter(Char::isDigit).take(3) },
-                            label = { Text("y2") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
+                    // 2x2 LTR coordinate layout prevents 4-column crush at 200% font scale and preserves x1,y1,x2,y2 order in RTL!
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = bboxX1,
+                                    onValueChange = { bboxX1 = it.filter(Char::isDigit).take(3) },
+                                    label = { Text("x1") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = bboxY1,
+                                    onValueChange = { bboxY1 = it.filter(Char::isDigit).take(3) },
+                                    label = { Text("y1") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = bboxX2,
+                                    onValueChange = { bboxX2 = it.filter(Char::isDigit).take(3) },
+                                    label = { Text("x2") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = bboxY2,
+                                    onValueChange = { bboxY2 = it.filter(Char::isDigit).take(3) },
+                                    label = { Text("y2") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
                     }
                     val studioBboxTargets = remember(bboxTargetLabel, bboxX1, bboxY1, bboxX2, bboxY2) {
                         val ax1 = bboxX1.toIntOrNull()?.coerceIn(0, 999) ?: 180
@@ -689,6 +743,9 @@ fun CreativeStudioSheetContent(
  */
 object StudioWebViewSandbox {
     const val STUDIO_BASE_URL = "https://studio.harmony.local/"
+    private val STYLES_LINK_RE = Regex("""<link[^>]+href=["']styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE)
+    private val APP_JS_SCRIPT_RE = Regex("""<script[^>]+src=["']app\.js["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE)
+    private val VIEWPORT_META_RE = Regex("""<meta[^>]+name=["']viewport["'][^>]*>""", RegexOption.IGNORE_CASE)
 
     fun isAllowedStudioRequestUrl(url: String): Boolean {
         if (url.isEmpty()) return false
@@ -697,8 +754,44 @@ object StudioWebViewSandbox {
             url.startsWith("blob:$STUDIO_BASE_URL")
     }
 
-    fun hardenPreviewHtml(rawHtml: String): String =
-        ArtifactExtractor.injectStrictOfflineCsp(rawHtml)
+    /**
+     * Builds a self-contained HTML string using lambda `Regex.replace` (zero `$` / `\` regex group
+     * interpretation!), inlining CSS, JS, and base64 PNG assets cleanly without crashing on JS
+     * template literals like `` `${value}` ``.
+     */
+    fun buildSafeStandalonePreviewHtml(bundle: WebUiProjectBundle): String {
+        var html = STYLES_LINK_RE.replace(bundle.indexHtml) {
+            "<style>\n${bundle.stylesCss}\n</style>"
+        }
+        html = APP_JS_SCRIPT_RE.replace(html) {
+            "<script>\n${bundle.appJs}\n</script>"
+        }
+        for ((relativePath, pngBytes) in bundle.assets) {
+            val b64 = Base64.getEncoder().encodeToString(pngBytes)
+            val dataUri = "data:image/png;base64,$b64"
+            html = html.replace(relativePath, dataUri)
+        }
+        return html
+    }
+
+    fun hardenPreviewHtml(rawHtml: String, viewport: PreviewViewportPreset? = null): String {
+        val withViewport = if (viewport != null) {
+            val vpMeta = """<meta name="viewport" content="width=${viewport.widthPx}, initial-scale=1.0">"""
+            if (VIEWPORT_META_RE.containsMatchIn(rawHtml)) {
+                VIEWPORT_META_RE.replace(rawHtml) { vpMeta }
+            } else if (rawHtml.contains("<head>", ignoreCase = true)) {
+                Regex("<head>", RegexOption.IGNORE_CASE).replaceFirst(
+                    rawHtml,
+                    Regex.escapeReplacement("<head>\n$vpMeta"),
+                )
+            } else {
+                "$vpMeta\n$rawHtml"
+            }
+        } else {
+            rawHtml
+        }
+        return ArtifactExtractor.injectStrictOfflineCsp(withViewport)
+    }
 }
 
 private fun destroyStudioWebViewSafely(view: WebView?) {
@@ -726,10 +819,11 @@ private fun SandboxedStudioWebView(
         PreviewViewportPreset.TABLET -> 65
         PreviewViewportPreset.DESKTOP -> 42
     }
-    val hardenedHtml = remember(htmlContent) {
-        StudioWebViewSandbox.hardenPreviewHtml(htmlContent)
+    val hardenedHtml = remember(htmlContent, viewport) {
+        StudioWebViewSandbox.hardenPreviewHtml(htmlContent, viewport)
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var renderCrashRecoveryKey by remember { mutableIntStateOf(0) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -768,6 +862,17 @@ private fun SandboxedStudioWebView(
 
                     @Deprecated("Deprecated in Android API")
                     override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?,
+                    ): Boolean {
+                        destroyStudioWebViewSafely(view)
+                        if (webViewRef === view) webViewRef = null
+                        onConsoleError("Preview renderer restarted cleanly")
+                        renderCrashRecoveryKey++
+                        return true
+                    }
 
                     override fun shouldInterceptRequest(
                         view: WebView?,
@@ -852,8 +957,9 @@ private fun SandboxedStudioWebView(
         },
         update = { webView ->
             webView.setInitialScale(scalePct)
-            if (webView.tag != hardenedHtml) {
-                webView.tag = hardenedHtml
+            val loadKey = "${viewport.name}:$renderCrashRecoveryKey:${hardenedHtml.hashCode()}:${hardenedHtml.length}"
+            if (webView.tag != loadKey) {
+                webView.tag = loadKey
                 webView.loadDataWithBaseURL(
                     StudioWebViewSandbox.STUDIO_BASE_URL,
                     hardenedHtml,

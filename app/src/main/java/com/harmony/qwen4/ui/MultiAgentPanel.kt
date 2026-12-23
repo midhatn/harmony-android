@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -205,9 +207,12 @@ fun MultiAgentActiveStrip(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "${activeCards.size} ${strings.activeAgentsPillSuffix}" +
-                            if (snapshot.screenLockedPaused) " · ${strings.statusPausedLocked}" else "",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = formatMultiAgentStripLabel(
+                            cards = activeCards,
+                            strings = strings,
+                            screenLockedPaused = snapshot.screenLockedPaused,
+                        ),
+                        style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.Content),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -240,6 +245,7 @@ fun MultiAgentActiveStrip(
                 cards = activeCards,
                 strings = strings,
                 isArabic = appStrings.isArabic,
+                showHeaderStopAll = false,
                 cuaExecutionMode = snapshot.cuaExecutionMode,
                 onSetCuaExecutionMode = onSetCuaExecutionMode,
                 onCancelTask = onCancelTask,
@@ -318,6 +324,7 @@ fun MultiAgentPanel(
     cards: List<AgentTaskUiCard>,
     strings: MultiAgentStrings,
     isArabic: Boolean = false,
+    showHeaderStopAll: Boolean = true,
     cuaExecutionMode: CuaExecutionMode = CuaExecutionMode.AUTONOMOUS_APPROVED,
     onSetCuaExecutionMode: (CuaExecutionMode) -> Unit = {},
     onCancelTask: (String) -> Unit,
@@ -334,7 +341,7 @@ fun MultiAgentPanel(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Header with physical LTR pinned red Stop All kill switch
+            // Header with physical LTR pinned red Stop All kill switch (hidden when strip already displays Stop All)
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -343,21 +350,23 @@ fun MultiAgentPanel(
                 ) {
                     Text(
                         text = strings.panelTitle,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(textDirection = TextDirection.Content),
                         fontWeight = FontWeight.Bold,
                     )
-                    Button(
-                        onClick = onStopAllBackground,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFDC2626),
-                            contentColor = Color.White,
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Default.StopCircle, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(strings.stopAllBtn, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    if (showHeaderStopAll) {
+                        Button(
+                            onClick = onStopAllBackground,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFDC2626),
+                                contentColor = Color.White,
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Default.StopCircle, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(strings.stopAllBtn, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -419,7 +428,8 @@ private fun MultiAgentTaskCardItem(
     var traceExpanded by remember(card.task.id) { mutableStateOf(false) }
     val laneMeta = laneLabelAndIcon(card.task.lane, strings)
     val statusLabel = statusLabel(card.task.status, strings)
-    val elapsedText = formatElapsedCompact(card.elapsedMs)
+    val effectiveElapsedMs = computeDisplayedTaskElapsedMs(card)
+    val elapsedText = formatElapsedCompact(effectiveElapsedMs)
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
@@ -479,13 +489,17 @@ private fun MultiAgentTaskCardItem(
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (card.task.status.isActiveOrPaused) {
-                    IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
+                // Hide the per-card Stop icon on RECONCILE_REQUIRED tasks (user resolves via explicit Mark Done / Stop buttons below)
+                if (card.task.status.isActiveOrPaused && card.task.status != AgentTaskStatus.RECONCILE_REQUIRED) {
+                    IconButton(
+                        onClick = onCancel,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Stop,
                             contentDescription = strings.stopTaskBtn,
                             tint = Color(0xFFDC2626),
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
@@ -494,6 +508,7 @@ private fun MultiAgentTaskCardItem(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clickable { traceExpanded = !traceExpanded },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -509,7 +524,7 @@ private fun MultiAgentTaskCardItem(
                 Icon(
                     imageVector = if (traceExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(18.dp),
                 )
             }
 
@@ -520,8 +535,8 @@ private fun MultiAgentTaskCardItem(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = "${strings.reconcileWarningPrefix} (${card.task.uncertainCallId})",
@@ -531,15 +546,25 @@ private fun MultiAgentTaskCardItem(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = { onResolveUncertain(true) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                ),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.65f),
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text(strings.reconcileMarkDoneBtn, fontSize = 11.sp)
+                                Text(strings.reconcileMarkDoneBtn, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             TextButton(
                                 onClick = { onResolveUncertain(false) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text(strings.stopTaskBtn, fontSize = 11.sp)
+                                Text(strings.stopTaskBtn, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -695,4 +720,55 @@ private fun formatElapsedCompact(elapsedMs: Long): String {
     if (elapsedMs < 1_000L) return "${elapsedMs}ms"
     val sec = elapsedMs / 1000.0
     return String.format(Locale.US, "%.1fs", sec)
+}
+
+/**
+ * Separates live running agents from paused / needs-inspection tasks so dead restored tasks
+ * are never misreported as `"1 active agent(s)"`.
+ */
+internal fun formatMultiAgentStripLabel(
+    cards: List<AgentTaskUiCard>,
+    strings: MultiAgentStrings,
+    screenLockedPaused: Boolean,
+): String {
+    val reconcileCount = cards.count { it.task.status == AgentTaskStatus.RECONCILE_REQUIRED }
+    val pausedCount = cards.count {
+        it.task.status == AgentTaskStatus.PAUSED_RESUMABLE ||
+            it.task.status == AgentTaskStatus.PAUSED_SCREEN_LOCK
+    }
+    val runningCount = (cards.size - reconcileCount - pausedCount).coerceAtLeast(0)
+    val base = when {
+        runningCount > 0 && reconcileCount > 0 ->
+            "$runningCount ${strings.activeAgentsPillSuffix} · $reconcileCount ${strings.statusReconcileRequired}"
+        runningCount > 0 ->
+            "$runningCount ${strings.activeAgentsPillSuffix}"
+        reconcileCount > 0 ->
+            "$reconcileCount ${strings.statusReconcileRequired}"
+        pausedCount > 0 ->
+            "$pausedCount ${strings.statusPausedResumable}"
+        else ->
+            "${cards.size} ${strings.activeAgentsPillSuffix}"
+    }
+    return if (screenLockedPaused && runningCount > 0) "$base · ${strings.statusPausedLocked}" else base
+}
+
+/**
+ * Freezes displayed elapsed time at `updatedAtMs - startedAtMs` for paused / interrupted tasks
+ * so restored `RECONCILE_REQUIRED` or `PAUSED_RESUMABLE` cards never show runaway multi-hour timers.
+ */
+internal fun computeDisplayedTaskElapsedMs(card: AgentTaskUiCard): Long {
+    val t = card.task
+    if (
+        t.status == AgentTaskStatus.RECONCILE_REQUIRED ||
+        t.status == AgentTaskStatus.PAUSED_RESUMABLE ||
+        t.status == AgentTaskStatus.PAUSED_SCREEN_LOCK
+    ) {
+        if (t.finishedAtMs > 0L && t.startedAtMs > 0L) {
+            return (t.finishedAtMs - t.startedAtMs).coerceAtLeast(0L)
+        }
+        if (t.updatedAtMs > 0L && t.startedAtMs > 0L) {
+            return (t.updatedAtMs - t.startedAtMs).coerceAtLeast(0L)
+        }
+    }
+    return card.elapsedMs.coerceAtLeast(0L)
 }

@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -63,21 +65,28 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -95,9 +104,12 @@ import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsent
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.LocalApiSnippetBuilder
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MemoryCategory
 import com.harmony.qwen4.data.MemoryItem
+import com.harmony.qwen4.data.NetworkMonitor
+import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.OfflineSpeechController
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
@@ -105,6 +117,7 @@ import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.NeuralVoicePreset
 import com.harmony.qwen4.data.TtsVoiceQualityMode
+import com.harmony.qwen4.data.rememberLiveNetworkStatus
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WebResearchEngine
@@ -114,6 +127,10 @@ import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -129,21 +146,51 @@ fun ApiIntegrationsScreen(
     val context = LocalContext.current
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
+    val scope = rememberCoroutineScope()
+    val networkStatus = rememberLiveNetworkStatus()
     var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
-    var customInstrInput by remember(state.customInstructions) { mutableStateOf(state.customInstructions) }
-    var customSearchInput by remember(state.customSearchEndpoint) { mutableStateOf(state.customSearchEndpoint) }
+    // Preserve trailing spaces while user types into Custom Instructions without preference trim fighting cursor
+    var customInstrInput by rememberSaveable { mutableStateOf(state.customInstructions) }
+    LaunchedEffect(state.customInstructions) {
+        if (customInstrInput.trim() != state.customInstructions.trim()) {
+            customInstrInput = state.customInstructions
+        }
+    }
     var searxngUrlInput by remember(state.searxngUrl) { mutableStateOf(state.searxngUrl) }
     var tavilyKeyInput by remember { mutableStateOf("") }
     var showAdvancedSearchProviders by rememberSaveable { mutableStateOf(false) }
     var showWebConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showDevTools by rememberSaveable { mutableStateOf(false) }
+    var revealDevApiKeyInSnippets by rememberSaveable { mutableStateOf(false) }
     var selectedMemoryCategoryWire by rememberSaveable { mutableStateOf("ALL") }
+    var memoryDisplayLimit by rememberSaveable { mutableIntStateOf(25) }
     var showAddMemoryDialog by rememberSaveable { mutableStateOf(false) }
-    var editingMemory by remember { mutableStateOf<MemoryItem?>(null) }
+    var editingMemoryId by rememberSaveable { mutableStateOf<String?>(null) }
     var showConfirmClearMemoriesDialog by rememberSaveable { mutableStateOf(false) }
     var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingSettingsMobileDownloadKind by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSettingsMobileDownloadSizeLabel by rememberSaveable { mutableStateOf("~1.0 GB") }
+
+    val editingMemory = remember(editingMemoryId, state.memories) {
+        editingMemoryId?.let { id -> state.memories.firstOrNull { it.id == id } }
+    }
+    val showLegacyOdeSettings = remember(state.localFiles) {
+        shouldShowLegacyOdeStepChip(state.localFiles)
+    }
+
+    val requestSettingsPackDownload: (kind: String, approxBytes: Long, action: () -> Unit) -> Unit = { kind, approxBytes, action ->
+        if (networkStatus == NetworkStatus.OFFLINE) {
+            onToast(strings.offlineDownloadBlockedToast)
+        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, approxBytes)) {
+            pendingSettingsMobileDownloadKind = kind
+            pendingSettingsMobileDownloadSizeLabel = NetworkMonitor.formatApproximateDownloadSize(approxBytes)
+        } else {
+            onRequestNotifications()
+            action()
+        }
+    }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
         clipboard.setText(AnnotatedString(text))
@@ -187,8 +234,8 @@ fun ApiIntegrationsScreen(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to chat")
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.backToChatDesc)
             }
             Text(
                 text = strings.settingsTitle,
@@ -203,6 +250,7 @@ fun ApiIntegrationsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .navigationBarsPadding()
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -231,11 +279,10 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 ThemeMode.entries.forEach { mode ->
                                     FilterChip(
@@ -262,11 +309,10 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 AppLanguage.entries.forEach { lang ->
                                     FilterChip(
@@ -298,18 +344,17 @@ fun ApiIntegrationsScreen(
                                 ThinkingMode.THINK to strings.styleBalancedTitle,
                                 ThinkingMode.DEEP to strings.styleDeepTitle,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 styleOptions.forEach { (mode, label) ->
                                     FilterChip(
                                         selected = state.thinkingMode == mode,
                                         onClick = {
                                             vm.setThinkingMode(mode)
-                                            onToast("Answer style: $label")
+                                            onToast("${strings.answerStyleTitle}: $label")
                                         },
                                         label = { Text(label, maxLines = 1, softWrap = false) },
                                     )
@@ -334,8 +379,16 @@ fun ApiIntegrationsScreen(
                                     text = when {
                                         overlayReady -> strings.swiftModeSubtitle
                                         overlayDownload != null && (overlayDownload.state == "RUNNING" || overlayDownload.state == "ENQUEUED") ->
-                                            "Downloading Swift Mode… ${overlayDownload.percent}%"
-                                        else -> "Optional 1 GB add-on for quicker answers"
+                                            if (strings.isArabic) {
+                                                "جارٍ تنزيل الوضع السريع… ${isolateLtr("${overlayDownload.percent}%")}"
+                                            } else {
+                                                "Downloading Swift Mode… ${overlayDownload.percent}%"
+                                            }
+                                        else -> if (strings.isArabic) {
+                                            "إضافة اختيارية (\u2066~1 GB\u2069) لإجابات أسرع"
+                                        } else {
+                                            "Optional 1 GB add-on for quicker answers"
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -348,25 +401,35 @@ fun ApiIntegrationsScreen(
                                         vm.setSwiftOverlayEnabled(enabled)
                                         onToast(
                                             if (state.telemetry.running) {
-                                                "Swift Mode updated — restart engine to apply"
+                                                if (strings.isArabic) {
+                                                    "تم تحديث الوضع السريع — أعد تشغيل المحرك للتطبيق"
+                                                } else {
+                                                    "Swift Mode updated — restart engine to apply"
+                                                }
                                             } else {
-                                                "Swift Mode ${if (enabled) "enabled" else "disabled"}"
+                                                if (strings.isArabic) {
+                                                    if (enabled) "تم تفعيل الوضع السريع" else "تم إيقاف الوضع السريع"
+                                                } else {
+                                                    "Swift Mode ${if (enabled) "enabled" else "disabled"}"
+                                                }
                                             },
                                         )
                                     },
                                 )
                             } else {
+                                val overlayBytes = matchingOverlayArtifact?.sizeBytes ?: (1_050_000_000L)
                                 OutlinedButton(
                                     onClick = {
-                                        onRequestNotifications()
-                                        onToast(vm.downloadMatchingSwiftOverlay())
+                                        requestSettingsPackDownload("swift", overlayBytes) {
+                                            onToast(vm.downloadMatchingSwiftOverlay())
+                                        }
                                     },
                                     enabled = overlayDownload == null ||
                                         (overlayDownload.state != "RUNNING" && overlayDownload.state != "ENQUEUED"),
                                 ) {
                                     Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Add")
+                                    Text(strings.swiftModeAdd, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -407,7 +470,7 @@ fun ApiIntegrationsScreen(
                                 onClick = {
                                     val export = if (state.messages.isEmpty()) null else vm.exportCurrentConversationMarkdown()
                                     if (export == null || export.markdown.isBlank()) {
-                                        onToast("No messages in current chat yet")
+                                        onToast(if (strings.isArabic) "لا توجد رسائل في المحادثة الحالية بعد" else "No messages in current chat yet")
                                     } else {
                                         runCatching {
                                             val useFileDelivery = export.deliveryMode == MarkdownShareDeliveryMode.FILE_OR_CLIPBOARD_FALLBACK ||
@@ -486,18 +549,17 @@ fun ApiIntegrationsScreen(
                             )
                         }
 
-                        // 5 Claude-style Response Style chips
+                        // 5 Claude-style Response Style chips (FlowRow prevents Arabic/200% font clipping!)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = strings.responseStyleLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 ResponseStyle.entries.forEach { style ->
                                     FilterChip(
@@ -572,11 +634,10 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 HarmonyPreferences.TTS_SPEECH_RATE_PRESETS.forEach { preset ->
                                     val selected = kotlin.math.abs(state.ttsSpeechRate - preset) < 0.03f
@@ -584,11 +645,11 @@ fun ApiIntegrationsScreen(
                                         selected = selected,
                                         onClick = {
                                             vm.setTtsSpeechRate(preset)
-                                            onToast("Voice speed: ${HarmonyPreferences.formatSpeechRate(preset)}")
+                                            onToast("${strings.voiceSpeedLabel}: ${isolateLtr(HarmonyPreferences.formatSpeechRate(preset))}")
                                         },
                                         label = {
                                             Text(
-                                                HarmonyPreferences.formatSpeechRate(preset),
+                                                isolateLtr(HarmonyPreferences.formatSpeechRate(preset)),
                                                 maxLines = 1,
                                                 softWrap = false,
                                             )
@@ -657,31 +718,32 @@ fun ApiIntegrationsScreen(
                             )
                         }
 
-                        // Neural Voice ODE Quality chips (Conversational 10-step Sway vs Studio 16-step)
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.audioWorkflow.voiceQualityLabel,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                listOf(
-                                    TtsVoiceQualityMode.CONVERSATIONAL_10 to strings.audioWorkflow.voiceQualityConversational,
-                                    TtsVoiceQualityMode.STUDIO_16 to strings.audioWorkflow.voiceQualityStudio,
-                                ).forEach { (mode, label) ->
-                                    FilterChip(
-                                        selected = state.ttsVoiceQualityMode == mode,
-                                        onClick = {
-                                            vm.setTtsVoiceQualityMode(mode)
-                                            onToast(label)
-                                        },
-                                        label = { Text(label, maxLines = 1, softWrap = false) },
-                                    )
+                        // Legacy SILMA ODE step chips shown ONLY when legacy SILMA TTS is active without Audar-TTS
+                        if (showLegacyOdeSettings) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = strings.audioWorkflow.voiceQualityLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(
+                                        TtsVoiceQualityMode.CONVERSATIONAL_10 to strings.audioWorkflow.voiceQualityConversational,
+                                        TtsVoiceQualityMode.STUDIO_16 to strings.audioWorkflow.voiceQualityStudio,
+                                    ).forEach { (mode, label) ->
+                                        FilterChip(
+                                            selected = state.ttsVoiceQualityMode == mode,
+                                            onClick = {
+                                                vm.setTtsVoiceQualityMode(mode)
+                                                onToast(label)
+                                            },
+                                            label = { Text(label, maxLines = 1, softWrap = false) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -698,11 +760,10 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 NeuralVoicePreset.entries.forEach { preset ->
                                     val label = "${preset.displayLabel(strings.isArabic)} · ${preset.displayPersona(strings.isArabic)}"
@@ -883,12 +944,11 @@ fun ApiIntegrationsScreen(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                        // Category Filter Chips (All / Rules / Preferences / About Me / Learned)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
+                        // Category Filter Chips (FlowRow prevents Arabic/200% font clipping!)
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             val tabs = listOf(
                                 "ALL" to strings.memoryTabAll,
@@ -900,7 +960,10 @@ fun ApiIntegrationsScreen(
                             tabs.forEach { (wire, label) ->
                                 FilterChip(
                                     selected = selectedMemoryCategoryWire == wire,
-                                    onClick = { selectedMemoryCategoryWire = wire },
+                                    onClick = {
+                                        selectedMemoryCategoryWire = wire
+                                        memoryDisplayLimit = 25
+                                    },
                                     label = { Text(label, maxLines = 1, softWrap = false) },
                                 )
                             }
@@ -922,8 +985,9 @@ fun ApiIntegrationsScreen(
                                 modifier = Modifier.padding(vertical = 4.dp),
                             )
                         } else {
+                            val displayedMemories = visibleMemories.take(memoryDisplayLimit)
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                visibleMemories.take(25).forEach { mem ->
+                                displayedMemories.forEach { mem ->
                                     Surface(
                                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                                         shape = RoundedCornerShape(14.dp),
@@ -946,7 +1010,7 @@ fun ApiIntegrationsScreen(
                                                 )
                                                 Text(
                                                     text = mem.content,
-                                                    style = MaterialTheme.typography.bodySmall,
+                                                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
                                             }
@@ -962,7 +1026,7 @@ fun ApiIntegrationsScreen(
                                                 )
                                             }
                                             IconButton(
-                                                onClick = { editingMemory = mem },
+                                                onClick = { editingMemoryId = mem.id },
                                                 modifier = Modifier.size(48.dp),
                                             ) {
                                                 Icon(
@@ -986,10 +1050,35 @@ fun ApiIntegrationsScreen(
                                         }
                                     }
                                 }
+                                if (visibleMemories.size > memoryDisplayLimit) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "عرض ${displayedMemories.size} من ${visibleMemories.size}"
+                                            } else {
+                                                "Showing ${displayedMemories.size} of ${visibleMemories.size}"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            TextButton(onClick = { memoryDisplayLimit += 25 }) {
+                                                Text(if (strings.isArabic) "عرض المزيد" else "Show more")
+                                            }
+                                            TextButton(onClick = { memoryDisplayLimit = visibleMemories.size }) {
+                                                Text(if (strings.isArabic) "عرض الكل" else "Show all")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        // Action Row: + Add | Export JSON | Clear All Memories (>= 48dp touch targets)
+                        // Action Row: + Add | Export JSON (off main thread!) | Clear All Memories (>= 48dp touch targets)
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1005,8 +1094,11 @@ fun ApiIntegrationsScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString(vm.exportMemoriesJson()))
-                                    onToast(strings.memoryExportedToast)
+                                    scope.launch {
+                                        val json = withContext(Dispatchers.IO) { vm.exportMemoriesJson() }
+                                        clipboard.setText(AnnotatedString(json))
+                                        onToast(strings.memoryExportedToast)
+                                    }
                                 },
                                 enabled = state.memories.isNotEmpty(),
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -1489,6 +1581,10 @@ fun ApiIntegrationsScreen(
                             }
                             OutlinedButton(
                                 onClick = { showConfirmDeleteAllDialog = true },
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error,
+                                ),
                             ) {
                                 Text(strings.clearAllDataBtn)
                             }
@@ -1659,6 +1755,9 @@ fun ApiIntegrationsScreen(
                                 )
                                 OutlinedButton(
                                     enabled = cua.enabledByUser,
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                                    ),
                                     onClick = {
                                         val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
                                         onToast(if (ok) "CUA step started" else "CUA step blocked")
@@ -1818,7 +1917,7 @@ fun ApiIntegrationsScreen(
                         }
                         Icon(
                             if (showDevTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = "Toggle developer tools",
+                            contentDescription = strings.toggleDevToolsDesc,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -1979,12 +2078,17 @@ fun ApiIntegrationsScreen(
                                     }
                                 }
                                 if (!state.turathOcrPackInstalled) {
+                                    val turathBytes = state.catalog
+                                        .firstOrNull { it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME }
+                                        ?.sizeBytes ?: (36_000_000L)
                                     OutlinedButton(
                                         onClick = {
-                                            val ok = vm.downloadOptionalCatalogPack(ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
-                                            onToast(
-                                                if (ok) "Downloading Waraqa Turath H=96 Pro…" else "Turath H=96 manifest pending",
-                                            )
+                                            requestSettingsPackDownload("turath", turathBytes) {
+                                                val ok = vm.downloadOptionalCatalogPack(ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
+                                                onToast(
+                                                    if (ok) "Downloading Waraqa Turath H=96 Pro…" else "Turath H=96 manifest pending",
+                                                )
+                                            }
                                         },
                                     ) {
                                         Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -2069,12 +2173,17 @@ fun ApiIntegrationsScreen(
                                     )
                                 }
                                 if (!state.reflexModelInstalled) {
+                                    val reflexBytes = state.catalog
+                                        .firstOrNull { it.filename == ModelCatalog.REFLEX_QWEN35_FILENAME }
+                                        ?.sizeBytes ?: (350_500_000L)
                                     OutlinedButton(
                                         onClick = {
-                                            val ok = vm.downloadOptionalCatalogPack(ModelCatalog.REFLEX_QWEN35_FILENAME)
-                                            onToast(
-                                                if (ok) "Downloading Tier-0 Reflex 0.8B…" else "Reflex pack manifest pending",
-                                            )
+                                            requestSettingsPackDownload("reflex", reflexBytes) {
+                                                val ok = vm.downloadOptionalCatalogPack(ModelCatalog.REFLEX_QWEN35_FILENAME)
+                                                onToast(
+                                                    if (ok) "Downloading Tier-0 Reflex 0.8B…" else "Reflex pack manifest pending",
+                                                )
+                                            }
                                         },
                                     ) {
                                         Text(if (strings.isArabic) "تنزيل" else "Download", maxLines = 1)
@@ -2241,7 +2350,7 @@ fun ApiIntegrationsScreen(
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            text = "2 GiB SSD prefix tree cache (<cache>/q4state, default: On); 0 B disk writes when Off (restart engine to apply).",
+                                            text = "Enabled by default (>= 4 GiB free storage); disable for 0 B disk writes (restart engine to apply).",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -2262,6 +2371,7 @@ fun ApiIntegrationsScreen(
                                     Text(
                                         text = if (totalSessionFiles > 0) {
                                             String.format(
+                                                Locale.US,
                                                 "Session cache: %d file(s) (%d .q4state, %d .q4pc · %.1f MiB)",
                                                 totalSessionFiles,
                                                 state.stateCacheSummary.fileCount,
@@ -2287,19 +2397,20 @@ fun ApiIntegrationsScreen(
                                 }
                             }
 
-                            // Two-Pass Ultra Prefill (Wave-13B Solo-NPU K=512)
+                            // Two-Pass Ultra Prefill (Wave-13B Solo-NPU, bound to live HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
+                            val kSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Two-Pass Ultra Prefill (K=512)",
+                                        text = "Two-Pass Ultra Prefill (K=$kSuper)",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "Solo-NPU layer-major super-chunk prefill (K=512, GPU share forced to 0%; restart engine to apply).",
+                                        text = "Solo-NPU layer-major super-chunk prefill (K=$kSuper, GPU share forced to 0%; restart engine to apply).",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -2308,7 +2419,7 @@ fun ApiIntegrationsScreen(
                                     checked = state.twoPassPrefillEnabled,
                                     onCheckedChange = { enabled ->
                                         vm.setTwoPassPrefillEnabled(enabled)
-                                        onToast("Two-Pass Ultra Prefill (K=512) ${if (enabled) "enabled" else "disabled"}")
+                                        onToast("Two-Pass Ultra Prefill (K=$kSuper) ${if (enabled) "enabled" else "disabled"}")
                                     },
                                 )
                             }
@@ -2425,11 +2536,10 @@ fun ApiIntegrationsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     HarmonyPreferences.PREFILL_GPU_SHARE_PRESETS.forEach { pct ->
                                         val chipText = if (pct == 0) "0% (NPU)" else "$pct%"
@@ -2600,8 +2710,13 @@ fun ApiIntegrationsScreen(
                                 Button(
                                     enabled = urlErr == null && customUrlInput.isNotBlank(),
                                     onClick = {
-                                        vm.setCustomEndpoint(customUrlInput, customKeyInput)
-                                        onToast("Saved Custom HTTPS endpoint")
+                                        val err = EndpointConfig.validateCustomUrl(customUrlInput)
+                                        if (err != null) {
+                                            onToast(err)
+                                        } else {
+                                            vm.setCustomEndpoint(customUrlInput, customKeyInput)
+                                            onToast("Saved Custom HTTPS endpoint")
+                                        }
                                     },
                                 ) {
                                     Text("Save Custom Endpoint")
@@ -2611,13 +2726,19 @@ fun ApiIntegrationsScreen(
                     }
                 }
 
-                // 2d. Hermes APK & Termux Python Snippets
+                // 2d. Hermes APK & Termux Python Snippets (live Bearer key masked by default; opt-in reveal toggle)
                 item {
-                    val hermesSnippet = remember(state.port, state.apiKey, state.telemetry.modelProfile) {
+                    val rawHermesSnippet = remember(state.port, state.apiKey, state.telemetry.modelProfile) {
                         vm.buildHermesConfigSnippet()
                     }
-                    val pythonSnippet = remember(state.port, state.apiKey, state.reasoningEffort, state.telemetry.modelProfile) {
+                    val rawPythonSnippet = remember(state.port, state.apiKey, state.reasoningEffort, state.telemetry.modelProfile) {
                         vm.buildTermuxPythonSnippet()
+                    }
+                    val safeHermesSnippet = remember(rawHermesSnippet, state.apiKey, revealDevApiKeyInSnippets) {
+                        sanitizeDevSnippetForDisplay(rawHermesSnippet, state.apiKey, revealDevApiKeyInSnippets)
+                    }
+                    val safePythonSnippet = remember(rawPythonSnippet, state.apiKey, revealDevApiKeyInSnippets) {
+                        sanitizeDevSnippetForDisplay(rawPythonSnippet, state.apiKey, revealDevApiKeyInSnippets)
                     }
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -2631,25 +2752,51 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    text = hermesSnippet,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(10.dp),
-                                )
+                            if (state.apiKey.isNotBlank()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = if (strings.isArabic) {
+                                            "تضمين مفتاح API الفعلي في المقتطفات"
+                                        } else {
+                                            "Include live API key in snippets"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Switch(
+                                        checked = revealDevApiKeyInSnippets,
+                                        onCheckedChange = { revealDevApiKeyInSnippets = it },
+                                    )
+                                }
+                            }
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = safeHermesSnippet,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                                        modifier = Modifier
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(10.dp),
+                                    )
+                                }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { copyWithToast("Hermes config", hermesSnippet) }) {
+                                OutlinedButton(onClick = { copyWithToast("Hermes config", safeHermesSnippet) }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Copy Hermes")
                                 }
-                                OutlinedButton(onClick = { copyWithToast("Python snippet", pythonSnippet) }) {
+                                OutlinedButton(onClick = { copyWithToast("Python snippet", safePythonSnippet) }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Copy Python")
@@ -2661,6 +2808,8 @@ fun ApiIntegrationsScreen(
 
                 // 2e. API Security, Port & LAN Binding
                 item {
+                    val portNum = portInput.toIntOrNull()
+                    val portInvalid = portInput.isNotBlank() && (portNum == null || portNum !in 1024..65535)
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),
@@ -2680,12 +2829,17 @@ fun ApiIntegrationsScreen(
                                 OutlinedTextField(
                                     value = portInput,
                                     onValueChange = {
-                                        portInput = it.filter { ch -> ch.isDigit() }.take(5)
-                                        vm.setPort(portInput)
+                                        val digits = it.filter { ch -> ch.isDigit() }.take(5)
+                                        portInput = digits
+                                        val parsed = digits.toIntOrNull()
+                                        if (parsed != null && parsed in 1024..65535) {
+                                            vm.setPort(digits)
+                                        }
                                     },
                                     label = { Text("Port") },
+                                    isError = portInvalid,
                                     singleLine = true,
-                                    modifier = Modifier.width(110.dp),
+                                    modifier = Modifier.width(116.dp),
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -2699,6 +2853,13 @@ fun ApiIntegrationsScreen(
                                 Switch(
                                     checked = state.lanEnabled,
                                     onCheckedChange = { vm.setLanEnabled(it) },
+                                )
+                            }
+                            if (portInvalid) {
+                                Text(
+                                    text = "Enter a valid TCP port between 1024 and 65535.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
                                 )
                             }
                             Text(
@@ -2730,40 +2891,6 @@ fun ApiIntegrationsScreen(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-
-                // 2e-2. Optional Custom Web Search Endpoint (SearXNG JSON)
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "Web Search Provider (Optional)",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "Leave blank to use free zero-key DuckDuckGo + Wikipedia. Or point to a private HTTPS SearXNG JSON endpoint.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            OutlinedTextField(
-                                value = customSearchInput,
-                                onValueChange = {
-                                    customSearchInput = it
-                                    vm.setCustomSearchEndpoint(it)
-                                },
-                                label = { Text("Custom SearXNG HTTPS URL") },
-                                placeholder = { Text("https://search.example.com/search", fontSize = 12.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                         }
                     }
                 }
@@ -2806,7 +2933,7 @@ fun ApiIntegrationsScreen(
                                     verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Text(
-                                        text = "Engine Capabilities • ${state.engineCapabilities.engineFamily}",
+                                        text = "Engine Capabilities • ${formatEngineFamilyDiagnostic(state.engineCapabilities.engineFamily)}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
                                     )
@@ -2955,6 +3082,29 @@ fun ApiIntegrationsScreen(
         )
     }
 
+    pendingSettingsMobileDownloadKind?.let { kind ->
+        MobileDataDownloadDialog(
+            sizeLabel = pendingSettingsMobileDownloadSizeLabel,
+            onWaitForWifi = { pendingSettingsMobileDownloadKind = null },
+            onDownloadOnMobileData = {
+                pendingSettingsMobileDownloadKind = null
+                vm.setWifiOnlyDownloads(false)
+                onRequestNotifications()
+                when (kind) {
+                    "swift" -> onToast(vm.downloadMatchingSwiftOverlay())
+                    "turath" -> {
+                        val ok = vm.downloadOptionalCatalogPack(ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
+                        onToast(if (ok) "Downloading Waraqa Turath H=96 Pro…" else "Turath H=96 manifest pending")
+                    }
+                    "reflex" -> {
+                        val ok = vm.downloadOptionalCatalogPack(ModelCatalog.REFLEX_QWEN35_FILENAME)
+                        onToast(if (ok) "Downloading Tier-0 Reflex 0.8B…" else "Reflex pack manifest pending")
+                    }
+                }
+            },
+        )
+    }
+
     if (showAddMemoryDialog || editingMemory != null) {
         val target = editingMemory
         AddEditMemoryDialog(
@@ -2964,7 +3114,7 @@ fun ApiIntegrationsScreen(
             isEdit = target != null,
             onDismiss = {
                 showAddMemoryDialog = false
-                editingMemory = null
+                editingMemoryId = null
             },
             onSave = { cat, content, pinned ->
                 if (target != null) {
@@ -2973,7 +3123,7 @@ fun ApiIntegrationsScreen(
                     vm.addManualMemory(cat, content, pinned)
                 }
                 showAddMemoryDialog = false
-                editingMemory = null
+                editingMemoryId = null
             },
         )
     }
@@ -3007,6 +3157,7 @@ fun ApiIntegrationsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddEditMemoryDialog(
     initialCategory: MemoryCategory,
@@ -3017,25 +3168,25 @@ private fun AddEditMemoryDialog(
     onSave: (MemoryCategory, String, Boolean) -> Unit,
 ) {
     val strings = LocalAppStrings.current
-    var category by remember { mutableStateOf(initialCategory) }
-    var content by remember { mutableStateOf(initialContent) }
-    var pinned by remember { mutableStateOf(initialPinned) }
+    var categoryWire by rememberSaveable(initialCategory.wire) { mutableStateOf(initialCategory.wire) }
+    var content by rememberSaveable(initialContent) { mutableStateOf(initialContent) }
+    var pinned by rememberSaveable(initialPinned) { mutableStateOf(initialPinned) }
+    val category = MemoryCategory.entries.firstOrNull { it.wire == categoryWire } ?: MemoryCategory.RULE
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isEdit) strings.memoryEditDialogTitle else strings.memoryAddDialogTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     MemoryCategory.entries.forEach { cat ->
                         FilterChip(
                             selected = category == cat,
-                            onClick = { category = cat },
+                            onClick = { categoryWire = cat.wire },
                             label = { Text(strings.localizeMemoryCategory(cat), maxLines = 1, softWrap = false) },
                         )
                     }
@@ -3118,3 +3269,19 @@ internal fun formatKernelDiagnosticStatus(rawStatus: String, hasI8mm: Boolean): 
     }
     return rawStatus
 }
+
+internal fun sanitizeDevSnippetForDisplay(
+    rawSnippet: String,
+    liveApiKey: String,
+    revealLiveKey: Boolean,
+): String {
+    if (revealLiveKey || liveApiKey.isBlank()) return rawSnippet
+    return rawSnippet.replace(liveApiKey, LocalApiSnippetBuilder.SAFE_API_KEY_PLACEHOLDER)
+}
+
+internal fun formatEngineFamilyDiagnostic(raw: String): String =
+    if (raw.contains("arm30a-ready", ignoreCase = true)) {
+        "v3.0.1 (V6-B · V5-A/V4 compatible)"
+    } else {
+        raw
+    }

@@ -73,8 +73,8 @@ fun computeAdaptiveSpec(
         isTabletop = isTabletop,
         hasSeparatingHinge = hasSeparatingHinge,
         starterColumns = starterColumns,
-        usePermanentDrawer = isExpanded,
-        useSplitPreview = isExpanded,
+        usePermanentDrawer = isExpanded && !isCompactHeight,
+        useSplitPreview = isExpanded && !isCompactHeight,
     )
 }
 
