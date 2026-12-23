@@ -35,15 +35,18 @@ import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.Q4pcCacheManager
 import com.harmony.qwen4.service.HarmonyImageService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -623,6 +626,10 @@ class HarmonyEngineService : Service() {
             val hadLiveEngine = !attachedExternal && HarmonyNative.safeIsRunning()
             var usedNativeSuspend = false
             var boundConnection: ServiceConnection? = null
+            var boundBinder: IBinder? = null
+            var boundDeathRecipient: IBinder.DeathRecipient? = null
+            var boundRemoteDied: CompletableDeferred<Unit>? = null
+            var workerBound = false
             var resultSuccess = false
             var resultCancelled = false
             var resultPngPath = ""
@@ -743,12 +750,17 @@ class HarmonyEngineService : Service() {
                         Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
                     )
                     if (!boundOk) {
+                        boundConnection = null
                         resultError = "Could not start ephemeral worker service ($targetServiceClass)"
                     } else {
+                        workerBound = true
+                        boundDeathRecipient = deathRecipient
+                        boundRemoteDied = remoteDied
                         val binder = withTimeoutOrNull(10_000L) { connected.await() }
                         if (binder == null) {
                             resultError = "Timed out connecting to ephemeral worker ($workerProcessSuffix)"
                         } else {
+                            boundBinder = binder
                             val remoteMessenger = Messenger(binder)
                             activeImageServiceMessenger = remoteMessenger
                             val req = Message.obtain(null, HarmonyImageService.MSG_GENERATE).apply {
@@ -791,67 +803,112 @@ class HarmonyEngineService : Service() {
                             boundConnection = null
                             val diedViaBinder = withTimeoutOrNull(PID_DEATH_BINDER_TIMEOUT_MS) { remoteDied.await() } != null
                             runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                            boundBinder = null
+                            boundDeathRecipient = null
+                            boundRemoteDied = null
                             if (!diedViaBinder) {
                                 awaitWorkerProcessExit(workerProcessSuffix)
                             }
+                            workerBound = false
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                resultSuccess = false
+                resultCancelled = true
+                if (resultError.isBlank()) {
+                    resultError = "Image generation cancelled"
+                }
+                lease.transitionTo(HardwareLeaseState.CANCELLED)
+                throw ce
             } catch (t: Throwable) {
                 resultSuccess = false
                 resultError = t.message ?: "Ephemeral hardware-lease stage failed"
             } finally {
-                activeImageServiceMessenger = null
-                boundConnection?.let { c -> runCatching { unbindService(c) } }
+                // NonCancellable guarantees `:image` PID exit, `:engine` VTCM resume + delay retries,
+                // state-file cleanup, `imageHandoffInProgress = false`, and result broadcast ALWAYS
+                // run to completion even when `imageHandoffJob` is cancelled mid-handoff.
+                withContext(NonCancellable) {
+                    try {
+                        val pendingRemote = activeImageServiceMessenger
+                        activeImageServiceMessenger = null
+                        if (resultCancelled && pendingRemote != null) {
+                            runCatching { pendingRemote.send(Message.obtain(null, HarmonyImageService.MSG_CANCEL)) }
+                        }
 
-                // Step 6: Deterministically resume `:engine` with 250 ms x 3 VTCM-busy linear backoff
-                if (hadLiveEngine) {
-                    lease.transitionTo(HardwareLeaseState.RESUMING)
-                    recordProcessBreadcrumb("phase=RESUMING_ENGINE")
-                    broadcastImageProgress(jobId, ImageHandoffPhase.RESUMING_ENGINE.wire, steps, steps)
-                    updateNotificationIfChanged(
-                        title = "Resuming Qwen4…",
-                        text = "Restoring conversation state…",
-                        progress = AgentNotificationProgress(currentStep = 0, totalSteps = 0, stageLabel = "Resuming", indeterminate = true),
-                    )
-                    if (usedNativeSuspend) {
-                        var resumed = false
-                        for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
-                            val rRc = HarmonyNative.safeResumeEngine(suspendStatePath)
-                            if (rRc >= 0) {
-                                resumed = true
-                                break
+                        if (boundConnection != null || workerBound) {
+                            lease.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
+                            boundConnection?.let { c -> runCatching { unbindService(c) } }
+                            boundConnection = null
+                            val remoteDiedRef = boundRemoteDied
+                            val diedViaBinder = if (remoteDiedRef != null) {
+                                withTimeoutOrNull(PID_DEATH_BINDER_TIMEOUT_MS) { remoteDiedRef.await() } != null
+                            } else {
+                                false
                             }
-                            delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
+                            boundBinder?.let { b ->
+                                boundDeathRecipient?.let { dr -> runCatching { b.unlinkToDeath(dr, 0) } }
+                            }
+                            boundBinder = null
+                            boundDeathRecipient = null
+                            boundRemoteDied = null
+                            if (!diedViaBinder) {
+                                awaitWorkerProcessExit(workerProcessSuffix)
+                            }
+                            workerBound = false
                         }
-                        if (!resumed) {
-                            lastStartConfig?.let { cfg -> launchEngine(cfg) }
+
+                        // Step 6: Deterministically resume `:engine` with 250 ms x 3 VTCM-busy linear backoff
+                        if (hadLiveEngine) {
+                            lease.transitionTo(HardwareLeaseState.RESUMING)
+                            recordProcessBreadcrumb("phase=RESUMING_ENGINE")
+                            broadcastImageProgress(jobId, ImageHandoffPhase.RESUMING_ENGINE.wire, steps, steps)
+                            updateNotificationIfChanged(
+                                title = "Resuming Qwen4…",
+                                text = "Restoring conversation state…",
+                                progress = AgentNotificationProgress(currentStep = 0, totalSteps = 0, stageLabel = "Resuming", indeterminate = true),
+                            )
+                            if (usedNativeSuspend) {
+                                var resumed = false
+                                for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
+                                    val rRc = HarmonyNative.safeResumeEngine(suspendStatePath)
+                                    if (rRc >= 0) {
+                                        resumed = true
+                                        break
+                                    }
+                                    delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
+                                }
+                                if (!resumed && scope.isActive) {
+                                    lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                                }
+                            } else if (scope.isActive) {
+                                lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                            }
                         }
-                    } else {
-                        lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                    } finally {
+                        if (stateFile != null && stateFile.exists()) {
+                            runCatching { stateFile.delete() }
+                        }
+                        if (isIncognito) {
+                            clearOrphanedSuspendState(cacheDir)
+                        }
+                        lease.resetToIdle()
+                        imageHandoffInProgress = false
+                        broadcastImageResult(
+                            jobId = jobId,
+                            success = resultSuccess,
+                            cancelled = resultCancelled,
+                            outPngPath = resultPngPath,
+                            batchResultsJson = resultBatchJson,
+                            errorMsg = resultError,
+                            elapsedMs = resultElapsedMs,
+                        )
+                        if (!hadLiveEngine && !HarmonyNative.safeIsRunning() && !attachedExternal) {
+                            releaseWakeLock()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
                     }
-                }
-                if (stateFile != null && stateFile.exists()) {
-                    runCatching { stateFile.delete() }
-                }
-                if (isIncognito) {
-                    clearOrphanedSuspendState(cacheDir)
-                }
-                lease.resetToIdle()
-                imageHandoffInProgress = false
-                broadcastImageResult(
-                    jobId = jobId,
-                    success = resultSuccess,
-                    cancelled = resultCancelled,
-                    outPngPath = resultPngPath,
-                    batchResultsJson = resultBatchJson,
-                    errorMsg = resultError,
-                    elapsedMs = resultElapsedMs,
-                )
-                if (!hadLiveEngine && !HarmonyNative.safeIsRunning() && !attachedExternal) {
-                    releaseWakeLock()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
                 }
             }
         }

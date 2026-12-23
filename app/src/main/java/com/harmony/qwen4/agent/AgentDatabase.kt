@@ -136,7 +136,6 @@ class SqliteAgentDatabase(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
-        runCatching { db.execSQL("PRAGMA journal_mode=WAL") }
         runCatching { db.execSQL("PRAGMA synchronous=NORMAL") }
         runCatching { db.execSQL("PRAGMA temp_store=MEMORY") }
         runCatching { db.execSQL("PRAGMA foreign_keys=ON") }
