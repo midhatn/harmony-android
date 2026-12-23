@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -260,6 +261,11 @@ object MarkdownParser {
     }
 }
 
+private const val UNICODE_LRI: Char = '\u2066'
+private const val UNICODE_PDI: Char = '\u2069'
+private val INLINE_MATH_EXPR_RE = Regex("""\d+(?:[.,]\d+)?(?:\s*[+\-−×÷*/=<>^±≈≤≥]\s*\d+(?:[.,]\d+)?)+""")
+private val MATH_OPERATOR_RE = Regex("""[+\-−×÷*/=<>^±≈≤≥\\]""")
+
 fun buildInlineMarkdown(
     raw: String,
     inlineCodeBg: Color,
@@ -271,12 +277,14 @@ fun buildInlineMarkdown(
         var i = 0
         val n = src.length
         while (i < n) {
-            // Inline code: `code`
+            // Inline code: `code` — isolated strictly LTR via Unicode LRI/PDI so equations/JSON never mirror in Arabic RTL
             if (src[i] == '`') {
                 val end = src.indexOf('`', i + 1)
                 if (end > i + 1) {
                     val startOut = length
+                    append(UNICODE_LRI)
                     append(src.substring(i + 1, end))
+                    append(UNICODE_PDI)
                     addStyle(
                         SpanStyle(
                             fontFamily = FontFamily.Monospace,
@@ -291,12 +299,39 @@ fun buildInlineMarkdown(
                     continue
                 }
             }
+            // Inline LaTeX math delimiters \( ... \) or \[ ... \] — isolate strictly LTR
+            if (src[i] == '\\' && i + 1 < n && (src[i + 1] == '(' || src[i + 1] == '[')) {
+                val closeToken = if (src[i + 1] == '(') "\\)" else "\\]"
+                val end = src.indexOf(closeToken, i + 2)
+                if (end > i + 2) {
+                    append(UNICODE_LRI)
+                    append(src.substring(i, end + 2))
+                    append(UNICODE_PDI)
+                    i = end + 2
+                    continue
+                }
+            }
+            // Inline $...$ math span (must contain math operator & no edge whitespace so currency like "$50 and $100" stays untouched)
+            if (src[i] == '$' && i + 1 < n && !src[i + 1].isWhitespace() && src[i + 1] != '$') {
+                val end = src.indexOf('$', i + 1)
+                if (end > i + 1 && !src[end - 1].isWhitespace()) {
+                    val inner = src.substring(i + 1, end)
+                    if (!inner.contains('\n') && MATH_OPERATOR_RE.containsMatchIn(inner)) {
+                        append(UNICODE_LRI)
+                        append(src.substring(i, end + 1))
+                        append(UNICODE_PDI)
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
             // Bold: **text**
             if (i + 1 < n && src[i] == '*' && src[i + 1] == '*') {
                 val end = src.indexOf("**", i + 2)
                 if (end > i + 2) {
                     val startOut = length
-                    append(src.substring(i + 2, end))
+                    val boldInner = src.substring(i + 2, end)
+                    append(isolateBareMathEquationsLtr(boldInner))
                     addStyle(SpanStyle(fontWeight = FontWeight.Bold), startOut, length)
                     i = end + 2
                     continue
@@ -307,9 +342,21 @@ fun buildInlineMarkdown(
                 val end = src.indexOf('*', i + 1)
                 if (end > i + 1 && !src[end - 1].isWhitespace()) {
                     val startOut = length
-                    append(src.substring(i + 1, end))
+                    val italicInner = src.substring(i + 1, end)
+                    append(isolateBareMathEquationsLtr(italicInner))
                     addStyle(SpanStyle(fontStyle = FontStyle.Italic), startOut, length)
                     i = end + 1
+                    continue
+                }
+            }
+            // Bare arithmetic equation (e.g. "17 × 23 = 391") inside RTL prose — isolate strictly LTR
+            if (src[i].isDigit()) {
+                val mathMatch = INLINE_MATH_EXPR_RE.matchAt(src, i)
+                if (mathMatch != null) {
+                    append(UNICODE_LRI)
+                    append(mathMatch.value)
+                    append(UNICODE_PDI)
+                    i = mathMatch.range.last + 1
                     continue
                 }
             }
@@ -318,6 +365,9 @@ fun buildInlineMarkdown(
         }
     }
 }
+
+private fun isolateBareMathEquationsLtr(text: String): String =
+    INLINE_MATH_EXPR_RE.replace(text) { m -> "$UNICODE_LRI${m.value}$UNICODE_PDI" }
 
 /**
  * Draw-phase 500 ms slow-blink cursor dot (2 Hz toggle via `graphicsLayer`, ZERO 120 Hz
@@ -569,9 +619,9 @@ fun MarkdownMessageBody(
                                             }
                                             if (onShareArtifact != null) {
                                                 Surface(
-                                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                                                     shape = RoundedCornerShape(10.dp),
-                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                                     onClick = { onShareArtifact(resolvedArtifact) },
                                                 ) {
                                                     Row(
@@ -595,9 +645,20 @@ fun MarkdownMessageBody(
                                                 }
                                             }
                                             Surface(
-                                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                                color = if (showInlineCode) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                                                },
                                                 shape = RoundedCornerShape(10.dp),
-                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (showInlineCode) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.outline
+                                                    },
+                                                ),
                                                 onClick = { showInlineCode = !showInlineCode },
                                             ) {
                                                 Row(
@@ -608,14 +669,22 @@ fun MarkdownMessageBody(
                                                     Icon(
                                                         Icons.Default.Code,
                                                         contentDescription = strings.codeTabLabel,
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        tint = if (showInlineCode) {
+                                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurface
+                                                        },
                                                         modifier = Modifier.size(13.dp),
                                                     )
                                                     Text(
                                                         text = strings.codeTabLabel,
                                                         fontSize = 11.5.sp,
                                                         fontWeight = FontWeight.Medium,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        color = if (showInlineCode) {
+                                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurface
+                                                        },
                                                     )
                                                 }
                                             }
@@ -660,6 +729,7 @@ fun MarkdownMessageBody(
                                                         fontFamily = FontFamily.Monospace,
                                                         fontSize = 12.sp,
                                                         lineHeight = 17.sp,
+                                                        style = TextStyle(textDirection = TextDirection.Ltr),
                                                         softWrap = false,
                                                         color = codeFg,
                                                     )
@@ -711,6 +781,7 @@ fun MarkdownMessageBody(
                                                 fontFamily = FontFamily.Monospace,
                                                 fontSize = 12.sp,
                                                 lineHeight = 17.sp,
+                                                style = TextStyle(textDirection = TextDirection.Ltr),
                                                 softWrap = false,
                                                 color = codeFg,
                                             )

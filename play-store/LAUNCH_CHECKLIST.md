@@ -61,7 +61,7 @@ Complete every section **before** sending your Closed Testing release for review
   4. Dedicated API Hub & `@me` 11-tool local MCP server showing USB Loopback / opt-in 128-bit token LAN + offline QR code + agent presets
   5. Sandboxed Offline Live Web Preview running an interactive HTML app (`connect-src 'none'`)
   6. Snap & Ask photo preview / Day-One Waraqa Arabic OCR & searchable PDF export + 1-tap quick prompts
-  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 Nano` Apache-2.0 `280.6 MiB` + `Audar-TTS-V1-Flash + NeuCodec` `Q8_0` AudarAI Open License v1.0 / Apache-2.0 `752.4 MiB` with 6 built-in synthetic voices & `178.1 MiB` `SILMA TTS v1 + Vocos` fallback, `0 MB` RAM when closed)
+  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 Nano` Apache-2.0 `280.6 MiB` + `Audar-TTS-V1-Flash + NeuCodec` `Q8_0` AudarAI Open License v1.0 / Apache-2.0 `752.4 MiB` with 6 built-in synthetic voices, `0 MB` RAM when closed)
   8. Settings showing bilingual EN/AR support, Privacy, Permissions & Legal controls
 
 ### Step E — Upload `app-play-release.aab` to **Closed Testing** (NOT Internal Testing!)

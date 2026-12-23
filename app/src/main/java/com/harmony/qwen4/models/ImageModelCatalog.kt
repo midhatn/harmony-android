@@ -119,6 +119,7 @@ object ImageModelCatalog {
         legacyDitFilenames = listOf("flux2_klein_4b_dit_w8g64.q4img"),
         legacyTeFilenames = listOf("qwen3_4b_te_w8g64.q4img"),
         legacyVaeFilenames = listOf("flux2_vae_small_bf16.q4img"),
+        availableForDownload = false,
     )
 
     /**
@@ -151,9 +152,8 @@ object ImageModelCatalog {
 
     /**
      * Archived / BYOM-Only Photo-Edit Add-On (`Apache-2.0`, 8-step Lightning `W4_SVD_R128`):
-     * `firered_edit_11_dit_w4svd128.q4img` (`17,589,579,776 B`) is archived on HF, while the paired
-     * `qwen25vl_7b_te_w4g64.q4img` text encoder is not hosted (`availableForDownload = false` so no
-     * broken download option is shown in UI; local BYOM staging remains supported).
+     * Not hosted on the official HF hub (`availableForDownload = false` so no broken download
+     * option is shown in UI; local BYOM staging remains supported).
      */
     val FIRERED_EDIT_11_PACK = ImageModelPack(
         id = "firered_edit_11_svd128",
@@ -163,11 +163,11 @@ object ImageModelCatalog {
         isDefault = false,
         defaultSteps = 8,
         peakStageRamMb = 5_400L, // Double-buffered 8 MiB O_DIRECT streaming keeps RAM <= 5.4 GB
-        totalDiskBytes = 17_843_875_840L, // Exact archived HF DiT (17,589,579,776 B) + shared WanVAE (254,296,064 B)
+        totalDiskBytes = 17_843_875_840L, // DiT (17,589,579,776 B) + shared WanVAE (254,296,064 B)
         ditFilename = "firered_edit_11_dit_w4svd128.q4img",
         teFilename = "qwen25vl_7b_te_w4g64.q4img",
         vaeFilename = "qwen_wan_vae_bf16.q4img",
-        description = "Archived DiT-only photo-edit pack (Apache-2.0, 16.4 GiB DiT on HF + shared 0.25 GB WanVAE; paired Qwen2.5-VL TE is not hosted — BYOM local staging only).",
+        description = "Archived BYOM photo-edit pack (Apache-2.0, local BYOM staging only — not hosted on official HF hub).",
         tierBadge = "Archived · BYOM Only",
         availableForDownload = false,
     )
@@ -318,44 +318,6 @@ object ImageModelCatalog {
      * functional immediately even before a remote `manifest.json` refresh finishes.
      */
     fun builtInVerifiedArtifactsForPack(pack: ImageModelPack): List<ModelArtifact> = when (pack.id) {
-        FLUX2_KLEIN_4B_PACK.id -> listOf(
-            ModelArtifact(
-                id = "img_flux2_klein_4b_dit_q8row_fwht64",
-                name = "FLUX.2-klein-4B DiT (Q8_ROW+FWHT64 · Apache-2.0)",
-                filename = FLUX2_KLEIN_4B_PACK.ditFilename,
-                role = ModelRole.IMAGE_PACK,
-                sizeBytes = 4_074_659_840L,
-                sha256 = FLUX2_DIT_SHA256,
-                description = "Fast 4-step unified T2I + Multi-Ref Photo Edit DiT (Apache-2.0).",
-            ),
-            ModelArtifact(
-                id = "img_qwen3_4b_te27_q8row_fwht64",
-                name = "Qwen3-4B 27L Text Encoder (Q8_ROW+FWHT64 · Apache-2.0)",
-                filename = FLUX2_KLEIN_4B_PACK.teFilename,
-                role = ModelRole.IMAGE_PACK,
-                sizeBytes = 3_507_154_944L,
-                sha256 = FLUX2_TE_SHA256,
-                description = "Qwen3-4B 27-layer text encoder for FLUX.2-klein-4B (Apache-2.0).",
-            ),
-            ModelArtifact(
-                id = "img_vae_flux2_small_bf16",
-                name = "FLUX.2 Small VAE (BF16 · Apache-2.0)",
-                filename = FLUX2_KLEIN_4B_PACK.vaeFilename,
-                role = ModelRole.IMAGE_PACK,
-                sizeBytes = 125_419_520L,
-                sha256 = FLUX2_VAE_SHA256,
-                description = "Compact lossless BF16 VAE for FLUX.2-klein-4B (Apache-2.0).",
-            ),
-            ModelArtifact(
-                id = "img_flux2_qwen3_tokenizer",
-                name = "FLUX.2 Qwen3 ByteLevel BPE Tokenizer (Apache-2.0)",
-                filename = FLUX2_KLEIN_4B_PACK.tokenizerFilename,
-                role = ModelRole.IMAGE_PACK,
-                sizeBytes = 11_422_654L,
-                sha256 = FLUX2_TOK_SHA256,
-                description = "ByteLevel BPE tokenizer for FLUX.2-klein-4B (Apache-2.0).",
-            ),
-        )
         MING_IMAGE_02_PACK.id -> listOf(
             ModelArtifact(
                 id = "img_ming_02_dit_fp8",

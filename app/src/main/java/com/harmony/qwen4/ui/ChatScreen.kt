@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +27,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,6 +64,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -129,6 +133,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -163,8 +168,10 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -177,6 +184,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -391,6 +400,11 @@ fun ChatScreen(
         }
     }
 
+    // Predictive-back for tablet/foldable split-pane artifact preview
+    BackHandler(enabled = adaptive.useSplitPreview && state.activeArtifact != null) {
+        vm.closeArtifact()
+    }
+
     // Intent-aware auto-scroll: yields immediately if user scrolls upward during streaming
     val canScrollForward by remember { derivedStateOf { listState.canScrollForward } }
     LaunchedEffect(listState.isScrollInProgress, canScrollForward) {
@@ -406,7 +420,7 @@ fun ChatScreen(
         state.messages.lastOrNull()?.reasoning?.length,
     ) {
         if (stickToBottom && state.messages.isNotEmpty()) {
-            listState.scrollToItem(state.messages.lastIndex)
+            listState.scrollToItem(state.messages.lastIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
 
@@ -1983,6 +1997,7 @@ private fun AnswerStyleSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -3531,6 +3546,7 @@ private fun DrawerFooterNavRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChatMessageCard(
     msg: ChatMessage,
@@ -3835,21 +3851,26 @@ private fun ChatMessageCard(
                         )
                     }
                     if (showTools) {
-                        msg.toolCalls.forEach { tc ->
-                            val formatted = remember(tc.arguments) { ToolCallFormatter.formatSafe(tc.arguments) }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = if (formatted.isValidJson) tc.name else "${tc.name} (raw view)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary,
-                            )
-                            Text(
-                                text = formatted.text,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                msg.toolCalls.forEach { tc ->
+                                    val formatted = remember(tc.arguments) { ToolCallFormatter.formatSafe(tc.arguments) }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = if (formatted.isValidJson) tc.name else "${tc.name} (raw view)",
+                                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
+                                        color = MaterialTheme.colorScheme.secondary,
+                                    )
+                                    Text(
+                                        text = formatted.text,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        style = TextStyle(textDirection = TextDirection.Ltr),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -3928,74 +3949,96 @@ private fun ChatMessageCard(
             }
         }
 
-        // Low-opacity clean action row (Copy / Listen / Retry / Share / Flag + opt-in tok/s)
+        // Low-opacity clean action row (Copy / Listen / Retry / Branch / Share / Flag + opt-in tok/s)
+        // Each IconButton enforces >= 48dp touch target for WCAG 2.2 / Material 3 accessibility.
         if (!isStreaming && !msg.redacted) {
             val actionTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                verticalArrangement = Arrangement.Center,
             ) {
                 if (msg.content.isNotBlank()) {
-                    IconButton(onClick = { onCopy(msg.content) }, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = { onCopy(msg.content) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.ContentCopy,
                             contentDescription = "Copy",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    IconButton(onClick = onToggleSpeak, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = onToggleSpeak,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
                             contentDescription = if (isSpeaking) "Stop reading aloud" else "Read aloud",
                             tint = if (isSpeaking) MaterialTheme.colorScheme.primary else actionTint,
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
                 if (!isGeneratingAny) {
-                    IconButton(onClick = onRegenerate, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = onRegenerate,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.Refresh,
                             contentDescription = "Retry",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    IconButton(onClick = onFork, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = onFork,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.AutoMirrored.Filled.AltRoute,
                             contentDescription = "Branch conversation here",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
                 if (msg.content.isNotBlank()) {
-                    IconButton(onClick = { onShare(msg.content) }, modifier = Modifier.size(30.dp)) {
+                    IconButton(
+                        onClick = { onShare(msg.content) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.Share,
                             contentDescription = "Share",
                             tint = actionTint,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
-                IconButton(onClick = onFlag, modifier = Modifier.size(30.dp)) {
+                IconButton(
+                    onClick = onFlag,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
                     Icon(
                         Icons.Default.Flag,
                         contentDescription = "Flag output",
                         tint = if (msg.flagged) MaterialTheme.colorScheme.error else actionTint,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 if (showPerformanceStats && msg.tokPerSec != null) {
-                    Spacer(Modifier.weight(1f))
                     Text(
                         text = String.format("%.1f tok/s", msg.tokPerSec),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .padding(start = 6.dp),
                     )
                 }
             }
@@ -4481,6 +4524,22 @@ internal fun RenameConversationDialog(
     )
 }
 
+internal fun clampLightboxPanOffset(
+    offsetX: Float,
+    offsetY: Float,
+    scale: Float,
+    containerWidthPx: Int,
+    containerHeightPx: Int,
+): Offset {
+    if (scale <= 1.01f || containerWidthPx <= 0 || containerHeightPx <= 0) return Offset.Zero
+    val maxX = (containerWidthPx * (scale - 1f)) / 2f
+    val maxY = (containerHeightPx * (scale - 1f)) / 2f
+    return Offset(
+        x = offsetX.coerceIn(-maxX, maxX),
+        y = offsetY.coerceIn(-maxY, maxY),
+    )
+}
+
 @Composable
 private fun PhotoLightboxDialog(
     refOrDataUri: String,
@@ -4493,11 +4552,19 @@ private fun PhotoLightboxDialog(
     val context = LocalContext.current
     val strings = LocalAppStrings.current
     val scope = rememberCoroutineScope()
-    val fullImage by produceState<ImageBitmap?>(initialValue = null, key1 = refOrDataUri) {
-        value = MediaCache.loadFullBitmapAsync(context, refOrDataUri)?.asImageBitmap()
+    var isLoading by remember(refOrDataUri) { mutableStateOf(true) }
+    var fullImage by remember(refOrDataUri) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(refOrDataUri) {
+        isLoading = true
+        fullImage = null
+        fullImage = runCatching {
+            MediaCache.loadFullBitmapAsync(context, refOrDataUri)?.asImageBitmap()
+        }.getOrNull()
+        isLoading = false
     }
     var scale by remember(refOrDataUri) { mutableFloatStateOf(1f) }
     var offset by remember(refOrDataUri) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember(refOrDataUri) { mutableStateOf(IntSize.Zero) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -4510,7 +4577,8 @@ private fun PhotoLightboxDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xF5000000))
-                .safeDrawingPadding(),
+                .safeDrawingPadding()
+                .onSizeChanged { containerSize = it },
         ) {
             val bmp = fullImage
             if (bmp != null) {
@@ -4524,11 +4592,13 @@ private fun PhotoLightboxDialog(
                             detectTransformGestures { _, pan, zoom, _ ->
                                 val nextScale = (scale * zoom).coerceIn(1f, 4f)
                                 scale = nextScale
-                                offset = if (nextScale > 1.01f) {
-                                    Offset(offset.x + pan.x, offset.y + pan.y)
-                                } else {
-                                    Offset.Zero
-                                }
+                                offset = clampLightboxPanOffset(
+                                    offsetX = offset.x + pan.x,
+                                    offsetY = offset.y + pan.y,
+                                    scale = nextScale,
+                                    containerWidthPx = containerSize.width,
+                                    containerHeightPx = containerSize.height,
+                                )
                             }
                         }
                         .pointerInput(refOrDataUri) {
@@ -4551,13 +4621,37 @@ private fun PhotoLightboxDialog(
                             translationY = offset.y
                         },
                 )
-            } else {
+            } else if (isLoading) {
                 Text(
-                    text = "Loading photo…",
+                    text = if (strings.isArabic) "جارٍ تحميل الصورة…" else "Loading photo…",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color(0xFF94A3B8),
                     modifier = Modifier.align(Alignment.Center),
                 )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BrokenImage,
+                        contentDescription = null,
+                        tint = Color(0xFF94A3B8),
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Text(
+                        text = if (strings.isArabic) "تعذر تحميل الصورة" else "Unable to load photo",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFE2E8F0),
+                        textAlign = TextAlign.Center,
+                    )
+                    OutlinedButton(onClick = onDismiss) {
+                        Text(strings.closeLabel, color = Color.White)
+                    }
+                }
             }
 
             Row(
@@ -4675,7 +4769,10 @@ private fun FlagOutputDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isImageReport) strings.imageGen.reportImageDialogTitle else "Report AI Response") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
                     text = "Flags are saved privately on your device with zero uploads.",
                     style = MaterialTheme.typography.bodySmall,

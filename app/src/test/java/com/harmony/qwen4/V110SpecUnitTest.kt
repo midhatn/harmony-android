@@ -132,12 +132,10 @@ class V110SpecUnitTest {
         assertEquals(listOf(fast), ImageModelCatalog.legacyCompatPacks)
         assertEquals(listOf(ImageModelCatalog.FIRERED_EDIT_11_PACK), ImageModelCatalog.extraPacks)
 
+        // FLUX.2-klein-4B retired from HF downloads (local BYOM discovery preserved)
+        assertFalse(fast.availableForDownload)
         val fastArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(fast)
-        assertEquals(4, fastArts.size)
-        assertEquals(fast.totalDiskBytes, fastArts.sumOf { it.sizeBytes })
-        assertTrue(fastArts.all { it.sha256.length == 64 })
-        assertEquals(ImageModelCatalog.FLUX2_DIT_SHA256, fastArts.first { it.filename == fast.ditFilename }.sha256)
-        assertEquals(ImageModelCatalog.FLUX2_TOK_SHA256, fastArts.first { it.filename == fast.tokenizerFilename }.sha256)
+        assertTrue(fastArts.isEmpty())
 
         val studioArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(studio)
         assertEquals(4, studioArts.size)

@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.PriorityQueue
@@ -80,33 +82,50 @@ class Qwen4PriorityArbiter {
         priority: AgentPriority,
         block: suspend (priorityHeader: String) -> T,
     ): T {
-        if (priority == AgentPriority.P0_FOREGROUND) foregroundWaiters.incrementAndGet()
-        val waiter: Waiter? = mutex.withLock {
-            if (!busy) {
-                busy = true
-                null
-            } else {
-                Waiter(priority, seqGen.getAndIncrement(), CompletableDeferred()).also { queue.add(it) }
-            }
-        }
+        val isForeground = priority == AgentPriority.P0_FOREGROUND
+        if (isForeground) foregroundWaiters.incrementAndGet()
+        var acquired = false
         try {
+            val waiter: Waiter? = mutex.withLock {
+                if (!busy) {
+                    busy = true
+                    acquired = true
+                    null
+                } else {
+                    Waiter(priority, seqGen.getAndIncrement(), CompletableDeferred()).also { queue.add(it) }
+                }
+            }
             if (waiter != null) {
                 try {
                     waiter.gate.await()
+                    acquired = true
                 } catch (c: CancellationException) {
-                    mutex.withLock { queue.remove(waiter) }
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            val removedFromQueue = queue.remove(waiter)
+                            if (!removedFromQueue) {
+                                // Holder concurrently dequeued & handed off the slot to this waiter:
+                                // mark acquired so finally transfers/releases the slot cleanly.
+                                acquired = true
+                            }
+                        }
+                    }
                     throw c
                 }
             }
             return block(priorityHeaderFor(priority))
         } finally {
-            if (priority == AgentPriority.P0_FOREGROUND) foregroundWaiters.decrementAndGet()
-            mutex.withLock {
-                val next = queue.poll()
-                if (next != null) {
-                    next.gate.complete(Unit)
-                } else {
-                    busy = false
+            if (isForeground) foregroundWaiters.decrementAndGet()
+            if (acquired) {
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        val next = queue.poll()
+                        if (next != null) {
+                            next.gate.complete(Unit)
+                        } else {
+                            busy = false
+                        }
+                    }
                 }
             }
         }
@@ -1054,6 +1073,26 @@ class ParallelAgentOrchestrator(
         store.appendEvent("global", "KILL_SWITCH_ALL", AgentLane.TIER0_REFLEX, "Cancelled ${ids.size} agent(s)", now)
         publishSnapshot()
         return ids.size
+    }
+
+    /**
+     * Cancels all active agent runs and permanently purges persisted/ephemeral agent history
+     * and recovery checkpoints (wired to user "Clear all local chats & data" privacy wipe).
+     */
+    fun clearAllPersistedRuns() {
+        val ids = activeJobs.keys.toList()
+        for (id in ids) {
+            activeJobs.remove(id)?.cancel()
+            taskMetaForeground.remove(id)
+        }
+        resumableStepRunners.clear()
+        intentionallyPausedTaskIds.clear()
+        webViewWorker?.cancelAll()
+        reflexEngine?.cancel()
+        resolvePendingWebApproval(false)
+        store.purgeAllPersistedState()
+        AgentRecoverySettings.deleteRecoverySnapshot(recoveryCheckpointFile)
+        publishSnapshot()
     }
 
     fun resolvePendingWebApproval(approved: Boolean) {

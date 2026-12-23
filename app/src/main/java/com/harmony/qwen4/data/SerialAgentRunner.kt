@@ -68,6 +68,17 @@ object SerialAgentRunner {
         return sdf.format(Date(nowMs))
     }
 
+    fun formatCount(count: Int, singular: String, plural: String): String =
+        if (count == 1) "1 $singular" else "$count $plural"
+
+    fun formatPlannedQueriesTitle(queryCount: Int): String =
+        "Planned ${formatCount(queryCount, "query", "queries")}"
+
+    fun formatReadPagesProgress(readCount: Int, totalCount: Int, providerLabel: String): String {
+        val unit = if (readCount == 1 && totalCount == 1) "page" else "pages"
+        return "Read $readCount/$totalCount $unit ($providerLabel)"
+    }
+
     /**
      * Extracts 1..`maxQueries` focused search queries from the Planner agent's output,
      * falling back deterministically to the user's prompt if the output is empty or unusable.
@@ -319,14 +330,17 @@ object SerialAgentRunner {
         val provLabel = outcome.activeProvider.ifBlank { WebResearchEngine.PROVIDER_DUCKDUCKGO }
         steps[0] = steps[0].copy(
             title = if (rawSources.isNotEmpty()) {
-                "Found ${rawSources.size} sources ($provLabel)"
+                "Found ${formatCount(rawSources.size, "source", "sources")} ($provLabel)"
             } else {
                 outcome.errorMessage.ifBlank { "No live web results" }
             },
             detail = outcome.notice.ifBlank { rawSources.joinToString(" · ") { it.domain }.take(80) },
             status = if (rawSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
-        steps[1] = steps[1].copy(status = AgentStepStatus.RUNNING, detail = "Reading ${minOf(4, rawSources.size)} pages…")
+        steps[1] = steps[1].copy(
+            status = AgentStepStatus.RUNNING,
+            detail = "Reading ${formatCount(minOf(4, rawSources.size), "page", "pages")}…",
+        )
         onStepsUpdate(steps.toList(), rawSources)
 
         val allowExtract = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank()
@@ -344,7 +358,7 @@ object SerialAgentRunner {
             emptyList()
         }
         steps[1] = steps[1].copy(
-            title = "Read ${fetched.size} pages ($provLabel)",
+            title = "Read ${formatCount(fetched.size, "page", "pages")} ($provLabel)",
             detail = fetched.joinToString(", ") { it.domain }.take(80),
             status = if (fetched.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
@@ -360,7 +374,13 @@ object SerialAgentRunner {
             providerError = outcome.errorMessage,
         )
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
-        val summary = String.format("Searched %d sources (%s) · %.1fs", fetched.size, provLabel, elapsedSec)
+        val summary = String.format(
+            Locale.US,
+            "Searched %s (%s) · %.1fs",
+            formatCount(fetched.size, "source", "sources"),
+            provLabel,
+            elapsedSec,
+        )
         return PreparedAgentTurn(
             wireMessages = wire,
             sources = fetched,
@@ -411,7 +431,7 @@ object SerialAgentRunner {
         }
         val subQueries = parseSubQueriesFromPlan(rawPlan, fallbackPrompt = userPrompt, maxQueries = 3)
         steps[0] = steps[0].copy(
-            title = "Planned ${subQueries.size} queries",
+            title = formatPlannedQueriesTitle(subQueries.size),
             detail = subQueries.joinToString(" | ").take(90),
             status = AgentStepStatus.DONE,
         )
@@ -443,14 +463,17 @@ object SerialAgentRunner {
 
         steps[1] = steps[1].copy(
             title = if (uniqueSources.isNotEmpty()) {
-                "Found ${uniqueSources.size} unique sources ($provLabel)"
+                "Found ${formatCount(uniqueSources.size, "unique source", "unique sources")} ($provLabel)"
             } else {
                 errMsg.ifBlank { "No live web results" }
             },
             detail = notice.ifBlank { uniqueSources.joinToString(" · ") { it.domain }.take(90) },
             status = if (uniqueSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
-        steps[2] = steps[2].copy(status = AgentStepStatus.RUNNING, detail = "Reading ${minOf(5, uniqueSources.size)} pages…")
+        steps[2] = steps[2].copy(
+            status = AgentStepStatus.RUNNING,
+            detail = "Reading ${formatCount(minOf(5, uniqueSources.size), "page", "pages")}…",
+        )
         onStepsUpdate(steps.toList(), uniqueSources)
 
         // Step 3: Parallel page reader + automatic Tavily Extract fallback for JS-heavy pages
@@ -469,7 +492,7 @@ object SerialAgentRunner {
             emptyList()
         }
         steps[2] = steps[2].copy(
-            title = "Read ${readSources.size}/${uniqueSources.size} pages ($provLabel)",
+            title = formatReadPagesProgress(readSources.size, uniqueSources.size, provLabel),
             detail = readSources.joinToString(", ") { it.domain }.take(90),
             status = if (readSources.isNotEmpty()) AgentStepStatus.DONE else AgentStepStatus.FAILED,
         )
@@ -485,7 +508,13 @@ object SerialAgentRunner {
             providerError = errMsg,
         )
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
-        val summary = String.format("Researched %d sources (%s) · %.1fs", readSources.size, provLabel, elapsedSec)
+        val summary = String.format(
+            Locale.US,
+            "Researched %s (%s) · %.1fs",
+            formatCount(readSources.size, "source", "sources"),
+            provLabel,
+            elapsedSec,
+        )
         return PreparedAgentTurn(
             wireMessages = wire,
             sources = readSources,
@@ -577,7 +606,7 @@ object SerialAgentRunner {
             if (idx >= 0) {
                 steps[idx] = steps[idx].copy(
                     title = if (groundingSources.isNotEmpty()) {
-                        "Web-Grounded ($activeProvider) · ${groundingSources.size} sources"
+                        "Web-Grounded ($activeProvider) · ${formatCount(groundingSources.size, "source", "sources")}"
                     } else {
                         "Web-Grounded ($activeProvider) · Offline fallback"
                     },
@@ -619,7 +648,7 @@ object SerialAgentRunner {
         if (bIdx >= 0) {
             steps[bIdx] = steps[bIdx].copy(
                 title = "Builder · Draft complete",
-                detail = "${draft.length} chars drafted",
+                detail = "${formatCount(draft.length, "char", "chars")} drafted",
                 status = AgentStepStatus.DONE,
             )
         }
@@ -649,13 +678,14 @@ object SerialAgentRunner {
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
         val summary = if (webSearchAllowed && allSources.isNotEmpty()) {
             String.format(
-                "Agent Team · Web-Grounded (%s) · %d sources · %.1fs",
+                Locale.US,
+                "Agent Team · Web-Grounded (%s) · %s · %.1fs",
                 activeProvider.ifBlank { WebResearchEngine.PROVIDER_DUCKDUCKGO },
-                allSources.size,
+                formatCount(allSources.size, "source", "sources"),
                 elapsedSec,
             )
         } else {
-            String.format("Agent Team (Offline) · 3 steps · %.1fs", elapsedSec)
+            String.format(Locale.US, "Agent Team (Offline) · 3 steps · %.1fs", elapsedSec)
         }
         return PreparedAgentTurn(
             wireMessages = criticWire,
@@ -711,7 +741,7 @@ object SerialAgentRunner {
         )
         val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.1)
         val summary = if (source != null) {
-            String.format("Read %s%s · %.1fs", source.domain, provSuffix, elapsedSec)
+            String.format(Locale.US, "Read %s%s · %.1fs", source.domain, provSuffix, elapsedSec)
         } else {
             "Link unreachable"
         }
@@ -741,7 +771,7 @@ object SerialAgentRunner {
             execute = { bb, sink ->
                 sink.onProgress(bb.userPrompt.take(72), 0.35f, null)
                 bb.sources = searchSources(bb.userPrompt)
-                sink.onProgress("${bb.sources.size} sources", 1.0f, null)
+                sink.onProgress(formatCount(bb.sources.size, "source", "sources"), 1.0f, null)
                 StageDirective.Continue
             },
         ),
@@ -799,7 +829,7 @@ object SerialAgentRunner {
                 val queries = parseSubQueriesFromPlan(bb.planText, bb.userPrompt, maxQueries = 3)
                 sink.onProgress(queries.joinToString(" · ").take(80), 0.4f, null)
                 bb.sources = searchQueries(queries)
-                sink.onProgress("${bb.sources.size} sources", 1.0f, null)
+                sink.onProgress(formatCount(bb.sources.size, "source", "sources"), 1.0f, null)
                 StageDirective.Continue
             },
         ),
@@ -914,7 +944,7 @@ object SerialAgentRunner {
             execute = { bb, sink ->
                 val queries = parseSubQueriesFromPlan(bb.planText, bb.userPrompt, maxQueries = 3)
                 bb.sources = searchQueries(queries)
-                sink.onProgress("${bb.sources.size} sources", 1.0f, null)
+                sink.onProgress(formatCount(bb.sources.size, "source", "sources"), 1.0f, null)
                 StageDirective.Continue
             },
         ),

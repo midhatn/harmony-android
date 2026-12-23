@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ocr
 
+import android.os.Build
+import android.system.Os
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.Locale
 
 @Immutable
 data class WaraqaLineBox(
@@ -143,6 +147,12 @@ object WaraqaNativeBridge {
     const val RC_UNSUPPORTED_SYMBOL: Int = -1002
     const val RC_EXCEPTION: Int = -1003
     const val RC_INVALID_ARGS: Int = -1004
+    const val UNSUPPORTED_ISA_MESSAGE: String =
+        "Offline Waraqa OCR requires an ARM64 CPU with dotprod/i8mm support on this device"
+
+    private val hostSimdSupported: Boolean by lazy {
+        hasRequiredSimdExtensions(readProcCpuInfo(), detectHostPrimaryAbi())
+    }
 
     @Volatile
     private var loadAttempted: Boolean = false
@@ -152,6 +162,67 @@ object WaraqaNativeBridge {
 
     @Volatile
     private var loadErrorMsg: String = ""
+
+    private fun isArm64Abi(abi: String): Boolean = when (abi.trim().lowercase(Locale.US)) {
+        "arm64-v8a", "aarch64", "arm64" -> true
+        else -> false
+    }
+
+    internal fun resolveEffectiveHostAbi(
+        buildPrimaryAbi: String?,
+        unameMachine: String?,
+        jvmOsArch: String?,
+    ): String {
+        val build = buildPrimaryAbi?.trim().orEmpty()
+        val uname = unameMachine?.trim().orEmpty()
+        if (build.isNotEmpty() && !isArm64Abi(build)) return build
+        if (uname.isNotEmpty() && !isArm64Abi(uname)) return uname
+        if (build.isNotEmpty()) return build
+        if (uname.isNotEmpty()) return uname
+        return jvmOsArch?.trim().orEmpty()
+    }
+
+    /**
+     * Pure JVM-testable ARM64 CPU ISA gate for `libharmony_ocr_engine.so`, which requires both
+     * ARMv8.2-A DotProd (`asimddp` / `SDOT`) and ARMv8.6-A Int8 Matrix Multiply (`i8mm`).
+     *
+     * Fails closed (`false`) on non-ARM64 ABIs, x86/Berberis translated environments lacking ARM
+     * `Features` lines, empty/unreadable `/proc/cpuinfo`, or any CPU core missing `asimddp` or
+     * `i8mm` — preventing in-process `SIGILL` crashes.
+     */
+    fun hasRequiredSimdExtensions(cpuInfoText: String, abi: String): Boolean {
+        if (!isArm64Abi(abi)) return false
+        if (cpuInfoText.isBlank()) return false
+        var foundFeaturesLine = false
+        for (rawLine in cpuInfoText.lineSequence()) {
+            val colonIdx = rawLine.indexOf(':')
+            if (colonIdx <= 0) continue
+            val key = rawLine.substring(0, colonIdx).trim()
+            if (!key.equals("Features", ignoreCase = true)) continue
+            foundFeaturesLine = true
+            val tokens = rawLine.substring(colonIdx + 1)
+                .trim()
+                .split(Regex("\\s+"))
+                .mapTo(HashSet()) { it.lowercase(Locale.US) }
+            if ("asimddp" !in tokens || "i8mm" !in tokens) {
+                return false
+            }
+        }
+        return foundFeaturesLine
+    }
+
+    private fun readProcCpuInfo(): String = runCatching {
+        File("/proc/cpuinfo").takeIf { it.isFile && it.canRead() }?.readText(Charsets.UTF_8).orEmpty()
+    }.getOrDefault("")
+
+    internal fun detectHostPrimaryAbi(): String {
+        val buildPrimary = runCatching { Build.SUPPORTED_ABIS?.firstOrNull() }.getOrNull()
+        val unameMachine = runCatching { Os.uname()?.machine }.getOrNull()
+        val jvmOsArch = runCatching { System.getProperty("os.arch") }.getOrNull()
+        return resolveEffectiveHostAbi(buildPrimary, unameMachine, jvmOsArch)
+    }
+
+    fun isHostCpuSimdSupported(): Boolean = hostSimdSupported
 
     val isNativeAvailable: Boolean
         get() {
@@ -168,7 +239,12 @@ object WaraqaNativeBridge {
     @Synchronized
     private fun ensureLoaded() {
         if (loadAttempted) return
-        loadAttempted = true
+        if (!isHostCpuSimdSupported()) {
+            loadedOk = false
+            loadErrorMsg = UNSUPPORTED_ISA_MESSAGE
+            loadAttempted = true
+            return
+        }
         try {
             System.loadLibrary(NATIVE_LIB_NAME)
             loadedOk = true
@@ -176,6 +252,8 @@ object WaraqaNativeBridge {
         } catch (t: Throwable) {
             loadedOk = false
             loadErrorMsg = t.message ?: t.javaClass.simpleName
+        } finally {
+            loadAttempted = true
         }
     }
 

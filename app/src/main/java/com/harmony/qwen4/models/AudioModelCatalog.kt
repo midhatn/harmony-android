@@ -126,6 +126,7 @@ object AudioModelCatalog {
     const val BYOM_COHERE_CUSTOM_FILENAME: String = "cohere_transcribe_2_byom.q4aud"
     const val BYOM_AUDAR_CUSTOM_FILENAME: String = "audar_tts_v1_flash_neucodec_byom.q4aud"
     const val LEGACY_QWEN3_ASR_06B_FILENAME: String = "qwen3_asr_06b_q4.q4aud"
+    const val LEGACY_SILMA_TTS_Q8_FILENAME: String = "silma_tts_v1_vocos_q8.q4aud"
     const val LEGACY_SILMA_TTS_FILENAME: String = "silma_tts_v1_vocos24k_q8.q4aud"
 
     val ACCEPTED_ASR_KINDS: Set<AudioModelKind> = setOf(
@@ -187,27 +188,6 @@ object AudioModelCatalog {
     )
 
     /**
-     * Accepted ultra-compact TTS fallback (`model_kind = 2`, verified `186,738,368 B` / `178.1 MiB` `.q4aud`):
-     * `SILMA TTS v1` (`Apache-2.0`) + `Vocos 24 kHz` (`MIT`).
-     */
-    val SILMA_TTS_V1_VOCOS_PACK = AudioModelPack(
-        id = "silma_tts_v1_vocos_q4aud",
-        kind = AudioModelKind.SILMA_TTS_V1_VOCOS,
-        displayName = "Voice Mouth Fallback: SILMA TTS v1 + Vocos (178 MiB)",
-        licenseSpdx = "Apache-2.0 / MIT",
-        commercialAllowed = true,
-        filename = "silma_tts_v1_vocos_q8.q4aud",
-        sizeBytes = SILMA_TTS_VERIFIED_SIZE_BYTES,
-        expectedSha256 = SILMA_TTS_VERIFIED_SHA256,
-        sampleRateHz = 24_000,
-        supportsArabic = true,
-        supportsEnglish = true,
-        supportsTashkeel = true,
-        description = "Ultra-compact offline Arabic (with Tashkeel) & English neural speech synthesis fallback via Vocos 24 kHz (Apache-2.0 / MIT, 178.1 MiB verified).",
-        recommended = false,
-    )
-
-    /**
      * Optional `16 GB` Pro Pack (`AUD-03`): `Cohere Transcribe 2.0 (2B)` (`Apache-2.0`,
      * `model_kind = 3`, exact verified `1,279,792,000 B` = `1,220.50 MiB`, pinned SHA-256,
      * live SM8850 certified `3.15x` RT EN / `5.47x` RT AR, `recommended = false`,
@@ -252,12 +232,11 @@ object AudioModelCatalog {
         COHERE_TRANSCRIBE_2_2B_PRO_PACK,
     )
 
-    /** All recognized audio packs including optional 16 GB Pro 2B and ultra-compact `SILMA TTS v1 + Vocos` fallback. */
+    /** All official HF audio packs (flagship Nano + Audar Q8 + optional 16 GB Pro 2B; legacy SILMA retired to local BYOM). */
     val ALL_KNOWN_PACKS: List<AudioModelPack> = listOf(
         COHERE_TRANSCRIBE_2_NANO_PACK,
         AUDAR_TTS_V1_FLASH_NEUCODEC_PACK,
         COHERE_TRANSCRIBE_2_2B_PRO_PACK,
-        SILMA_TTS_V1_VOCOS_PACK,
     )
 
     fun audioModelsDir(context: Context): File = File(context.noBackupFilesDir, AUDIO_MODELS_SUBDIR)
@@ -464,7 +443,7 @@ object AudioModelCatalog {
         val ttsCandidates = linkedSetOf(
             File(audioDir, AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename),
             File(audioDir, BYOM_AUDAR_CUSTOM_FILENAME),
-            File(audioDir, SILMA_TTS_V1_VOCOS_PACK.filename),
+            File(audioDir, LEGACY_SILMA_TTS_Q8_FILENAME),
             File(audioDir, LEGACY_SILMA_TTS_FILENAME),
         ).apply { addAll(extraQ4audFiles) }
 

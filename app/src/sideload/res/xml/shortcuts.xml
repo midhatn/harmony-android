@@ -4,7 +4,7 @@
     <shortcut
         android:shortcutId="new_chat"
         android:enabled="true"
-        android:icon="@drawable/ic_tile_harmony"
+        android:icon="@drawable/ic_shortcut_harmony"
         android:shortcutShortLabel="@string/shortcut_new_chat_short"
         android:shortcutLongLabel="@string/shortcut_new_chat_long">
         <intent
@@ -16,7 +16,7 @@
     <shortcut
         android:shortcutId="photo_qa"
         android:enabled="true"
-        android:icon="@drawable/ic_tile_harmony"
+        android:icon="@drawable/ic_shortcut_harmony"
         android:shortcutShortLabel="@string/shortcut_photo_qa_short"
         android:shortcutLongLabel="@string/shortcut_photo_qa_long">
         <intent
@@ -28,7 +28,7 @@
     <shortcut
         android:shortcutId="toggle_api"
         android:enabled="true"
-        android:icon="@drawable/ic_tile_harmony"
+        android:icon="@drawable/ic_shortcut_harmony"
         android:shortcutShortLabel="@string/shortcut_toggle_api_short"
         android:shortcutLongLabel="@string/shortcut_toggle_api_long">
         <intent
