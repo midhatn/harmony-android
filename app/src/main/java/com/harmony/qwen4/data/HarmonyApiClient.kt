@@ -326,6 +326,8 @@ class HarmonyApiClient {
         draftAdaptive: Boolean = false,
         draftTree: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
         priorityHeader: String? = null,
+        toolsJson: JSONArray? = null,
+        stopSequences: List<String> = emptyList(),
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -351,6 +353,8 @@ class HarmonyApiClient {
                 draftAdaptive = draftAdaptive,
                 draftTree = draftTree,
                 includeHarmonyExtensions = endpoint.mode == EndpointMode.LOCAL_NPU,
+                toolsJson = toolsJson,
+                stopSequences = stopSequences,
             )
             val reqBuilder = Request.Builder()
                 .url(endpoint.chatCompletionsUrl)
@@ -544,6 +548,8 @@ class HarmonyApiClient {
             draftAdaptive: Boolean = false,
             draftTree: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
             includeHarmonyExtensions: Boolean = true,
+            toolsJson: JSONArray? = null,
+            stopSequences: List<String> = emptyList(),
         ): String {
             val msgsArr = JSONArray()
             for (m in messages) {
@@ -623,6 +629,18 @@ class HarmonyApiClient {
                     // and omit reasoning_effort when "off" / "none".
                     if (normalizedEffort.isNotEmpty() && normalizedEffort != "off" && normalizedEffort != "none") {
                         put("reasoning_effort", normalizedEffort)
+                    }
+                }
+                if (toolsJson != null && toolsJson.length() > 0) {
+                    put("tools", toolsJson)
+                }
+                if (stopSequences.isNotEmpty()) {
+                    val stopArr = JSONArray()
+                    for (s in stopSequences) {
+                        if (s.isNotEmpty()) stopArr.put(s)
+                    }
+                    if (stopArr.length() > 0) {
+                        put("stop", stopArr)
                     }
                 }
                 if (includeLogprobs) {

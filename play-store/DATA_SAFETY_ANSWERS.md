@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Console — Data Safety Questionnaire Answers (`v3.0.0`)
+# Google Play Console — Data Safety Questionnaire Answers (`v3.0.1`)
 
-Use these exact, 100% truthful answers when filling out **App content -> Data safety** in Google Play Console for **`com.harmony.qwen4` (`v3.0.0`, `versionCode = 16`)**.
+Use these exact, 100% truthful answers when filling out **App content -> Data safety** in Google Play Console for **`com.harmony.qwen4` (`v3.0.1`, `versionCode = 17`)**.
 
 **Live Privacy Policy URL to paste in Play Console -> App content -> Privacy policy:**  
 `https://github.com/midhatn/harmony-android/blob/main/play-store/PRIVACY_POLICY.md` *(verify it returns HTTP 200 publicly before submitting; if GitHub Pages is enabled, you may alternatively use your public GitHub Pages URL for this exact policy).*
@@ -21,15 +21,15 @@ Use these exact, 100% truthful answers when filling out **App content -> Data sa
 
 ---
 
-## 2. Exact Android Manifest Permissions Audit (`play` Flavor — `v3.0.0`, `PLAY_PERMS=11`, `FORBIDDEN_PERMS_COUNT=0`)
+## 2. Exact Android Manifest Permissions Audit (`play` Flavor — `v3.0.1`, `PLAY_PERMS=11`, `FORBIDDEN_PERMS_COUNT=0`)
 
 | Permission | Status in `play` `.aab` | Purpose |
 | :--- | :--- | :--- |
-| `INTERNET` | Declared | One-time HTTPS open-weight downloads (`~39.4 GiB` All-In-One Day-1 suite or individual packs), optional opt-in Web Research, optional Custom HTTPS endpoint, local API Hub & `@me` MCP (`127.0.0.1` default / opt-in LAN) |
+| `INTERNET` | Declared | One-time HTTPS open-weight downloads (`~23.4 GiB` Day-1 Core suite + optional on-demand `16.05 GiB` Image Studio or Pro packs), optional opt-in Web Research, optional Custom HTTPS endpoint, local API Hub & `@me` MCP (`127.0.0.1` default / opt-in LAN) |
 | `ACCESS_NETWORK_STATE` | Declared | Enforces Wi-Fi-first warnings & Wi-Fi-only model downloads when enabled by user |
 | `FOREGROUND_SERVICE` | Declared | Keeps user-initiated local AI engine / image lease / API Hub alive with visible persistent notification |
 | `FOREGROUND_SERVICE_SPECIAL_USE` | Declared | User-initiated on-device LLM inference, local image generation coordination, and local OpenAI-compatible API Hub (`PROPERTY_SPECIAL_USE_FGS_SUBTYPE` declared verbatim) |
-| `RUN_USER_INITIATED_JOBS` | Declared | Android 14–16 User-Initiated Data Transfer (`UIDT`) via `ModelTransferJobService` for resumable multi-GB downloads (`~39.4 GiB` / `42.3 GB` All-In-One Day-1 Q4 suite: `22.0 GiB` Core Brain + `16.1 GiB` Image Studio + `1.0 GiB` Voice + `0.4 GiB` Reflex/OCR Pro; or `~49.3 GiB` I8 option) |
+| `RUN_USER_INITIATED_JOBS` | Declared | Android 14–16 User-Initiated Data Transfer (`UIDT`) via `ModelTransferJobService` for resumable multi-GB downloads (`~23.4 GiB` / `25.1 GB` Day-1 Core Q4 suite: `22.0 GiB` Core Brain + `1.0 GiB` Voice + `0.4 GiB` Reflex/OCR Pro; plus lazy on-demand `16.05 GiB` `Ming-Image-0.2-Design` Image Studio) |
 | `POST_NOTIFICATIONS` | Declared (contextual opt-in) | Shows download progress & active local engine Stop control (requested only when user taps Download/Start) |
 | `WAKE_LOCK` | Declared | Prevents mid-chunk interruption during user-initiated downloads, active generation, or user-toggled API Hub keep-awake (released immediately on stop/idle) |
 | `RECORD_AUDIO` | Declared (runtime opt-in, foreground-only) | Enables 100% on-device Full-Duplex Barge-In inside `LiveVoiceDialog` (matched `16 kHz / 16 kHz` hardware AEC/NS and prominent disclosure before prompting); released immediately on `ON_STOP`/screen lock/Hang Up; falls back to zero-perm `RecognizerIntent` if declined; **No audio data collected or shared** |

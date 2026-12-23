@@ -4862,6 +4862,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
         val convTitle = state.activeConversationTitle
         val clearCompaction = state.compactedUpToSeq >= targetSeq
+        val supersededIds = state.messages.subList(idx, state.messages.size).map { it.id }.toSet()
         val lastUser = prefix.lastOrNull()?.takeIf { it.role == "user" }
         val priorMessagesBeforeUser = if (lastUser != null) prefix.dropLast(1) else prefix
         val priorGenRef = priorMessagesBeforeUser
@@ -4892,6 +4893,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching {
                         historyStore.deleteMessagesFromSeq(convId, targetSeq)
+                        localLscSearch.deleteByIds(supersededIds)
                         if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
                     }
                 }
@@ -4956,6 +4958,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.IO) {
                     runCatching {
                         historyStore.deleteMessagesFromSeq(convId, targetSeq)
+                        localLscSearch.deleteByIds(supersededIds)
                         if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
                     }
                 }
@@ -4982,6 +4985,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val idx = state.messages.indexOfFirst { it.id == userMessageId && it.role == "user" }
         if (idx < 0) return
         val oldMsg = state.messages[idx]
+        val supersededIds = state.messages.subList(idx, state.messages.size).map { it.id }.toSet()
         // Clear pre-edit recalled context & web search sources so stale context never leaks into the edited prompt.
         val editedUser = oldMsg.copy(
             content = trimmed,
@@ -5014,6 +5018,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.IO) {
                     runCatching {
                         historyStore.deleteMessagesFromSeq(convId, editedUser.seq)
+                        localLscSearch.deleteByIds(supersededIds)
                         if (clearCompaction) historyStore.saveCompaction(convId, "", -1)
                     }
                 }
@@ -5395,6 +5400,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     ""
                 }
+                val mcpOpenAiTools = if (mcpSystemPrompt.isNotBlank()) {
+                    mcpToolBridge.buildOpenAiToolsJson().takeIf { it.length() > 0 }
+                } else {
+                    null
+                }
+                val mcpHallucinatedResultStops = if (mcpSystemPrompt.isNotBlank()) {
+                    listOf("<function_results>", "<tool_response>")
+                } else {
+                    emptyList()
+                }
                 if (mcpSystemPrompt.isNotBlank()) {
                     val mutableWire = finalWireMsgs.toMutableList()
                     val sysIdx = mutableWire.indexOfFirst { it.role == "system" }
@@ -5444,6 +5459,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     includeLogprobs = state.rsiPreset.enableLogprobs,
                     draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                     draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
+                    toolsJson = mcpOpenAiTools,
+                    stopSequences = mcpHallucinatedResultStops,
                 ).collect { ev ->
                     val now = SystemClock.elapsedRealtime()
                     when (ev) {
@@ -5662,6 +5679,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             includeLogprobs = false,
                             draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                             draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
+                            toolsJson = mcpOpenAiTools,
+                            stopSequences = mcpHallucinatedResultStops,
                         ).collect { ev ->
                             val now2 = SystemClock.elapsedRealtime()
                             when (ev) {
