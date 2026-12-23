@@ -42,15 +42,22 @@ object HarmonyImageNative {
 
     fun ensureLoaded(): Boolean {
         if (isNativeLoaded) return true
-        if (loadAttempted.compareAndSet(false, true)) {
-            try {
-                System.loadLibrary("harmony_image_engine")
-                isNativeLoaded = true
-                nativeLoadError = null
-            } catch (t: Throwable) {
-                isNativeLoaded = false
-                nativeLoadError = "${t::class.java.simpleName}: ${t.message ?: "image engine library unavailable"}"
-            }
+        if (loadAttempted.get()) return isNativeLoaded
+        return ensureLoadedSynchronized()
+    }
+
+    @Synchronized
+    private fun ensureLoadedSynchronized(): Boolean {
+        if (loadAttempted.get()) return isNativeLoaded
+        try {
+            System.loadLibrary("harmony_image_engine")
+            isNativeLoaded = true
+            nativeLoadError = null
+        } catch (t: Throwable) {
+            isNativeLoaded = false
+            nativeLoadError = "${t::class.java.simpleName}: ${t.message ?: "image engine library unavailable"}"
+        } finally {
+            loadAttempted.set(true)
         }
         return isNativeLoaded
     }

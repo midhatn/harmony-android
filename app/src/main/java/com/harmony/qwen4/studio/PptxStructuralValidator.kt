@@ -6,6 +6,7 @@ package com.harmony.qwen4.studio
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.DocumentBuilderFactory
@@ -45,6 +46,10 @@ object PptxStructuralValidator {
 
     private val REQUIRED_PARTS = setOf("[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml")
     private const val FULL_CANVAS_FOREGROUND_THRESHOLD = 0.95
+    const val MAX_ZIP_ENTRIES: Int = 512
+    const val MAX_TOTAL_UNCOMPRESSED_BYTES: Long = 64L * 1024L * 1024L
+    const val MAX_SINGLE_ENTRY_BYTES: Long = 32L * 1024L * 1024L
+    private val XML_DOCTYPE_OR_ENTITY_RE = Regex("""(?is)<!\s*(?:DOCTYPE|ENTITY)\b""")
 
     fun validateFile(
         pptxFile: File,
@@ -83,11 +88,32 @@ object PptxStructuralValidator {
         val errors = mutableListOf<String>()
         val entries = linkedMapOf<String, ByteArray>()
         try {
+            var entryCount = 0
+            var totalUncompressed = 0L
+            val buf = ByteArray(16 * 1024)
             ZipInputStream(ByteArrayInputStream(pptxBytes)).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > MAX_ZIP_ENTRIES) {
+                        throw IllegalArgumentException("ZIP package exceeds maximum entry count ($MAX_ZIP_ENTRIES)")
+                    }
                     if (!entry.isDirectory) {
-                        entries[entry.name] = zis.readBytes()
+                        val baos = ByteArrayOutputStream()
+                        var entryBytes = 0L
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            entryBytes += n.toLong()
+                            totalUncompressed += n.toLong()
+                            if (entryBytes > MAX_SINGLE_ENTRY_BYTES || totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                                throw IllegalArgumentException(
+                                    "ZIP package exceeds safe decompressed size cap (${MAX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024)} MiB)",
+                                )
+                            }
+                            baos.write(buf, 0, n)
+                        }
+                        entries[entry.name] = baos.toByteArray()
                     }
                     zis.closeEntry()
                 }
@@ -109,12 +135,18 @@ object PptxStructuralValidator {
             errors += "Missing required parts: ${missing.joinToString(", ")}"
         }
 
-        val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val dbf = createHardenedDocumentBuilderFactory()
         val parsedXml = linkedMapOf<String, Document>()
         for (name in entries.keys.sorted()) {
             if (!name.endsWith(".xml") && !name.endsWith(".rels")) continue
+            val xmlBytes = entries.getValue(name)
+            val xmlSample = decodeXmlForSecurityPreScan(xmlBytes)
+            if (XML_DOCTYPE_OR_ENTITY_RE.containsMatchIn(xmlSample)) {
+                errors += "Unsafe XML DOCTYPE/ENTITY declaration rejected in $name"
+                continue
+            }
             try {
-                val doc = dbf.newDocumentBuilder().parse(ByteArrayInputStream(entries.getValue(name)))
+                val doc = dbf.newDocumentBuilder().parse(ByteArrayInputStream(xmlBytes))
                 parsedXml[name] = doc
             } catch (t: Throwable) {
                 errors += "Malformed XML $name: ${t.message ?: t.javaClass.simpleName}"
@@ -233,6 +265,28 @@ object PptxStructuralValidator {
             totalImages = totalImages,
             sizeBytes = pptxBytes.size.toLong(),
         )
+    }
+
+    private fun createHardenedDocumentBuilderFactory(): DocumentBuilderFactory =
+        DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            isExpandEntityReferences = false
+            runCatching { isXIncludeAware = false }
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        }
+
+    private fun decodeXmlForSecurityPreScan(bytes: ByteArray): String {
+        val charset = when {
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            bytes.size >= 4 && bytes[0] == 0x00.toByte() && bytes[1] == '<'.code.toByte() -> Charsets.UTF_16BE
+            bytes.size >= 4 && bytes[0] == '<'.code.toByte() && bytes[1] == 0x00.toByte() -> Charsets.UTF_16LE
+            else -> Charsets.UTF_8
+        }
+        return String(bytes, 0, minOf(bytes.size, 64 * 1024), charset)
     }
 
     private fun isFullCanvasExtent(spPr: Element?, slideArea: Double): Boolean {

@@ -77,7 +77,8 @@ class BatteryAndShutdownCheckpointGuard(
 
         // Critical battery (<= 5% unplugged): final atomic flush + graceful pause + suspend heavy inference!
         if (pct <= CRITICAL_BATTERY_THRESHOLD_PCT) {
-            val pausedCount = if (prev.phase != BatteryGuardPhase.CRITICAL_PAUSED) {
+            val isTransitionToCritical = prev.phase != BatteryGuardPhase.CRITICAL_PAUSED
+            val pausedCount = if (isTransitionToCritical) {
                 val paused = if (canPersist) {
                     onFlushKvSessionCheckpoint()
                     onPauseActiveLanes(AgentPauseReason.BATTERY_CRITICAL)
@@ -89,6 +90,7 @@ class BatteryAndShutdownCheckpointGuard(
             } else {
                 prev.pausedAgentCount
             }
+            val flushedAt = if (isTransitionToCritical && canPersist) now else prev.lastCheckpointFlushedAtMs
             val next = BatteryGuardStatus(
                 phase = BatteryGuardPhase.CRITICAL_PAUSED,
                 batteryPercent = pct,
@@ -103,7 +105,7 @@ class BatteryAndShutdownCheckpointGuard(
                 } else {
                     "بطارية حرجة ($pct%) — تم إيقاف الاستدلال الثقيل مؤقتاً لحماية الجهاز"
                 },
-                lastCheckpointFlushedAtMs = if (canPersist) now else prev.lastCheckpointFlushedAtMs,
+                lastCheckpointFlushedAtMs = flushedAt,
                 pausedAgentCount = pausedCount,
             )
             statusRef.set(next)

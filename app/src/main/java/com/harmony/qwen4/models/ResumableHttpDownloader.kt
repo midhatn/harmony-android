@@ -14,6 +14,8 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -34,6 +36,7 @@ object ResumableHttpDownloader {
     const val DEFAULT_MAX_STREAMS: Int = 8
     private const val MAX_REDIRECT_HOPS: Int = 10
     private const val IO_BUF_BYTES: Int = 512 * 1024
+    private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
 
     private fun buildParallelClient(): OkHttpClient {
         val dispatcher = Dispatcher().apply {
@@ -106,9 +109,12 @@ object ResumableHttpDownloader {
             }
 
             fun save(metaFile: File, meta: ChunkMeta) {
-                val tmp = File(metaFile.parentFile, "${metaFile.name}.tmp")
-                tmp.writeText(meta.toJson())
-                if (metaFile.exists()) metaFile.delete()
+                val tmp = File(metaFile.parentFile, "${metaFile.name}.${UUID.randomUUID()}.tmp")
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(meta.toJson().toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
                 if (!tmp.renameTo(metaFile)) {
                     tmp.copyTo(metaFile, overwrite = true)
                     tmp.delete()
@@ -233,15 +239,30 @@ object ResumableHttpDownloader {
         return try {
             targetDir.mkdirs()
             val sf = StatFs(targetDir.absolutePath)
+            val total = sf.totalBytes
             val avail = sf.availableBytes
+            if (total <= 0L && avail <= 0L) {
+                // Default stub StatFs in local JVM unit tests returns (0, 0); fall back to Java File.usableSpace
+                val usable = targetDir.usableSpace
+                if (usable <= 0L) return true
+                return StoragePreflight.checkDownloadSpace(
+                    requiredBytes = requiredRemainingBytes,
+                    alreadyDownloadedBytes = 0L,
+                    availableBytes = usable,
+                    headroomBytes = marginBytes,
+                ).ok
+            }
+            if (avail <= 0L) return false
             StoragePreflight.checkDownloadSpace(
                 requiredBytes = requiredRemainingBytes,
                 alreadyDownloadedBytes = 0L,
                 availableBytes = avail,
                 headroomBytes = marginBytes,
             ).ok
-        } catch (_: Throwable) {
-            true
+        } catch (t: Throwable) {
+            // Only bypass in local JVM unit tests where android.os.StatFs is not mocked
+            val msg = t.message.orEmpty()
+            msg.contains("not mocked", ignoreCase = true)
         }
     }
 
@@ -420,22 +441,30 @@ object ResumableHttpDownloader {
         // Load or initialize persistent 32 MiB chunk completion bitmap
         val existingMeta = ChunkMeta.load(metaFile)
         val completedSet = mutableSetOf<Int>()
-        if (existingMeta != null &&
+        val resumingExisting = existingMeta != null &&
             existingMeta.totalBytes == totalBytes &&
             existingMeta.chunkSize == chunkSizeBytes &&
             partFile.isFile &&
             partFile.length() == totalBytes
-        ) {
-            completedSet.addAll(existingMeta.completedChunks.filter { it in chunks.indices })
-        } else {
-            val needBytes = (totalBytes - (if (partFile.isFile) partFile.length() else 0L)).coerceAtLeast(0L)
-            if (needBytes > 0L && !hasSufficientFreeSpace(parent, needBytes)) {
-                return Result(
-                    success = false,
-                    destFile = destFile,
-                    error = "Insufficient free F2FS storage for ${destFile.name} (${totalBytes / (1024 * 1024)} MiB needed).",
-                )
-            }
+        if (resumingExisting) {
+            completedSet.addAll(existingMeta!!.completedChunks.filter { it in chunks.indices })
+        }
+
+        // Sparse .part files created via RandomAccessFile.setLength() report logical length == totalBytes
+        // with ~0 physical blocks allocated for uncompleted chunks; always preflight physical space for
+        // the exact sum of uncompleted chunks on BOTH fresh and resumed downloads!
+        val remainingPhysicalBytes = chunks
+            .filter { it.index !in completedSet }
+            .sumOf { it.length }
+            .coerceAtLeast(0L)
+        if (remainingPhysicalBytes > 0L && !hasSufficientFreeSpace(parent, remainingPhysicalBytes)) {
+            return Result(
+                success = false,
+                destFile = destFile,
+                error = "Insufficient free F2FS storage for ${destFile.name} (${remainingPhysicalBytes / (1024 * 1024)} MiB remaining needed).",
+            )
+        }
+        if (!resumingExisting) {
             RandomAccessFile(partFile, "rw").use { raf ->
                 raf.setLength(totalBytes)
             }
@@ -556,7 +585,10 @@ object ResumableHttpDownloader {
                                         body.byteStream().use { ins ->
                                             while (remaining > 0L) {
                                                 if (isCancelled()) {
-                                                    totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                    if (chunkBytesCommitted > 0L) {
+                                                        totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                        chunkBytesCommitted = 0L
+                                                    }
                                                     return@use
                                                 }
                                                 val want = minOf(buf.size.toLong(), remaining).toInt()
@@ -576,7 +608,10 @@ object ResumableHttpDownloader {
                                             return@use
                                         }
                                         if (remaining != 0L) {
-                                            totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                            if (chunkBytesCommitted > 0L) {
+                                                totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                chunkBytesCommitted = 0L
+                                            }
                                             throw IllegalStateException("Short read on chunk ${chunk.index} ($remaining B short)")
                                         }
                                         chunkOk = true
@@ -584,6 +619,7 @@ object ResumableHttpDownloader {
                                 } catch (t: Throwable) {
                                     if (chunkBytesCommitted > 0L && !chunkOk) {
                                         totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                        chunkBytesCommitted = 0L
                                     }
                                     if (attempts >= 5 && !isCancelled()) {
                                         fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
@@ -767,7 +803,7 @@ object ResumableHttpDownloader {
         )
     }
 
-    private fun finalizeAndVerify(
+    internal fun finalizeAndVerify(
         partFile: File,
         metaFile: File,
         destFile: File,
@@ -777,7 +813,20 @@ object ResumableHttpDownloader {
         chunksDownloaded: Int,
     ): Result {
         val actualSha = computeSha256(partFile)
-        val normExpected = expectedSha256.trim().lowercase()
+        val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
+        // Fail closed on any malformed/truncated non-blank expected SHA-256 (e.g. 63 chars or non-hex)
+        if (normExpected.isNotEmpty() && !SHA256_HEX_64_RE.matches(normExpected)) {
+            partFile.delete()
+            if (metaFile.exists()) metaFile.delete()
+            return Result(
+                success = false,
+                destFile = destFile,
+                sha256 = actualSha,
+                error = "Malformed expected SHA-256 for ${destFile.name} (must be 64 hex chars).",
+                usedUrl = usedUrl,
+                parallelUsed = parallelUsed,
+            )
+        }
         if (normExpected.length == 64 && actualSha != normExpected) {
             partFile.delete()
             if (metaFile.exists()) metaFile.delete()
@@ -791,10 +840,12 @@ object ResumableHttpDownloader {
             )
         }
 
-        if (destFile.exists()) destFile.delete()
         if (!partFile.renameTo(destFile)) {
-            partFile.copyTo(destFile, overwrite = true)
-            partFile.delete()
+            if (destFile.exists()) destFile.delete()
+            if (!partFile.renameTo(destFile)) {
+                partFile.copyTo(destFile, overwrite = true)
+                partFile.delete()
+            }
         }
         if (metaFile.exists()) metaFile.delete()
         return Result(

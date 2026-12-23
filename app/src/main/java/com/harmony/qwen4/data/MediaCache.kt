@@ -133,31 +133,52 @@ object MediaCache {
             val filename = hashFilenameForBytes(pngBytes, extension = "png")
             if (isIncognito) {
                 val target = File(incognitoGenDir(context), filename)
-                val tmp = File(target.parentFile, "$filename.tmp")
-                tmp.writeBytes(pngBytes)
-                if (!tmp.renameTo(target)) {
-                    target.writeBytes(pngBytes)
+                val tmp = File(target.parentFile, "$filename.${UUID.randomUUID()}.tmp")
+                try {
+                    tmp.writeBytes(pngBytes)
+                    if (!tmp.renameTo(target)) {
+                        target.writeBytes(pngBytes)
+                        runCatching { tmp.delete() }
+                    }
+                } catch (t: Throwable) {
                     runCatching { tmp.delete() }
+                    throw t
                 }
                 return@withContext "$INCOGNITO_REF_PREFIX$filename"
             }
 
             val fullFile = File(mediaDir(context), filename)
             if (!fullFile.exists() || fullFile.length() == 0L) {
-                val tmp = File(fullFile.parentFile, "$filename.tmp")
-                tmp.writeBytes(pngBytes)
-                if (!tmp.renameTo(fullFile)) {
-                    fullFile.writeBytes(pngBytes)
+                val tmp = File(fullFile.parentFile, "$filename.${UUID.randomUUID()}.tmp")
+                try {
+                    tmp.writeBytes(pngBytes)
+                    if (!tmp.renameTo(fullFile)) {
+                        fullFile.writeBytes(pngBytes)
+                        runCatching { tmp.delete() }
+                    }
+                } catch (t: Throwable) {
                     runCatching { tmp.delete() }
+                    throw t
                 }
             }
             val thumbFile = File(thumbsDir(context), filename)
             if (!thumbFile.exists() || thumbFile.length() == 0L) {
-                val thumbBmp = decodeSampledBytes(pngBytes, thumbMaxDim, useRgb565 = true)
+                // Preserve alpha channel on PNG thumbnails so transparent RGBA stickers don't turn black (#132)
+                val thumbBmp = decodeSampledBytes(pngBytes, thumbMaxDim, useRgb565 = false)
                 if (thumbBmp != null) {
                     val baos = ByteArrayOutputStream()
                     thumbBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
-                    thumbFile.writeBytes(baos.toByteArray())
+                    val tmpThumb = File(thumbFile.parentFile, "$filename.${UUID.randomUUID()}.thumb.tmp")
+                    try {
+                        tmpThumb.writeBytes(baos.toByteArray())
+                        if (!tmpThumb.renameTo(thumbFile)) {
+                            thumbFile.writeBytes(baos.toByteArray())
+                            runCatching { tmpThumb.delete() }
+                        }
+                    } catch (t: Throwable) {
+                        runCatching { tmpThumb.delete() }
+                        throw t
+                    }
                     thumbCache.put(cacheKey(filename, thumbMaxDim), thumbBmp)
                 }
             }
@@ -269,11 +290,16 @@ object MediaCache {
             File(filesDir, MEDIA_DIR).apply { mkdirs() }
         }
         val target = File(targetDir, filename)
-        val tmp = File(targetDir, "$filename.tmp")
-        tmp.writeBytes(pngBytes)
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(pngBytes)
+        val tmp = File(targetDir, "$filename.${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeBytes(pngBytes)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(pngBytes)
+                runCatching { tmp.delete() }
+            }
+        } catch (t: Throwable) {
             runCatching { tmp.delete() }
+            throw t
         }
         return if (isIncognito) "$INCOGNITO_REF_PREFIX$filename" else filename
     }
@@ -296,11 +322,16 @@ object MediaCache {
                 val filename = hashFilenameForBytes(rawBytes)
                 val fullFile = File(mediaDir(context), filename)
                 if (!fullFile.exists() || fullFile.length() == 0L) {
-                    val tmp = File(fullFile.parentFile, "$filename.tmp")
-                    tmp.writeBytes(rawBytes)
-                    if (!tmp.renameTo(fullFile)) {
-                        fullFile.writeBytes(rawBytes)
+                    val tmp = File(fullFile.parentFile, "$filename.${UUID.randomUUID()}.tmp")
+                    try {
+                        tmp.writeBytes(rawBytes)
+                        if (!tmp.renameTo(fullFile)) {
+                            fullFile.writeBytes(rawBytes)
+                            runCatching { tmp.delete() }
+                        }
+                    } catch (t: Throwable) {
                         runCatching { tmp.delete() }
+                        throw t
                     }
                 }
                 val thumbFile = File(thumbsDir(context), filename)
@@ -358,11 +389,11 @@ object MediaCache {
                 } else if (isSafeMediaRef(refOrDataUri)) {
                     val thumbFile = resolveThumbFile(context, refOrDataUri)
                     if (thumbFile != null && thumbFile.isFile && thumbFile.length() > 0L) {
-                        decodeSampledFile(thumbFile, maxDim, useRgb565 = true)
+                        decodeSampledFile(thumbFile, maxDim, useRgb565 = !isPngRef(refOrDataUri))
                     } else {
                         val fullFile = resolveFullFile(context, refOrDataUri)
                         if (fullFile != null && fullFile.isFile && fullFile.length() > 0L) {
-                            decodeSampledFile(fullFile, maxDim, useRgb565 = true)
+                            decodeSampledFile(fullFile, maxDim, useRgb565 = !isPngRef(refOrDataUri))
                         } else {
                             null
                         }
@@ -505,15 +536,27 @@ object MediaCache {
     }
 
     /**
-     * Removes all temporary export files from `<cacheDir>/exports/` (called on Incognito exit
-     * and 1-Tap Clear All Local Data).
+     * Pure directory-level recursive wipe for `<cacheDir>/exports/` (including nested
+     * `exports/studio/` PPTX and ZIP artifacts, `#132`).
+     */
+    fun clearExportCacheInDir(cacheDir: File): Int {
+        val dir = File(cacheDir, EXPORTS_DIR)
+        if (!dir.isDirectory) return 0
+        var removed = 0
+        dir.walkBottomUp().forEach { f ->
+            if (f != dir && runCatching { f.delete() }.getOrDefault(false)) {
+                removed++
+            }
+        }
+        return removed
+    }
+
+    /**
+     * Removes all temporary export files and subdirectories (including `exports/studio/`) from
+     * `<cacheDir>/exports/` (called on Incognito exit and 1-Tap Clear All Local Data).
      */
     fun clearExportCache(context: Context) {
-        val dir = File(context.cacheDir, EXPORTS_DIR)
-        if (!dir.isDirectory) return
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile) runCatching { f.delete() }
-        }
+        clearExportCacheInDir(context.cacheDir)
     }
 
     private fun pruneOlderThan(dir: File, maxAgeMs: Long) {

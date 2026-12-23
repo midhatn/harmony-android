@@ -58,8 +58,15 @@ object WaraqaVisionGrounder {
         return count
     }
 
+    private val GROUNDING_TAG_INJECTION_RE = Regex(
+        """\[/?Verified\s+Offline\s+Arabic\s+OCR[^\]]*]""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun buildGroundingBlock(extractedText: String): String {
-        val clean = extractedText.trim()
+        val clean = GROUNDING_TAG_INJECTION_RE.replace(extractedText.trim()) { match ->
+            match.value.replace('[', '(').replace(']', ')')
+        }.trim()
         if (clean.isEmpty()) return ""
         return "$GROUNDING_OPEN_TAG\n$clean\n$GROUNDING_CLOSE_TAG"
     }
@@ -164,14 +171,20 @@ object WaraqaVisionGrounder {
                 "## ص $imgNum — Image $imgNum\n${dec.extractedText}"
             }
         }
+        val totalLines = passed.sumOf { it.second.lineCount }
+        val weightedMeanConf = if (totalLines > 0) {
+            (passed.sumOf { it.second.meanConfidence.toDouble() * it.second.lineCount.toDouble() } / totalLines.toDouble()).toFloat()
+        } else {
+            passed.map { it.second.meanConfidence }.average().toFloat()
+        }
         return GroundingDecision(
             triggered = true,
             groundingBlock = buildGroundingBlock(combinedText),
             extractedText = combinedText,
             arabicCharCount = passed.sumOf { it.second.arabicCharCount },
-            meanConfidence = passed.map { it.second.meanConfidence }.average().toFloat(),
+            meanConfidence = weightedMeanConf,
             elapsedMs = totalElapsed,
-            lineCount = passed.sumOf { it.second.lineCount },
+            lineCount = totalLines,
             skipReason = "",
         )
     }

@@ -167,7 +167,12 @@ object UiAssetCropper {
                         blockers += "Duplicate asset slot name '$cleanSlot'"
                         continue
                     }
-                    if (sourcePixels.size < canvasWidth * canvasHeight) {
+                    val expectedPixels = if (canvasWidth > 0 && canvasHeight > 0) {
+                        canvasWidth.toLong() * canvasHeight.toLong()
+                    } else {
+                        -1L
+                    }
+                    if (expectedPixels <= 0L || sourcePixels.size.toLong() < expectedPixels) {
                         blockers += "Source image buffer too small to crop slot '$cleanSlot'"
                         continue
                     }

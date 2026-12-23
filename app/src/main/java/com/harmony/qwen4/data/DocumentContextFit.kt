@@ -30,11 +30,16 @@ object DocumentContextFit {
     const val HIGH_RAM_THRESHOLD_MB: Long = 14_500L
     const val MID_RAM_THRESHOLD_MB: Long = 10_500L
 
+    /**
+     * Fails closed to the safe 16K context ceiling when physical RAM telemetry is unavailable
+     * (`memTotalMb <= 0L`) so low-RAM devices never OOM (`#137`).
+     */
     fun deviceSafeMaxContext(
         memTotalMb: Long,
         streamingKvEnabled: Boolean = false,
     ): Int = when {
-        memTotalMb >= HIGH_RAM_THRESHOLD_MB || memTotalMb <= 0L ->
+        memTotalMb <= 0L -> 16_384
+        memTotalMb >= HIGH_RAM_THRESHOLD_MB ->
             if (streamingKvEnabled) 131_072 else 65_536
         memTotalMb >= MID_RAM_THRESHOLD_MB ->
             if (streamingKvEnabled) 65_536 else 32_768

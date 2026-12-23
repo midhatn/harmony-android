@@ -577,15 +577,10 @@ class ForensicAuditP0FixesUnitTest {
             // Full-Duplex Bilingual Voice (2)
             ModelCatalog.AUDIO_COHERE_NANO_FILENAME,
             ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME,
-            // Image Generation & Editing Studio (4)
-            ModelCatalog.IMG_MING_DIT_FILENAME,
-            ModelCatalog.IMG_MING_TE_FILENAME,
-            ModelCatalog.IMG_WAN_VAE_FILENAME,
-            ModelCatalog.IMG_MING_TOKENIZER_FILENAME,
-            // Arabic OCR Pro (1 + bundled APK Waraqa v1)
+            // Arabic OCR Pro (1 + bundled APK Waraqa v1) — Image Studio (4 files, 16.05 GiB) is lazy on-demand in v3.0.1!
             ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME,
         )
-        assertEquals(14, bundle.size)
+        assertEquals(10, bundle.size)
         assertEquals(expectedBuiltIn, names)
         assertTrue(bundle.all { it.sha256.length == 64 && it.sizeBytes > 0L })
 
@@ -595,9 +590,10 @@ class ForensicAuditP0FixesUnitTest {
         assertFalse(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME in names)
         assertFalse(ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME in names)
         assertFalse(ModelCatalog.ENGRAM_I8_FILENAME in names)
+        assertFalse(ModelCatalog.IMG_MING_DIT_FILENAME in names)
         assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
         assertTrue(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
-        assertTrue(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
+        assertFalse(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
         assertTrue(com.harmony.qwen4.ui.HarmonyUiState().neuralVoiceTtsEnabled)
 
         // Role typing & mergeBuiltInDayOneDefaults resilience against older minimal manifests

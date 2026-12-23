@@ -119,18 +119,22 @@ object Android16NotificationProgressCompat {
             val segCtor = segmentClass.getDeclaredConstructor(Int::class.javaPrimitiveType)
             val segSetColor = segmentClass.getMethod("setColor", Int::class.javaPrimitiveType)
 
-            val segments = buildSegments(progress.currentStep, progress.totalSteps).map { spec ->
-                val seg = segCtor.newInstance(spec.length)
-                segSetColor.invoke(seg, spec.colorArgb)
-                seg
-            }
-            styleClass.getMethod("setProgressSegments", List::class.java).invoke(styleInstance, segments)
-            styleClass.getMethod("setStyledByProgress", Boolean::class.javaPrimitiveType).invoke(styleInstance, true)
             if (progress.indeterminate) {
                 styleClass.getMethod("setProgressIndeterminate", Boolean::class.javaPrimitiveType)
                     .invoke(styleInstance, true)
             } else {
+                val segments = buildSegments(progress.currentStep, progress.totalSteps).map { spec ->
+                    val seg = segCtor.newInstance(spec.length)
+                    segSetColor.invoke(seg, spec.colorArgb)
+                    seg
+                }
+                styleClass.getMethod("setProgressSegments", List::class.java).invoke(styleInstance, segments)
                 val scaled = computeScaledProgress(progress.currentStep, progress.totalSteps)
+                // When currentStep == 0 (scaled == 0), disable setStyledByProgress so the active cyan
+                // step-0 segment is not grayed out by Android 16's progress tracker.
+                val styleByProgress = scaled > 0
+                styleClass.getMethod("setStyledByProgress", Boolean::class.javaPrimitiveType)
+                    .invoke(styleInstance, styleByProgress)
                 styleClass.getMethod("setProgress", Int::class.javaPrimitiveType).invoke(styleInstance, scaled)
             }
             val styleObj = styleInstance as? Notification.Style ?: return@runCatching false

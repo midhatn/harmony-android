@@ -6,6 +6,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Pure policy & debounce controller for Wave-15B RAM-only typing pre-warm (`POST /api/prewarm`).
@@ -52,7 +54,7 @@ class TypingPrewarmController(
     private val onResult: (PrewarmResult) -> Unit = {},
 ) {
     private var activeJob: Job? = null
-    private var lastCompletedFingerprint: Int? = null
+    private var lastCompletedFingerprint: String? = null
 
     val isActiveOrPending: Boolean
         get() = activeJob?.isActive == true
@@ -92,14 +94,33 @@ class TypingPrewarmController(
         }
     }
 
-    private fun computeFingerprint(s: TypingPrewarmSnapshot): Int {
-        var h = s.draftText.trim().hashCode()
-        h = 31 * h + s.reasoningEffort.lowercase().hashCode()
-        h = 31 * h + s.messages.size
-        for (m in s.messages) {
-            h = 31 * h + m.role.hashCode()
-            h = 31 * h + m.content.hashCode()
+    private fun computeFingerprint(s: TypingPrewarmSnapshot): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        fun feed(field: String) {
+            val bytes = field.toByteArray(Charsets.UTF_8)
+            md.update(bytes.size.toString().toByteArray(Charsets.UTF_8))
+            md.update(':'.code.toByte())
+            md.update(bytes)
+            md.update('\u0000'.code.toByte())
         }
-        return h
+        feed(s.port.toString())
+        feed(s.apiKey)
+        feed(s.draftText.trim())
+        feed(s.reasoningEffort.trim().lowercase(Locale.ROOT))
+        feed(s.messages.size.toString())
+        for (m in s.messages) {
+            feed(m.role)
+            feed(m.content)
+            feed(m.attachments.size.toString())
+            for (att in m.attachments) {
+                feed(att.kind.name)
+                feed(att.label)
+                feed(att.dataUris.size.toString())
+                for (u in att.dataUris) {
+                    feed("${u.length}:${u.take(64)}:${u.takeLast(64)}")
+                }
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(Locale.US, it) }
     }
 }

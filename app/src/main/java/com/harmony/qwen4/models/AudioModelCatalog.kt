@@ -394,7 +394,7 @@ object AudioModelCatalog {
             .ifBlank { exactOfficialPack?.expectedSha256?.trim().orEmpty() }
             .lowercase(Locale.ROOT)
         if (pinnedSha.isNotEmpty()) {
-            val observed = computeFileSha256(file)
+            val observed = computeFileSha256Cached(file)
             if (!observed.equals(pinnedSha, ignoreCase = true)) {
                 return AudioPackValidationResult(
                     valid = false,
@@ -421,24 +421,37 @@ object AudioModelCatalog {
 
     /**
      * Inspects `audioDir` for installed ASR & TTS `.q4aud` packs in priority order:
-     * - ASR: default `cohere_transcribe_2_nano_q4q8.q4aud` (`model_kind = 3`, pinned SHA-256) ->
-     *   optional BYOM `cohere_transcribe_2_2b_q4q8.q4aud` (`model_kind = 3`) -> legacy
-     *   `qwen3_asr_06b_q4.q4aud` (`model_kind = 1`) -> any other valid ASR `.q4aud` BYOM pack.
+     * - ASR: when [preferPro2BAsr] is `true` (default), prefers the optional 16 GB Pro Pack
+     *   `cohere_transcribe_2_2b_q4q8.q4aud` if the user explicitly installed it alongside Nano,
+     *   falling back to default `cohere_transcribe_2_nano_q4q8.q4aud` (`model_kind = 3`, pinned
+     *   SHA-256) -> custom BYOM -> legacy `qwen3_asr_06b_q4.q4aud` (`model_kind = 1`).
      * - TTS: flagship `audar_tts_v1_flash_neucodec_q8.q4aud` (`model_kind = 4`, pinned SHA-256) ->
      *   optional BYOM `model_kind = 4` `.q4aud` -> ultra-compact fallback `silma_tts_v1_vocos_q8.q4aud`
      *   / `silma_tts_v1_vocos24k_q8.q4aud` (`model_kind = 2`) -> any other valid TTS `.q4aud` BYOM pack.
      */
-    fun inspectInstalledPacks(audioDir: File): InstalledAudioPacksStatus {
+    fun inspectInstalledPacks(
+        audioDir: File,
+        preferPro2BAsr: Boolean = true,
+    ): InstalledAudioPacksStatus {
         val extraQ4audFiles = audioDir.listFiles { f ->
             f.isFile && f.name.endsWith(".q4aud", ignoreCase = true)
         }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
 
-        val asrCandidates = linkedSetOf(
-            File(audioDir, COHERE_TRANSCRIBE_2_NANO_PACK.filename),
-            File(audioDir, BYOM_COHERE_2B_FILENAME),
-            File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
-            File(audioDir, LEGACY_QWEN3_ASR_06B_FILENAME),
-        ).apply { addAll(extraQ4audFiles) }
+        val asrCandidates = if (preferPro2BAsr) {
+            linkedSetOf(
+                File(audioDir, BYOM_COHERE_2B_FILENAME),
+                File(audioDir, COHERE_TRANSCRIBE_2_NANO_PACK.filename),
+                File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
+                File(audioDir, LEGACY_QWEN3_ASR_06B_FILENAME),
+            )
+        } else {
+            linkedSetOf(
+                File(audioDir, COHERE_TRANSCRIBE_2_NANO_PACK.filename),
+                File(audioDir, BYOM_COHERE_2B_FILENAME),
+                File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
+                File(audioDir, LEGACY_QWEN3_ASR_06B_FILENAME),
+            )
+        }.apply { addAll(extraQ4audFiles) }
 
         val ttsCandidates = linkedSetOf(
             File(audioDir, AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename),
@@ -479,6 +492,47 @@ object AudioModelCatalog {
             asrModelKind = chosenAsrKind,
             ttsModelKind = chosenTtsKind,
         )
+    }
+
+    private data class ShaCacheEntry(
+        val sizeBytes: Long,
+        val lastModifiedMs: Long,
+        val sha256: String,
+    )
+
+    private val shaCacheLock = Any()
+    private val shaCache = HashMap<String, ShaCacheEntry>()
+
+    fun clearSha256Cache() = synchronized(shaCacheLock) {
+        shaCache.clear()
+    }
+
+    /**
+     * Computes or returns a cached SHA-256 digest keyed by `(canonicalPath, fileSize, lastModifiedMs)`,
+     * avoiding 1–2 GB of redundant flash reads on every ASR/TTS turn while re-statting after
+     * hashing to prevent TOCTOU cache poisoning.
+     */
+    fun computeFileSha256Cached(file: File): String {
+        val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val sizeBefore = file.length()
+        val mtimeBefore = file.lastModified()
+        synchronized(shaCacheLock) {
+            val cached = shaCache[key]
+            if (cached != null &&
+                cached.sizeBytes == sizeBefore &&
+                cached.lastModifiedMs == mtimeBefore &&
+                cached.sha256.length == 64
+            ) {
+                return cached.sha256
+            }
+        }
+        val computed = computeFileSha256(file)
+        synchronized(shaCacheLock) {
+            if (file.isFile && file.length() == sizeBefore && file.lastModified() == mtimeBefore) {
+                shaCache[key] = ShaCacheEntry(sizeBefore, mtimeBefore, computed)
+            }
+        }
+        return computed
     }
 
     fun computeFileSha256(file: File): String {

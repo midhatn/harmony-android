@@ -229,6 +229,7 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
         // Normalize SQLite FTS5 bm25() scores (negative: more negative = better) into [0, 1]
         val magnitudes = rawHits.map { kotlin.math.abs(it.bm25Raw) }
         val maxMag = magnitudes.maxOrNull()?.coerceAtLeast(1e-6) ?: 1.0
+        val qTokens = ArabicTextNormalizer.tokenize(cleanQuery).toSet()
 
         val scored = ArrayList<ScoredMemory>(rawHits.size)
         for (hit in rawHits) {
@@ -240,7 +241,8 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
             val mag = kotlin.math.abs(hit.bm25Raw)
             val bm25Norm = if (mag > 0.0) (mag / maxMag).coerceIn(0.0, 1.0) else 0.0
             val jaccard = ArabicTextNormalizer.jaccardSimilarity(cleanQuery, item.content)
-            if (bm25Norm <= 0.0 && jaccard < 0.08) continue
+            val hasLexicalOverlap = hasMeaningfulTokenOverlap(qTokens, item.content)
+            if ((bm25Norm <= 0.0 && jaccard < 0.08) || (!hasLexicalOverlap && jaccard < 0.12)) continue
 
             val score = computeCompositeScore(
                 bm25Norm = bm25Norm,
@@ -370,7 +372,21 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
             ?: return MemoryMutationResult(MemoryMutationKind.NOOP)
         val cleaned = newContent.replace(Regex("\\s+"), " ").trim().take(MAX_MEMORY_CONTENT_CHARS)
         if (cleaned.length < 3) return MemoryMutationResult(MemoryMutationKind.NOOP)
+        if (MemoryExtractor.containsSensitiveOrSecretContent(cleaned)) {
+            return MemoryMutationResult(MemoryMutationKind.NOOP)
+        }
         val hash = ArabicTextNormalizer.contentHash(newCategory, cleaned)
+        val collision = store.findActiveMemoryByHash(hash)
+        if (collision != null && collision.id != existing.id) {
+            // Avoid colliding on unique active content_hash index and leaving ghost FTS orphans.
+            store.softInvalidateMemory(existing.id, supersededBy = collision.id, nowMs = nowMs)
+            val merged = collision.copy(
+                pinned = collision.pinned || newPinned,
+                updatedAtMs = nowMs,
+            )
+            store.upsertMemory(merged)
+            return MemoryMutationResult(MemoryMutationKind.UPDATED, item = merged, supersededItem = existing, summary = cleaned.take(72))
+        }
         val updated = existing.copy(
             category = newCategory,
             content = cleaned,
@@ -425,10 +441,22 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
         if (clean.length < 2) return MemoryMutationResult(MemoryMutationKind.NOOP)
         val hits = retrieveRelevant(query = clean, limit = 1, nowMs = nowMs)
         val best = hits.firstOrNull() ?: return MemoryMutationResult(MemoryMutationKind.NOOP)
-        if (best.bm25Norm < 0.20 && best.jaccard < 0.25) {
+        val qTokens = ArabicTextNormalizer.tokenize(clean).toSet()
+        val hasOverlap = hasMeaningfulTokenOverlap(qTokens, best.item.content)
+        if ((best.bm25Norm < 0.20 && best.jaccard < 0.25) || (!hasOverlap && best.jaccard < 0.25)) {
             return MemoryMutationResult(MemoryMutationKind.NOOP)
         }
         return softDeleteMemory(best.item.id, reason = "user_forget", nowMs = nowMs, recordUndo = true)
+    }
+
+    private fun hasMeaningfulTokenOverlap(queryTokens: Set<String>, itemContent: String): Boolean {
+        if (queryTokens.isEmpty()) return false
+        val itemTokens = ArabicTextNormalizer.tokenize(itemContent).toSet()
+        if (itemTokens.isEmpty()) return false
+        return queryTokens.any { qt ->
+            qt in itemTokens ||
+                (qt.length >= 4 && itemTokens.any { it.startsWith(qt) || (it.length >= 4 && qt.startsWith(it)) })
+        }
     }
 
     /**

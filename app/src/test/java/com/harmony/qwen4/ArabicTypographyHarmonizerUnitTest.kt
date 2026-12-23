@@ -56,10 +56,10 @@ class ArabicTypographyHarmonizerUnitTest {
         assertEquals("هارموني ٢٠٢٦", numPlan.requestedArabicText)
         assertEquals(ArabicTypographyPreset.MODERN_POSTER, numPlan.inferredPreset)
 
-        // 4. Arabic directive ("مكتوب عليه ...")
+        // 4. Arabic directive ("مكتوب عليه ...") preserves natural prepositional phrases like "في الرياض" (#116)
         val arDirPlan = ArabicPromptTypographyParser.parseAndRewrite("لوحة طريق زرقاء مكتوب عليه طريق الملك فهد في الرياض")
         assertTrue(arDirPlan.hasRequestedArabicText)
-        assertEquals("طريق الملك فهد", arDirPlan.requestedArabicText)
+        assertEquals("طريق الملك فهد في الرياض", arDirPlan.requestedArabicText)
         assertEquals(ArabicTypographyPreset.HIGHWAY_SIGN, arDirPlan.inferredPreset)
 
         // 5. Unquoted English directive ("sign reading ...")

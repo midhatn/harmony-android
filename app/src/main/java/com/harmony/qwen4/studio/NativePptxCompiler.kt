@@ -90,20 +90,20 @@ object NativePptxCompiler {
         var nextRid = 2
 
         fun registerImage(relPath: String): String? {
-            ridByPath[relPath]?.let { return it }
-            val bytes = assetBytesByRelPath[relPath]
-                ?: caseDir?.let { dir -> File(dir, relPath).takeIf { it.isFile }?.readBytes() }
+            val safeRelPath = runCatching {
+                SlideSceneDom.validateSafeRelativeAssetPath(relPath, "media asset", caseDir = caseDir)
+            }.getOrNull() ?: return null
+            ridByPath[safeRelPath]?.let { return it }
+            val bytes = assetBytesByRelPath[safeRelPath]
+                ?: assetBytesByRelPath[relPath]
+                ?: caseDir?.let { dir -> File(dir, safeRelPath).takeIf { it.isFile }?.readBytes() }
                 ?: return null
-            val rawExt = relPath.substringAfterLast('.', "png").lowercase(Locale.ROOT)
-            val ext = when (rawExt) {
-                "jpg", "jpeg" -> "jpg"
-                else -> "png"
-            }
-            val mediaName = "image${nextRid - 1}.$ext"
+            val sniffedExt = sniffSupportedImageExt(bytes) ?: return null
+            val mediaName = "image${nextRid - 1}.$sniffedExt"
             mediaParts["ppt/media/$mediaName"] = bytes
             val rid = "rId$nextRid"
             slideRels += Triple(rid, relType("image"), "../media/$mediaName")
-            ridByPath[relPath] = rid
+            ridByPath[safeRelPath] = rid
             nextRid++
             return rid
         }
@@ -408,8 +408,50 @@ object NativePptxCompiler {
         else -> "t"
     }
 
-    private fun escXml(s: String): String =
-        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    internal fun sniffSupportedImageExt(bytes: ByteArray): String? {
+        if (bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() &&
+            bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() &&
+            bytes[7] == 0x0A.toByte()
+        ) {
+            return "png"
+        }
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xFF.toByte() &&
+            bytes[1] == 0xD8.toByte() &&
+            bytes[2] == 0xFF.toByte()
+        ) {
+            return "jpg"
+        }
+        return null
+    }
+
+    internal fun escXml(s: String): String {
+        val sb = StringBuilder(s.length + 16)
+        for (ch in s) {
+            val code = ch.code
+            // Strip XML 1.0 illegal control characters (allow only 0x09 TAB, 0x0A LF, 0x0D CR, >= 0x20, exclude 0xFFFE/0xFFFF)
+            if ((code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D) ||
+                code == 0xFFFE ||
+                code == 0xFFFF
+            ) {
+                continue
+            }
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                '"' -> sb.append("&quot;")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
 
     private fun relType(suffix: String): String =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/$suffix"

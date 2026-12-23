@@ -63,7 +63,9 @@ class ModelDownloadWorker(
 
         val destDir = resolveConfinedDestDir(applicationContext, customDestRel)
         val destFile = File(destDir, filename)
-        val notifId = notifIdFor(filename)
+        val isOfficialDownload = isOfficialDestSubdir(customDestRel)
+        val byomProfileId = if (isOfficialDownload) "" else CustomModelProfile.sanitizeProfileId(customDestRel)
+        val notifId = notifIdFor(filename, byomProfileId)
         ensureDownloadChannel(applicationContext)
 
         // Promote to ForegroundInfo on API 31-33 (zero 10-min kill, zero Android 14+ FGS-type clash)
@@ -154,14 +156,17 @@ class ModelDownloadWorker(
             } else {
                 ModelRole.fromWire("", filename)
             }
-            // Strict supplemental SHA-256 gate: fail loudly if DFlash2 draft SHA verification fails
-            if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+            // Strict supplemental SHA-256 gate for official DFlash2 / Vision / Overlay artifacts
+            if (isOfficialDownload &&
+                (expectedRole == ModelRole.DFLASH2 || expectedRole == ModelRole.VISION || expectedRole == ModelRole.OVERLAY) &&
+                !filename.endsWith(".json", ignoreCase = true)
+            ) {
                 val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
                     filename = filename,
                     role = expectedRole,
                     expectedSha256 = expectedSha,
                     actualSha256 = result.sha256,
-                    requirePinnedHash = true,
+                    requirePinnedHash = expectedRole == ModelRole.DFLASH2 || expectedSha.isNotBlank(),
                 )
                 if (!shaGate.ok) {
                     if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
@@ -172,12 +177,17 @@ class ModelDownloadWorker(
                             state = "FAILED",
                             error = shaGate.errorMessage,
                             backend = "workmanager",
+                            profileId = byomProfileId,
                         ),
                     )
                     return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to shaGate.errorMessage))
                 }
             }
-            val check = validateDownloadedArtifact(destFile, expectedRole)
+            val check = validateDownloadedArtifact(
+                destFile = destFile,
+                expectedRole = expectedRole,
+                requireCommercialImageLicense = isOfficialDownload,
+            )
             if (!check.valid) {
                 runCatching { destFile.delete() }
                 cancelDownloadNotification(applicationContext, notifId)
@@ -251,7 +261,15 @@ class ModelDownloadWorker(
         const val SMALL_COMPANION_MAX_BYTES: Long = 1L * 1024L * 1024L // 1 MiB
         val notificationRateLimiter = DownloadNotificationRateLimiter()
 
-        fun notifIdFor(filename: String): Int = (filename.hashCode() and 0x7FFF) + 5200
+        fun notifIdFor(filename: String, profileId: String = ""): Int {
+            val key = if (profileId.isNotBlank()) "${profileId}_$filename" else filename
+            return (key.hashCode() and 0x7FFF) + 5200
+        }
+
+        fun isOfficialDestSubdir(customDestRel: String): Boolean =
+            customDestRel.isBlank() ||
+                customDestRel == ImageModelCatalog.IMAGE_MODELS_SUBDIR ||
+                customDestRel == AudioModelCatalog.AUDIO_MODELS_SUBDIR
 
         /**
          * Returns `true` for companion `.json` sidecar files whose completion notifications should
@@ -295,6 +313,7 @@ class ModelDownloadWorker(
         fun validateDownloadedArtifact(
             destFile: File,
             expectedRole: ModelRole,
+            requireCommercialImageLicense: Boolean = false,
         ): HarmonyBinaryValidator.ValidationResult {
             val fileName = destFile.name
             if (HarmonyBinaryValidator.isBlockedEngineFilename(fileName)) {
@@ -361,8 +380,15 @@ class ModelDownloadWorker(
                 ModelRole.TOKENIZER,
                 ModelRole.DFLASH2,
                 ModelRole.VISION,
-                ModelRole.IMAGE_PACK,
                 -> HarmonyBinaryValidator.validateFile(destFile, expectedRole)
+
+                ModelRole.IMAGE_PACK -> {
+                    if (requireCommercialImageLicense) {
+                        HarmonyBinaryValidator.validateQ4ImgFile(destFile, requireCommercialLicense = true)
+                    } else {
+                        HarmonyBinaryValidator.validateFile(destFile, ModelRole.IMAGE_PACK)
+                    }
+                }
 
                 ModelRole.OVERLAY -> {
                     val check = HarmonyBinaryValidator.validateFile(destFile, ModelRole.OVERLAY)
@@ -493,7 +519,7 @@ class ModelDownloadWorker(
             }
             val safeId = CustomModelProfile.sanitizeProfileId(customProfileSubdir)
             return if (safeId.isNotBlank()) {
-                File(File(context.filesDir, "custom_models"), safeId).apply { mkdirs() }
+                File(File(context.noBackupFilesDir, "custom_models"), safeId).apply { mkdirs() }
             } else {
                 File(context.noBackupFilesDir, "models").apply { mkdirs() }
             }
@@ -642,7 +668,9 @@ class ModelTransferJobService : JobService() {
         val expectedSha = extras.getString(ModelDownloadWorker.KEY_SHA256) ?: ""
         val customDestRel = extras.getString(ModelDownloadWorker.KEY_DEST_SUBDIR).orEmpty()
         val expectedRoleWire = extras.getString(ModelDownloadWorker.KEY_EXPECTED_ROLE).orEmpty()
-        val notifId = ModelDownloadWorker.notifIdFor(filename)
+        val isOfficialDownload = ModelDownloadWorker.isOfficialDestSubdir(customDestRel)
+        val byomProfileId = if (isOfficialDownload) "" else CustomModelProfile.sanitizeProfileId(customDestRel)
+        val notifId = ModelDownloadWorker.notifIdFor(filename, byomProfileId)
         val endNotifPolicy = ModelDownloadWorker.uidtEndNotificationPolicyFor(filename, expectedSize)
 
         ModelDownloadWorker.ensureDownloadChannel(this)
@@ -748,13 +776,16 @@ class ModelTransferJobService : JobService() {
                         } else {
                             ModelRole.fromWire("", filename)
                         }
-                        if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+                        if (isOfficialDownload &&
+                            (expectedRole == ModelRole.DFLASH2 || expectedRole == ModelRole.VISION || expectedRole == ModelRole.OVERLAY) &&
+                            !filename.endsWith(".json", ignoreCase = true)
+                        ) {
                             val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
                                 filename = filename,
                                 role = expectedRole,
                                 expectedSha256 = expectedSha,
                                 actualSha256 = res.sha256,
-                                requirePinnedHash = true,
+                                requirePinnedHash = expectedRole == ModelRole.DFLASH2 || expectedSha.isNotBlank(),
                             )
                             if (!shaGate.ok) {
                                 if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
@@ -762,7 +793,11 @@ class ModelTransferJobService : JobService() {
                             }
                         }
                         if (validationFailedMsg == null) {
-                            val check = ModelDownloadWorker.validateDownloadedArtifact(destFile, expectedRole)
+                            val check = ModelDownloadWorker.validateDownloadedArtifact(
+                                destFile = destFile,
+                                expectedRole = expectedRole,
+                                requireCommercialImageLicense = isOfficialDownload,
+                            )
                             if (!check.valid) {
                                 runCatching { destFile.delete() }
                                 validationFailedMsg = check.errorMessage
@@ -836,13 +871,33 @@ class ModelTransferJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         val filename = ModelCatalog.sanitizeFilename(params.extras.getString(ModelDownloadWorker.KEY_FILENAME) ?: "")
-        jobs.remove(params.jobId)?.cancel()
-        if (filename.isNotBlank()) {
-            ModelDownloadWorker.notificationRateLimiter.clearJob(ModelDownloadWorker.notifIdFor(filename))
-            DownloadProgressBus.update(DownloadTransferStatus(filename, state = "CANCELLED", backend = "uidt"))
+        val customDestRel = params.extras.getString(ModelDownloadWorker.KEY_DEST_SUBDIR).orEmpty()
+        val byomProfileId = if (ModelDownloadWorker.isOfficialDestSubdir(customDestRel)) {
+            ""
+        } else {
+            CustomModelProfile.sanitizeProfileId(customDestRel)
         }
-        // Return true so system-preempted UIDT transfers resume automatically at the exact 32 MiB chunk boundary
-        return true
+        jobs.remove(params.jobId)?.cancel()
+        val cancelledByApp = userCancelledJobIds.remove(params.jobId) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                params.stopReason == JobParameters.STOP_REASON_CANCELLED_BY_APP)
+        if (filename.isNotBlank()) {
+            ModelDownloadWorker.notificationRateLimiter.clearJob(ModelDownloadWorker.notifIdFor(filename, byomProfileId))
+            if (cancelledByApp) {
+                DownloadProgressBus.remove(filename)
+            } else {
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "CANCELLED",
+                        backend = "uidt",
+                        profileId = byomProfileId,
+                    ),
+                )
+            }
+        }
+        // Only reschedule when preempted by the OS — never resurrect explicitly user-cancelled jobs!
+        return !cancelledByApp
     }
 
     override fun onDestroy() {
@@ -853,6 +908,15 @@ class ModelTransferJobService : JobService() {
     companion object {
         const val MAX_CONCURRENT_TRANSFERS: Int = 2
         internal val transferSemaphore: Semaphore = Semaphore(MAX_CONCURRENT_TRANSFERS)
+        internal val userCancelledJobIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+        internal val activeByomProfilesByFilename = ConcurrentHashMap<String, MutableSet<String>>()
+
+        internal fun shouldRescheduleOnStop(jobId: Int, stopReason: Int = 0): Boolean {
+            val explicitlyCancelled = userCancelledJobIds.remove(jobId)
+            val appCancelledReason = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                stopReason == JobParameters.STOP_REASON_CANCELLED_BY_APP
+            return !explicitlyCancelled && !appCancelledReason
+        }
 
         fun jobIdFor(filename: String): Int = 7100 + (ModelCatalog.sanitizeFilename(filename).hashCode() and 0x3FF)
 
@@ -958,6 +1022,10 @@ class ModelTransferJobService : JobService() {
                     .build()
                 val ok = scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
                 if (ok) {
+                    userCancelledJobIds.remove(jobId)
+                    activeByomProfilesByFilename
+                        .computeIfAbsent(safeFile) { ConcurrentHashMap.newKeySet() }
+                        .add(safeProfile)
                     DownloadProgressBus.update(
                         DownloadTransferStatus(
                             filename = safeFile,
@@ -965,6 +1033,7 @@ class ModelTransferJobService : JobService() {
                             bytesTotal = 0L,
                             maxStreams = 8,
                             backend = "uidt",
+                            profileId = safeProfile,
                         ),
                     )
                 }
@@ -974,12 +1043,28 @@ class ModelTransferJobService : JobService() {
             }
         }
 
-        fun cancelUserInitiatedTransfer(context: Context, filename: String) {
+        fun cancelUserInitiatedTransfer(context: Context, filename: String, profileId: String = "") {
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+            val idsToCancel = linkedSetOf<Int>()
+            idsToCancel += jobIdFor(safeFile)
+            if (safeProfile.isNotBlank()) {
+                idsToCancel += jobIdFor("${safeProfile}_$safeFile")
+            }
+            activeByomProfilesByFilename[safeFile]?.forEach { trackedProfile ->
+                idsToCancel += jobIdFor("${trackedProfile}_$safeFile")
+            }
+            if (safeProfile.isNotBlank()) {
+                activeByomProfilesByFilename[safeFile]?.remove(safeProfile)
+            } else {
+                activeByomProfilesByFilename.remove(safeFile)
+            }
+            idsToCancel.forEach { userCancelledJobIds.add(it) }
             runCatching {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-                scheduler?.cancel(jobIdFor(filename))
+                idsToCancel.forEach { scheduler?.cancel(it) }
             }
-            DownloadProgressBus.remove(ModelCatalog.sanitizeFilename(filename))
+            DownloadProgressBus.remove(safeFile)
         }
     }
 }

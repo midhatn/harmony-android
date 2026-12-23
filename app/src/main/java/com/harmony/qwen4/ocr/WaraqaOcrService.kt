@@ -145,7 +145,7 @@ class WaraqaOcrSessionManager(
         autoOrient: Boolean = true,
         dspLibDir: String? = null,
     ): WaraqaPageResult {
-        if (width <= 0 || height <= 0 || rgbaBytes.size < width * height * 4) {
+        if (!isValidRgbaBuffer(width, height, rgbaBytes.size)) {
             return WaraqaPageResult(
                 text = "",
                 available = backend.isAvailable,
@@ -181,7 +181,7 @@ class WaraqaOcrSessionManager(
         height: Int,
         dspLibDir: String? = null,
     ): WaraqaPageResult {
-        if (width <= 0 || height <= 0 || rgbaBytes.size < width * height * 4) {
+        if (!isValidRgbaBuffer(width, height, rgbaBytes.size)) {
             return WaraqaPageResult(
                 text = "",
                 available = backend.isAvailable,
@@ -392,6 +392,19 @@ class WaraqaOcrSessionManager(
         const val PDF_TARGET_DPI: Float = 200f
         const val PDF_MAX_SIDE_PX: Int = 2048
         const val SCANNED_PDF_MIN_CHARS_PER_PAGE: Int = 30
+        const val MAX_OCR_IMAGE_PIXELS: Long = 64_000_000L
+
+        /**
+         * 64-bit overflow-safe RGBA buffer validation guarding JNI calls against 32-bit
+         * `width * height * 4` wraparound.
+         */
+        fun isValidRgbaBuffer(width: Int, height: Int, byteSize: Int): Boolean {
+            if (width <= 0 || height <= 0 || byteSize <= 0) return false
+            val pixelCount = width.toLong() * height.toLong()
+            if (pixelCount <= 0L || pixelCount > MAX_OCR_IMAGE_PIXELS) return false
+            val requiredBytes = pixelCount * 4L
+            return byteSize.toLong() >= requiredBytes
+        }
 
         /**
          * Returns `true` when PDF text extraction returned empty or sparse text
@@ -441,9 +454,14 @@ class WaraqaOcrSessionManager(
             height: Int,
             compositeAlphaOnWhite: Boolean = true,
         ): ByteArray {
-            val count = width * height
-            require(pixels.size >= count) { "Pixel array too small for ${width}x$height" }
-            val out = ByteArray(count * 4)
+            require(width > 0 && height > 0) { "Invalid image dimensions (${width}x$height)" }
+            val countLong = width.toLong() * height.toLong()
+            require(countLong in 1L..MAX_OCR_IMAGE_PIXELS && countLong * 4L <= Int.MAX_VALUE.toLong()) {
+                "Image dimensions exceed safe OCR bounds (${width}x$height)"
+            }
+            val count = countLong.toInt()
+            require(pixels.size.toLong() >= countLong) { "Pixel array too small for ${width}x$height" }
+            val out = ByteArray((countLong * 4L).toInt())
             var dst = 0
             for (i in 0 until count) {
                 val px = pixels[i]
@@ -601,11 +619,22 @@ object WaraqaOcrService {
         if (choice == WaraqaOcrPackChoice.TURATH_H96_PRO &&
             externalTurathFile != null &&
             externalTurathFile.isFile &&
-            externalTurathFile.length() >= 8L
+            externalTurathFile.length() >= 8L &&
+            isValidExternalQ4OcrFile(externalTurathFile)
         ) {
             return externalTurathFile to WaraqaOcrPackChoice.TURATH_H96_PRO
         }
         return bundledModelFile to WaraqaOcrPackChoice.DAY_ONE_V1
+    }
+
+    internal fun isValidExternalQ4OcrFile(file: File): Boolean {
+        return runCatching {
+            val head = ByteArray(8)
+            val read = file.inputStream().use { it.read(head) }
+            if (read < 5) return@runCatching false
+            if (WaraqaAssetExtractor.isElfHeader(head, read)) return@runCatching false
+            WaraqaAssetExtractor.hasQ4OcrMagic(head, read)
+        }.getOrDefault(false)
     }
 
     private fun resolveActiveModelFile(context: Context): Pair<File?, String> {
@@ -677,7 +706,15 @@ object WaraqaOcrService {
                 error = err,
             )
         }
-        val rgba = bitmapToRgbaBytes(bitmap)
+        val rgba = try {
+            bitmapToRgbaBytes(bitmap)
+        } catch (t: Throwable) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = true,
+                error = "Could not extract RGBA pixels: ${t.message ?: t.javaClass.simpleName}",
+            )
+        }
         val dspDir = resolveHexagonDspLibDirIfIdle(context)
         session.recognizePageRgba(
             modelPath = modelFile.absolutePath,
@@ -711,7 +748,15 @@ object WaraqaOcrService {
                 error = err,
             )
         }
-        val rgba = bitmapToRgbaBytes(bitmap)
+        val rgba = try {
+            bitmapToRgbaBytes(bitmap)
+        } catch (t: Throwable) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = true,
+                error = "Could not extract line RGBA pixels: ${t.message ?: t.javaClass.simpleName}",
+            )
+        }
         val dspDir = resolveHexagonDspLibDirIfIdle(context)
         session.recognizeLineRgba(
             modelPath = modelFile.absolutePath,
@@ -761,30 +806,54 @@ object WaraqaOcrService {
         }
 
         val dspDir = resolveHexagonDspLibDirIfIdle(context)
-        PdfRenderer(pfd).use { renderer ->
-            session.recognizeRgbaPages(
-                modelPath = modelFile.absolutePath,
-                totalPages = renderer.pageCount,
-                maxPages = maxPages,
-                autoOrient = autoOrient,
-                dspLibDir = dspDir,
-                onPageProgress = onPageProgress,
-            ) { pageIdx ->
-                renderer.openPage(pageIdx).use { page ->
-                    val (targetW, targetH) = WaraqaOcrSessionManager.computePdfRenderDimensions(
-                        pageWidthPt = page.width,
-                        pageHeightPt = page.height,
-                    )
-                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                    try {
-                        Canvas(bmp).drawColor(Color.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        Triple(bitmapToRgbaBytes(bmp), targetW, targetH)
-                    } finally {
-                        bmp.recycle()
+        try {
+            PdfRenderer(pfd).use { renderer ->
+                session.recognizeRgbaPages(
+                    modelPath = modelFile.absolutePath,
+                    totalPages = renderer.pageCount,
+                    maxPages = maxPages,
+                    autoOrient = autoOrient,
+                    dspLibDir = dspDir,
+                    onPageProgress = onPageProgress,
+                ) { pageIdx ->
+                    renderer.openPage(pageIdx).use { page ->
+                        val (targetW, targetH) = WaraqaOcrSessionManager.computePdfRenderDimensions(
+                            pageWidthPt = page.width,
+                            pageHeightPt = page.height,
+                        )
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        try {
+                            Canvas(bmp).drawColor(Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            Triple(bitmapToRgbaBytes(bmp), targetW, targetH)
+                        } finally {
+                            bmp.recycle()
+                        }
                     }
                 }
             }
+        } catch (se: SecurityException) {
+            WaraqaDocumentResult(
+                pages = emptyList(),
+                markdown = "",
+                totalPdfPages = 0,
+                processedPages = 0,
+                truncatedByPageCap = false,
+                totalElapsedMs = 0.0,
+                available = false,
+                error = "PDF is password-protected or access was denied (${se.message ?: "SecurityException"})",
+            )
+        } catch (t: Throwable) {
+            WaraqaDocumentResult(
+                pages = emptyList(),
+                markdown = "",
+                totalPdfPages = 0,
+                processedPages = 0,
+                truncatedByPageCap = false,
+                totalElapsedMs = 0.0,
+                available = false,
+                error = "Could not render PDF for OCR: ${t.message ?: t.javaClass.simpleName}",
+            )
         }
     }
 
@@ -807,13 +876,26 @@ object WaraqaOcrService {
                 error = "PDF file is missing or unreadable",
             )
         }
-        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            recognizePdf(
-                context = context,
-                pfd = pfd,
-                maxPages = maxPages,
-                autoOrient = autoOrient,
-                onPageProgress = onPageProgress,
+        try {
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                recognizePdf(
+                    context = context,
+                    pfd = pfd,
+                    maxPages = maxPages,
+                    autoOrient = autoOrient,
+                    onPageProgress = onPageProgress,
+                )
+            }
+        } catch (t: Throwable) {
+            WaraqaDocumentResult(
+                pages = emptyList(),
+                markdown = "",
+                totalPdfPages = 0,
+                processedPages = 0,
+                truncatedByPageCap = false,
+                totalElapsedMs = 0.0,
+                available = false,
+                error = "Could not open PDF for OCR: ${t.message ?: t.javaClass.simpleName}",
             )
         }
     }
@@ -878,11 +960,18 @@ object WaraqaOcrService {
     private fun bitmapToRgbaBytes(bitmap: Bitmap): ByteArray {
         val w = bitmap.width
         val h = bitmap.height
-        val pixels = IntArray(w * h)
+        val pixelCountLong = w.toLong() * h.toLong()
+        require(w > 0 && h > 0 && pixelCountLong <= WaraqaOcrSessionManager.MAX_OCR_IMAGE_PIXELS) {
+            "Bitmap dimensions out of safe OCR bounds (${w}x$h)"
+        }
+        val pixels = IntArray(pixelCountLong.toInt())
         if (bitmap.config == Bitmap.Config.ARGB_8888) {
             bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         } else {
             val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { fallback ->
+                    Canvas(fallback).drawBitmap(bitmap, 0f, 0f, null)
+                }
             try {
                 copy.getPixels(pixels, 0, w, 0, 0, w, h)
             } finally {

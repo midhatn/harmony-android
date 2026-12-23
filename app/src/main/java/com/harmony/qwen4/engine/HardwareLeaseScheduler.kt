@@ -14,12 +14,14 @@ import com.harmony.qwen4.data.ThermalRetryPolicy
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -873,7 +875,7 @@ interface HardwareLeaseExecutor {
     ): ThermalGateSample = ThermalGateSample(
         thermalStatus = snap.thermalStatus,
         headroom30s = snap.thermalHeadroom30s,
-        sampledAtMs = nowMs,
+        sampledAtMs = if (snap.sampledAtMs > 0L) snap.sampledAtMs else nowMs,
         severeThreshold = snap.severeHeadroomThreshold,
         reopenThreshold = snap.reopenHeadroomThreshold,
     )
@@ -1453,32 +1455,35 @@ class HardwareLeaseScheduler(
                 leaseMachine.transitionTo(HardwareLeaseState.FAILED)
             }
         } finally {
-            // Mandatory fail-closed teardown: if worker PID death or engine resume is NOT confirmed,
-            // latch FAULT_RECONCILE instead of silently resetting to IDLE!
-            if (engineSuspended) {
-                if (leaseMachine.state == HardwareLeaseState.RUNNING_EPHEMERAL) {
-                    leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
-                }
-                val pidGone = runCatching { executor.awaitEphemeralWorkerDeath(activeWorkerSuffix) }.getOrDefault(false)
-                val resumed = if (pidGone) {
-                    leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                    runCatching { executor.resumeEngine(blackboard.isIncognito) }.getOrDefault(false)
-                } else {
-                    false
-                }
-                if (!pidGone || !resumed) {
-                    val reason = if (!pidGone) {
-                        "Ephemeral worker ($activeWorkerSuffix) PID death unconfirmed"
-                    } else {
-                        "Engine resume failed during teardown"
+            // Mandatory fail-closed teardown under NonCancellable: if the pipeline was cancelled or
+            // timed out, awaitEphemeralWorkerDeath() and resumeEngine() MUST still run to completion
+            // instead of throwing CancellationException and falsely latching FAULT_RECONCILE!
+            withContext(NonCancellable) {
+                if (engineSuspended) {
+                    if (leaseMachine.state == HardwareLeaseState.RUNNING_EPHEMERAL) {
+                        leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
                     }
-                    leaseMachine.latchFaultReconcile(reason)
+                    val pidGone = runCatching { executor.awaitEphemeralWorkerDeath(activeWorkerSuffix) }.getOrDefault(false)
+                    val resumed = if (pidGone) {
+                        leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
+                        runCatching { executor.resumeEngine(blackboard.isIncognito) }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!pidGone || !resumed) {
+                        val reason = if (!pidGone) {
+                            "Ephemeral worker ($activeWorkerSuffix) PID death unconfirmed"
+                        } else {
+                            "Engine resume failed during teardown"
+                        }
+                        leaseMachine.latchFaultReconcile(reason)
+                    }
+                    engineSuspended = false
                 }
-                engineSuspended = false
+                // resetToIdle() is a strict no-op when latched in FAULT_RECONCILE!
+                leaseMachine.resetToIdle()
+                activeRunId.compareAndSet(runId, 0L)
             }
-            // resetToIdle() is a strict no-op when latched in FAULT_RECONCILE!
-            leaseMachine.resetToIdle()
-            activeRunId.compareAndSet(runId, 0L)
         }
 
         val wasCancelled = activeCancelled.get()
@@ -1586,20 +1591,23 @@ class HardwareLeaseScheduler(
         } catch (t: Throwable) {
             onError(t.message ?: "Ephemeral worker crashed unexpectedly")
         } finally {
-            // Fail-closed teardown: confirm BOTH worker PID death AND engine resume, else latch FAULT_RECONCILE!
-            leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
-            val pidGone = runCatching { executor.awaitEphemeralWorkerDeath(workerProcessSuffix) }.getOrDefault(false)
-            if (!pidGone) {
-                markSuspended(false)
-                leaseMachine.latchFaultReconcile("Ephemeral worker ($workerProcessSuffix) PID death unconfirmed")
-            } else {
-                leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
-                markSuspended(false)
-                if (!resumed) {
-                    leaseMachine.latchFaultReconcile("Engine resume failed after $workerProcessSuffix teardown")
+            // Fail-closed teardown under NonCancellable: confirm BOTH worker PID death AND engine
+            // resume even on coroutine cancellation, else latch FAULT_RECONCILE!
+            withContext(NonCancellable) {
+                leaseMachine.transitionTo(HardwareLeaseState.AWAITING_PID_DEATH)
+                val pidGone = runCatching { executor.awaitEphemeralWorkerDeath(workerProcessSuffix) }.getOrDefault(false)
+                if (!pidGone) {
+                    markSuspended(false)
+                    leaseMachine.latchFaultReconcile("Ephemeral worker ($workerProcessSuffix) PID death unconfirmed")
                 } else {
-                    leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                    leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
+                    val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
+                    markSuspended(false)
+                    if (!resumed) {
+                        leaseMachine.latchFaultReconcile("Engine resume failed after $workerProcessSuffix teardown")
+                    } else {
+                        leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                    }
                 }
             }
         }

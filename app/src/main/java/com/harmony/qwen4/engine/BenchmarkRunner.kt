@@ -37,6 +37,7 @@ data class BenchmarkPromptResult(
     val repetitionLoopDetected: Boolean,
     val loopReason: String,
     val error: String = "",
+    val specDraftedTokens: Int = 0,
 )
 
 data class BenchmarkSuiteReport(
@@ -184,6 +185,7 @@ object BenchmarkRunner {
                 repetitionLoopDetected = looped,
                 loopReason = loopReason,
                 error = sample.error,
+                specDraftedTokens = sample.specDraftedTokens.coerceAtLeast(0),
             )
         }
 
@@ -191,13 +193,18 @@ object BenchmarkRunner {
         val avgPrefill = results.sumOf { it.prefillTokPerSec } / count
         val avgDecode = results.sumOf { it.decodeTokPerSec } / count
         val avgTtft = results.sumOf { it.ttftMs } / count
-        val specEligible = results.filter { it.specAcceptanceRate > 0.0 }
+        // Include 0%-acceptance prompts where speculative drafting actually ran (specDraftedTokens > 0)
+        // so avgSpecAcceptanceRate is never artificially inflated!
+        val specEligible = results.filter { it.specDraftedTokens > 0 }
         val avgAccept = if (specEligible.isNotEmpty()) {
             specEligible.sumOf { it.specAcceptanceRate } / specEligible.size.toDouble()
         } else {
             0.0
         }
-        val valid = !anyError && loopCount == 0 && results.isNotEmpty()
+        val valid = !anyError &&
+            loopCount == 0 &&
+            results.isNotEmpty() &&
+            results.all { it.completionTokens > 0 && it.decodeTokPerSec > 0.0 }
 
         return BenchmarkSuiteReport(
             results = results,

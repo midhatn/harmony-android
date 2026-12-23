@@ -216,6 +216,39 @@ class ReflexNativeEngine(
         if (h != 0L) runCatching { backend.clearCancel(h) }
     }
 
+    fun prefill(tokenIds: IntArray): Int = synchronized(lock) {
+        val h = handle
+        if (h == 0L || tokenIds.isEmpty()) return@synchronized ERR_UNAVAILABLE
+        runCatching { backend.prefill(h, tokenIds) }.getOrDefault(ERR_UNAVAILABLE)
+    }
+
+    fun step(
+        tokenId: Int,
+        temperature: Float = 0.0f,
+        topK: Int = 1,
+        topP: Float = 1.0f,
+        seed: Long = 42L,
+    ): Int = synchronized(lock) {
+        val h = handle
+        if (h == 0L) return@synchronized ERR_UNAVAILABLE
+        runCatching { backend.step(h, tokenId, temperature, topK, topP, seed) }.getOrDefault(ERR_UNAVAILABLE)
+    }
+
+    fun generate(
+        promptIds: IntArray,
+        maxNewTokens: Int = 32,
+        temperature: Float = 0.0f,
+        topK: Int = 1,
+        topP: Float = 1.0f,
+        seed: Long = 42L,
+    ): IntArray? = synchronized(lock) {
+        val h = handle
+        if (h == 0L || promptIds.isEmpty() || maxNewTokens <= 0) return@synchronized null
+        runCatching {
+            backend.generate(h, promptIds, maxNewTokens.coerceIn(1, 512), temperature, topK, topP, seed)
+        }.getOrNull()
+    }
+
     fun routeIntentJson(
         promptIds: IntArray,
         routeTokenIds: IntArray,

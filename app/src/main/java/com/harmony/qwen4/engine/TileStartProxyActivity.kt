@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.service.quicksettings.TileService
+import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelRepository
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Lightweight transparent Activity launched via `TileService.startActivityAndCollapse()`
@@ -39,12 +42,34 @@ class TileStartProxyActivity : Activity() {
 
         val appCtx = applicationContext
         scope.launch {
-            val cfg = withContext(Dispatchers.IO) {
+            val (cfg, hasCoreModels) = withContext(Dispatchers.IO) {
                 val prefs = HarmonyPreferences(appCtx)
                 val repo = ModelRepository(appCtx)
-                repo.buildStartConfig(prefs)
+                val startCfg = repo.buildStartConfig(prefs)
+                val ready = isCoreModelInstalled(startCfg)
+                startCfg to ready
             }
             if (!isFinishing && !isDestroyed) {
+                if (!hasCoreModels) {
+                    runCatching {
+                        Toast.makeText(
+                            appCtx,
+                            "Download Qwen4 core models in Models & Storage before starting the local API server.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    runCatching {
+                        startActivity(
+                            Intent(this@TileStartProxyActivity, MainActivity::class.java).apply {
+                                action = Intent.ACTION_MAIN
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            },
+                        )
+                    }
+                    requestTileRefresh()
+                    finish()
+                    return@launch
+                }
                 runCatching {
                     ContextCompat.startForegroundService(
                         this@TileStartProxyActivity,
@@ -75,6 +100,13 @@ class TileStartProxyActivity : Activity() {
         const val EXTRA_COMMAND = "extra_tile_command"
         const val CMD_START = "start"
         const val CMD_STOP = "stop"
+
+        fun isCoreModelInstalled(cfg: HarmonyEngineService.StartConfig): Boolean {
+            if (cfg.modelPath.isBlank() || cfg.tokenizerPath.isBlank()) return false
+            val modelFile = File(cfg.modelPath)
+            val tokFile = File(cfg.tokenizerPath)
+            return modelFile.isFile && modelFile.length() > 0L && tokFile.isFile && tokFile.length() > 0L
+        }
 
         fun buildIntent(context: Context, command: String): Intent {
             return Intent(context, TileStartProxyActivity::class.java).apply {

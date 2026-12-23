@@ -9,13 +9,18 @@ import com.harmony.qwen4.engine.LlmRole
 import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.engine.StageDirective
 import com.harmony.qwen4.ui.HtmlArtifactImageBinder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -35,6 +40,19 @@ import java.util.TimeZone
 object SerialAgentRunner {
 
     const val SUBSTEP_TIMEOUT_MS = 45_000L
+    const val SUBSTEP_MAX_WALL_CLOCK_MS = 180_000L
+
+    private val PLANNER_REFUSAL_RE = Regex(
+        """(?i)(?:\bi\s+(?:can'?t|cannot|am\s+unable|don'?t\s+have\s+access|do\s+not\s+have\s+access)\b|\bi'?m\s+(?:unable|sorry)\b|\bas\s+an?\s+(?:ai|language\s+model)\b|\bno\s+(?:internet|web|real[\s-]*time)\s+access\b|\bcannot\s+(?:browse|search|access)\b|لا\s+أستطيع|لا\s+يمكنني\s+الوصول|عذر[ااً]\s+لا)""",
+    )
+    private val THINK_BLOCK_RE = Regex("""(?is)<think>.*?</think>""")
+
+    internal data class SubstepCollectResult(
+        val text: String,
+        val timedOut: Boolean = false,
+        val failed: Boolean = false,
+        val errorMessage: String = "",
+    )
 
     /**
      * Immutable L0 system prefix shared across consecutive serial specialist calls so Harmony's
@@ -81,7 +99,8 @@ object SerialAgentRunner {
 
     /**
      * Extracts 1..`maxQueries` focused search queries from the Planner agent's output,
-     * falling back deterministically to the user's prompt if the output is empty or unusable.
+     * rejecting LLM refusals / apologies (`#50`) and falling back deterministically to a clean
+     * keyword query preserving exact repo/identifier tokens (e.g. `midhatn/harmony-android`).
      */
     fun parseSubQueriesFromPlan(
         raw: String,
@@ -89,20 +108,31 @@ object SerialAgentRunner {
         maxQueries: Int = 3,
     ): List<String> {
         val bound = maxQueries.coerceIn(1, 5)
-        val parsed = raw.lines()
+        val stripped = THINK_BLOCK_RE.replace(raw, "\n")
+        val parsed = stripped.lines()
             .map { line ->
                 line.trim()
                     .replace(Regex("^[-*•]\\s*"), "")
                     .replace(Regex("^\\d+[.)]\\s*"), "")
                     .replace(Regex("(?i)^query\\s*\\d*:\\s*"), "")
-                    .trim('"', '\'', ' ')
+                    .trim('"', '\'', '`', ' ')
             }
-            .filter { it.length >= 4 && !it.startsWith("#") }
-            .distinctBy { it.lowercase() }
+            .filter { line ->
+                line.length in 4..120 &&
+                    !line.startsWith("#") &&
+                    !line.endsWith(":") &&
+                    !PLANNER_REFUSAL_RE.containsMatchIn(line) &&
+                    !line.startsWith("Note:", ignoreCase = true) &&
+                    !line.startsWith("Here are", ignoreCase = true)
+            }
+            .distinctBy { it.lowercase(Locale.ROOT) }
             .take(bound)
         if (parsed.isNotEmpty()) return parsed
 
-        val fallback = fallbackPrompt.replace(Regex("\\s+"), " ").trim().take(120)
+        val fallback = fallbackPrompt
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(120)
         return if (fallback.isNotEmpty()) listOf(fallback) else emptyList()
     }
 
@@ -271,31 +301,114 @@ object SerialAgentRunner {
     }
 
     /**
-     * Runs a bounded, abort-safe single-NPU specialist sub-step (max `45 s` wall clock).
+     * Runs a bounded, abort-safe single-NPU specialist sub-step using an **inactivity/stall timeout**
+     * (`timeoutMs` resets on every streamed token, up to `maxWallClockMs = 180 s`) and preserves
+     * partial accumulated tokens on timeout instead of discarding them (`#49`).
+     */
+    internal suspend fun collectCompletionDetailed(
+        api: HarmonyApiClient,
+        endpoint: EndpointConfig,
+        model: String,
+        messages: List<WireChatMessage>,
+        maxTokens: Int = 768,
+        timeoutMs: Long = SUBSTEP_TIMEOUT_MS,
+        maxWallClockMs: Long = maxOf(timeoutMs * 4L, SUBSTEP_MAX_WALL_CLOCK_MS),
+    ): SubstepCollectResult {
+        val buf = StringBuilder()
+        val stallMs = timeoutMs.coerceAtLeast(1_000L)
+        val ceilingMs = maxWallClockMs.coerceAtLeast(stallMs)
+        val startedMs = System.currentTimeMillis()
+        val events = Channel<ChatStreamEvent>(capacity = Channel.UNLIMITED)
+        return try {
+            coroutineScope {
+                val producer = launch {
+                    try {
+                        api.streamChatCompletion(
+                            endpoint = endpoint,
+                            model = model,
+                            messages = messages,
+                            reasoningEffort = ThinkingMode.FAST.wireEffort,
+                            maxTokens = maxTokens,
+                            thinkingBudget = 0,
+                        ).collect { ev ->
+                            events.trySend(ev)
+                        }
+                    } finally {
+                        events.close()
+                    }
+                }
+                try {
+                    while (true) {
+                        val elapsed = System.currentTimeMillis() - startedMs
+                        val remainingWall = ceilingMs - elapsed
+                        if (remainingWall <= 0L) {
+                            producer.cancel()
+                            return@coroutineScope SubstepCollectResult(
+                                text = buf.toString().trim(),
+                                timedOut = true,
+                                errorMessage = "Sub-step reached ${ceilingMs / 1000L}s ceiling",
+                            )
+                        }
+                        val waitMs = minOf(stallMs, remainingWall)
+                        val received = try {
+                            withTimeout(waitMs) { events.receiveCatching() }
+                        } catch (_: TimeoutCancellationException) {
+                            producer.cancel()
+                            return@coroutineScope SubstepCollectResult(
+                                text = buf.toString().trim(),
+                                timedOut = true,
+                                errorMessage = "Sub-step stalled for ${stallMs / 1000L}s",
+                            )
+                        }
+                        if (received.isClosed) break
+                        when (val ev = received.getOrNull()) {
+                            is ChatStreamEvent.ContentDelta -> buf.append(ev.text)
+                            is ChatStreamEvent.Error -> {
+                                producer.cancel()
+                                return@coroutineScope SubstepCollectResult(
+                                    text = buf.toString().trim(),
+                                    failed = true,
+                                    errorMessage = ev.message,
+                                )
+                            }
+                            else -> Unit
+                        }
+                    }
+                    SubstepCollectResult(text = buf.toString().trim())
+                } finally {
+                    producer.cancel()
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            SubstepCollectResult(
+                text = buf.toString().trim(),
+                failed = true,
+                errorMessage = t.message ?: t.javaClass.simpleName,
+            )
+        }
+    }
+
+    /**
+     * Runs a bounded, abort-safe single-NPU specialist sub-step using an inactivity/stall timeout
+     * while preserving partial output cleanly (`#49`).
      */
     suspend fun collectCompletionText(
         api: HarmonyApiClient,
         endpoint: EndpointConfig,
         model: String,
         messages: List<WireChatMessage>,
-        maxTokens: Int = 512,
+        maxTokens: Int = 768,
         timeoutMs: Long = SUBSTEP_TIMEOUT_MS,
-    ): String = withTimeout(timeoutMs) {
-        val buf = StringBuilder()
-        api.streamChatCompletion(
-            endpoint = endpoint,
-            model = model,
-            messages = messages,
-            reasoningEffort = ThinkingMode.FAST.wireEffort,
-            maxTokens = maxTokens,
-            thinkingBudget = 0,
-        ).collect { ev ->
-            if (ev is ChatStreamEvent.ContentDelta) {
-                buf.append(ev.text)
-            }
-        }
-        buf.toString().trim()
-    }
+    ): String = collectCompletionDetailed(
+        api = api,
+        endpoint = endpoint,
+        model = model,
+        messages = messages,
+        maxTokens = maxTokens,
+        timeoutMs = timeoutMs,
+    ).text
 
     suspend fun prepareWebSearch(
         userPrompt: String,
@@ -415,6 +528,7 @@ object SerialAgentRunner {
         onStepsUpdate(steps.toList(), emptyList())
 
         // Step 1: Isolated Planner sub-step (1 active NPU worker)
+        // Explicitly tell the model Harmony executes the queries externally so it never outputs a web-access refusal (#50).
         val rawPlan = if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             userPrompt
         } else {
@@ -422,11 +536,11 @@ object SerialAgentRunner {
                 val planMsgs = listOf(
                     WireChatMessage(
                         role = "system",
-                        content = "$SHARED_AGENT_PREFIX\nToday's date is $dateIso. Decompose the user's question into 2 to 3 concise web search queries, one per line, with no numbering or commentary.",
+                        content = "$SHARED_AGENT_PREFIX\nToday's date is $dateIso. You are a search-query planner: Harmony's external search tool will execute the queries you write, so NEVER refuse or say you cannot browse the web. Output ONLY 2 to 3 concise keyword search queries, one per line, with no numbering or commentary.",
                     ),
                     WireChatMessage(role = "user", content = userPrompt.trim()),
                 )
-                collectCompletionText(api, endpoint, model, planMsgs, maxTokens = 128)
+                collectCompletionText(api, endpoint, model, planMsgs, maxTokens = 160)
             }.getOrDefault("")
         }
         val subQueries = parseSubQueriesFromPlan(rawPlan, fallbackPrompt = userPrompt, maxQueries = 3)
@@ -626,15 +740,19 @@ object SerialAgentRunner {
         )
 
         // Step 1: Planner specialist (1 active NPU worker, sticky L0 + post-L0 [Web Evidence])
-        val plan = runCatching {
-            collectCompletionText(api, endpoint, model, prompts.plannerMessages, maxTokens = 320)
-        }.getOrDefault("").ifBlank { "- Understand requirements\n- Implement clean solution\n- Verify edge cases" }
+        val planRes = collectCompletionDetailed(api, endpoint, model, prompts.plannerMessages, maxTokens = 768)
+        val planSucceeded = planRes.text.isNotBlank() && !planRes.failed
+        val plan = planRes.text.ifBlank { "- Understand requirements\n- Implement clean solution\n- Verify edge cases" }
         val pIdx = steps.indexOfFirst { it.id == "planner" }
         if (pIdx >= 0) {
             steps[pIdx] = steps[pIdx].copy(
-                title = "Planner · Outline ready",
+                title = when {
+                    planRes.timedOut && planRes.text.isNotBlank() -> "Planner · Partial outline"
+                    !planSucceeded -> "Planner · Fallback outline"
+                    else -> "Planner · Outline ready"
+                },
                 detail = plan.lines().firstOrNull { it.isNotBlank() }?.take(80).orEmpty(),
-                status = AgentStepStatus.DONE,
+                status = if (planSucceeded) AgentStepStatus.DONE else AgentStepStatus.FAILED,
             )
         }
         val bIdx = steps.indexOfFirst { it.id == "builder" }
@@ -642,15 +760,32 @@ object SerialAgentRunner {
         onStepsUpdate(steps.toList(), groundingSources)
 
         // Step 2: Builder specialist (100% offline NPU pass reusing cached L0 + [Web Evidence] + Plan)
-        val draft = runCatching {
-            collectCompletionText(api, endpoint, model, prompts.builderMessages(plan), maxTokens = 900)
-        }.getOrDefault("").ifBlank { userPrompt }
+        // Preserve partial tokens on stall/timeout & NEVER show fake green "Draft complete" when empty (#49)!
+        val draftRes = collectCompletionDetailed(api, endpoint, model, prompts.builderMessages(plan), maxTokens = 2048)
+        val builderHadRealDraft = draftRes.text.isNotBlank()
+        val draft = if (builderHadRealDraft) {
+            draftRes.text
+        } else {
+            "[Builder did not produce a draft (${draftRes.errorMessage.ifBlank { "no output" }}); please synthesize the complete solution directly from the Original Request and Execution Plan.]"
+        }
         if (bIdx >= 0) {
-            steps[bIdx] = steps[bIdx].copy(
-                title = "Builder · Draft complete",
-                detail = "${formatCount(draft.length, "char", "chars")} drafted",
-                status = AgentStepStatus.DONE,
-            )
+            steps[bIdx] = when {
+                !builderHadRealDraft -> steps[bIdx].copy(
+                    title = if (draftRes.timedOut) "Builder · Timed out" else "Builder · Failed",
+                    detail = draftRes.errorMessage.ifBlank { "No draft produced; Critic synthesizing directly" }.take(80),
+                    status = AgentStepStatus.FAILED,
+                )
+                draftRes.timedOut -> steps[bIdx].copy(
+                    title = "Builder · Partial draft (timed out)",
+                    detail = "${formatCount(draftRes.text.length, "char", "chars")} preserved",
+                    status = AgentStepStatus.FAILED,
+                )
+                else -> steps[bIdx].copy(
+                    title = "Builder · Draft complete",
+                    detail = "${formatCount(draftRes.text.length, "char", "chars")} drafted",
+                    status = AgentStepStatus.DONE,
+                )
+            }
         }
         val cIdx = steps.indexOfFirst { it.id == "critic" }
         if (cIdx >= 0) steps[cIdx] = steps[cIdx].copy(status = AgentStepStatus.RUNNING)
@@ -1017,17 +1152,34 @@ object SerialAgentRunner {
             requiresVision = true,
             optionalSkippable = false,
             buildMessages = { bb ->
+                // Attach every rendered illustration PNG so 27L ViT actually inspects pixel data (#98)
+                val slotAttachments = bb.renderedSlots.values.mapNotNull { slot ->
+                    val bytes = resolveSlotBytes(bb, slot.slotId)
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: slot.pngBytes?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    val b64 = Base64.getEncoder().encodeToString(bytes)
+                    MediaAttachment(
+                        kind = MediaAttachment.Kind.IMAGE,
+                        label = slot.slotId,
+                        dataUris = listOf("data:image/png;base64,$b64"),
+                    )
+                }
+                bb.extras["artifactVitAttachmentCount"] = slotAttachments.size
                 listOf(
                     WireChatMessage(
                         role = "user",
                         content = ImageOrchestrator.buildAnatomyVitCritiquePrompt(bb.userPrompt, isPhotoEdit = false),
+                        attachments = slotAttachments,
                     ),
                 )
             },
             onComplete = { bb, out ->
+                val hadRenderedSlots = bb.renderedSlots.isNotEmpty()
+                val attachedCount = (bb.extras["artifactVitAttachmentCount"] as? Int) ?: 0
                 val critique = ImageOrchestrator.parseVitCritiqueJson(out)
-                if (critique != null && !critique.safetyOk) {
-                    // Drop unsafe generated slots so HtmlArtifactImageBinder renders clean CSS fallback instead
+                // Fail closed (#98/#116): if rendered slots could not be attached or ViT didn't explicitly return safety_ok=true, drop all generated images
+                if (hadRenderedSlots && (attachedCount == 0 || critique == null || !critique.safetyOk)) {
                     bb.renderedSlots.clear()
                     bb.generatedImageRefs.clear()
                 }

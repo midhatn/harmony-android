@@ -63,24 +63,56 @@ class HarmonyQuickTileService : TileService() {
     companion object {
         private const val PREFS_NAME = "harmony_quick_tile"
         private const val KEY_ACTIVE_AGENT_COUNT = "active_agent_count"
+        private const val KEY_ACTIVE_AGENT_PID = "active_agent_pid"
         private const val REQUEST_CODE_OPEN_HARMONY = 910
 
         fun formatSubtitle(activeAgents: Int, activeFmt: String, readyLabel: String): String =
             if (activeAgents > 0) activeFmt else readyLabel
 
+        /**
+         * Pure reconciler ensuring stale `active_agent_count` persisted before a crash, force-stop,
+         * or reboot never pins the Quick Settings tile in `STATE_ACTIVE` forever.
+         */
+        fun reconcileActiveAgentCount(
+            persistedCount: Int,
+            persistedPid: Int,
+            currentPid: Int,
+        ): Int {
+            if (persistedCount <= 0) return 0
+            if (persistedPid <= 0 || persistedPid != currentPid) return 0
+            return persistedCount
+        }
+
         fun readActiveAgentCount(context: Context): Int = runCatching {
-            context.applicationContext
+            val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getInt(KEY_ACTIVE_AGENT_COUNT, 0)
-                .coerceAtLeast(0)
+            val persisted = prefs.getInt(KEY_ACTIVE_AGENT_COUNT, 0).coerceAtLeast(0)
+            val persistedPid = prefs.getInt(KEY_ACTIVE_AGENT_PID, -1)
+            val currentPid = android.os.Process.myPid()
+            val effective = reconcileActiveAgentCount(persisted, persistedPid, currentPid)
+            if (effective == 0 && persisted > 0) {
+                prefs.edit()
+                    .putInt(KEY_ACTIVE_AGENT_COUNT, 0)
+                    .putInt(KEY_ACTIVE_AGENT_PID, currentPid)
+                    .apply()
+            }
+            effective
         }.getOrDefault(0)
 
         fun updateActiveAgentCount(context: Context, activeCount: Int) {
             val safe = activeCount.coerceAtLeast(0)
+            val currentPid = android.os.Process.myPid()
             val appCtx = context.applicationContext
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getInt(KEY_ACTIVE_AGENT_COUNT, -1) == safe) return
-            prefs.edit().putInt(KEY_ACTIVE_AGENT_COUNT, safe).apply()
+            if (prefs.getInt(KEY_ACTIVE_AGENT_COUNT, -1) == safe &&
+                prefs.getInt(KEY_ACTIVE_AGENT_PID, -1) == currentPid
+            ) {
+                return
+            }
+            prefs.edit()
+                .putInt(KEY_ACTIVE_AGENT_COUNT, safe)
+                .putInt(KEY_ACTIVE_AGENT_PID, currentPid)
+                .apply()
             runCatching {
                 requestListeningState(appCtx, ComponentName(appCtx, HarmonyQuickTileService::class.java))
             }

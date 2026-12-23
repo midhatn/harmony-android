@@ -2,6 +2,7 @@
 package com.harmony.qwen4.service
 
 import android.os.Build
+import android.os.Looper
 import android.system.Os
 import org.json.JSONObject
 import java.io.File
@@ -446,11 +447,19 @@ object HarmonyAudioNative {
 
     internal fun fallbackVadReset() = fallbackVad.reset()
 
+    internal fun isRunningOnAndroidMainThread(): Boolean = runCatching {
+        Looper.getMainLooper()?.isCurrentThread == true
+    }.getOrDefault(false)
+
     fun safeOpen(
         asrModelPath: String,
         ttsModelPath: String,
         nThreads: Int = 4,
     ): Long {
+        if (isRunningOnAndroidMainThread()) {
+            nativeLoadError = "HarmonyAudioNative.safeOpen() refused on Main UI thread to prevent ANR"
+            return 0L
+        }
         if (!ensureLoaded()) return 0L
         return try {
             nativeOpen(asrModelPath, ttsModelPath, nThreads.coerceIn(1, 8))

@@ -54,14 +54,14 @@ enum class EngramChoice(
     val chipLabel: String,
 ) {
     Q4_FAST(
-        label = "Recommended · 10 GB Memory (~39.4 GiB All-In-One)",
-        subtitle = "10.57 GB Engram · 95.49% full-model match · Downloads ~2× faster & saves 10.6 GB",
-        chipLabel = "10 GB (~39.4 GiB)",
+        label = "Default · 10 GB Memory (~23.4 GiB Day-1 Setup)",
+        subtitle = "10.57 GB Q4 Engram · 99.81% intelligence retention · Fast, compact single default",
+        chipLabel = "10 GB (~23.4 GiB)",
     ),
     I8_MAX(
-        label = "Max Quality · 20 GB Memory (~49.3 GiB All-In-One)",
-        subtitle = "21.14 GB Engram · 96.02% match (+0.53% higher for +10.6 GB storage)",
-        chipLabel = "20 GB (~49.3 GiB)",
+        label = "Legacy · 20 GB Memory (Deprecated)",
+        subtitle = "21.14 GB INT8 Engram · Legacy local file compatibility only",
+        chipLabel = "20 GB (Legacy)",
     ),
     NONE(
         label = "Skip Engram (Smallest Download)",
@@ -273,12 +273,12 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "engram_q4",
-            name = "Engram Q4 Lloyd-4 — Recommended 10 GB Memory (10.57 GB • Default)",
+            name = "Engram Q4 Lloyd-4 — Default 10 GB Memory (10.57 GB)",
             filename = ENGRAM_Q4_FILENAME,
             role = ModelRole.ENGRAM,
             sizeBytes = 10_570_530_816L,
             sha256 = "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38",
-            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~39.4 GiB / 42.3 GB All-In-One Day-1 suite): 95.49% full-model match, downloads ~2× faster and saves 10.6 GB vs 20 GB.",
+            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~23.4 GiB / 25.1 GB Day-1 suite): 99.81% intelligence retention (95.49% exact match), single clean default.",
             required = false,
             recommended = true,
         ),
@@ -328,17 +328,6 @@ object ModelCatalog {
             description = "On-device Hexagon NPU Vision Transformer for image & 4-frame video understanding.",
             required = false,
             recommended = true,
-        ),
-        ModelArtifact(
-            id = "engram_q4e2",
-            name = "Engram INT8 — Max Quality 20 GB Memory (21.14 GB)",
-            filename = ENGRAM_I8_FILENAME,
-            role = ModelRole.ENGRAM,
-            sizeBytes = 21_141_057_536L,
-            sha256 = "088ed5d8e0b98e99ac7c8dc7fd7e9966d439db91b3b875781b130f5cbb08466e",
-            description = "Max-Quality 0-RAM UFS 4.1 O_DIRECT Engram (~49.3 GiB / 52.9 GB All-In-One suite): 96.02% full-model match (+0.53% higher for +10.6 GB storage).",
-            required = false,
-            recommended = false,
         ),
         ModelArtifact(
             id = "lm_head_2bit_fwht128_v6b",
@@ -408,50 +397,50 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "img_ming_02_dit_fp8",
-            name = "Image Studio DiT: Ming-Image-0.2-Design FP8 (Built-In Day 1 · MIT)",
+            name = "Image Studio DiT: Ming-Image-0.2-Design FP8 (On-Demand · MIT)",
             filename = IMG_MING_DIT_FILENAME,
             role = ModelRole.IMAGE_PACK,
             sizeBytes = IMG_MING_DIT_SIZE_BYTES,
             sha256 = ImageModelCatalog.MING_DIT_SHA256,
-            description = "Built-in unified text-to-image + editing 6.28B S3-DiT (FP8_E4M3, MIT) powering Harmony Image Studio from Day 1.",
+            description = "On-demand unified text-to-image + editing 6.28B S3-DiT (FP8_E4M3, MIT) downloaded automatically when you first use Harmony Image Studio.",
             required = false,
-            recommended = true,
+            recommended = false,
             generation = ModelGeneration.SHARED,
         ),
         ModelArtifact(
             id = "img_ming_bailing_te_w4g64",
-            name = "Image Studio Text Encoder: BailingMoeV2 W4 (Built-In Day 1 · MIT)",
+            name = "Image Studio Text Encoder: BailingMoeV2 W4 (On-Demand · MIT)",
             filename = IMG_MING_TE_FILENAME,
             role = ModelRole.IMAGE_PACK,
             sizeBytes = IMG_MING_TE_SIZE_BYTES,
             sha256 = ImageModelCatalog.MING_TE_SHA256,
-            description = "Built-in BailingMoeV2 text encoder + connector for Ming-Image-0.2-Design (MIT).",
+            description = "On-demand BailingMoeV2 text encoder + connector for Ming-Image-0.2-Design (MIT).",
             required = false,
-            recommended = true,
+            recommended = false,
             generation = ModelGeneration.SHARED,
         ),
         ModelArtifact(
             id = "img_qwen_wan_vae_bf16",
-            name = "Image Studio VAE: Qwen WanVAE BF16 (Built-In Day 1 · Apache-2.0)",
+            name = "Image Studio VAE: Qwen WanVAE BF16 (On-Demand · Apache-2.0)",
             filename = IMG_WAN_VAE_FILENAME,
             role = ModelRole.IMAGE_PACK,
             sizeBytes = IMG_WAN_VAE_SIZE_BYTES,
             sha256 = ImageModelCatalog.MING_VAE_SHA256,
-            description = "Built-in lossless BF16 WanVAE for Ming-Image-0.2-Design (Apache-2.0).",
+            description = "On-demand lossless BF16 WanVAE for Ming-Image-0.2-Design (Apache-2.0).",
             required = false,
-            recommended = true,
+            recommended = false,
             generation = ModelGeneration.SHARED,
         ),
         ModelArtifact(
             id = "img_ming_mllm_tokenizer",
-            name = "Image Studio BPE Tokenizer (Built-In Day 1 · MIT)",
+            name = "Image Studio BPE Tokenizer (On-Demand · MIT)",
             filename = IMG_MING_TOKENIZER_FILENAME,
             role = ModelRole.IMAGE_PACK,
             sizeBytes = IMG_MING_TOKENIZER_SIZE_BYTES,
             sha256 = ImageModelCatalog.MING_TOK_SHA256,
-            description = "Built-in ByteLevel BPE tokenizer paired with Ming-Image-0.2-Design (MIT).",
+            description = "On-demand ByteLevel BPE tokenizer paired with Ming-Image-0.2-Design (MIT).",
             required = false,
-            recommended = true,
+            recommended = false,
             generation = ModelGeneration.SHARED,
         ),
         ModelArtifact(
@@ -638,10 +627,11 @@ object ModelCatalog {
     }
 
     /**
-     * Ensures all built-in Day-1 All-In-One modality weights (`#1707`: Brain + W2 LM-Head +
-     * DFlash2 + Engram + Vision + Reflex 0.8B + Full-Duplex Bilingual Voice + Ming Image Studio +
-     * Waraqa Turath H=96 Pro OCR) remain present and marked `recommended = true` even when a
-     * remote `manifest.json` snapshot predates the unified All-In-One catalog.
+     * Ensures all built-in Day-1 core modality weights (Brain + W2 LM-Head + DFlash2 + 10 GB Q4
+     * Engram + Vision + Reflex 0.8B + Full-Duplex Bilingual Voice + Waraqa Turath H=96 Pro OCR,
+     * `~23.4 GiB` / `25.1 GB`) remain present and marked `recommended = true` even when a remote
+     * `manifest.json` snapshot predates the catalog, while keeping the `16.05 GiB` Image Studio
+     * strictly lazy on-demand and hiding the deprecated `21.14 GB` INT8 Engram option.
      */
     fun mergeBuiltInDayOneDefaults(catalog: List<ModelArtifact>): List<ModelArtifact> {
         val builtInRecommended = defaultArtifacts.filter { it.recommended }.associateBy { it.filename.lowercase() }
@@ -649,6 +639,7 @@ object ModelCatalog {
         val merged = ArrayList<ModelArtifact>(catalog.size + builtInRecommended.size)
         for (art in catalog) {
             val key = art.filename.lowercase()
+            if (key == ENGRAM_I8_FILENAME.lowercase()) continue
             seen.add(key)
             val builtIn = builtInRecommended[key]
             if (builtIn != null) {
@@ -660,6 +651,9 @@ object ModelCatalog {
                     companionSizeBytes = if (art.companionSizeBytes > 0L) art.companionSizeBytes else builtIn.companionSizeBytes,
                     companionSha256 = art.companionSha256.ifBlank { builtIn.companionSha256 },
                 )
+            } else if (art.role == ModelRole.IMAGE_PACK) {
+                // v3.0.1: Image Studio (16.05 GiB) is strictly lazy on-demand, not Day-1 onboarding
+                merged += art.copy(recommended = false)
             } else {
                 merged += art
             }
@@ -673,14 +667,16 @@ object ModelCatalog {
     }
 
     /**
-     * Canonical v3.0.0 All-In-One Day-1 Built-In Suite (`#1707`): ALWAYS includes Core Trunk +
-     * Tokenizer + W2 LM-Head Overlay + DFlash2 + chosen 10 GB (`Q4_FAST`) or 20 GB (`I8_MAX`)
-     * Engram + Vision + Tier-0 Reflex 0.8B + Full-Duplex Bilingual Voice (Cohere Nano + Audar Q8) +
-     * Ming Image Generation & Editing Studio + Waraqa Turath H=96 Pro OCR — ZERO optional-pack hunting!
+     * Canonical v3.0.1 Day-1 Core Suite (`~23.4 GiB` / `25.1 GB`): Core 35B Trunk + Tokenizer +
+     * W2 LM-Head Overlay + DFlash2 + 10.57 GB Q4 Engram (`99.81%` retention) + Vision +
+     * Tier-0 Reflex 0.8B + Full-Duplex Bilingual Voice (Cohere Nano + Audar Q8) + Waraqa Turath
+     * H=96 Pro OCR. The `16.05 GiB` `Ming-Image-0.2-Design` Image Studio downloads lazily on
+     * demand the first time the user taps Generate Image / Image Studio (`flagshipImagePack()`).
      */
     fun defaultBundleArtifacts(
         engramChoice: EngramChoice = EngramChoice.Q4_FAST,
         catalog: List<ModelArtifact> = defaultArtifacts,
+        includeImagePack: Boolean = false,
     ): List<ModelArtifact> {
         val effectiveEngram = if (engramChoice == EngramChoice.I8_MAX) EngramChoice.I8_MAX else EngramChoice.Q4_FAST
         return resolveOnboardingBundle(
@@ -688,28 +684,33 @@ object ModelCatalog {
             engramChoice = effectiveEngram,
             includeDflash2 = true,
             includeVision = true,
+            includeImagePack = includeImagePack,
         )
     }
 
     fun defaultBundleArtifacts(
         preferMaxQuality: Boolean,
         catalog: List<ModelArtifact> = defaultArtifacts,
+        includeImagePack: Boolean = false,
     ): List<ModelArtifact> = defaultBundleArtifacts(
         engramChoice = if (preferMaxQuality) EngramChoice.I8_MAX else EngramChoice.Q4_FAST,
         catalog = catalog,
+        includeImagePack = includeImagePack,
     )
 
     /**
-     * Resolves the unified All-In-One onboarding bundle from [catalog], automatically including
-     * every built-in Day-1 `recommended` modality weight present in [catalog] (Brain, W2 LM-Head,
-     * DFlash2, Engram, Vision, Reflex 0.8B, Full-Duplex Voice, Image Studio, Arabic OCR Pro) while
-     * keeping legacy (`V5-A`/`V4`/`SILMA`/`FireRed`) and optional Swift/FITQ-t4 overrides excluded.
+     * Resolves the unified Day-1 onboarding bundle (`~23.4 GiB` / `25.1 GB`) from [catalog],
+     * including Core 35B Brain, W2 LM-Head, DFlash2, 10 GB Q4 Engram, Vision, Reflex 0.8B,
+     * Full-Duplex Bilingual Voice, and Waraqa Turath H=96 OCR. `ModelRole.IMAGE_PACK` (`16.05 GiB`)
+     * is excluded from Day-1 onboarding by default (`includeImagePack = false`) and fetched lazily
+     * on demand via [flagshipImagePack] / [ImageModelCatalog.builtInVerifiedArtifactsForPack].
      */
     fun resolveOnboardingBundle(
         catalog: List<ModelArtifact>,
         engramChoice: EngramChoice = EngramChoice.Q4_FAST,
         includeDflash2: Boolean = true,
         includeVision: Boolean = true,
+        includeImagePack: Boolean = false,
     ): List<ModelArtifact> {
         val out = mutableListOf<ModelArtifact>()
         val seen = HashSet<String>()
@@ -745,6 +746,9 @@ object ModelCatalog {
             EngramChoice.I8_MAX -> {
                 val i8 = catalog.firstOrNull {
                     it.role == ModelRole.ENGRAM && it.filename.contains("i8", ignoreCase = true)
+                } ?: catalog.firstOrNull {
+                    it.role == ModelRole.ENGRAM &&
+                        (it.filename.contains("q4", ignoreCase = true) && !it.filename.contains("i8", ignoreCase = true))
                 } ?: catalog.firstOrNull { it.role == ModelRole.ENGRAM }
                 addUnique(i8)
             }
@@ -761,17 +765,22 @@ object ModelCatalog {
             addUnique(catalog.firstOrNull { it.role == ModelRole.VISION })
         }
 
-        // Built-In Day-1 All-In-One Modalities (Reflex 0.8B, Full-Duplex Voice, Image Studio, Arabic OCR Pro)
+        // Day-1 Core Modalities (Reflex 0.8B, Full-Duplex Bilingual Voice, Arabic OCR Pro).
+        // Image Studio (16.05 GiB) is strictly on-demand unless includeImagePack = true.
         for (art in catalog) {
             if (!art.recommended) continue
             when (art.role) {
                 ModelRole.REFLEX,
                 ModelRole.AUDIO_PACK,
-                ModelRole.IMAGE_PACK,
                 ModelRole.OCR_PACK,
                 -> addUnique(art)
                 else -> Unit
             }
+        }
+        if (includeImagePack) {
+            val flagship = ImageModelCatalog.catalogArtifactsForPack(flagshipImagePack(), catalog)
+                .ifEmpty { ImageModelCatalog.builtInVerifiedArtifactsForPack(flagshipImagePack()) }
+            flagship.forEach { addUnique(it) }
         }
         return out
     }
@@ -798,7 +807,12 @@ object ModelCatalog {
             val filename = sanitizeFilename(safeRel)
             val size = item.optLong("size_bytes", item.optLong("size", 0L)).coerceAtLeast(0L)
             val sha = item.optString("sha256", "").trim().lowercase()
-            if (filename.endsWith(".q4sc.json", ignoreCase = true)) {
+            if (filename.endsWith(".q4sc.json", ignoreCase = true) ||
+                filename.endsWith(".q4img.json", ignoreCase = true) ||
+                filename.endsWith(".q4aud.json", ignoreCase = true) ||
+                filename.endsWith(".q4rm.json", ignoreCase = true) ||
+                filename.endsWith(".q4d.json", ignoreCase = true)
+            ) {
                 companionsByParent[filename.removeSuffix(".json").lowercase()] = Triple(filename, size, sha)
                 continue
             }
@@ -843,17 +857,13 @@ object ModelCatalog {
             )
         }
         val merged = parsed.map { art ->
-            if (art.role == ModelRole.OVERLAY) {
-                val c = companionsByParent[art.filename.lowercase()]
-                if (c != null) {
-                    art.copy(
-                        companionFilename = c.first,
-                        companionSizeBytes = if (c.second > 0L) c.second else art.companionSizeBytes,
-                        companionSha256 = c.third.ifBlank { art.companionSha256 },
-                    )
-                } else {
-                    art
-                }
+            val c = companionsByParent[art.filename.lowercase()]
+            if (c != null) {
+                art.copy(
+                    companionFilename = c.first,
+                    companionSizeBytes = if (c.second > 0L) c.second else art.companionSizeBytes,
+                    companionSha256 = c.third.ifBlank { art.companionSha256 },
+                )
             } else {
                 art
             }

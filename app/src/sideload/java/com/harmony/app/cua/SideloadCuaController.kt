@@ -136,8 +136,12 @@ object SideloadCuaController {
     private val drivers = mutableMapOf<SideloadCuaBackend, SideloadCuaExecutionDriver>(
         SideloadCuaBackend.ADB_TLS to SideloadAdbShizukuDriver(backend = SideloadCuaBackend.ADB_TLS),
         SideloadCuaBackend.SHIZUKU to SideloadAdbShizukuDriver(backend = SideloadCuaBackend.SHIZUKU),
+        SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR to SideloadAdbShizukuDriver(backend = SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR),
     )
     val virtualDisplayHost: SideloadVirtualDisplayHost = SideloadVirtualDisplayHost()
+
+    @Volatile
+    private var appContextRef: Context? = null
 
     @Volatile
     private var pearlCursorOverlay: SideloadPearlCursorOverlay? = null
@@ -179,7 +183,9 @@ object SideloadCuaController {
     }
 
     fun refreshDeveloperOptionsState(context: Context): Boolean {
+        appContextRef = context.applicationContext ?: context
         val enabled = isDeveloperOptionsEnabled(context)
+        var pendingCancel: Pair<(() -> Unit)?, SideloadCuaExecutionDriver?>? = null
         synchronized(lock) {
             if (pearlCursorOverlay == null) {
                 runCatching { pearlCursorOverlay = SideloadPearlCursorOverlay(context) }
@@ -192,7 +198,7 @@ object SideloadCuaController {
                 cur.pearlCursor.copy(visible = false, phase = PearlCursorPhase.HIDDEN)
             }
             if (!enabled && cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
-                invokeActiveCancelLocked()
+                pendingCancel = takeActiveCancelTargetsLocked()
             }
             _uiState.value = cur.copy(
                 supported = true,
@@ -203,6 +209,7 @@ object SideloadCuaController {
             )
             syncPearlOverlayLocked(nextCursor)
         }
+        pendingCancel?.let { invokeCancelTargetsOutsideLock(it.first, it.second) }
         return enabled
     }
 
@@ -210,105 +217,143 @@ object SideloadCuaController {
      * Explicit user consent & enablement gate: fails closed unless Developer Options are ON
      * AND explicit user consent has been granted.
      */
-    fun setConsentAndEnabled(enabled: Boolean, consentGranted: Boolean): Boolean = synchronized(lock) {
-        val cur = _uiState.value
-        val canEnable = enabled && consentGranted && cur.developerOptionsEnabled
-        if (!canEnable && cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
-            invokeActiveCancelLocked()
+    fun setConsentAndEnabled(enabled: Boolean, consentGranted: Boolean): Boolean {
+        var pendingCancel: Pair<(() -> Unit)?, SideloadCuaExecutionDriver?>? = null
+        val result = synchronized(lock) {
+            val cur = _uiState.value
+            val canEnable = enabled && consentGranted && cur.developerOptionsEnabled
+            if (!canEnable && cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
+                pendingCancel = takeActiveCancelTargetsLocked()
+            }
+            val nextPhase = when {
+                canEnable -> PearlCursorPhase.IDLE_READY
+                else -> PearlCursorPhase.HIDDEN
+            }
+            appendAuditLocked(
+                backend = cur.selectedBackend,
+                actionSummary = if (canEnable) "enable_os_cua_with_consent" else "disable_os_cua",
+                outcome = if (canEnable) "enabled" else if (enabled && !cur.developerOptionsEnabled) "blocked_dev_options_off" else if (enabled) "blocked_no_consent" else "disabled",
+            )
+            val nextCursor = cur.pearlCursor.copy(
+                visible = canEnable,
+                phase = nextPhase,
+                activeBackend = cur.selectedBackend,
+                statusLabelEn = if (canEnable) "Pearl Cursor ready" else "",
+                statusLabelAr = if (canEnable) "المؤشر جاهز" else "",
+            )
+            _uiState.value = cur.copy(
+                enabledByUser = canEnable,
+                userConsentGranted = consentGranted,
+                pipOverlayActive = if (canEnable) cur.pipOverlayActive else false,
+                pearlCursor = nextCursor,
+                recentAuditLog = auditLog.toList(),
+            )
+            syncPearlOverlayLocked(nextCursor)
+            canEnable
         }
-        val nextPhase = when {
-            canEnable -> PearlCursorPhase.IDLE_READY
-            else -> PearlCursorPhase.HIDDEN
-        }
-        appendAuditLocked(
-            backend = cur.selectedBackend,
-            actionSummary = if (canEnable) "enable_os_cua_with_consent" else "disable_os_cua",
-            outcome = if (canEnable) "enabled" else if (enabled && !cur.developerOptionsEnabled) "blocked_dev_options_off" else if (enabled) "blocked_no_consent" else "disabled",
-        )
-        val nextCursor = cur.pearlCursor.copy(
-            visible = canEnable,
-            phase = nextPhase,
-            activeBackend = cur.selectedBackend,
-            statusLabelEn = if (canEnable) "Pearl Cursor ready" else "",
-            statusLabelAr = if (canEnable) "المؤشر جاهز" else "",
-        )
-        _uiState.value = cur.copy(
-            enabledByUser = canEnable,
-            userConsentGranted = consentGranted,
-            pipOverlayActive = if (canEnable) cur.pipOverlayActive else false,
-            pearlCursor = nextCursor,
-            recentAuditLog = auditLog.toList(),
-        )
-        syncPearlOverlayLocked(nextCursor)
-        canEnable
+        pendingCancel?.let { invokeCancelTargetsOutsideLock(it.first, it.second) }
+        return result
     }
 
     fun selectBackend(backend: SideloadCuaBackend) {
+        var pendingCancel: Pair<(() -> Unit)?, SideloadCuaExecutionDriver?>? = null
         synchronized(lock) {
             val cur = _uiState.value
             if (cur.selectedBackend == backend) return
             if (cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
-                invokeActiveCancelLocked()
+                pendingCancel = takeActiveCancelTargetsLocked()
             }
             appendAuditLocked(backend, "select_backend", "selected:${backend.wire}")
+            val nextCursor = cur.pearlCursor.copy(
+                activeBackend = backend,
+                phase = if (cur.enabledByUser) PearlCursorPhase.IDLE_READY else PearlCursorPhase.HIDDEN,
+            )
             _uiState.value = cur.copy(
                 selectedBackend = backend,
-                pearlCursor = cur.pearlCursor.copy(
-                    activeBackend = backend,
-                    phase = if (cur.enabledByUser) PearlCursorPhase.IDLE_READY else PearlCursorPhase.HIDDEN,
-                ),
+                pearlCursor = nextCursor,
                 recentAuditLog = auditLog.toList(),
             )
+            syncPearlOverlayLocked(nextCursor)
         }
+        pendingCancel?.let { invokeCancelTargetsOutsideLock(it.first, it.second) }
     }
 
     /**
      * Begins an autonomous OS-wide CUA step strictly after verifying Developer Options + explicit
      * user consent + user toggle, updating Pearl Cursor overlay state and recording an audit entry.
+     *
+     * Blocking driver probes/dispatch run strictly OUTSIDE [lock] so hardware touch kill-switch
+     * signals on the Main UI thread NEVER block behind shell I/O (zero Main-thread ANR!).
      */
     fun beginAutonomousStep(
         actionSummary: String,
         normX: Int = 500,
         normY: Int = 500,
         onCancelRequested: (() -> Unit)? = null,
-    ): Boolean = synchronized(lock) {
-        val cur = _uiState.value
+    ): Boolean {
         val safeSummary = actionSummary.trim().take(160).ifBlank { "cua_step" }
-        if (!cur.developerOptionsEnabled || !cur.userConsentGranted || !cur.enabledByUser) {
-            appendAuditLocked(cur.selectedBackend, safeSummary, "blocked_consent_or_dev_options")
-            _uiState.value = cur.copy(recentAuditLog = auditLog.toList())
-            return@synchronized false
-        }
         val cx = normX.coerceIn(0, NORM1000_MAX)
         val cy = normY.coerceIn(0, NORM1000_MAX)
-        activeStepCancelCallback = onCancelRequested
-        val driver = drivers[cur.selectedBackend]
-        if (driver != null && driver.isBackendReady()) {
+        val selectedBackend: SideloadCuaBackend
+        val driver: SideloadCuaExecutionDriver?
+        synchronized(lock) {
+            val cur = _uiState.value
+            if (!cur.developerOptionsEnabled || !cur.userConsentGranted || !cur.enabledByUser) {
+                appendAuditLocked(cur.selectedBackend, safeSummary, "blocked_consent_or_dev_options")
+                _uiState.value = cur.copy(recentAuditLog = auditLog.toList())
+                return false
+            }
+            selectedBackend = cur.selectedBackend
+            driver = drivers[selectedBackend]
+            activeStepCancelCallback = onCancelRequested
+        }
+
+        // Execute potentially blocking driver probe & dispatch OUTSIDE lock so Main-thread kill switch is instant.
+        if (driver != null) {
+            val ready = runCatching { driver.isBackendReady() }.getOrDefault(false)
+            if (!ready) {
+                synchronized(lock) {
+                    activeStepCancelCallback = null
+                    appendAuditLocked(selectedBackend, safeSummary, "driver_not_ready")
+                    _uiState.value = _uiState.value.copy(recentAuditLog = auditLog.toList())
+                }
+                return false
+            }
             val dispatched = runCatching { driver.dispatchAction(safeSummary, cx, cy) }.getOrDefault(false)
             if (!dispatched) {
-                activeStepCancelCallback = null
-                appendAuditLocked(cur.selectedBackend, safeSummary, "driver_rejected")
-                _uiState.value = cur.copy(recentAuditLog = auditLog.toList())
-                return@synchronized false
+                synchronized(lock) {
+                    activeStepCancelCallback = null
+                    appendAuditLocked(selectedBackend, safeSummary, "driver_rejected")
+                    _uiState.value = _uiState.value.copy(recentAuditLog = auditLog.toList())
+                }
+                return false
             }
         }
-        appendAuditLocked(cur.selectedBackend, safeSummary, "started")
-        val nextCursor = PearlCursorOverlayState(
-            visible = true,
-            phase = PearlCursorPhase.ACTING,
-            normX = cx,
-            normY = cy,
-            statusLabelEn = safeSummary,
-            statusLabelAr = "جاري التنفيذ: $safeSummary",
-            activeBackend = cur.selectedBackend,
-        )
-        _uiState.value = cur.copy(
-            lastKillSwitchReason = "",
-            pearlCursor = nextCursor,
-            recentAuditLog = auditLog.toList(),
-        )
-        syncPearlOverlayLocked(nextCursor)
-        true
+
+        synchronized(lock) {
+            val cur = _uiState.value
+            if (!cur.developerOptionsEnabled || !cur.userConsentGranted || !cur.enabledByUser) {
+                activeStepCancelCallback = null
+                return false
+            }
+            appendAuditLocked(selectedBackend, safeSummary, "started")
+            val nextCursor = PearlCursorOverlayState(
+                visible = true,
+                phase = PearlCursorPhase.ACTING,
+                normX = cx,
+                normY = cy,
+                statusLabelEn = safeSummary,
+                statusLabelAr = "جاري التنفيذ: $safeSummary",
+                activeBackend = selectedBackend,
+            )
+            _uiState.value = cur.copy(
+                lastKillSwitchReason = "",
+                pearlCursor = nextCursor,
+                recentAuditLog = auditLog.toList(),
+            )
+            syncPearlOverlayLocked(nextCursor)
+            return true
+        }
     }
 
     fun completeAutonomousStep(outcome: String = "completed") {
@@ -317,14 +362,16 @@ object SideloadCuaController {
             activeStepCancelCallback = null
             if (cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
                 appendAuditLocked(cur.selectedBackend, cur.pearlCursor.statusLabelEn.ifBlank { "cua_step" }, outcome)
+                val nextCursor = cur.pearlCursor.copy(
+                    phase = if (cur.enabledByUser) PearlCursorPhase.IDLE_READY else PearlCursorPhase.HIDDEN,
+                    statusLabelEn = "Step complete",
+                    statusLabelAr = "اكتملت الخطوة",
+                )
                 _uiState.value = cur.copy(
-                    pearlCursor = cur.pearlCursor.copy(
-                        phase = if (cur.enabledByUser) PearlCursorPhase.IDLE_READY else PearlCursorPhase.HIDDEN,
-                        statusLabelEn = "Step complete",
-                        statusLabelAr = "اكتملت الخطوة",
-                    ),
+                    pearlCursor = nextCursor,
                     recentAuditLog = auditLog.toList(),
                 )
+                syncPearlOverlayLocked(nextCursor)
             }
         }
     }
@@ -351,24 +398,28 @@ object SideloadCuaController {
         ) {
             return false
         }
-        return synchronized(lock) {
+        val cancelTargets: Pair<(() -> Unit)?, SideloadCuaExecutionDriver?>
+        synchronized(lock) {
             val cur = _uiState.value
-            if (cur.pearlCursor.phase != PearlCursorPhase.ACTING) return@synchronized false
-            invokeActiveCancelLocked()
+            if (cur.pearlCursor.phase != PearlCursorPhase.ACTING) return false
+            cancelTargets = takeActiveCancelTargetsLocked()
             val reason = "HARDWARE_TOUCH_KILL_SWITCH(deviceId=$deviceId)"
             appendAuditLocked(cur.selectedBackend, "hardware_user_touch", reason)
+            val nextCursor = cur.pearlCursor.copy(
+                visible = cur.enabledByUser,
+                phase = PearlCursorPhase.PAUSED_USER_TAKEOVER,
+                statusLabelEn = "Paused — user touch took control",
+                statusLabelAr = "متوقف — استعاد المستخدم التحكم باللمس",
+            )
             _uiState.value = cur.copy(
                 lastKillSwitchReason = reason,
-                pearlCursor = cur.pearlCursor.copy(
-                    visible = cur.enabledByUser,
-                    phase = PearlCursorPhase.PAUSED_USER_TAKEOVER,
-                    statusLabelEn = "Paused — user touch took control",
-                    statusLabelAr = "متوقف — استعاد المستخدم التحكم باللمس",
-                ),
+                pearlCursor = nextCursor,
                 recentAuditLog = auditLog.toList(),
             )
-            true
+            syncPearlOverlayLocked(nextCursor)
         }
+        invokeCancelTargetsOutsideLock(cancelTargets.first, cancelTargets.second)
+        return true
     }
 
     fun updatePearlCursor(
@@ -408,25 +459,35 @@ object SideloadCuaController {
     }
 
     fun abortActiveSession(reason: String = "user_cancelled") {
+        val cancelTargets: Pair<(() -> Unit)?, SideloadCuaExecutionDriver?>
+        val ctxForStop: Context?
         synchronized(lock) {
             val cur = _uiState.value
-            invokeActiveCancelLocked()
+            cancelTargets = takeActiveCancelTargetsLocked()
+            ctxForStop = appContextRef
             virtualDisplayHost.release()
             SideloadScreenCoPilotService.clearLatestFrame()
             pearlCursorOverlay?.hide()
             val safeReason = reason.trim().ifBlank { "user_cancelled" }
             appendAuditLocked(cur.selectedBackend, "abort_session", safeReason)
+            val nextCursor = cur.pearlCursor.copy(
+                visible = false,
+                phase = if (cur.enabledByUser) PearlCursorPhase.ABORTED else PearlCursorPhase.HIDDEN,
+                statusLabelEn = "Stopped ($safeReason)",
+                statusLabelAr = "تم الإيقاف ($safeReason)",
+            )
             _uiState.value = cur.copy(
                 pipOverlayActive = false,
                 lastKillSwitchReason = safeReason,
-                pearlCursor = cur.pearlCursor.copy(
-                    visible = cur.enabledByUser,
-                    phase = if (cur.enabledByUser) PearlCursorPhase.ABORTED else PearlCursorPhase.HIDDEN,
-                    statusLabelEn = "Stopped ($safeReason)",
-                    statusLabelAr = "تم الإيقاف ($safeReason)",
-                ),
+                pearlCursor = nextCursor,
                 recentAuditLog = auditLog.toList(),
             )
+            syncPearlOverlayLocked(nextCursor)
+        }
+        invokeCancelTargetsOutsideLock(cancelTargets.first, cancelTargets.second)
+        // Actually stop the MediaProjection foreground capture service when aborting!
+        if (ctxForStop != null && SideloadScreenCoPilotService.isCapturing) {
+            runCatching { ctxForStop.startService(SideloadScreenCoPilotService.buildStopIntent(ctxForStop)) }
         }
     }
 
@@ -468,11 +529,18 @@ object SideloadCuaController {
         }
     }
 
-    private fun invokeActiveCancelLocked() {
+    private fun takeActiveCancelTargetsLocked(): Pair<(() -> Unit)?, SideloadCuaExecutionDriver?> {
         val cb = activeStepCancelCallback
         activeStepCancelCallback = null
-        runCatching { cb?.invoke() }
         val activeDriver = drivers[_uiState.value.selectedBackend]
+        return cb to activeDriver
+    }
+
+    private fun invokeCancelTargetsOutsideLock(
+        cb: (() -> Unit)?,
+        activeDriver: SideloadCuaExecutionDriver?,
+    ) {
+        runCatching { cb?.invoke() }
         runCatching { activeDriver?.cancelImmediate() }
         runCatching { pearlCursorOverlay?.hide() }
     }

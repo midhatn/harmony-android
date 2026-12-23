@@ -30,24 +30,31 @@ class OnboardingImagePackV100UnitTest {
     }
 
     @Test
-    fun defaultOnboardingProvisionsAllInOneSuiteIncludingBuiltInImageStudio() {
+    fun defaultOnboardingProvisionsCoreSuiteWithLazyOnDemandImageStudio() {
         val initial = HarmonyUiState()
-        assertTrue(
-            "Harmony Image Studio MUST be built-in and enabled by default on first launch (#1707)",
+        assertFalse(
+            "v3.0.1: 16.05 GiB Image Studio MUST be lazy on-demand (excluded from Day-1 onboarding default)",
             initial.onboardingIncludeImagePack,
         )
         assertEquals(EngramChoice.Q4_FAST, initial.onboardingEngram)
         assertTrue(initial.onboardingIncludeVision)
         assertTrue(initial.onboardingIncludeDflash2)
 
-        val allInOneBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals(14, allInOneBundle.size)
-        assertTrue(
-            "Default All-In-One bundle MUST include built-in Ming Image Studio artifacts",
-            allInOneBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME },
+        val coreDayOneBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
+        assertEquals(10, coreDayOneBundle.size)
+        assertFalse(
+            "Default Day-1 bundle MUST exclude 16.05 GiB Ming Image Studio artifacts until user taps Generate Image",
+            coreDayOneBundle.any { it.role == ModelRole.IMAGE_PACK },
         )
 
-        val coreOnlyBytes = allInOneBundle.filter { it.role != ModelRole.IMAGE_PACK }.sumOf { it.sizeBytes }
+        val fullWithImageBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST, includeImagePack = true)
+        assertEquals(14, fullWithImageBundle.size)
+        assertTrue(
+            "Opt-in Image Studio bundle MUST include Ming Image Studio artifacts",
+            fullWithImageBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME },
+        )
+
+        val coreOnlyBytes = coreDayOneBundle.sumOf { it.sizeBytes }
         val plan = ImageModelCatalog.computeOnboardingDownloadPlan(
             qwen4BundleBytes = coreOnlyBytes,
             includeImagePack = false,

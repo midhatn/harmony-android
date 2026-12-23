@@ -43,7 +43,7 @@ class OnboardingEngramChoiceV072UnitTest {
             engramChoice = EngramChoice.Q4_FAST,
             catalog = ModelCatalog.defaultArtifacts,
         )
-        assertEquals(14, compactBundle.size)
+        assertEquals(10, compactBundle.size)
         assertTrue(compactBundle.any { it.role == ModelRole.TRUNK && it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.OVERLAY && it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME })
@@ -53,16 +53,36 @@ class OnboardingEngramChoiceV072UnitTest {
         assertTrue(compactBundle.any { it.role == ModelRole.REFLEX && it.filename == ModelCatalog.REFLEX_QWEN35_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.AUDIO_PACK && it.filename == ModelCatalog.AUDIO_COHERE_NANO_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.AUDIO_PACK && it.filename == ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME })
-        assertTrue(compactBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME })
+        // v3.0.1: 16.05 GiB Image Studio is lazy on-demand & 21.14 GB INT8 Engram is deprecated from default catalog
+        assertFalse(compactBundle.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse(compactBundle.any { it.filename == ModelCatalog.ENGRAM_I8_FILENAME })
         assertFalse(compactBundle.any { it.filename == ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME })
 
+        val optInWithImage = ModelCatalog.defaultBundleArtifacts(
+            engramChoice = EngramChoice.Q4_FAST,
+            catalog = ModelCatalog.defaultArtifacts,
+            includeImagePack = true,
+        )
+        assertEquals(14, optInWithImage.size)
+        assertTrue(optInWithImage.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME })
+
+        // Legacy I8_MAX compat when an existing catalog supplies ENGRAM_I8_FILENAME
+        val legacyI8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(
+            id = "engram_q4e2_legacy",
+            name = "Legacy INT8 Engram",
+            filename = ModelCatalog.ENGRAM_I8_FILENAME,
+            role = ModelRole.ENGRAM,
+            sizeBytes = 21_140_000_000L,
+            sha256 = "f".repeat(64),
+            description = "Legacy compat",
+            recommended = false,
+        )
         val maxBundle = ModelCatalog.defaultBundleArtifacts(
             engramChoice = EngramChoice.I8_MAX,
-            catalog = ModelCatalog.defaultArtifacts,
+            catalog = legacyI8Catalog,
         )
-        assertEquals(14, maxBundle.size)
+        assertEquals(10, maxBundle.size)
         assertTrue(maxBundle.any { it.role == ModelRole.TRUNK })
         assertTrue(maxBundle.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
         assertTrue(maxBundle.any { it.role == ModelRole.OVERLAY && it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME })
@@ -79,7 +99,7 @@ class OnboardingEngramChoiceV072UnitTest {
         )
         assertEquals(
             maxBundle.map { it.filename },
-            ModelCatalog.defaultBundleArtifacts(preferMaxQuality = true).map { it.filename },
+            ModelCatalog.defaultBundleArtifacts(preferMaxQuality = true, catalog = legacyI8Catalog).map { it.filename },
         )
     }
 
@@ -295,16 +315,15 @@ class OnboardingEngramChoiceV072UnitTest {
                 generation = com.harmony.qwen4.models.ModelGeneration.V5A,
             ),
         )
-        for (choice in listOf(EngramChoice.Q4_FAST, EngramChoice.I8_MAX)) {
-            val bundle = ModelCatalog.defaultBundleArtifacts(engramChoice = choice, catalog = v5aCatalog)
-            assertEquals(13, bundle.size) // V5-A trunk (no V6-B W2 LM-Head) + All-In-One Day-1 modalities
-            assertTrue(bundle.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
-            assertTrue(bundle.any { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME })
-            assertTrue(bundle.any { it.filename == ModelCatalog.VISION_FILENAME })
-            assertTrue(bundle.any { it.filename == ModelCatalog.TOKENIZER_FILENAME })
-            assertTrue(bundle.any { it.filename == ModelCatalog.engramFilenameFor(choice) })
-            assertFalse(bundle.any { it.role == ModelRole.OVERLAY })
-        }
+        val v5aBundle = ModelCatalog.defaultBundleArtifacts(engramChoice = EngramChoice.Q4_FAST, catalog = v5aCatalog)
+        assertEquals(9, v5aBundle.size) // V5-A trunk (no V6-B W2 LM-Head) + Day-1 core modalities (lazy Image Studio!)
+        assertTrue(v5aBundle.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
+        assertTrue(v5aBundle.any { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME })
+        assertTrue(v5aBundle.any { it.filename == ModelCatalog.VISION_FILENAME })
+        assertTrue(v5aBundle.any { it.filename == ModelCatalog.TOKENIZER_FILENAME })
+        assertTrue(v5aBundle.any { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
+        assertFalse(v5aBundle.any { it.role == ModelRole.OVERLAY })
+        assertFalse(v5aBundle.any { it.role == ModelRole.IMAGE_PACK })
     }
 
     @Test

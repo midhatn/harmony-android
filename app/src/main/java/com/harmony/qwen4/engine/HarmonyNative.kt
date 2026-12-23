@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.engine
 
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -22,18 +23,55 @@ object HarmonyNative {
 
     fun ensureLoaded(): Boolean {
         if (isNativeLoaded) return true
-        if (loadAttempted.compareAndSet(false, true)) {
-            try {
-                System.loadLibrary("harmony_engine")
-                isNativeLoaded = true
-                nativeLoadError = null
-            } catch (t: Throwable) {
-                isNativeLoaded = false
-                nativeLoadError = "${t::class.java.simpleName}: ${t.message ?: "library unavailable"}"
-            }
+        if (loadAttempted.get()) return isNativeLoaded
+        return ensureLoadedSynchronized()
+    }
+
+    @Synchronized
+    private fun ensureLoadedSynchronized(): Boolean {
+        if (loadAttempted.get()) return isNativeLoaded
+        try {
+            System.loadLibrary("harmony_engine")
+            isNativeLoaded = true
+            nativeLoadError = null
+        } catch (t: Throwable) {
+            isNativeLoaded = false
+            nativeLoadError = "${t::class.java.simpleName}: ${t.message ?: "library unavailable"}"
+        } finally {
+            loadAttempted.set(true)
         }
         return isNativeLoaded
     }
+
+    internal fun buildTelemetryErrorJson(errorMsg: String): String = JSONObject().apply {
+        put("running", false)
+        put("backend", "unavailable")
+        put("model_loaded", false)
+        put("error_msg", errorMsg)
+    }.toString()
+
+    internal fun buildProbeDeviceErrorJson(errorMsg: String): String = JSONObject().apply {
+        put("has_cdsprpc", false)
+        put("has_i8mm", false)
+        put("mem_avail_mb", 0)
+        put("page_size", 4096)
+        put("error_msg", errorMsg)
+    }.toString()
+
+    internal fun buildFastRpcErrorJson(stage: String, rc: Int, rcHex: String, reason: String): String = JSONObject().apply {
+        put("ok", false)
+        put("stage", stage)
+        put("rc", rc)
+        put("rc_hex", rcHex)
+        put("reason", reason)
+        put("has_cdsprpc", false)
+        put("dsp_device_present", false)
+        put("dsp_skel_found", false)
+        put("unsigned_pd_ok", false)
+        put("ping_ok", false)
+        put("vtcm_mb", 0.0)
+        put("dma40_ok", false)
+    }.toString()
 
     @JvmStatic
     external fun nativeStartServer(
@@ -157,14 +195,12 @@ object HarmonyNative {
 
     fun safeGetTelemetryJson(): String {
         if (!ensureLoaded()) {
-            val err = (nativeLoadError ?: "native library not loaded").replace("\"", "'")
-            return """{"running":false,"backend":"unavailable","model_loaded":false,"error_msg":"$err"}"""
+            return buildTelemetryErrorJson(nativeLoadError ?: "native library not loaded")
         }
         return try {
             nativeGetTelemetryJson()
         } catch (t: Throwable) {
-            val err = (t.message ?: "telemetry error").replace("\"", "'")
-            """{"running":false,"backend":"unavailable","model_loaded":false,"error_msg":"$err"}"""
+            buildTelemetryErrorJson(t.message ?: "telemetry error")
         }
     }
 
@@ -179,14 +215,12 @@ object HarmonyNative {
 
     fun safeProbeDeviceJson(dspLibDir: String): String {
         if (!ensureLoaded()) {
-            val err = (nativeLoadError ?: "native library not loaded").replace("\"", "'")
-            return """{"has_cdsprpc":false,"has_i8mm":false,"mem_avail_mb":0,"page_size":4096,"error_msg":"$err"}"""
+            return buildProbeDeviceErrorJson(nativeLoadError ?: "native library not loaded")
         }
         return try {
             nativeProbeDeviceJson(dspLibDir)
         } catch (t: Throwable) {
-            val err = (t.message ?: "probe error").replace("\"", "'")
-            """{"has_cdsprpc":false,"has_i8mm":false,"mem_avail_mb":0,"page_size":4096,"error_msg":"$err"}"""
+            buildProbeDeviceErrorJson(t.message ?: "probe error")
         }
     }
 
@@ -197,8 +231,12 @@ object HarmonyNative {
      */
     fun safeProbeNpuFastRpc(dspLibDir: String): String {
         if (!ensureLoaded()) {
-            val err = (nativeLoadError ?: "native library not loaded").replace("\"", "'")
-            return """{"ok":false,"stage":"dlopen_engine","rc":-1001,"rc_hex":"0xfffffc17","reason":"$err","has_cdsprpc":false,"dsp_device_present":false,"dsp_skel_found":false,"unsigned_pd_ok":false,"ping_ok":false,"vtcm_mb":0.0,"dma40_ok":false}"""
+            return buildFastRpcErrorJson(
+                stage = "dlopen_engine",
+                rc = -1001,
+                rcHex = "0xfffffc17",
+                reason = nativeLoadError ?: "native library not loaded",
+            )
         }
         return try {
             nativeProbeNpuFastRpc(dspLibDir)
@@ -210,10 +248,30 @@ object HarmonyNative {
             } else {
                 "libcdsprpc unavailable; ARM64 CPU backend active"
             }
-            """{"ok":${basic.hasCdsprpc},"stage":"basic_probe","rc":0,"rc_hex":"0x0","reason":"$reason","has_cdsprpc":${basic.hasCdsprpc},"dsp_device_present":${basic.hasCdsprpc},"dsp_skel_found":true,"unsigned_pd_ok":${basic.hasCdsprpc},"ping_ok":false,"vtcm_mb":0.0,"dma40_ok":false,"mem_total_mb":${basic.memTotalMb},"mem_avail_mb":${basic.memAvailMb},"swap_total_mb":${basic.swapTotalMb}}"""
+            JSONObject().apply {
+                put("ok", basic.hasCdsprpc)
+                put("stage", "basic_probe")
+                put("rc", 0)
+                put("rc_hex", "0x0")
+                put("reason", reason)
+                put("has_cdsprpc", basic.hasCdsprpc)
+                put("dsp_device_present", basic.hasCdsprpc)
+                put("dsp_skel_found", true)
+                put("unsigned_pd_ok", basic.hasCdsprpc)
+                put("ping_ok", false)
+                put("vtcm_mb", 0.0)
+                put("dma40_ok", false)
+                put("mem_total_mb", basic.memTotalMb)
+                put("mem_avail_mb", basic.memAvailMb)
+                put("swap_total_mb", basic.swapTotalMb)
+            }.toString()
         } catch (t: Throwable) {
-            val err = (t.message ?: "fastrpc probe error").replace("\"", "'")
-            """{"ok":false,"stage":"exception","rc":-1,"rc_hex":"0xffffffff","reason":"$err","has_cdsprpc":false,"dsp_device_present":false,"dsp_skel_found":false,"unsigned_pd_ok":false,"ping_ok":false,"vtcm_mb":0.0,"dma40_ok":false}"""
+            buildFastRpcErrorJson(
+                stage = "exception",
+                rc = -1,
+                rcHex = "0xffffffff",
+                reason = t.message ?: "fastrpc probe error",
+            )
         }
     }
 

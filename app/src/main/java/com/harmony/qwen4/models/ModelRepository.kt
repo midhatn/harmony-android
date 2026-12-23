@@ -42,6 +42,14 @@ data class PrefixCacheSummary(
     val totalBytes: Long,
 )
 
+data class PausedResumableDownload(
+    val filename: String,
+    val partFile: File,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val artifact: ModelArtifact?,
+)
+
 data class StorageSummary(
     val modelsDirPath: String,
     val usedBytes: Long,
@@ -51,7 +59,11 @@ data class StorageSummary(
     val orphanTempCount: Int = 0,
 ) {
     fun hasRoomFor(requiredBytes: Long, safetyFloorBytes: Long = ModelRepository.STORAGE_SAFETY_FLOOR_BYTES): Boolean {
-        if (freeBytes <= 0L) return true
+        if (freeBytes <= 0L) {
+            // Fail closed when real StatFs reports 0 free bytes on a non-zero partition;
+            // only fall back open when (freeBytes == 0 && totalBytes == 0) indicates unavailable StatFs.
+            return totalBytes <= 0L
+        }
         return freeBytes >= requiredBytes.coerceAtLeast(0L) + safetyFloorBytes
     }
 }
@@ -67,8 +79,28 @@ class ModelRepository(private val context: Context) {
     val modelsDir: File
         get() = File(context.noBackupFilesDir, "models").apply { mkdirs() }
 
+    /**
+     * Stores BYOM custom weight packs under `noBackupFilesDir/custom_models/` so Android 12+
+     * D2D `<device-transfer>` never attempts to migrate multi-GB weights. Performs a one-time
+     * best-effort move of any legacy `filesDir/custom_models/` subdirectories.
+     */
     val customModelsRootDir: File
-        get() = File(context.filesDir, "custom_models").apply { mkdirs() }
+        get() {
+            val target = File(context.noBackupFilesDir, "custom_models").apply { mkdirs() }
+            val legacy = File(context.filesDir, "custom_models")
+            if (legacy.isDirectory) {
+                legacy.listFiles()?.forEach { child ->
+                    val dest = File(target, child.name)
+                    if (!dest.exists()) {
+                        runCatching { child.renameTo(dest) }
+                    }
+                }
+                if (legacy.listFiles()?.isEmpty() == true) {
+                    runCatching { legacy.delete() }
+                }
+            }
+            return target
+        }
 
     /**
      * Android 16 background-safe `.q4state` v2 SSD prefix tree cache directory
@@ -115,7 +147,8 @@ class ModelRepository(private val context: Context) {
         val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
         val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
         val extraDir = if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
-            File(extraExternalDir)
+            val (validPath, _) = validateExternalScanDir(extraExternalDir)
+            if (validPath) File(extraExternalDir) else null
         } else {
             null
         }
@@ -127,30 +160,38 @@ class ModelRepository(private val context: Context) {
         )
     }
 
-    fun listOrphanTempFiles(activeFilenames: Set<String> = emptySet()): List<File> {
-        val entries = modelsDir.listFiles() ?: return emptyList()
-        return entries.filter { f ->
-            if (!f.isFile) return@filter false
-            val isTemp = f.name.endsWith(".part") ||
-                f.name.endsWith(".part.meta") ||
-                f.name.endsWith(".import.tmp") ||
-                f.name.endsWith(".tmp")
-            if (!isTemp) return@filter false
-            val base = f.name
-                .removeSuffix(".part.meta")
-                .removeSuffix(".part")
-                .removeSuffix(".import.tmp")
-                .removeSuffix(".tmp")
-            base !in activeFilenames
-        }
+    /**
+     * Lists genuinely orphaned temporary files across `models/`, `models/image/`, `models/audio/`,
+     * and `custom_models/`. By default (`includePausedResumable = false`), valid paused resumable
+     * downloads (`.part` + `.part.meta` with resumable chunk metadata) are EXCLUDED so 1-tap
+     * `Clean Temp` never silently destroys gigabytes of paused download progress.
+     */
+    fun listOrphanTempFiles(
+        activeFilenames: Set<String> = emptySet(),
+        includePausedResumable: Boolean = false,
+    ): List<File> {
+        val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+        val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+        return scanOrphanTempFiles(
+            dirs = listOf(modelsDir, imageDir, audioDir, customModelsRootDir),
+            activeFilenames = activeFilenames,
+            includePausedResumable = includePausedResumable,
+        )
     }
 
-    fun cleanOrphanTempFiles(activeFilenames: Set<String> = emptySet()): Pair<Int, Long> {
-        val orphans = listOrphanTempFiles(activeFilenames)
+    fun cleanOrphanTempFiles(
+        activeFilenames: Set<String> = emptySet(),
+        includePausedResumable: Boolean = false,
+    ): Pair<Int, Long> {
+        val orphans = listOrphanTempFiles(activeFilenames, includePausedResumable = includePausedResumable)
         var count = 0
         var freed = 0L
         for (f in orphans) {
-            val sz = f.length()
+            val sz = if (f.name.endsWith(".part")) {
+                ResumableHttpDownloader.estimateDownloadedBytes(f)
+            } else {
+                f.length().coerceAtLeast(0L)
+            }
             if (f.delete()) {
                 count++
                 freed += sz
@@ -160,16 +201,34 @@ class ModelRepository(private val context: Context) {
     }
 
     /**
+     * Reconciles persisted `.part` / `.part.meta` files across `models/`, `models/image/`, and
+     * `models/audio/` after app restart or device reboot, reporting accurate completed bytes
+     * (never sparse pre-allocated logical lengths) so the user can resume in 1 tap.
+     */
+    fun listPausedResumableDownloads(
+        catalog: List<ModelArtifact>,
+        activeFilenames: Set<String> = emptySet(),
+    ): List<PausedResumableDownload> {
+        val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+        val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+        return scanPausedResumableDownloads(
+            dirs = listOf(modelsDir, imageDir, audioDir),
+            catalog = catalog,
+            activeFilenames = activeFilenames,
+        )
+    }
+
+    /**
      * Queries true allocatable space via Android `StorageManager.getAllocatableBytes(uuid)`
      * (accounting for reclaimable OS caches), falling back cleanly to `StatFs`, while summing
-     * true downloaded bytes across `models/`, `models/image/`, and `models/audio/` (never
-     * overcounting sparse pre-allocated `.part` files).
+     * true downloaded bytes across `models/`, `models/image/`, `models/audio/`, and
+     * `custom_models/` (never overcounting sparse pre-allocated `.part` files).
      */
     fun getStorageSummary(activeFilenames: Set<String> = emptySet()): StorageSummary {
         val dir = modelsDir
         val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
         val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
-        val used = computeModelStorageUsedBytes(dir, imageDir, audioDir)
+        val used = computeModelStorageUsedBytes(dir, imageDir, audioDir, customModelsRootDir)
         val orphans = listOrphanTempFiles(activeFilenames)
         val orphanBytes = orphans.sumOf { f ->
             if (f.name.endsWith(".part")) {
@@ -265,10 +324,17 @@ class ModelRepository(private val context: Context) {
         return uniqueName
     }
 
-    fun cancelDownload(filename: String) {
-        ModelTransferJobService.cancelUserInitiatedTransfer(context, filename)
-        WorkManager.getInstance(context).cancelUniqueWork("dl_$filename")
-        DownloadProgressBus.remove(filename)
+    fun cancelDownload(filename: String, profileId: String = "") {
+        val safeFile = ModelCatalog.sanitizeFilename(filename)
+        val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+        ModelTransferJobService.cancelUserInitiatedTransfer(context, safeFile, profileId = safeProfile)
+        val wm = WorkManager.getInstance(context)
+        wm.cancelUniqueWork("dl_$safeFile")
+        if (safeProfile.isNotBlank()) {
+            wm.cancelUniqueWork("dl_byom_${safeProfile}_$safeFile")
+        }
+        wm.cancelAllWorkByTag("file:$safeFile")
+        DownloadProgressBus.remove(safeFile)
     }
 
     /**
@@ -363,6 +429,7 @@ class ModelRepository(private val context: Context) {
                 bytesTotal = 0L,
                 maxStreams = 8,
                 backend = "workmanager",
+                profileId = safeProfile,
             ),
         )
         return Result.success(destFile)
@@ -454,23 +521,34 @@ class ModelRepository(private val context: Context) {
                 )
             val buf = ByteArray(4 * 1024 * 1024)
             var copied = 0L
-            input.use { ins ->
-                FileOutputStream(tmpFile).use { fos ->
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n <= 0) break
-                        fos.write(buf, 0, n)
-                        copied += n
-                        onProgress(copied, totalSize)
+            try {
+                input.use { ins ->
+                    FileOutputStream(tmpFile).use { fos ->
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            copied += n
+                            onProgress(copied, totalSize)
+                        }
+                        fos.flush()
+                        fos.fd.sync()
                     }
-                    fos.flush()
-                    fos.fd.sync()
                 }
-            }
-            if (destFile.exists()) destFile.delete()
-            if (!tmpFile.renameTo(destFile)) {
-                tmpFile.copyTo(destFile, overwrite = true)
-                tmpFile.delete()
+                if (!tmpFile.renameTo(destFile)) {
+                    if (destFile.exists()) destFile.delete()
+                    if (!tmpFile.renameTo(destFile)) {
+                        tmpFile.copyTo(destFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                return@withContext null to HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Import failed: ${t.message ?: "I/O error"}",
+                )
             }
 
             if (isOverlayManifest) {
@@ -595,33 +673,41 @@ class ModelRepository(private val context: Context) {
 
             val buf = ByteArray(4 * 1024 * 1024)
             var copied = 0L
-            input.use { ins ->
-                FileOutputStream(tmpFile).use { fos ->
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n <= 0) break
-                        fos.write(buf, 0, n)
-                        copied += n
-                        onProgress(copied, totalSize)
+            try {
+                input.use { ins ->
+                    FileOutputStream(tmpFile).use { fos ->
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            copied += n
+                            onProgress(copied, totalSize)
+                        }
+                        fos.flush()
+                        fos.fd.sync()
                     }
-                    fos.flush()
-                    fos.fd.sync()
                 }
-            }
 
-            // 2. Post-copy TOCTOU re-validation on the written file before publishing into modelsDir
-            val finalValidation = validateSafImportFile(tmpFile, logicalFileName = safeName, siblingJsonExists = siblingJsonExists)
-            if (!finalValidation.valid) {
+                // 2. Post-copy TOCTOU re-validation on the written file before publishing into modelsDir
+                val finalValidation = validateSafImportFile(tmpFile, logicalFileName = safeName, siblingJsonExists = siblingJsonExists)
+                if (!finalValidation.valid) {
+                    runCatching { tmpFile.delete() }
+                    return@withContext Result.failure(
+                        SecurityException(finalValidation.errorMessage.ifBlank { "Rejected invalid model artifact: $safeName" }),
+                    )
+                }
+
+                if (!tmpFile.renameTo(destFile)) {
+                    if (destFile.exists()) destFile.delete()
+                    if (!tmpFile.renameTo(destFile)) {
+                        tmpFile.copyTo(destFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                }
+            } catch (t: Throwable) {
                 runCatching { tmpFile.delete() }
-                return@withContext Result.failure(
-                    SecurityException(finalValidation.errorMessage.ifBlank { "Rejected invalid model artifact: $safeName" }),
-                )
-            }
-
-            if (destFile.exists()) destFile.delete()
-            if (!tmpFile.renameTo(destFile)) {
-                tmpFile.copyTo(destFile, overwrite = true)
-                tmpFile.delete()
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                return@withContext Result.failure(t)
             }
             Result.success(destFile)
         } catch (t: Throwable) {
@@ -792,6 +878,140 @@ class ModelRepository(private val context: Context) {
         const val WORK_TAG_MODEL_DL = "harmony_model_download"
         const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
         private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
+        private val BLOCKED_EXTERNAL_SCAN_PREFIXES: List<String> = listOf(
+            "/etc",
+            "/system",
+            "/proc",
+            "/sys",
+            "/vendor",
+            "/dev",
+            "/apex",
+            "/oem",
+            "/odm",
+            "/product",
+            "/system_ext",
+            "/root",
+            "/sbin",
+            "/bin",
+            "/data/system",
+        )
+
+        /**
+         * Validates a sideload BYOM external folder path before scanning or persisting:
+         * strictly rejects filesystem root (`/`) and Android/Linux system mount prefixes
+         * (`/etc`, `/system`, `/proc`, `/sys`, `/vendor`, `/dev`, etc.), plus `..` traversal.
+         * Empty string is allowed to clear the external scan directory.
+         */
+        fun validateExternalScanDir(rawPath: String): Pair<Boolean, String> {
+            val trimmed = rawPath.trim()
+            if (trimmed.isEmpty()) return true to ""
+            if (trimmed.contains('\u0000') || trimmed.split('/', '\\').any { it == ".." }) {
+                return false to "Invalid folder path. Choose a user storage folder such as /sdcard/Download."
+            }
+            val normalizedRaw = trimmed.replace('\\', '/').trimEnd('/').ifEmpty { "/" }
+            val canonicalPath = runCatching {
+                File(trimmed).canonicalPath.replace('\\', '/').trimEnd('/').ifEmpty { "/" }
+            }.getOrDefault(normalizedRaw)
+            for (candidate in listOf(normalizedRaw, canonicalPath)) {
+                val lower = candidate.lowercase(Locale.ROOT)
+                if (lower == "/") {
+                    return false to "System root '/' is not allowed. Choose a user folder such as /sdcard/Download."
+                }
+                for (blocked in BLOCKED_EXTERNAL_SCAN_PREFIXES) {
+                    if (lower == blocked || lower.startsWith("$blocked/")) {
+                        return false to "System directory '$blocked' cannot be scanned. Choose a user storage folder such as /sdcard/Download."
+                    }
+                }
+            }
+            return true to ""
+        }
+
+        /**
+         * Scans directories recursively (1 level for custom_models profiles) for orphan temp files,
+         * excluding active transfers AND (unless [includePausedResumable] is true) valid paused
+         * resumable `.part` + `.part.meta` sets so `Clean Temp` never wipes paused multi-GB downloads.
+         */
+        fun scanOrphanTempFiles(
+            dirs: List<File>,
+            activeFilenames: Set<String> = emptySet(),
+            includePausedResumable: Boolean = false,
+        ): List<File> {
+            val scanDirs = linkedSetOf<File>()
+            for (d in dirs) {
+                if (d.isDirectory && d.canRead()) {
+                    scanDirs += d
+                    d.listFiles()?.forEach { sub ->
+                        if (sub.isDirectory && sub.canRead()) scanDirs += sub
+                    }
+                }
+            }
+            val out = mutableListOf<File>()
+            val seen = HashSet<String>()
+            for (dir in scanDirs) {
+                val entries = dir.listFiles() ?: continue
+                for (f in entries) {
+                    if (!f.isFile || !seen.add(f.absolutePath)) continue
+                    val name = f.name
+                    val isPart = name.endsWith(".part")
+                    val isPartMeta = name.endsWith(".part.meta")
+                    val isOtherTemp = name.endsWith(".import.tmp") || name.endsWith(".tmp")
+                    if (!isPart && !isPartMeta && !isOtherTemp) continue
+                    val base = name
+                        .removeSuffix(".part.meta")
+                        .removeSuffix(".part")
+                        .removeSuffix(".import.tmp")
+                        .removeSuffix(".tmp")
+                    if (base in activeFilenames) continue
+                    if (!includePausedResumable && (isPart || isPartMeta)) {
+                        val partFile = if (isPart) f else File(dir, "$base.part")
+                        val metaFile = if (isPartMeta) f else File(dir, "$base.part.meta")
+                        val hasValidMeta = partFile.isFile &&
+                            metaFile.isFile &&
+                            ResumableHttpDownloader.ChunkMeta.load(metaFile) != null
+                        val hasNonZeroSingleStreamPart = isPart &&
+                            !metaFile.isFile &&
+                            partFile.length() > 0L
+                        if (hasValidMeta || hasNonZeroSingleStreamPart) {
+                            continue
+                        }
+                    }
+                    out += f
+                }
+            }
+            return out
+        }
+
+        fun scanPausedResumableDownloads(
+            dirs: List<File>,
+            catalog: List<ModelArtifact>,
+            activeFilenames: Set<String> = emptySet(),
+        ): List<PausedResumableDownload> {
+            val catalogByName = catalog.associateBy { it.filename.lowercase(Locale.ROOT) }
+            val out = mutableListOf<PausedResumableDownload>()
+            val seen = HashSet<String>()
+            for (dir in dirs) {
+                if (!dir.isDirectory || !dir.canRead()) continue
+                for (f in dir.listFiles().orEmpty()) {
+                    if (!f.isFile || !f.name.endsWith(".part")) continue
+                    val logicalName = f.name.removeSuffix(".part")
+                    if (logicalName in activeFilenames || !seen.add(f.absolutePath)) continue
+                    val meta = ResumableHttpDownloader.ChunkMeta.load(File(dir, "${f.name}.meta"))
+                    val downloaded = ResumableHttpDownloader.estimateDownloadedBytes(f)
+                    val matched = catalogByName[logicalName.lowercase(Locale.ROOT)]
+                    val total = meta?.totalBytes ?: matched?.sizeBytes ?: f.length()
+                    if (meta != null || downloaded > 0L) {
+                        out += PausedResumableDownload(
+                            filename = logicalName,
+                            partFile = f,
+                            downloadedBytes = downloaded,
+                            totalBytes = total.coerceAtLeast(downloaded),
+                            artifact = matched,
+                        )
+                    }
+                }
+            }
+            return out.sortedBy { it.filename.lowercase(Locale.ROOT) }
+        }
 
         /**
          * Scans `models/`, `models/image/`, `models/audio/` (plus optional sideload external dir)
@@ -866,11 +1086,18 @@ class ModelRepository(private val context: Context) {
             modelsRootDir: File,
             imageSubdir: File = File(modelsRootDir, "image"),
             audioSubdir: File = File(modelsRootDir, "audio"),
+            customModelsRootDir: File? = null,
         ): Long {
             val dirs = linkedSetOf<File>()
             if (modelsRootDir.isDirectory && modelsRootDir.canRead()) dirs += modelsRootDir
             if (imageSubdir.isDirectory && imageSubdir.canRead()) dirs += imageSubdir
             if (audioSubdir.isDirectory && audioSubdir.canRead()) dirs += audioSubdir
+            if (customModelsRootDir != null && customModelsRootDir.isDirectory && customModelsRootDir.canRead()) {
+                dirs += customModelsRootDir
+                customModelsRootDir.listFiles()?.forEach { sub ->
+                    if (sub.isDirectory && sub.canRead()) dirs += sub
+                }
+            }
             val seen = HashSet<String>()
             var total = 0L
             for (dir in dirs) {

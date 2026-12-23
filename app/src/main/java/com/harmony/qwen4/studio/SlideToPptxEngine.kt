@@ -127,12 +127,13 @@ object SlideToPptxEngine {
             }
             is SlideImageNode -> {
                 val rawRect = bboxToPixelRect(node.bbox, width, height, pad = 0)
+                val uniqueBaseName = "${node.id}_${cropCount + 1}"
                 val cropped = SlideAssetAndBgProcessor.cropTightForegroundAsset(
                     sourcePixels = sourcePixels,
                     width = width,
                     height = height,
                     box = rawRect,
-                    assetName = node.id,
+                    assetName = uniqueBaseName,
                     relDir = "assets/foreground",
                     marginPx = SlideAssetAndBgProcessor.DEFAULT_CROP_MARGIN_PX,
                 )
@@ -339,7 +340,7 @@ object SlideToPptxEngine {
         sourceBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val ocrText = if (WaraqaOcrService.isAvailable(context)) {
-            runCatching { WaraqaOcrService.recognizeBitmap(context, sourceBitmap, autoOrient = false).text }.getOrDefault("")
+            runCatching { WaraqaOcrService.recognizeBitmap(context, sourceBitmap, autoOrient = true).text }.getOrDefault("")
         } else {
             ""
         }
@@ -370,14 +371,17 @@ object SlideToPptxEngine {
         return PixelRect(l, t, r, b)
     }
 
+    private val THINK_BLOCK_RE = Regex("""(?is)<think>.*?</think>""")
+
     private fun extractFirstJsonObject(text: String): String? {
-        val start = text.indexOf('{')
+        val cleaned = THINK_BLOCK_RE.replace(text, " ")
+        val start = cleaned.indexOf('{')
         if (start < 0) return null
         var depth = 0
         var inString = false
         var escaped = false
-        for (i in start until text.length) {
-            val c = text[i]
+        for (i in start until cleaned.length) {
+            val c = cleaned[i]
             if (inString) {
                 if (escaped) escaped = false
                 else if (c == '\\') escaped = true
@@ -388,7 +392,7 @@ object SlideToPptxEngine {
                     '{' -> depth++
                     '}' -> {
                         depth--
-                        if (depth == 0) return text.substring(start, i + 1)
+                        if (depth == 0) return cleaned.substring(start, i + 1)
                     }
                 }
             }

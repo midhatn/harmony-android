@@ -212,7 +212,11 @@ object StoragePreflight {
         role: ModelRole,
         expectedSha256: String,
         actualSha256: String,
-        requirePinnedHash: Boolean = (role == ModelRole.DFLASH2),
+        requirePinnedHash: Boolean = (
+            role == ModelRole.DFLASH2 ||
+                role == ModelRole.VISION ||
+                role == ModelRole.OVERLAY
+            ),
     ): SupplementalShaVerifyResult {
         val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
         val normActual = actualSha256.trim().lowercase(Locale.ROOT)
@@ -229,7 +233,31 @@ object StoragePreflight {
                 errorMessage = "Strict SHA-256 verification required for ${role.name} ($filename): missing pinned 64-hex hash.",
             )
         }
-        if (normExpected.isNotEmpty() && (!SHA256_HEX_RE.matches(normActual) || normActual != normExpected)) {
+        if (normExpected.isNotEmpty() && !SHA256_HEX_RE.matches(normExpected)) {
+            return SupplementalShaVerifyResult(
+                ok = false,
+                role = role,
+                filename = filename,
+                expectedSha256 = normExpected,
+                actualSha256 = normActual,
+                mustDeleteCorruptFile = false,
+                blocksSilentDegradation = true,
+                errorMessage = "Malformed expected SHA-256 for ${role.name} ($filename): must be 64 lowercase hex characters.",
+            )
+        }
+        if (!SHA256_HEX_RE.matches(normActual)) {
+            return SupplementalShaVerifyResult(
+                ok = false,
+                role = role,
+                filename = filename,
+                expectedSha256 = normExpected,
+                actualSha256 = normActual,
+                mustDeleteCorruptFile = true,
+                blocksSilentDegradation = true,
+                errorMessage = "Missing or malformed computed SHA-256 for ${role.name} ($filename).",
+            )
+        }
+        if (normExpected.isNotEmpty() && normActual != normExpected) {
             return SupplementalShaVerifyResult(
                 ok = false,
                 role = role,

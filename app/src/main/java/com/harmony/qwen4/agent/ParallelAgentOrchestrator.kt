@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -183,8 +184,13 @@ class ParallelAgentOrchestrator(
         val stepExecutor: suspend (taskId: String, stepSeq: Int, stepLabel: String, priorOutput: String) -> String,
     )
 
-    @Volatile
-    private var pendingWebApprovalDeferred: CompletableDeferred<Boolean>? = null
+    private data class PendingApprovalWaiter(
+        val request: PendingWebActionApproval,
+        val deferred: CompletableDeferred<Boolean>,
+    )
+
+    private val webApprovalLock = Any()
+    private val pendingWebApprovals = ArrayDeque<PendingApprovalWaiter>()
 
     @Volatile
     private var pendingWebApprovalState: PendingWebActionApproval? = null
@@ -422,7 +428,7 @@ class ParallelAgentOrchestrator(
             } else if (onResumeRestoredTask != null) {
                 val cp = AgentRecoveryCheckpoint.fromJsonString(task.checkpointJson) ?: AgentRecoveryCheckpoint()
                 store.appendEvent(task.id, "AGENT_RESUMED", task.lane, "Continuing restored task from step ${cp.lastCompletedStepSeq}", now)
-                val job = scope.launch {
+                val job = scope.launch(start = CoroutineStart.LAZY) {
                     val myJob = coroutineContext[Job]
                     val resumeStepSeq = cp.lastCompletedStepSeq + 1
                     val stepId = "${task.id}_s$resumeStepSeq"
@@ -463,6 +469,7 @@ class ParallelAgentOrchestrator(
                     }
                 }
                 activeJobs[task.id] = job
+                job.start()
                 resumedCount++
             } else {
                 // Re-mark QUEUED with resume event so UI / caller can pick up immediately
@@ -479,7 +486,7 @@ class ParallelAgentOrchestrator(
         val runner = resumableStepRunners[taskId] ?: return
         taskMetaForeground[taskId] = isForegroundUserTask
         intentionallyPausedTaskIds.remove(taskId)
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             val myJob = coroutineContext[Job]
             val task = store.getTask(taskId) ?: return@launch
             val savedCp = AgentRecoveryCheckpoint.fromJsonString(task.checkpointJson) ?: AgentRecoveryCheckpoint()
@@ -542,6 +549,7 @@ class ParallelAgentOrchestrator(
             }
         }
         activeJobs[taskId] = job
+        job.start()
     }
 
     /**
@@ -688,7 +696,8 @@ class ParallelAgentOrchestrator(
         taskMetaForeground[taskId] = isForegroundUserTask
         publishSnapshot()
 
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val myJob = coroutineContext[Job]
             val stepId = "${taskId}_s1"
             try {
                 store.updateTaskStatus(taskId, AgentTaskStatus.RUNNING, nowMs = clockMs())
@@ -833,12 +842,17 @@ class ParallelAgentOrchestrator(
                 store.updateTaskStatus(taskId, AgentTaskStatus.FAILED, errorMessage = msg, nowMs = clockMs())
                 store.appendEvent(taskId, "TASK_FAILED", AgentLane.REMOTE_MCP, msg, clockMs())
             } finally {
-                activeJobs.remove(taskId)
+                if (myJob != null) {
+                    activeJobs.remove(taskId, myJob)
+                } else {
+                    activeJobs.remove(taskId)
+                }
                 taskMetaForeground.remove(taskId)
                 publishSnapshot()
             }
         }
         activeJobs[taskId] = job
+        job.start()
         return taskId
     }
 
@@ -880,7 +894,8 @@ class ParallelAgentOrchestrator(
         taskMetaForeground[taskId] = isForegroundUserTask
         publishSnapshot()
 
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val myJob = coroutineContext[Job]
             val stepId = "${taskId}_s1"
             try {
                 store.updateTaskStatus(taskId, AgentTaskStatus.RUNNING, nowMs = clockMs())
@@ -1004,12 +1019,17 @@ class ParallelAgentOrchestrator(
                 store.updateTaskStatus(taskId, AgentTaskStatus.FAILED, errorMessage = msg, nowMs = clockMs())
                 store.appendEvent(taskId, "WEB_CUA_ERROR", AgentLane.WEBVIEW_CUA, msg, clockMs())
             } finally {
-                activeJobs.remove(taskId)
+                if (myJob != null) {
+                    activeJobs.remove(taskId, myJob)
+                } else {
+                    activeJobs.remove(taskId)
+                }
                 taskMetaForeground.remove(taskId)
                 publishSnapshot()
             }
         }
         activeJobs[taskId] = job
+        job.start()
         return taskId
     }
 
@@ -1022,15 +1042,15 @@ class ParallelAgentOrchestrator(
         val job = activeJobs.remove(taskId)
         taskMetaForeground.remove(taskId)
         job?.cancel()
-        if (pendingWebApprovalState?.taskId == taskId) {
-            resolvePendingWebApproval(false)
-        }
+        cancelPendingWebApprovalsForTask(taskId)
         val t = store.getTask(taskId)
         if (t != null) {
             if (t.lane == AgentLane.WEBVIEW_CUA) {
                 webViewWorker?.cancelTab("tab_${taskId.takeLast(6)}")
             }
-            if (!t.uncertainCallId.isNullOrBlank()) {
+            if (t.status == AgentTaskStatus.RECONCILE_REQUIRED && !t.uncertainCallId.isNullOrBlank()) {
+                store.resolveUncertainCall(taskId, t.uncertainCallId, confirmedExecuted = false, nowMs = now)
+            } else if (!t.uncertainCallId.isNullOrBlank()) {
                 store.markUncertainCallForReconcile(taskId, t.uncertainCallId, "User kill switch pressed while call in flight", now)
             } else if (!t.status.isTerminal) {
                 store.updateTaskStatus(taskId, AgentTaskStatus.CANCELLED, nowMs = now)
@@ -1041,38 +1061,76 @@ class ParallelAgentOrchestrator(
     }
 
     /**
-     * Instant Global Kill Switch (`< 10 ms`): cancels ALL running/queued background agents,
-     * WebView tabs, and pending approvals, recording audit events in SQLite `events`.
+     * Instant Global Kill Switch (`< 10 ms`): cancels ALL running/queued/paused/reconcile background
+     * agents, their WebView tabs, and their pending approvals without clobbering foreground user tasks.
      */
     fun cancelAllBackground(): Int {
         val now = clockMs()
-        var cancelledCount = 0
+        val cancelledIds = LinkedHashSet<String>()
         val ids = activeJobs.keys.toList()
         for (id in ids) {
             val isFg = taskMetaForeground[id] == true
             if (!isFg) {
                 cancelTask(id)
-                cancelledCount++
+                cancelledIds += id
             }
         }
-        webViewWorker?.cancelAll()
+        for (task in store.listTasks(50)) {
+            if (task.isForegroundUserTask || task.id in cancelledIds || !task.status.isActiveOrPaused) continue
+            cancelPendingWebApprovalsForTask(task.id)
+            if (task.lane == AgentLane.WEBVIEW_CUA) {
+                webViewWorker?.cancelTab("tab_${task.id.takeLast(6)}")
+            }
+            if (!task.uncertainCallId.isNullOrBlank()) {
+                store.resolveUncertainCall(task.id, task.uncertainCallId, confirmedExecuted = false, nowMs = now)
+            } else {
+                store.updateTaskStatus(task.id, AgentTaskStatus.CANCELLED, nowMs = now)
+            }
+            store.appendEvent(task.id, "KILL_SWITCH_TASK", task.lane, "Dismissed background task ${task.id}", now)
+            cancelledIds += task.id
+        }
+        val hasForegroundWebCua = activeJobs.keys.any { fgId ->
+            taskMetaForeground[fgId] == true && store.getTask(fgId)?.lane == AgentLane.WEBVIEW_CUA
+        }
+        if (!hasForegroundWebCua) {
+            webViewWorker?.cancelAll()
+        }
         reflexEngine?.cancel()
-        resolvePendingWebApproval(false)
-        store.appendEvent("global", "KILL_SWITCH_ALL_BACKGROUND", AgentLane.TIER0_REFLEX, "Cancelled $cancelledCount background agent(s)", now)
+        store.appendEvent("global", "KILL_SWITCH_ALL_BACKGROUND", AgentLane.TIER0_REFLEX, "Cancelled ${cancelledIds.size} background agent(s)", now)
         publishSnapshot()
-        return cancelledCount
+        return cancelledIds.size
     }
 
     fun cancelAll(): Int {
         val now = clockMs()
+        val cancelledIds = LinkedHashSet<String>()
         val ids = activeJobs.keys.toList()
-        for (id in ids) cancelTask(id)
+        for (id in ids) {
+            cancelTask(id)
+            cancelledIds += id
+        }
+        for (task in store.listTasks(50)) {
+            if (task.id in cancelledIds || !task.status.isActiveOrPaused) continue
+            cancelPendingWebApprovalsForTask(task.id)
+            if (!task.uncertainCallId.isNullOrBlank()) {
+                store.resolveUncertainCall(task.id, task.uncertainCallId, confirmedExecuted = false, nowMs = now)
+            } else {
+                store.updateTaskStatus(task.id, AgentTaskStatus.CANCELLED, nowMs = now)
+            }
+            cancelledIds += task.id
+        }
         webViewWorker?.cancelAll()
+        val hasForegroundWebCua = activeJobs.keys.any { fgId ->
+            taskMetaForeground[fgId] == true && store.getTask(fgId)?.lane == AgentLane.WEBVIEW_CUA
+        }
+        if (!hasForegroundWebCua) {
+            webViewWorker?.cancelAll()
+        }
         reflexEngine?.cancel()
-        resolvePendingWebApproval(false)
-        store.appendEvent("global", "KILL_SWITCH_ALL", AgentLane.TIER0_REFLEX, "Cancelled ${ids.size} agent(s)", now)
+        cancelAllPendingWebApprovals()
+        store.appendEvent("global", "KILL_SWITCH_ALL", AgentLane.TIER0_REFLEX, "Cancelled ${cancelledIds.size} agent(s)", now)
         publishSnapshot()
-        return ids.size
+        return cancelledIds.size
     }
 
     /**
@@ -1088,19 +1146,57 @@ class ParallelAgentOrchestrator(
         resumableStepRunners.clear()
         intentionallyPausedTaskIds.clear()
         webViewWorker?.cancelAll()
+        val hasForegroundWebCua = activeJobs.keys.any { fgId ->
+            taskMetaForeground[fgId] == true && store.getTask(fgId)?.lane == AgentLane.WEBVIEW_CUA
+        }
+        if (!hasForegroundWebCua) {
+            webViewWorker?.cancelAll()
+        }
         reflexEngine?.cancel()
-        resolvePendingWebApproval(false)
+        cancelAllPendingWebApprovals()
         store.purgeAllPersistedState()
         AgentRecoverySettings.deleteRecoverySnapshot(recoveryCheckpointFile)
         publishSnapshot()
     }
 
     fun resolvePendingWebApproval(approved: Boolean) {
-        val def = pendingWebApprovalDeferred
-        pendingWebApprovalDeferred = null
-        pendingWebApprovalState = null
-        def?.complete(approved)
+        val head = synchronized(webApprovalLock) {
+            val popped = pendingWebApprovals.removeFirstOrNull()
+            pendingWebApprovalState = pendingWebApprovals.firstOrNull()?.request
+            popped
+        }
+        head?.deferred?.complete(approved)
         publishSnapshot()
+    }
+
+    private fun cancelPendingWebApprovalsForTask(taskId: String) {
+        val toDeny = mutableListOf<PendingApprovalWaiter>()
+        synchronized(webApprovalLock) {
+            val it = pendingWebApprovals.iterator()
+            while (it.hasNext()) {
+                val w = it.next()
+                if (w.request.taskId == taskId) {
+                    it.remove()
+                    toDeny += w
+                }
+            }
+            pendingWebApprovalState = pendingWebApprovals.firstOrNull()?.request
+        }
+        for (w in toDeny) {
+            w.deferred.complete(false)
+        }
+    }
+
+    private fun cancelAllPendingWebApprovals() {
+        val toDeny = synchronized(webApprovalLock) {
+            val list = pendingWebApprovals.toList()
+            pendingWebApprovals.clear()
+            pendingWebApprovalState = null
+            list
+        }
+        for (w in toDeny) {
+            w.deferred.complete(false)
+        }
     }
 
     fun resolveUncertainTask(taskId: String, confirmedExecuted: Boolean) {
@@ -1121,21 +1217,22 @@ class ParallelAgentOrchestrator(
     }
 
     private suspend fun requestWebActionApproval(req: PendingWebActionApproval): Boolean {
-        val deferred = CompletableDeferred<Boolean>()
-        pendingWebApprovalDeferred?.complete(false)
-        pendingWebApprovalDeferred = deferred
-        pendingWebApprovalState = req
+        val waiter = PendingApprovalWaiter(req, CompletableDeferred())
+        synchronized(webApprovalLock) {
+            pendingWebApprovals.addLast(waiter)
+            pendingWebApprovalState = pendingWebApprovals.firstOrNull()?.request
+        }
         publishSnapshot()
         return try {
-            deferred.await()
+            waiter.deferred.await()
         } catch (_: Throwable) {
             false
         } finally {
-            if (pendingWebApprovalDeferred === deferred) {
-                pendingWebApprovalDeferred = null
-                pendingWebApprovalState = null
-                publishSnapshot()
+            synchronized(webApprovalLock) {
+                pendingWebApprovals.remove(waiter)
+                pendingWebApprovalState = pendingWebApprovals.firstOrNull()?.request
             }
+            publishSnapshot()
         }
     }
 
@@ -1168,7 +1265,8 @@ class ParallelAgentOrchestrator(
         taskMetaForeground[taskId] = isForegroundUserTask
         publishSnapshot()
 
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val myJob = coroutineContext[Job]
             val stepId = "${taskId}_s1"
             try {
                 store.updateTaskStatus(taskId, AgentTaskStatus.RUNNING, nowMs = clockMs())
@@ -1189,12 +1287,17 @@ class ParallelAgentOrchestrator(
                 store.updateTaskStatus(taskId, AgentTaskStatus.FAILED, errorMessage = msg, nowMs = clockMs())
                 store.appendEvent(taskId, "TASK_FAILED", lane, msg, clockMs())
             } finally {
-                activeJobs.remove(taskId)
+                if (myJob != null) {
+                    activeJobs.remove(taskId, myJob)
+                } else {
+                    activeJobs.remove(taskId)
+                }
                 taskMetaForeground.remove(taskId)
                 publishSnapshot()
             }
         }
         activeJobs[taskId] = job
+        job.start()
         return taskId
     }
 

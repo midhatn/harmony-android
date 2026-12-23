@@ -80,10 +80,26 @@ object SlideAssetAndBgProcessor {
             val r = rawBox.right.coerceIn(l + 1, width)
             val b = rawBox.bottom.coerceIn(t + 1, height)
 
-            val topBorder = sampleHorizontalStrip(out, width, height, l, r, max(0, t - 5), max(1, t - 1))
-            val botBorder = sampleHorizontalStrip(out, width, height, l, r, min(height - 1, b + 1), min(height, b + 5))
-            val leftBorder = sampleVerticalStrip(out, width, height, t, b, max(0, l - 5), max(1, l - 1))
-            val rightBorder = sampleVerticalStrip(out, width, height, t, b, min(width - 1, r + 1), min(width, r + 5))
+            val topBorder = if (t > 0) {
+                sampleHorizontalStrip(out, width, height, l, r, max(0, t - 5), t)
+            } else {
+                IntArray(0)
+            }
+            val botBorder = if (b < height) {
+                sampleHorizontalStrip(out, width, height, l, r, b, min(height, b + 5))
+            } else {
+                IntArray(0)
+            }
+            val leftBorder = if (l > 0) {
+                sampleVerticalStrip(out, width, height, t, b, max(0, l - 5), l)
+            } else {
+                IntArray(0)
+            }
+            val rightBorder = if (r < width) {
+                sampleVerticalStrip(out, width, height, t, b, r, min(width, r + 5))
+            } else {
+                IntArray(0)
+            }
 
             val allRing = topBorder + botBorder + leftBorder + rightBorder
             val fallback = ArabicTextOverlayCompositor.sampleTrimmedMedianRgb(allRing)

@@ -5,6 +5,9 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
@@ -16,12 +19,16 @@ import com.harmony.qwen4.service.AudioTranscriptionSegment
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
 import com.harmony.qwen4.service.NativeHarmonyAudioBackend
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -369,6 +376,22 @@ class OfflineAudioOrchestrator(
             lastTurnWasArabic = lastTurnWasArabic,
             verbatim = verbatim,
         )
+        var transcodedTempWav: File? = null
+        val effectiveAudioFile = if (!hasUncompressedWavHeader(audioFile) && backend === NativeHarmonyAudioBackend) {
+            val converted = transcodeCompressedAudioToPcm16Wav(audioFile, scratchDir)
+            if (converted != null) {
+                transcodedTempWav = converted
+                converted
+            } else {
+                return ImportedAudioNoteResult(
+                    ok = false,
+                    displayName = displayName,
+                    error = "Could not decode compressed audio format (${audioFile.extension.ifBlank { "unknown" }}) to PCM16 WAV.",
+                )
+            }
+        } else {
+            audioFile
+        }
         val rawJson = try {
             synchronized(lock) {
                 val handle = ensureSessionLocked(asrFile.absolutePath, ttsPath)
@@ -380,9 +403,10 @@ class OfflineAudioOrchestrator(
                         error = "Failed to initialize offline ASR session.",
                     )
                 }
-                backend.transcribeWav(handle, audioFile.absolutePath, langHint)
+                backend.transcribeWav(handle, effectiveAudioFile.absolutePath, langHint)
             }
         } finally {
+            transcodedTempWav?.let { runCatching { it.delete() } }
             if (releaseAfterTranscribe) {
                 releaseNativeSession()
             }
@@ -427,7 +451,7 @@ class OfflineAudioOrchestrator(
     ): SpeechSynthesisOutcome {
         val cleaned = OfflineTtsController.stripMarkdownForSpeech(text)
         val langHint = buildTtsLangHint(cleaned, isArabicUi, voicePreset)
-        if (cleaned.isBlank()) {
+        if (cleaned.isBlank() || !OfflineTtsController.hasSpokenText(cleaned)) {
             return SpeechSynthesisOutcome(
                 usedNeuralEngine = false,
                 fellBackToSystemTts = false,
@@ -483,14 +507,28 @@ class OfflineAudioOrchestrator(
 
         val wavBytes = runCatching { outWav.readBytes() }.getOrNull()
         val parsed = wavBytes?.let { parsePcm16Wav(it) }
-        val played = if (wavBytes != null && parsed != null) {
-            runCatching { pcmPlayer(parsed, wavBytes) }.getOrDefault(false)
-        } else {
-            false
+        val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
+        requestedPlaybackSpeed.set(clampedSpeed)
+        val played = try {
+            if (wavBytes != null && parsed != null) {
+                runCatching { pcmPlayer(parsed, wavBytes) }.getOrDefault(false)
+            } else {
+                false
+            }
+        } finally {
+            requestedPlaybackSpeed.set(HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE)
         }
         runCatching { outWav.delete() }
 
         if (!played) {
+            if (wasLastPlaybackCancelled()) {
+                return SpeechSynthesisOutcome(
+                    usedNeuralEngine = false,
+                    fellBackToSystemTts = false,
+                    languageHint = langHint,
+                    error = "Playback stopped by user",
+                )
+            }
             onFallbackToSystemTts(cleaned)
             return SpeechSynthesisOutcome(
                 usedNeuralEngine = false,
@@ -503,7 +541,7 @@ class OfflineAudioOrchestrator(
             usedNeuralEngine = true,
             fellBackToSystemTts = false,
             languageHint = langHint,
-            wavFilePath = outWav.absolutePath,
+            wavFilePath = "",
         )
     }
 
@@ -542,6 +580,231 @@ class OfflineAudioOrchestrator(
         ): Int = (availableProcessors - 2).coerceIn(4, 6)
 
         private val activeTrackRef = AtomicReference<AudioTrack?>(null)
+        private val playbackCancelled = AtomicBoolean(false)
+        private val lastPlaybackCancelled = AtomicBoolean(false)
+        private val requestedPlaybackSpeed = AtomicReference(HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE)
+
+        fun wasLastPlaybackCancelled(): Boolean = lastPlaybackCancelled.get()
+
+        /**
+         * Returns `true` when [file] starts with an uncompressed RIFF/WAVE PCM (`fmt=1`) or
+         * IEEE-float (`fmt=3`) header that native `q4_aud_wav_read_mono()` can ingest directly.
+         */
+        fun hasUncompressedWavHeader(file: File): Boolean {
+            if (!file.isFile || file.length() < 44L) return false
+            val head = ByteArray(minOf(file.length(), 4096L).toInt())
+            val read = runCatching {
+                FileInputStream(file).use { it.read(head) }
+            }.getOrDefault(0)
+            if (read < 44) return false
+            if (String(head, 0, 4, Charsets.US_ASCII) != "RIFF") return false
+            if (String(head, 8, 4, Charsets.US_ASCII) != "WAVE") return false
+            var offset = 12
+            while (offset + 8 <= read) {
+                val id = String(head, offset, 4, Charsets.US_ASCII)
+                val size = ByteBuffer.wrap(head, offset + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                if (size < 0) return false
+                val bodyStart = offset + 8
+                if (id == "fmt " && size >= 16 && bodyStart + 16 <= read) {
+                    val fmtTag = ByteBuffer.wrap(head, bodyStart, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+                    return fmtTag == 1 || fmtTag == 3
+                }
+                val next = bodyStart.toLong() + size.toLong() + (size and 1).toLong()
+                if (next > read.toLong()) break
+                offset = next.toInt()
+            }
+            return false
+        }
+
+        /**
+         * Transcodes compressed Android SAF audio (MP3, M4A/AAC, OGG/Opus/Vorbis, FLAC) into an
+         * uncompressed PCM16 RIFF/WAVE file in [scratchDir] using Android's hardware/software
+         * `MediaExtractor` + `MediaCodec`, bounded strictly to 200 MB of decoded PCM.
+         */
+        fun transcodeCompressedAudioToPcm16Wav(inputFile: File, scratchDir: File): File? {
+            if (!inputFile.isFile || inputFile.length() <= 0L) return null
+            scratchDir.mkdirs()
+            val outWav = File(scratchDir, "decoded_${UUID.randomUUID().toString().take(8)}.wav")
+            var extractor: MediaExtractor? = null
+            var codec: MediaCodec? = null
+            return try {
+                extractor = MediaExtractor().apply { setDataSource(inputFile.absolutePath) }
+                var audioTrackIdx = -1
+                var trackFormat: MediaFormat? = null
+                for (i in 0 until extractor.trackCount) {
+                    val fmt = extractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("audio/")) {
+                        audioTrackIdx = i
+                        trackFormat = fmt
+                        break
+                    }
+                }
+                if (audioTrackIdx < 0 || trackFormat == null) return null
+                extractor.selectTrack(audioTrackIdx)
+                val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return null
+                var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 96_000)
+                } else {
+                    16_000
+                }
+                var channels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                } else {
+                    1
+                }
+                var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+
+                codec = MediaCodec.createDecoderByType(mime).apply {
+                    configure(trackFormat, null, null, 0)
+                    start()
+                }
+
+                val maxDecodedBytes = MAX_AUDIO_IMPORT_BYTES * 4L
+                var totalPcmBytes = 0L
+                val outChannels = if (channels > 2) 1 else channels
+                BufferedOutputStream(FileOutputStream(outWav), 32 * 1024).use { bos ->
+                    // Reserve 44-byte RIFF/WAVE header (backfilled cleanly after decoding completes)
+                    bos.write(ByteArray(44))
+                    val info = MediaCodec.BufferInfo()
+                    var inputDone = false
+                    var outputDone = false
+                    while (!outputDone) {
+                        if (!inputDone) {
+                            val inIdx = codec.dequeueInputBuffer(10_000L)
+                            if (inIdx >= 0) {
+                                val inBuf = codec.getInputBuffer(inIdx)
+                                if (inBuf != null) {
+                                    val sampleSize = extractor.readSampleData(inBuf, 0)
+                                    if (sampleSize < 0) {
+                                        codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                        inputDone = true
+                                    } else {
+                                        val pts = extractor.sampleTime.coerceAtLeast(0L)
+                                        codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                        extractor.advance()
+                                    }
+                                }
+                            }
+                        }
+                        val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val outFmt = codec.outputFormat
+                                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 96_000)
+                                }
+                                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                                }
+                                if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                    pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                }
+                            }
+                            outIdx >= 0 -> {
+                                val outBuf = codec.getOutputBuffer(outIdx)
+                                if (outBuf != null && info.size > 0) {
+                                    outBuf.position(info.offset)
+                                    outBuf.limit(info.offset + info.size)
+                                    val pcm16 = convertDecodedBufferToPcm16(outBuf, info.size, pcmEncoding, channels, outChannels)
+                                    if (totalPcmBytes + pcm16.size > maxDecodedBytes) {
+                                        codec.releaseOutputBuffer(outIdx, false)
+                                        break
+                                    }
+                                    bos.write(pcm16)
+                                    totalPcmBytes += pcm16.size
+                                }
+                                codec.releaseOutputBuffer(outIdx, false)
+                                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    outputDone = true
+                                }
+                            }
+                        }
+                    }
+                    bos.flush()
+                }
+                if (totalPcmBytes <= 0L) {
+                    runCatching { outWav.delete() }
+                    return null
+                }
+                writePcm16WavHeaderInPlace(outWav, sampleRate, outChannels, totalPcmBytes.toInt())
+                outWav
+            } catch (_: Throwable) {
+                runCatching { outWav.delete() }
+                null
+            } finally {
+                runCatching { codec?.stop() }
+                runCatching { codec?.release() }
+                runCatching { extractor?.release() }
+            }
+        }
+
+        private fun convertDecodedBufferToPcm16(
+            buf: ByteBuffer,
+            byteCount: Int,
+            pcmEncoding: Int,
+            inChannels: Int,
+            outChannels: Int,
+        ): ByteArray {
+            val raw = ByteArray(byteCount)
+            buf.get(raw)
+            if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT && inChannels == outChannels) {
+                return raw
+            }
+            val le = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                val sampleCount = byteCount / 4
+                val frameCount = sampleCount / inChannels.coerceAtLeast(1)
+                val out = ByteBuffer.allocate(frameCount * outChannels * 2).order(ByteOrder.LITTLE_ENDIAN)
+                for (f in 0 until frameCount) {
+                    if (outChannels == 1 && inChannels > 1) {
+                        var sum = 0f
+                        for (c in 0 until inChannels) sum += le.float
+                        val v = ((sum / inChannels).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                        out.putShort(v)
+                    } else {
+                        for (c in 0 until outChannels) {
+                            val v = (le.float.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            out.putShort(v)
+                        }
+                    }
+                }
+                return out.array()
+            }
+            // PCM16 downmix >2 channels -> mono
+            val frameCount = (byteCount / 2) / inChannels.coerceAtLeast(1)
+            val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (f in 0 until frameCount) {
+                var sum = 0L
+                for (c in 0 until inChannels) sum += le.short.toLong()
+                out.putShort((sum / inChannels.coerceAtLeast(1)).coerceIn(-32768L, 32767L).toShort())
+            }
+            return out.array()
+        }
+
+        private fun writePcm16WavHeaderInPlace(wavFile: File, sampleRate: Int, channels: Int, dataBytes: Int) {
+            val byteRate = sampleRate * channels * 2
+            val blockAlign = (channels * 2).toShort()
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(36 + dataBytes)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(1) // PCM
+                putShort(channels.toShort())
+                putInt(sampleRate)
+                putInt(byteRate)
+                putShort(blockAlign)
+                putShort(16)
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataBytes)
+            }.array()
+            RandomAccessFile(wavFile, "rw").use { raf ->
+                raf.seek(0L)
+                raf.write(header)
+            }
+        }
 
         /**
          * SAF `ACTION_OPEN_DOCUMENT` MIME types for zero-permission audio note import.
@@ -708,6 +971,14 @@ class OfflineAudioOrchestrator(
                     runCatching { outFile.delete() }
                     return null
                 }
+                // Transcode compressed formats (MP3/M4A/OGG/FLAC) into PCM16 WAV so native ASR accepts them cleanly.
+                if (!hasUncompressedWavHeader(outFile)) {
+                    val transcoded = transcodeCompressedAudioToPcm16Wav(outFile, scratchDir)
+                    if (transcoded != null) {
+                        runCatching { outFile.delete() }
+                        return transcoded to displayName
+                    }
+                }
                 outFile to displayName
             } catch (_: Throwable) {
                 runCatching { outFile.delete() }
@@ -728,15 +999,19 @@ class OfflineAudioOrchestrator(
         }
 
         /**
-         * Zero-permission Android `AudioTrack` PCM16 WAV playback helper with clean barge-in stop
-         * and optional [startOffsetMs] seek for clickable timestamped voice-note search (`AUD-02`).
+         * Zero-permission Android `AudioTrack` PCM16 WAV playback helper with clean barge-in stop,
+         * hardware drain wait (zero tail clipping), pitch-preserving speed control, and optional
+         * [startOffsetMs] seek for clickable timestamped voice-note search (`AUD-02`).
          */
         fun playPcm16ViaAudioTrack(
             parsed: ParsedWavPcm16,
             wavBytes: ByteArray,
             startOffsetMs: Long = 0L,
+            speed: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE,
         ): Boolean {
             stopActivePlayback()
+            playbackCancelled.set(false)
+            lastPlaybackCancelled.set(false)
             val channelMask = if (parsed.channels == 1) {
                 AudioFormat.CHANNEL_OUT_MONO
             } else {
@@ -762,35 +1037,72 @@ class OfflineAudioOrchestrator(
                 .setBufferSizeInBytes(minBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track.release() }
+                return false
+            }
+            val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
+            if (kotlin.math.abs(clampedSpeed - 1.0f) >= 0.02f) {
+                runCatching {
+                    track.playbackParams = track.playbackParams.setSpeed(clampedSpeed)
+                }
+            }
             activeTrackRef.set(track)
+            val frameBytes = (parsed.channels * (parsed.bitsPerSample / 8)).coerceAtLeast(2)
             return try {
                 track.play()
                 val seekDelta = computePcm16ByteOffsetForMs(parsed, startOffsetMs)
                 var pos = parsed.dataOffset + seekDelta
                 val end = parsed.dataOffset + parsed.dataLength
-                while (pos < end && activeTrackRef.get() === track) {
+                var bytesWritten = 0L
+                while (pos < end && !playbackCancelled.get() && activeTrackRef.get() === track) {
                     val chunk = minOf(minBuf, end - pos)
                     val written = track.write(wavBytes, pos, chunk)
                     if (written <= 0) break
                     pos += written
+                    bytesWritten += written
                 }
-                true
+                if (playbackCancelled.get() || activeTrackRef.get() !== track) {
+                    lastPlaybackCancelled.set(true)
+                    return false
+                }
+                // Signal end-of-stream and wait for the hardware buffer to drain before releasing
+                // AudioTrack so utterance tails are never clipped.
+                val totalFrames = bytesWritten / frameBytes.toLong()
+                runCatching { track.stop() }
+                if (totalFrames > 0L) {
+                    val initialHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFrames)
+                    val remainingFrames = (totalFrames - initialHead).coerceAtLeast(0L)
+                    val maxDrainMs = (((remainingFrames * 1000L) / parsed.sampleRateHz.coerceAtLeast(8_000).toLong()) / clampedSpeed).toLong()
+                        .coerceIn(40L, 4_000L) + 250L
+                    val deadline = System.nanoTime() + maxDrainMs * 1_000_000L
+                    while (!playbackCancelled.get() && activeTrackRef.get() === track && System.nanoTime() < deadline) {
+                        val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFrames)
+                        if (head >= totalFrames) break
+                        runCatching { Thread.sleep(12L) }
+                    }
+                }
+                !playbackCancelled.get()
             } catch (_: Throwable) {
                 false
             } finally {
                 activeTrackRef.compareAndSet(track, null)
+                runCatching { track.pause() }
+                runCatching { track.flush() }
                 runCatching { track.stop() }
                 runCatching { track.release() }
             }
         }
 
         fun stopActivePlayback() {
+            playbackCancelled.set(true)
+            lastPlaybackCancelled.set(true)
             val prev = activeTrackRef.getAndSet(null)
             if (prev != null) {
+                // Only pause + flush here; playPcm16ViaAudioTrack's finally owns track.release()
+                // so native AudioTrack is never released concurrently while write() is executing.
                 runCatching { prev.pause() }
                 runCatching { prev.flush() }
-                runCatching { prev.stop() }
-                runCatching { prev.release() }
             }
         }
 
@@ -800,7 +1112,9 @@ class OfflineAudioOrchestrator(
                 audioModelsDir = AudioModelCatalog.audioModelsDir(appCtx),
                 scratchDir = File(appCtx.cacheDir, "offline_audio"),
                 backend = NativeHarmonyAudioBackend,
-                pcmPlayer = { parsed, bytes -> playPcm16ViaAudioTrack(parsed, bytes) },
+                pcmPlayer = { parsed, bytes ->
+                    playPcm16ViaAudioTrack(parsed, bytes, startOffsetMs = 0L, speed = requestedPlaybackSpeed.get())
+                },
             )
         }
     }

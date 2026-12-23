@@ -65,6 +65,7 @@ class MemoryPressureController(
 ) {
     private val epoch = AtomicLong(1L)
     private val pressureActive = AtomicBoolean(false)
+    private val currentPressureLevel = AtomicReference(ElasticTrimLevel.NONE)
     private val pendingPriority = AtomicReference(ElasticTrimLevel.NONE)
     private val lastExecuted = AtomicReference(ElasticTrimLevel.NONE)
     private val lastReason = AtomicReference("")
@@ -157,20 +158,25 @@ class MemoryPressureController(
     ): MemoryPressureSnapshot {
         val wm = watermarksForDevice(memTotalMb, streamingKvActive)
         if (capturedEpoch == epoch.get() && memAvailMb > 0L) {
-            if (!pressureActive.get() && memAvailMb < wm.lowWatermarkMb) {
-                pressureActive.set(true)
-                val level = if (memAvailMb < (wm.lowWatermarkMb * 2L) / 3L) {
+            if (memAvailMb < wm.lowWatermarkMb) {
+                val desiredLevel = if (memAvailMb < (wm.lowWatermarkMb * 2L) / 3L) {
                     ElasticTrimLevel.CRITICAL_RELEASE
                 } else {
                     ElasticTrimLevel.MODERATE_KV
                 }
-                executeCoalescedIfEpochMatches(
-                    level = level,
-                    reason = "mem_avail_${memAvailMb}mb_below_${wm.lowWatermarkMb}mb",
-                    capturedEpoch = capturedEpoch,
-                )
+                val prevLevel = currentPressureLevel.get()
+                if (!pressureActive.get() || desiredLevel.priority > prevLevel.priority) {
+                    pressureActive.set(true)
+                    currentPressureLevel.set(desiredLevel)
+                    executeCoalescedIfEpochMatches(
+                        level = desiredLevel,
+                        reason = "mem_avail_${memAvailMb}mb_below_${wm.lowWatermarkMb}mb",
+                        capturedEpoch = capturedEpoch,
+                    )
+                }
             } else if (pressureActive.get() && memAvailMb >= wm.highWatermarkMb) {
                 pressureActive.set(false)
+                currentPressureLevel.set(ElasticTrimLevel.NONE)
             }
         }
         return MemoryPressureSnapshot(

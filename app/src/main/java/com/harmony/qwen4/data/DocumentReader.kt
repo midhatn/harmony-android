@@ -566,7 +566,7 @@ object DocumentReader {
                 return extractPdfFromPfd(context, fd, displayName, onOcrProgress)
             }
         } catch (se: SecurityException) {
-            throw IllegalStateException("This PDF is password-protected and cannot be opened.")
+            throw IllegalStateException("Unable to access PDF (permission denied): ${se.message ?: "SecurityException"}")
         } finally {
             runCatching { if (tmpFile.exists()) tmpFile.delete() }
             runCatching { pruneStaleTmpFiles(tmpDir) }
@@ -587,99 +587,104 @@ object DocumentReader {
 
         // PdfRenderer / PdfRendererPreV takes ownership of the ParcelFileDescriptor and closes it on close().
         // Duplicate the FD for the text/render pass so `pfd` remains open and valid for Waraqa OCR below.
-        if (Build.VERSION.SDK_INT >= 35) {
-            // Tier 1: Android 15/16 native PdfRenderer.Page.getTextContents() + Waraqa/Vision fallback
-            pfd.dup().use { renderFd ->
-                PdfRenderer(renderFd).use { renderer ->
-                    totalPages = renderer.pageCount
-                    val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
-                    for (i in 0 until limit) {
-                        renderer.openPage(i).use { page ->
-                            val rawText = runCatching {
-                                page.textContents.joinToString("\n") { it.text }
-                            }.getOrDefault("")
-                            val cleanText = normalizeArabicPresentationForms(rawText).trim()
-                            val nonWsLen = cleanText.count { !it.isWhitespace() }
-                            extractedNonWsChars += nonWsLen
-                            if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
-                                pageBlocks += "[Page ${i + 1}]\n$cleanText"
-                            } else {
-                                scannedCount++
-                                if (scannedImages.size < MAX_SCANNED_VISION_PAGES) {
-                                    renderPdfPageToAttachment(
-                                        width = page.width,
-                                        height = page.height,
-                                        label = "$displayName · p.${i + 1}",
-                                    ) { bmp ->
-                                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    }?.let { scannedImages += it }
-                                }
-                                if (cleanText.isNotEmpty()) {
+        // Narrow SecurityException strictly to PdfRenderer construction so SAF access errors aren't mislabeled as password-protected (#93).
+        try {
+            if (Build.VERSION.SDK_INT >= 35) {
+                // Tier 1: Android 15/16 native PdfRenderer.Page.getTextContents() + Waraqa/Vision fallback
+                pfd.dup().use { renderFd ->
+                    PdfRenderer(renderFd).use { renderer ->
+                        totalPages = renderer.pageCount
+                        val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
+                        for (i in 0 until limit) {
+                            renderer.openPage(i).use { page ->
+                                val rawText = runCatching {
+                                    page.textContents.joinToString("\n") { it.text }
+                                }.getOrDefault("")
+                                val cleanText = normalizeArabicPresentationForms(rawText).trim()
+                                val nonWsLen = cleanText.count { !it.isWhitespace() }
+                                extractedNonWsChars += nonWsLen
+                                if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
                                     pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                                } else {
+                                    scannedCount++
+                                    if (scannedImages.size < MAX_SCANNED_VISION_PAGES) {
+                                        renderPdfPageToAttachment(
+                                            width = page.width,
+                                            height = page.height,
+                                            label = "$displayName · p.${i + 1}",
+                                        ) { bmp ->
+                                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                        }?.let { scannedImages += it }
+                                    }
+                                    if (cleanText.isNotEmpty()) {
+                                        pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 13
-        ) {
-            // Tier 2: Android 12–14 with Play System Update SdkExtensions(S) >= 13 -> PdfRendererPreV
-            val renderParams = RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY).build()
-            pfd.dup().use { renderFd ->
-                PdfRendererPreV(renderFd).use { renderer ->
-                    totalPages = renderer.pageCount
-                    val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
-                    for (i in 0 until limit) {
-                        renderer.openPage(i).use { page ->
-                            val rawText = runCatching {
-                                page.textContents.joinToString("\n") { it.text }
-                            }.getOrDefault("")
-                            val cleanText = normalizeArabicPresentationForms(rawText).trim()
-                            val nonWsLen = cleanText.count { !it.isWhitespace() }
-                            extractedNonWsChars += nonWsLen
-                            if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
-                                pageBlocks += "[Page ${i + 1}]\n$cleanText"
-                            } else {
-                                scannedCount++
-                                if (scannedImages.size < MAX_SCANNED_VISION_PAGES) {
-                                    renderPdfPageToAttachment(
-                                        width = page.width,
-                                        height = page.height,
-                                        label = "$displayName · p.${i + 1}",
-                                    ) { bmp ->
-                                        page.render(bmp, null, null, renderParams)
-                                    }?.let { scannedImages += it }
-                                }
-                                if (cleanText.isNotEmpty()) {
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 13
+            ) {
+                // Tier 2: Android 12–14 with Play System Update SdkExtensions(S) >= 13 -> PdfRendererPreV
+                val renderParams = RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY).build()
+                pfd.dup().use { renderFd ->
+                    PdfRendererPreV(renderFd).use { renderer ->
+                        totalPages = renderer.pageCount
+                        val limit = minOf(totalPages, MAX_PDF_TEXT_PAGES)
+                        for (i in 0 until limit) {
+                            renderer.openPage(i).use { page ->
+                                val rawText = runCatching {
+                                    page.textContents.joinToString("\n") { it.text }
+                                }.getOrDefault("")
+                                val cleanText = normalizeArabicPresentationForms(rawText).trim()
+                                val nonWsLen = cleanText.count { !it.isWhitespace() }
+                                extractedNonWsChars += nonWsLen
+                                if (nonWsLen >= SCANNED_PAGE_MIN_CHARS) {
                                     pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                                } else {
+                                    scannedCount++
+                                    if (scannedImages.size < MAX_SCANNED_VISION_PAGES) {
+                                        renderPdfPageToAttachment(
+                                            width = page.width,
+                                            height = page.height,
+                                            label = "$displayName · p.${i + 1}",
+                                        ) { bmp ->
+                                            page.render(bmp, null, null, renderParams)
+                                        }?.let { scannedImages += it }
+                                    }
+                                    if (cleanText.isNotEmpty()) {
+                                        pageBlocks += "[Page ${i + 1}]\n$cleanText"
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        } else {
-            // Tier 3: Unpatched Android 12–14 -> Waraqa offline OCR when available, else Qwen4 Vision
-            pfd.dup().use { renderFd ->
-                PdfRenderer(renderFd).use { renderer ->
-                    totalPages = renderer.pageCount
-                    val limit = minOf(totalPages, MAX_SCANNED_VISION_PAGES)
-                    for (i in 0 until limit) {
-                        renderer.openPage(i).use { page ->
-                            scannedCount++
-                            renderPdfPageToAttachment(
-                                width = page.width,
-                                height = page.height,
-                                label = "$displayName · p.${i + 1}",
-                            ) { bmp ->
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            }?.let { scannedImages += it }
+            } else {
+                // Tier 3: Unpatched Android 12–14 -> Waraqa offline OCR when available, else Qwen4 Vision
+                pfd.dup().use { renderFd ->
+                    PdfRenderer(renderFd).use { renderer ->
+                        totalPages = renderer.pageCount
+                        val limit = minOf(totalPages, MAX_SCANNED_VISION_PAGES)
+                        for (i in 0 until limit) {
+                            renderer.openPage(i).use { page ->
+                                scannedCount++
+                                renderPdfPageToAttachment(
+                                    width = page.width,
+                                    height = page.height,
+                                    label = "$displayName · p.${i + 1}",
+                                ) { bmp ->
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                }?.let { scannedImages += it }
+                            }
                         }
                     }
                 }
             }
+        } catch (_: SecurityException) {
+            throw IllegalStateException("This PDF is password-protected and cannot be opened.")
         }
 
         // Day-One Waraqa offline CPU OCR for scanned / sparse PDFs (< 30 non-ws chars/page)

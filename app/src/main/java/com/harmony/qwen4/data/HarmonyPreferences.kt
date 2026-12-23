@@ -49,8 +49,10 @@ enum class WebSearchProvider {
  * Lightweight SharedPreferences configuration shared across UI and :engine startup intents.
  */
 class HarmonyPreferences(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val secretVault: SecureKeyVault by lazy { SecureKeyVault(appContext) }
 
     var port: Int
         get() = prefs.getInt(KEY_PORT, DEFAULT_PORT).coerceIn(1024, 65535)
@@ -64,8 +66,8 @@ class HarmonyPreferences(context: Context) {
         get() = if (lanEnabled) "0.0.0.0" else "127.0.0.1"
 
     var apiKey: String
-        get() = prefs.getString(KEY_API_KEY, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_API_KEY, value.trim()).apply()
+        get() = readProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = KEY_API_KEY)
+        set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = KEY_API_KEY, rawValue = value)
 
     var selectedModelFile: String
         get() = prefs.getString(KEY_SELECTED_MODEL, "") ?: ""
@@ -144,8 +146,47 @@ class HarmonyPreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_CUSTOM_ENDPOINT_URL, value.trim()).apply()
 
     var customEndpointApiKey: String
-        get() = prefs.getString(KEY_CUSTOM_ENDPOINT_KEY, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_CUSTOM_ENDPOINT_KEY, value.trim()).apply()
+        get() = readProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = KEY_CUSTOM_ENDPOINT_KEY)
+        set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = KEY_CUSTOM_ENDPOINT_KEY, rawValue = value)
+
+    var appFunctionsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_APP_FUNCTIONS_ENABLED, DEFAULT_APP_FUNCTIONS_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_APP_FUNCTIONS_ENABLED, value).apply()
+
+    private fun readProtectedSecret(vaultKey: String, legacyPrefKey: String): String {
+        val vaulted = runCatching { secretVault.getSecret(vaultKey) }.getOrDefault("")
+        if (vaulted.isNotBlank()) {
+            // Scrub any leftover legacy plaintext entry from harmony_qwen4_prefs.xml
+            if (prefs.contains(legacyPrefKey)) {
+                prefs.edit().remove(legacyPrefKey).apply()
+            }
+            return vaulted
+        }
+        val legacy = prefs.getString(legacyPrefKey, "")?.trim().orEmpty()
+        if (legacy.isNotEmpty()) {
+            val migrated = runCatching { secretVault.putSecret(vaultKey, legacy) }.getOrDefault(false)
+            if (migrated) {
+                prefs.edit().remove(legacyPrefKey).apply()
+            }
+        }
+        return legacy
+    }
+
+    private fun writeProtectedSecret(vaultKey: String, legacyPrefKey: String, rawValue: String) {
+        val clean = rawValue.trim()
+        if (clean.isEmpty()) {
+            runCatching { secretVault.clearSecret(vaultKey) }
+            prefs.edit().remove(legacyPrefKey).apply()
+            return
+        }
+        val storedInVault = runCatching { secretVault.putSecret(vaultKey, clean) }.getOrDefault(false)
+        if (storedInVault) {
+            prefs.edit().remove(legacyPrefKey).apply()
+        } else {
+            // Only fallback if hardware Keystore is completely unavailable (e.g., broken OEM HAL)
+            prefs.edit().putString(legacyPrefKey, clean).apply()
+        }
+    }
 
     var lastEngineStatusJson: String
         get() = prefs.getString(KEY_LAST_STATUS_JSON, "") ?: ""
@@ -375,6 +416,7 @@ class HarmonyPreferences(context: Context) {
             .putBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
             .putBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
             .putBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
+            .putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
             .apply()
     }
 
@@ -391,6 +433,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_PORT = 8080
         const val DEFAULT_MCP_SERVER_PORT = 8081
         const val DEFAULT_MCP_SERVER_ENABLED = false
+        const val DEFAULT_APP_FUNCTIONS_ENABLED = true
         const val MIN_LAN_KEY_LENGTH = 24
         const val MIN_CONTEXT = 1024
         const val DEFAULT_MAX_CONTEXT = 32_768
@@ -465,7 +508,7 @@ class HarmonyPreferences(context: Context) {
                 kotlin.math.abs(r - 1.0f) < 0.03f -> "1.0×"
                 kotlin.math.abs(r - 1.25f) < 0.03f -> "1.25×"
                 kotlin.math.abs(r - 1.5f) < 0.03f -> "1.5×"
-                else -> String.format("%.2f×", r)
+                else -> String.format(java.util.Locale.US, "%.2f×", r)
             }
         }
 
@@ -482,11 +525,11 @@ class HarmonyPreferences(context: Context) {
         /**
          * Dynamic storage-gated default-ON evaluation for `.q4state` v2:
          * enabled when user preference is ON AND free storage meets the `>= 4 GiB` floor
-         * (unknown `availableBytes <= 0` fails open to the user preference).
+         * (only negative `availableBytes < 0L` means unknown stats; `0L` is a full disk and fails closed).
          */
         fun isEffectiveStateCacheEnabled(prefEnabled: Boolean, availableBytes: Long): Boolean {
             if (!prefEnabled) return false
-            if (availableBytes <= 0L) return true
+            if (availableBytes < 0L) return true
             return availableBytes >= STATE_CACHE_MIN_FREE_BYTES
         }
 
@@ -512,6 +555,9 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_PORT = "port"
         private const val KEY_LAN_ENABLED = "lan_enabled"
         private const val KEY_API_KEY = "api_key"
+        private const val VAULT_KEY_LOCAL_API_KEY = "local_api_key"
+        private const val VAULT_KEY_CUSTOM_ENDPOINT_KEY = "custom_endpoint_api_key"
+        private const val KEY_APP_FUNCTIONS_ENABLED = "app_functions_enabled"
         private const val KEY_SELECTED_MODEL = "selected_model"
         private const val KEY_SELECTED_ENGRAM = "selected_engram_file"
         private const val KEY_ONBOARDING_DISMISSED = "onboarding_dismissed"
@@ -585,7 +631,7 @@ class HarmonyPreferences(context: Context) {
             SecureRandom().nextBytes(bytes)
             val sb = StringBuilder("hrm_")
             for (b in bytes) {
-                sb.append(String.format("%02x", b.toInt() and 0xFF))
+                sb.append(String.format(java.util.Locale.US, "%02x", b.toInt() and 0xFF))
             }
             return sb.toString()
         }
