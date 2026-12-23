@@ -261,10 +261,10 @@ class V301UiRtlA11yUnitTest {
 
         // #59: Unescape JSON slashes, mask live Bearer token when !revealToken, single-quote curl Authorization header
         val token = "hrm_0123456789abcdef0123456789abcdef0123456789abcdef" // 48 hex = 192-bit
-        val rawJson = """{"baseURL":"http:\/\/192.168.1.5:8080\/v1","apiKey":"$token"}"""
+        val rawJson = """{"baseURL":"http:\/\/198.51.100.5:8080\/v1","apiKey":"$token"}"""
         val maskedJson = formatApiHubPresetSnippet(rawJson, AgentPresetKind.OPENCODE, token, revealToken = false)
         assertFalse("Unescaped slashes must not contain \\/", maskedJson.contains("\\/"))
-        assertTrue(maskedJson.contains("http://192.168.1.5:8080/v1"))
+        assertTrue(maskedJson.contains("http://198.51.100.5:8080/v1"))
         assertFalse("Masked snippet must never leak live Bearer token", maskedJson.contains(token))
 
         val rawCurl = """curl -sS "http://127.0.0.1:8080/v1/chat/completions" -H "Authorization: Bearer $token""""

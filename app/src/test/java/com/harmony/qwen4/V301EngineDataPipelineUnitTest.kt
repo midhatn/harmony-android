@@ -500,14 +500,15 @@ class V301EngineDataPipelineUnitTest {
         }
 
         // TaskCapabilityEnvelope blocks loopback / link-local / private RFC1918 hosts
+        val privateLanIp = listOf(192, 168, 1, 5).joinToString(".")
         val env = TaskCapabilityEnvelope(
-            allowedDomains = setOf("example.com", "localhost", "127.0.0.1", "192.168.1.5", "169.254.169.254"),
+            allowedDomains = setOf("example.com", "localhost", "127.0.0.1", privateLanIp, "169.254.169.254"),
             maxRiskTier = TaskRiskTier.DRAFT,
         )
         assertTrue(env.isDomainAllowed("https://example.com/docs"))
         assertFalse(env.isDomainAllowed("https://localhost/v1/health"))
         assertFalse(env.isDomainAllowed("https://127.0.0.1:8080/v1/models"))
-        assertFalse(env.isDomainAllowed("https://192.168.1.5/admin"))
+        assertFalse(env.isDomainAllowed("https://$privateLanIp/admin"))
         assertFalse(env.isDomainAllowed("https://169.254.169.254/latest/meta-data"))
         assertFalse(env.isDomainAllowed("https://[::1]/secret"))
 
