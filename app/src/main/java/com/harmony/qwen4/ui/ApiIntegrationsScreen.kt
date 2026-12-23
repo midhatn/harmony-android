@@ -77,6 +77,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -108,6 +109,7 @@ import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
+import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.models.ModelCatalog
@@ -126,6 +128,7 @@ fun ApiIntegrationsScreen(
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val strings = LocalAppStrings.current
+    val isDark = LocalHarmonyDarkTheme.current
     var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
@@ -203,264 +206,7 @@ fun ApiIntegrationsScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 0. Quick Jump to Dedicated API Hub (USB-C / Opt-In LAN + QR Pairing + Agent Presets)
-            item {
-                OutlinedButton(
-                    onClick = onOpenApiHub,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.api_hub_settings_card_cta))
-                }
-            }
-
-            // 0b. Bidirectional MCP Servers (PC Control & Tools — gemini-pc-mcp 1-click preset + custom)
-            item {
-                McpServersSettingsSection(
-                    state = state,
-                    vm = vm,
-                    onToast = onToast,
-                )
-            }
-
-            // 0b2. AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
-            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled) {
-                item {
-                    val cua = state.sideloadCuaState
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = if (strings.isArabic) {
-                                    "التحكم الشامل بالنظام (إصدار Sideload · خيارات المطور)"
-                                } else {
-                                    "OS-Wide CUA (Sideload · Developer Options)"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = if (strings.isArabic) {
-                                    "متاح فقط في إصدار التحميل الجانبي عند تفعيل خيارات المطور. أي لمسة مادية من المستخدم تُلغي الخطوة النشطة فوراً."
-                                } else {
-                                    "Available only in Sideload builds with Developer Options enabled. Any physical user touch immediately aborts active CUA actions."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (strings.isArabic) "تفعيل التحكم بالموافقة الصريحة" else "Enable with explicit consent",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = if (strings.isArabic) {
-                                            "مؤشر Pearl Cursor · حالة: ${cua.pearlCursor.phase.wire}"
-                                        } else {
-                                            "Pearl Cursor · status: ${cua.pearlCursor.phase.wire}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = cua.enabledByUser,
-                                    onCheckedChange = { enable ->
-                                        val ok = vm.setSideloadCuaConsentAndEnabled(
-                                            enabled = enable,
-                                            consentGranted = enable,
-                                        )
-                                        onToast(
-                                            if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
-                                        )
-                                    },
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                SideloadCuaBackend.entries.forEach { backend ->
-                                    FilterChip(
-                                        selected = cua.selectedBackend == backend,
-                                        onClick = {
-                                            vm.selectSideloadCuaBackend(backend)
-                                            onToast(if (strings.isArabic) backend.labelAr else backend.labelEn)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = if (strings.isArabic) backend.labelAr else backend.labelEn,
-                                                maxLines = 1,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                FilterChip(
-                                    selected = cua.pipOverlayActive,
-                                    enabled = cua.enabledByUser,
-                                    onClick = { vm.setSideloadCuaPipOverlay(!cua.pipOverlayActive) },
-                                    label = {
-                                        Text(
-                                            if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
-                                            maxLines = 1,
-                                        )
-                                    },
-                                )
-                                OutlinedButton(
-                                    enabled = cua.enabledByUser,
-                                    onClick = {
-                                        val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
-                                        onToast(if (ok) "CUA step started" else "CUA step blocked")
-                                    },
-                                ) {
-                                    Text(if (strings.isArabic) "فحص الواجهة" else "Probe UI", maxLines = 1)
-                                }
-                                Spacer(Modifier.weight(1f))
-                                OutlinedButton(
-                                    onClick = {
-                                        vm.abortSideloadCuaSession("manual_stop")
-                                        onToast("Sideload CUA stopped")
-                                    },
-                                ) {
-                                    Text(if (strings.isArabic) "إيقاف فوري" else "Abort CUA", maxLines = 1)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 0c. Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FolderOpen,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Text(
-                                text = stringResource(R.string.saf_workspace_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.saf_workspace_subtitle),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = if (state.safWorkspace.isConfigured) {
-                                stringResource(R.string.saf_workspace_selected_prefix, state.safWorkspace.displayName)
-                            } else {
-                                stringResource(R.string.saf_workspace_empty)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = if (state.safWorkspace.isConfigured) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { safWorkspacePicker.launch(null) },
-                            ) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    stringResource(
-                                        if (state.safWorkspace.isConfigured) {
-                                            R.string.saf_workspace_change_btn
-                                        } else {
-                                            R.string.saf_workspace_pick_btn
-                                        },
-                                    ),
-                                )
-                            }
-                            if (state.safWorkspace.isConfigured) {
-                                TextButton(
-                                    onClick = {
-                                        vm.clearSafWorkspace()
-                                        onToast(safWorkspaceClearedToast)
-                                    },
-                                ) {
-                                    Text(stringResource(R.string.saf_workspace_clear_btn))
-                                }
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            val sbm = context.getSystemService(StatusBarManager::class.java)
-                                            sbm?.requestAddTileService(
-                                                ComponentName(context, HarmonyQuickTileService::class.java),
-                                                context.getString(R.string.tile_harmony_label),
-                                                AndroidIcon.createWithResource(context, R.drawable.ic_tile_harmony),
-                                                context.mainExecutor,
-                                            ) { res ->
-                                                val msg = when (res) {
-                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                                                        "Pinned \"${context.getString(R.string.tile_harmony_label)}\" to Quick Settings!"
-                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                                                        "\"${context.getString(R.string.tile_harmony_label)}\" tile is already in Quick Settings."
-                                                    else -> "Tile pin dismissed."
-                                                }
-                                                onToast(msg)
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Icon(Icons.Default.DashboardCustomize, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(stringResource(R.string.tile_harmony_pin_btn))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1. Everyday Settings (Clean Consumer M3 Tonal Card)
+            // 1. Everyday Settings (Clean Consumer M3 Tonal Card — placed FIRST at top of Settings!)
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -862,36 +608,36 @@ fun ApiIntegrationsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Text(
+                                    text = strings.audioWorkflow.neuralVoiceTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Surface(
+                                    color = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    },
+                                    shape = RoundedCornerShape(50),
                                 ) {
                                     Text(
-                                        text = strings.audioWorkflow.neuralVoiceTitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Surface(
-                                        color = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
-                                            MaterialTheme.colorScheme.primaryContainer
+                                        text = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                                            strings.audioWorkflow.neuralVoicePackReadyBadge
                                         } else {
-                                            MaterialTheme.colorScheme.surfaceVariant
+                                            strings.audioWorkflow.neuralVoiceFallbackBadge
                                         },
-                                        shape = RoundedCornerShape(50),
-                                    ) {
-                                        Text(
-                                            text = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
-                                                strings.audioWorkflow.neuralVoicePackReadyBadge
-                                            } else {
-                                                strings.audioWorkflow.neuralVoiceFallbackBadge
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                        )
-                                    }
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
                                 }
                                 Text(
                                     text = strings.audioWorkflow.neuralVoiceSubtitle,
@@ -1788,6 +1534,261 @@ fun ApiIntegrationsScreen(
                 }
             }
 
+            // 1D. Dedicated API Hub, Bidirectional MCP Servers, Sideload CUA & Optional Workspace Folder
+            item {
+                OutlinedButton(
+                    onClick = onOpenApiHub,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.api_hub_settings_card_cta))
+                }
+            }
+
+            item {
+                McpServersSettingsSection(
+                    state = state,
+                    vm = vm,
+                    onToast = onToast,
+                )
+            }
+
+            // AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
+            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled) {
+                item {
+                    val cua = state.sideloadCuaState
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "التحكم الشامل بالنظام (إصدار Sideload · خيارات المطور)"
+                                } else {
+                                    "OS-Wide CUA (Sideload · Developer Options)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = if (strings.isArabic) {
+                                    "متاح فقط في إصدار التحميل الجانبي عند تفعيل خيارات المطور. أي لمسة مادية من المستخدم تُلغي الخطوة النشطة فوراً."
+                                } else {
+                                    "Available only in Sideload builds with Developer Options enabled. Any physical user touch immediately aborts active CUA actions."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (strings.isArabic) "تفعيل التحكم بالموافقة الصريحة" else "Enable with explicit consent",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = if (strings.isArabic) {
+                                            "مؤشر Pearl Cursor · حالة: ${cua.pearlCursor.phase.wire}"
+                                        } else {
+                                            "Pearl Cursor · status: ${cua.pearlCursor.phase.wire}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = cua.enabledByUser,
+                                    onCheckedChange = { enable ->
+                                        val ok = vm.setSideloadCuaConsentAndEnabled(
+                                            enabled = enable,
+                                            consentGranted = enable,
+                                        )
+                                        onToast(
+                                            if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
+                                        )
+                                    },
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SideloadCuaBackend.entries.forEach { backend ->
+                                    FilterChip(
+                                        selected = cua.selectedBackend == backend,
+                                        onClick = {
+                                            vm.selectSideloadCuaBackend(backend)
+                                            onToast(if (strings.isArabic) backend.labelAr else backend.labelEn)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = if (strings.isArabic) backend.labelAr else backend.labelEn,
+                                                maxLines = 1,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = cua.pipOverlayActive,
+                                    enabled = cua.enabledByUser,
+                                    onClick = { vm.setSideloadCuaPipOverlay(!cua.pipOverlayActive) },
+                                    label = {
+                                        Text(
+                                            if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
+                                            maxLines = 1,
+                                        )
+                                    },
+                                )
+                                OutlinedButton(
+                                    enabled = cua.enabledByUser,
+                                    onClick = {
+                                        val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
+                                        onToast(if (ok) "CUA step started" else "CUA step blocked")
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "فحص الواجهة" else "Probe UI", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.abortSideloadCuaSession("manual_stop")
+                                        onToast("Sideload CUA stopped")
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "إيقاف فوري" else "Abort CUA", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.saf_workspace_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.saf_workspace_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = if (state.safWorkspace.isConfigured) {
+                                stringResource(R.string.saf_workspace_selected_prefix, state.safWorkspace.displayName)
+                            } else {
+                                stringResource(R.string.saf_workspace_empty)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = if (state.safWorkspace.isConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { safWorkspacePicker.launch(null) },
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    stringResource(
+                                        if (state.safWorkspace.isConfigured) {
+                                            R.string.saf_workspace_change_btn
+                                        } else {
+                                            R.string.saf_workspace_pick_btn
+                                        },
+                                    ),
+                                )
+                            }
+                            if (state.safWorkspace.isConfigured) {
+                                TextButton(
+                                    onClick = {
+                                        vm.clearSafWorkspace()
+                                        onToast(safWorkspaceClearedToast)
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.saf_workspace_clear_btn))
+                                }
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val sbm = context.getSystemService(StatusBarManager::class.java)
+                                            sbm?.requestAddTileService(
+                                                ComponentName(context, HarmonyQuickTileService::class.java),
+                                                context.getString(R.string.tile_harmony_label),
+                                                AndroidIcon.createWithResource(context, R.drawable.ic_tile_harmony),
+                                                context.mainExecutor,
+                                            ) { res ->
+                                                val msg = when (res) {
+                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                                        "Pinned \"${context.getString(R.string.tile_harmony_label)}\" to Quick Settings!"
+                                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                                        "\"${context.getString(R.string.tile_harmony_label)}\" tile is already in Quick Settings."
+                                                    else -> "Tile pin dismissed."
+                                                }
+                                                onToast(msg)
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.DashboardCustomize, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.tile_harmony_pin_btn))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2. Collapsible Developer & Engine Tools Toggle Card (collapsed by default!)
             item {
                 Card(
@@ -1949,11 +1950,10 @@ fun ApiIntegrationsScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     WaraqaOcrPackChoice.entries.forEach { pack ->
                                         val isInstalled = pack == WaraqaOcrPackChoice.DAY_ONE_V1 || state.turathOcrPackInstalled
@@ -2187,7 +2187,7 @@ fun ApiIntegrationsScreen(
                                         text = if (state.telemetry.hasTreeStats) {
                                             "1–2 confidence-adaptive forks (+0 B DDR) · ${state.telemetry.formatTreeCompact()}"
                                         } else {
-                                            "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: Off)."
+                                            "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: On)."
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2241,7 +2241,7 @@ fun ApiIntegrationsScreen(
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            text = "Opt-in 2 GiB SSD prefix tree cache (<cache>/q4state); 0 B disk writes when Off (restart engine to apply).",
+                                            text = "2 GiB SSD prefix tree cache (<cache>/q4state, default: On); 0 B disk writes when Off (restart engine to apply).",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -2415,6 +2415,7 @@ fun ApiIntegrationsScreen(
 
                             // Vulkan 1.4 Prefill GPU Share
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val effectiveGpuShare = if (state.twoPassPrefillEnabled) 0 else state.prefillGpuShare
                                 Text(
                                     text = if (state.twoPassPrefillEnabled) {
                                         "Vulkan 1.4 Prefill GPU Share (0% · Two-Pass Solo NPU)"
@@ -2433,7 +2434,8 @@ fun ApiIntegrationsScreen(
                                     HarmonyPreferences.PREFILL_GPU_SHARE_PRESETS.forEach { pct ->
                                         val chipText = if (pct == 0) "0% (NPU)" else "$pct%"
                                         FilterChip(
-                                            selected = state.prefillGpuShare == pct,
+                                            selected = effectiveGpuShare == pct,
+                                            enabled = !state.twoPassPrefillEnabled || pct == 0,
                                             onClick = {
                                                 vm.setPrefillGpuShare(pct)
                                                 onToast("Vulkan prefill share: $chipText")
@@ -2444,7 +2446,8 @@ fun ApiIntegrationsScreen(
                                 }
                             }
 
-                            if (state.telemetry.running && !state.telemetry.attachedExternal) {
+                            val (realLocalEngineRunning, _) = resolveLocalApiCardStatus(state.endpointMode, state.telemetry)
+                            if (realLocalEngineRunning && !state.telemetry.attachedExternal) {
                                 OutlinedButton(
                                     onClick = {
                                         onRequestNotifications()
@@ -2479,13 +2482,11 @@ fun ApiIntegrationsScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary,
                             )
+                            val (localApiRunning, localApiStatusLabel) = remember(state.endpointMode, state.telemetry) {
+                                resolveLocalApiCardStatus(state.endpointMode, state.telemetry)
+                            }
                             Text(
-                                text = if (state.telemetry.running) {
-                                    "RUNNING • ${state.telemetry.backend} • ${state.telemetry.modelProfile.ifBlank { "loaded" }}" +
-                                        if (state.telemetry.attachedExternal) " (attached)" else ""
-                                } else {
-                                    "STOPPED • Pin the Harmony API Quick Settings tile for 1-tap launch."
-                                },
+                                text = localApiStatusLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -2495,7 +2496,7 @@ fun ApiIntegrationsScreen(
                             ) {
                                 Button(
                                     onClick = {
-                                        if (state.telemetry.running) {
+                                        if (localApiRunning) {
                                             vm.stopEngine()
                                         } else {
                                             onRequestNotifications()
@@ -2504,11 +2505,11 @@ fun ApiIntegrationsScreen(
                                     },
                                 ) {
                                     Icon(
-                                        if (state.telemetry.running) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        if (localApiRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
                                         contentDescription = null,
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text(if (state.telemetry.running) "Stop & Unload" else "Start Local API")
+                                    Text(if (localApiRunning) "Stop & Unload" else "Start Local API")
                                 }
                                 OutlinedButton(
                                     onClick = { copyWithToast("Base URL", "http://127.0.0.1:${state.port}/v1") },
@@ -2596,10 +2597,13 @@ fun ApiIntegrationsScreen(
                                 if (urlErr != null && customUrlInput.isNotBlank()) {
                                     Text(urlErr, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                                 }
-                                Button(onClick = {
-                                    vm.setCustomEndpoint(customUrlInput, customKeyInput)
-                                    onToast("Saved Custom HTTPS endpoint")
-                                }) {
+                                Button(
+                                    enabled = urlErr == null && customUrlInput.isNotBlank(),
+                                    onClick = {
+                                        vm.setCustomEndpoint(customUrlInput, customKeyInput)
+                                        onToast("Saved Custom HTTPS endpoint")
+                                    },
+                                ) {
                                     Text("Save Custom Endpoint")
                                 }
                             }
@@ -2783,7 +2787,7 @@ fun ApiIntegrationsScreen(
                             Text(
                                 text = state.socProfile.badgeLabel,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = socTierColor(state.socProfile.tier),
+                                color = socTierColor(state.socProfile.tier, isDark = isDark),
                             )
                             Text(
                                 text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR_LABEL}) • " +
@@ -2812,7 +2816,7 @@ fun ApiIntegrationsScreen(
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
                                     Text(
-                                        text = "Kernel: ${state.engineCapabilities.fitqKernelStatus}",
+                                        text = "Kernel: ${formatKernelDiagnosticStatus(state.engineCapabilities.fitqKernelStatus, state.deviceProbe.hasI8mm)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -3039,7 +3043,7 @@ private fun AddEditMemoryDialog(
                 OutlinedTextField(
                     value = content,
                     onValueChange = { content = it.take(240) },
-                    placeholder = { Text(strings.memoryContentPlaceholder, fontSize = 13.sp) },
+                    placeholder = { Text(sanitizeMemoryPlaceholder(strings.memoryContentPlaceholder), fontSize = 13.sp) },
                     minLines = 2,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
@@ -3075,4 +3079,42 @@ private fun AddEditMemoryDialog(
             }
         },
     )
+}
+
+internal fun resolveLocalApiCardStatus(
+    endpointMode: EndpointMode,
+    telemetry: EngineTelemetry,
+): Pair<Boolean, String> {
+    val isPreview = isApiHubPreviewDemo(endpointMode, telemetry)
+    val hasLocalBackend = telemetry.backend.isNotBlank() &&
+        !telemetry.backend.equals("stopped", ignoreCase = true) &&
+        !telemetry.backend.contains("demo", ignoreCase = true) &&
+        !telemetry.backend.contains("remote", ignoreCase = true)
+    val isRealLocalRunning = telemetry.running &&
+        !isPreview &&
+        hasLocalBackend &&
+        (endpointMode == EndpointMode.LOCAL_NPU || telemetry.dspAvailable || telemetry.attachedExternal)
+    if (isRealLocalRunning) {
+        val attached = if (telemetry.attachedExternal) " (attached)" else ""
+        return true to "RUNNING • ${telemetry.backend} • ${telemetry.modelProfile.ifBlank { "loaded" }}$attached"
+    }
+    val label = when {
+        endpointMode == EndpointMode.CUSTOM_URL ->
+            "Custom HTTPS (Local Server Stopped)"
+        endpointMode == EndpointMode.DEMO_REPLAY || isPreview ->
+            "Preview Demo (Local Server Stopped)"
+        else ->
+            "STOPPED • Pin the Harmony API Quick Settings tile for 1-tap launch."
+    }
+    return false to label
+}
+
+internal fun sanitizeMemoryPlaceholder(raw: String): String =
+    raw.replace(" (\u20C1)", "").replace("(\u20C1)", "").replace("\u20C1", "SAR")
+
+internal fun formatKernelDiagnosticStatus(rawStatus: String, hasI8mm: Boolean): String {
+    if (!hasI8mm && rawStatus.contains("i8mm", ignoreCase = true) && rawStatus.contains("CPU Fallback", ignoreCase = true)) {
+        return "ARM64 NEON CPU Fallback (no i8mm)"
+    }
+    return rawStatus
 }
