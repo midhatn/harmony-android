@@ -690,7 +690,7 @@ object ArtifactExtractor {
                 </html>
             """.trimIndent()
 
-            WebArtifact.Kind.HTML -> buildSandboxedHtmlDocument(artifact, securityHead)
+            WebArtifact.Kind.HTML -> buildSandboxedHtmlDocument(artifact, securityHead, isDarkTheme)
         }
     }
 
@@ -829,7 +829,11 @@ object ArtifactExtractor {
         return -1
     }
 
-    private fun buildSandboxedHtmlDocument(artifact: WebArtifact, securityHead: String): String {
+    private fun buildSandboxedHtmlDocument(
+        artifact: WebArtifact,
+        securityHead: String,
+        isDarkTheme: Boolean = false,
+    ): String {
         val raw = artifact.htmlBody
         val cssTag = if (artifact.stitchedCss.isNotBlank()) {
             "\n<style>\n${artifact.stitchedCss}\n</style>\n"
@@ -841,6 +845,9 @@ object ArtifactExtractor {
         } else {
             ""
         }
+        val bg = if (isDarkTheme) "#0E1015" else "#FFFFFF"
+        val fg = if (isDarkTheme) "#F1F5F9" else "#0F172A"
+        val colorScheme = if (isDarkTheme) "dark" else "light"
 
         val scan = scanHtmlInsertionPointsOutsideComments(raw)
         if (!scan.hasFullDoc) {
@@ -850,7 +857,8 @@ object ArtifactExtractor {
                 <head>
                 $securityHead
                 <style>
-                  body { margin: 16px; font-family: system-ui, -apple-system, Roboto, sans-serif; line-height: 1.5; }
+                  :root { color-scheme: $colorScheme; }
+                  html, body { margin: 0; padding: 16px; background: $bg; color: $fg; font-family: system-ui, -apple-system, Roboto, sans-serif; line-height: 1.5; }
                 </style>
                 $cssTag
                 </head>
@@ -862,7 +870,14 @@ object ArtifactExtractor {
             """.trimIndent()
         }
 
-        var doc = injectSecurityHead(raw, "$securityHead$cssTag")
+        // Zero-specificity dark-mode readability fallback so full HTML documents without explicit
+        // body colors remain readable on Harmony's dark WebView canvas while author CSS overrides freely.
+        val darkFallbackStyle = if (isDarkTheme) {
+            "\n<style>:root { color-scheme: dark; } :where(html, body) { color: $fg; }</style>"
+        } else {
+            ""
+        }
+        var doc = injectSecurityHead(raw, "$securityHead$darkFallbackStyle$cssTag")
 
         if (jsTag.isNotBlank()) {
             val closeBodyIdx = doc.lowercase().lastIndexOf("</body>")
@@ -1233,7 +1248,15 @@ fun LiveArtifactPaneContent(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val isDark = LocalHarmonyDarkTheme.current
+    val isArabicUi = LocalLayoutDirection.current == LayoutDirection.Rtl
     val strings = LocalAppStrings.current
+    val previewOptionsDesc = if (isArabicUi) "خيارات المعاينة" else "Preview options"
+    val mobileViewportLabel = if (isArabicUi) "عرض الهاتف" else "Mobile viewport"
+    val desktopViewportLabel = if (isArabicUi) "عرض سطح المكتب" else "Desktop viewport"
+    val reloadPreviewLabel = if (isArabicUi) "إعادة تحميل المعاينة" else "Reload preview"
+    val switchToMobileDesc = if (isArabicUi) "التبديل إلى عرض الهاتف" else "Switch to mobile viewport"
+    val switchToDesktopDesc = if (isArabicUi) "التبديل إلى عرض سطح المكتب 1024px" else "Switch to desktop 1024px viewport"
+    var lastAlertToastAtMs by remember(artifact) { mutableStateOf(0L) }
     val shellBg = if (isDark) Color(0xFF0A0C10) else Color(0xFFF8FAFC)
     val barBg = if (isDark) Color(0xFF0E1015) else Color(0xFFFFFFFF)
     val pillBg = if (isDark) Color(0xFF171A22) else Color(0xFFF1F5F9)
@@ -1431,7 +1454,7 @@ fun LiveArtifactPaneContent(
                             IconButton(onClick = { showOverflowMenu = true }) {
                                 Icon(
                                     Icons.Default.MoreVert,
-                                    contentDescription = "Preview options",
+                                    contentDescription = previewOptionsDesc,
                                     tint = iconFg,
                                     modifier = Modifier.size(20.dp),
                                 )
@@ -1457,7 +1480,7 @@ fun LiveArtifactPaneContent(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text(if (desktopMode) "Mobile viewport" else "Desktop viewport") },
+                                    text = { Text(if (desktopMode) mobileViewportLabel else desktopViewportLabel) },
                                     leadingIcon = {
                                         Icon(
                                             if (desktopMode) Icons.Default.Smartphone else Icons.Default.DesktopWindows,
@@ -1470,7 +1493,7 @@ fun LiveArtifactPaneContent(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Reload preview") },
+                                    text = { Text(reloadPreviewLabel) },
                                     leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
                                     onClick = {
                                         showOverflowMenu = false
@@ -1507,7 +1530,7 @@ fun LiveArtifactPaneContent(
                         IconButton(onClick = { desktopMode = !desktopMode }) {
                             Icon(
                                 imageVector = if (desktopMode) Icons.Default.DesktopWindows else Icons.Default.Smartphone,
-                                contentDescription = if (desktopMode) "Switch to mobile viewport" else "Switch to desktop 1024px viewport",
+                                contentDescription = if (desktopMode) switchToMobileDesc else switchToDesktopDesc,
                                 tint = iconFg,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -1515,7 +1538,7 @@ fun LiveArtifactPaneContent(
                         IconButton(onClick = reloadPreview) {
                             Icon(
                                 Icons.Default.Refresh,
-                                contentDescription = "Reload preview",
+                                contentDescription = reloadPreviewLabel,
                                 tint = iconFg,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -1643,6 +1666,12 @@ fun LiveArtifactPaneContent(
                                             message: String?,
                                             result: JsResult?,
                                         ): Boolean {
+                                            val clean = message?.trim().orEmpty().take(180)
+                                            val now = System.currentTimeMillis()
+                                            if (clean.isNotEmpty() && now - lastAlertToastAtMs >= 1_500L) {
+                                                lastAlertToastAtMs = now
+                                                onToast(clean)
+                                            }
                                             result?.cancel()
                                             return true
                                         }

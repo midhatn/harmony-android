@@ -48,8 +48,11 @@ object DspSkelExtractor {
         UNSUPPORTED("UNSUPPORTED"),
     }
 
-    // Strict word/token boundaries so substrings like "smart"/"start"/"hawaii" NEVER false-match codenames
-    private val SM8975_CODENAME_RE = Regex("""(?:^|[\s/_-])(?:hawi|art)(?:$|[\s/_-])""")
+    // Strict word/token boundaries so substrings like "smart"/"start"/"hawaii" NEVER false-match codenames.
+    // Short codename "art" is additionally gated against non-Qualcomm SoCs/model numbers (e.g. Huawei ART-L29).
+    private val SM8975_HAWI_CODENAME_RE = Regex("""(?:^|[\s/_-])hawi(?:$|[\s/_-])""")
+    private val SM8975_ART_BOARD_RE = Regex("""^(?:qti_)?art(?:_v\d+)?$""")
+    private val NON_QUALCOMM_HINT_RE = Regex("""\b(?:mediatek|mt\d{4}|helio|dimensity|kirin|hisilicon|exynos|tensor|samsung|huawei|unisoc|spreadtrum)\b""")
     private val SM8950_CODENAME_RE = Regex("""(?:^|[\s/_-])(?:pebble|maili)(?:$|[\s/_-])""")
     private val FUTURE_SM_FLAGSHIP_RE = Regex("""(?:^|[\s/_-])sm(?:89\d\d|9\d\d\d)(?:$|[\s/_-])""")
     private val FUTURE_HEXAGON_VER_RE = Regex("""(?:^|[\s/_-])v(?:8[3-9]|9\d)(?:$|[\s/_-])""")
@@ -128,6 +131,8 @@ object DspSkelExtractor {
         roSocModel: String = "",
         boardPlatform: String = "",
         qnnSocModel: Int = 0,
+        hardware: String = "",
+        socManufacturer: String = "",
     ): SocProfile {
         val rawCombined = listOf(socModel, roSocModel, boardPlatform)
             .map { it.trim() }
@@ -136,13 +141,22 @@ object DspSkelExtractor {
             ?: if (qnnSocModel > 0) "QNN socModel=$qnnSocModel" else "Unknown"
         val lowerTokens = rawCombined.map { it.lowercase() }
         val joined = lowerTokens.joinToString(" ")
+        val hwLower = hardware.trim().lowercase()
+        val mfgLower = socManufacturer.trim().lowercase()
+        val explicitlyNonQualcomm =
+            (mfgLower.isNotEmpty() && !mfgLower.contains("qualcomm") && !mfgLower.contains("qti") && !mfgLower.contains("qcom")) ||
+                (hwLower.isNotEmpty() && !hwLower.contains("qcom") && !hwLower.contains("qualcomm") && NON_QUALCOMM_HINT_RE.containsMatchIn(hwLower)) ||
+                NON_QUALCOMM_HINT_RE.containsMatchIn(joined)
+        val cleanBoard = boardPlatform.trim().lowercase()
 
         // 1. SM8975 (Snapdragon 8 Elite Extreme Gen 6 / Pro, Hexagon v81+ forward-compatible)
-        val isSm8975 = lowerTokens.any { tok ->
-            tok.contains("sm8975") ||
-                (tok.contains("8 elite") && tok.contains("gen 6") && (tok.contains("extreme") || tok.contains("pro"))) ||
-                SM8975_CODENAME_RE.containsMatchIn(tok)
-        }
+        val isSm8975 = !explicitlyNonQualcomm && (
+            lowerTokens.any { tok ->
+                tok.contains("sm8975") ||
+                    (tok.contains("8 elite") && tok.contains("gen 6") && (tok.contains("extreme") || tok.contains("pro"))) ||
+                    SM8975_HAWI_CODENAME_RE.containsMatchIn(tok)
+            } || (cleanBoard.isNotEmpty() && SM8975_ART_BOARD_RE.matches(cleanBoard))
+            )
         if (isSm8975) {
             return SocProfile(
                 tier = SupportTier.BETA_SM8975,
@@ -267,9 +281,13 @@ object DspSkelExtractor {
     fun detectFastBuildSocProfile(): SocProfile {
         val buildSoc = runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
         val boardPlat = runCatching { Build.BOARD.orEmpty() }.getOrDefault("")
+        val hw = runCatching { Build.HARDWARE.orEmpty() }.getOrDefault("")
+        val mfg = runCatching { Build.SOC_MANUFACTURER.orEmpty() }.getOrDefault("")
         return resolveSocProfile(
             socModel = buildSoc,
             boardPlatform = boardPlat,
+            hardware = hw,
+            socManufacturer = mfg,
         )
     }
 
@@ -281,10 +299,15 @@ object DspSkelExtractor {
         val roSoc = readSystemProp("ro.soc.model")
         val boardPlat = readSystemProp("ro.board.platform")
             .ifBlank { runCatching { Build.BOARD.orEmpty() }.getOrDefault("") }
+        val hw = readSystemProp("ro.hardware")
+            .ifBlank { runCatching { Build.HARDWARE.orEmpty() }.getOrDefault("") }
+        val mfg = runCatching { Build.SOC_MANUFACTURER.orEmpty() }.getOrDefault("")
         return resolveSocProfile(
             socModel = buildSoc,
             roSocModel = roSoc,
             boardPlatform = boardPlat,
+            hardware = hw,
+            socManufacturer = mfg,
         )
     }
 
@@ -326,9 +349,17 @@ object DspSkelExtractor {
         openAsset: (String) -> ByteArray?,
         probedHexagonArch: Int = 0,
     ): ExtractResult {
+        val wantsV85 = shouldExtractV85Skel(soc, probedHexagonArch)
+        // When probedHexagonArch >= 0x85 on an unrecognized future board (soc.targetArch == null),
+        // preserve/extract the v81 fallback skeleton alongside v85 rather than deleting it!
+        val effectiveBaseSoc = if (wantsV85 && soc.targetArch == null) {
+            soc.copy(targetArch = "v81")
+        } else {
+            soc
+        }
         val baseRes = extractSingleSkelToDir(
             outDir = outDir,
-            soc = soc,
+            soc = effectiveBaseSoc,
             skelFileName = SKEL_FILE_NAME,
             stampFileName = STAMP_FILE_NAME,
             v81Candidates = listOf(ASSET_PATH_V81, ASSET_PATH_LEGACY),
@@ -337,7 +368,7 @@ object DspSkelExtractor {
         )
         val v85OutFile = File(outDir, SKEL_V85_FILE_NAME)
         val v85StampFile = File(outDir, STAMP_V85_FILE_NAME)
-        if (!shouldExtractV85Skel(soc, probedHexagonArch)) {
+        if (!wantsV85) {
             clearStaleSkel(v85OutFile, v85StampFile)
             return baseRes
         }

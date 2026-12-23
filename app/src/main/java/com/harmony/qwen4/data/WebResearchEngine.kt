@@ -150,6 +150,8 @@ object WebResearchEngine {
     const val TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
     const val PROVIDER_TAVILY = "Tavily"
     const val PROVIDER_DUCKDUCKGO = "DuckDuckGo"
+    const val PROVIDER_WIKIPEDIA = "Wikipedia"
+    const val PROVIDER_DIRECT_URL = "Web"
     const val PROVIDER_SEARXNG = "SearXNG"
     const val PROVIDER_WEB_MARKDOWN = "Web · Markdown"
 
@@ -230,15 +232,24 @@ object WebResearchEngine {
             "<nav[^>]*>[\\s\\S]*?</nav>|<header[^>]*>[\\s\\S]*?</header>|" +
             "<footer[^>]*>[\\s\\S]*?</footer>|<aside[^>]*>[\\s\\S]*?</aside>",
     )
+    private val UNCLOSED_TRAILING_BLOCK_RE = Regex(
+        "(?is)(?:<!--|<script\\b[^>]*>|<style\\b[^>]*>|<noscript\\b[^>]*>|<svg\\b[^>]*>)[\\s\\S]*$",
+    )
+    private val TRAILING_TRUNCATED_TAG_RE = Regex("(?s)<[^<>\\n]*$")
+    private val MAIN_OR_ARTICLE_RE = Regex("(?is)<(?:article|main)\\b[^>]*>([\\s\\S]*?)</(?:article|main)>")
     private val TITLE_TAG_RE = Regex("(?is)<title[^>]*>([\\s\\S]*?)</title>")
     private val HTML_TAG_RE = Regex("(?s)<[^>]+>")
-    private val NUMERIC_HEX_ENTITY_RE = Regex("&#x([0-9a-fA-F]{1,6});")
-    private val NUMERIC_DEC_ENTITY_RE = Regex("&#(\\d{1,7});")
+    private val SINGLE_PASS_ENTITY_RE = Regex("&(?:#x([0-9a-fA-F]{1,6})|#(\\d{1,7})|([a-zA-Z][a-zA-Z0-9]{1,10}));")
+    private val DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE = Regex("&amp;(amp|quot|apos|#39|mdash|ndash|hellip|nbsp);", RegexOption.IGNORE_CASE)
+    private val DDG_RESULT_SPLIT_RE = Regex("(?is)(?=<div\\b[^>]*class=\"[^\"]*\\bresult\\b[^\"]*\")")
     private val DDG_LINK_RE = Regex(
         "(?is)<a[^>]*class=\"[^\"]*result__a[^\"]*\"[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>",
     )
     private val DDG_SNIPPET_RE = Regex(
         "(?is)<(?:a|div)[^>]*class=\"[^\"]*result__snippet[^\"]*\"[^>]*>([\\s\\S]*?)</(?:a|div)>",
+    )
+    private val JINA_ERROR_WARNING_RE = Regex(
+        "(?im)^Warning:\\s*(?:Target\\s+URL\\s+returned\\s+error\\s+[45]\\d\\d|This\\s+page\\s+maybe\\s+not\\s+yet\\s+fully\\s+loaded.*40[134]|.*\\b(?:401|403|404|429|500|502|503)\\b)",
     )
 
     /**
@@ -369,77 +380,127 @@ object WebResearchEngine {
         return host.removePrefix("www.")
     }
 
+    /**
+     * Single-pass HTML entity decoder (`#96`): never decodes `&amp;` before `&lt;`/`&gt;`/numeric
+     * entities so escaped markup like `&amp;lt;script&amp;gt;` cannot double-decode into `<script>`.
+     */
     fun decodeHtmlEntities(raw: String): String {
         if (raw.isEmpty() || !raw.contains('&')) return raw
-        var out = raw
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&mdash;", "—")
-            .replace("&ndash;", "–")
-            .replace("&hellip;", "…")
-        out = NUMERIC_HEX_ENTITY_RE.replace(out) { m ->
-            val cp = m.groupValues[1].toIntOrNull(16)
-            if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else " "
+        return SINGLE_PASS_ENTITY_RE.replace(raw) { m ->
+            val hex = m.groupValues[1]
+            val dec = m.groupValues[2]
+            val named = m.groupValues[3]
+            when {
+                hex.isNotEmpty() -> {
+                    val cp = hex.toIntOrNull(16)
+                    if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else " "
+                }
+                dec.isNotEmpty() -> {
+                    val cp = dec.toIntOrNull()
+                    if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else " "
+                }
+                else -> when (named.lowercase(java.util.Locale.ROOT)) {
+                    "nbsp" -> " "
+                    "amp" -> "&"
+                    "quot" -> "\""
+                    "apos" -> "'"
+                    "lt" -> "<"
+                    "gt" -> ">"
+                    "mdash" -> "—"
+                    "ndash" -> "–"
+                    "hellip" -> "…"
+                    "ldquo", "rdquo" -> "\""
+                    "lsquo", "rsquo" -> "'"
+                    "copy" -> "©"
+                    "reg" -> "®"
+                    "trade" -> "™"
+                    "rarr" -> "→"
+                    "larr" -> "←"
+                    else -> m.value
+                }
+            }
         }
-        out = NUMERIC_DEC_ENTITY_RE.replace(out) { m ->
-            val cp = m.groupValues[1].toIntOrNull()
-            if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else " "
-        }
-        return out
     }
 
     /**
-     * Strips scripts, styles, nav/header/footer/aside boilerplate, comments, and HTML tags,
-     * decoding common HTML entities into clean readable prose bounded to `maxChars`.
+     * Strips scripts, styles, nav/header/footer/aside boilerplate, comments, truncated trailing
+     * `<svg>`/`<script>`/`<style>`/`<...` fragments at the 256 KiB boundary (`#96`), and HTML tags,
+     * preferring `<article>`/`<main>` content when substantial before falling back to full document.
      */
     fun extractReadableText(html: String, maxChars: Int = 2200): ExtractedPage {
         if (html.isBlank()) return ExtractedPage("", "", "")
-        val title = TITLE_TAG_RE.find(html)?.groupValues?.get(1)
+        var stripped = STRIP_BLOCKS_RE.replace(html, " ")
+        stripped = UNCLOSED_TRAILING_BLOCK_RE.replace(stripped, " ")
+        stripped = TRAILING_TRUNCATED_TAG_RE.replace(stripped, "")
+
+        val title = TITLE_TAG_RE.find(stripped)?.groupValues?.get(1)
             ?.let { decodeHtmlEntities(HTML_TAG_RE.replace(it, " ")) }
             ?.replace(Regex("\\s+"), " ")
             ?.trim()
             .orEmpty()
+        val bodySource = TITLE_TAG_RE.replace(stripped, " ")
 
-        val stripped = STRIP_BLOCKS_RE.replace(html, " ")
-        val plain = decodeHtmlEntities(HTML_TAG_RE.replace(stripped, " "))
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        fun cleanFragment(frag: String): String =
+            decodeHtmlEntities(HTML_TAG_RE.replace(frag, " "))
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        // Prefer primary <article>/<main> section when non-trivial so navigation chrome & SVG boilerplate
+        // on large sites (e.g. GitHub) do not exhaust the 2,200-char evidence budget (#96).
+        val focusedBody = MAIN_OR_ARTICLE_RE.findAll(bodySource)
+            .map { cleanFragment(it.groupValues[1]) }
+            .filter { it.length >= 200 }
+            .maxByOrNull { it.length }
+
+        val plain = focusedBody ?: cleanFragment(bodySource)
         val bounded = if (plain.length <= maxChars) plain else plain.take(maxChars).trimEnd() + "…"
         val excerpt = if (bounded.length <= 220) bounded else bounded.take(217).trimEnd() + "…"
         return ExtractedPage(title = title, excerpt = excerpt, cleanText = bounded)
     }
 
     /**
-     * Parses DuckDuckGo HTML Lite search results, unwrapping `uddg=` redirect targets and
-     * enforcing [isSafePublicHttpsUrl] on every extracted link.
+     * Parses DuckDuckGo HTML Lite search results per result container (`#96` — never zipping
+     * global link & snippet arrays by index), unwrapping `uddg=` redirects, decoding DuckDuckGo's
+     * double-escaped safe entities (`&amp;amp;` -> `&`), and enforcing [isSafePublicHttpsUrl].
      */
     fun parseDuckDuckGoHtml(html: String, maxResults: Int = 5): List<WebSource> {
         if (html.isBlank()) return emptyList()
-        val links = DDG_LINK_RE.findAll(html).toList()
-        val snippets = DDG_SNIPPET_RE.findAll(html).map {
-            decodeHtmlEntities(HTML_TAG_RE.replace(it.groupValues[1], " "))
-                .replace(Regex("\\s+"), " ")
-                .trim()
-        }.toList()
+        val blocks = DDG_RESULT_SPLIT_RE.split(html).filter { DDG_LINK_RE.containsMatchIn(it) }
+        val candidates: List<Pair<MatchResult, String>> = if (blocks.isNotEmpty()) {
+            blocks.mapNotNull { block ->
+                val linkMatch = DDG_LINK_RE.find(block) ?: return@mapNotNull null
+                val rawSnippet = DDG_SNIPPET_RE.find(block)?.groupValues?.get(1).orEmpty()
+                linkMatch to rawSnippet
+            }
+        } else {
+            val links = DDG_LINK_RE.findAll(html).toList()
+            val snippets = DDG_SNIPPET_RE.findAll(html).map { it.groupValues[1] }.toList()
+            links.mapIndexed { idx, m -> m to snippets.getOrElse(idx) { "" } }
+        }
 
         val out = mutableListOf<WebSource>()
         val seenUrls = HashSet<String>()
-        for ((idx, m) in links.withIndex()) {
+        for ((m, rawSnippet) in candidates) {
             val rawHref = decodeHtmlEntities(m.groupValues[1]).trim()
             val resolvedUrl = unwrapDuckDuckGoHref(rawHref)
             if (!isSafePublicHttpsUrl(resolvedUrl)) continue
             val canon = canonicalizeUrl(resolvedUrl)
             if (!seenUrls.add(canon)) continue
-            val title = decodeHtmlEntities(HTML_TAG_RE.replace(m.groupValues[2], " "))
+            val titleRaw = DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE.replace(
+                HTML_TAG_RE.replace(m.groupValues[2], " "),
+                "&$1;",
+            )
+            val title = decodeHtmlEntities(titleRaw)
                 .replace(Regex("\\s+"), " ")
                 .trim()
             if (title.isEmpty()) continue
-            val snippet = snippets.getOrNull(idx).orEmpty()
+            val snippetRaw = DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE.replace(
+                HTML_TAG_RE.replace(rawSnippet, " "),
+                "&$1;",
+            )
+            val snippet = decodeHtmlEntities(snippetRaw)
+                .replace(Regex("\\s+"), " ")
+                .trim()
             out += WebSource(
                 index = out.size + 1,
                 title = title,
@@ -477,7 +538,7 @@ object WebResearchEngine {
                     url = url,
                     domain = domainFromUrl(url),
                     snippet = desc.ifBlank { "Wikipedia article on $title" },
-                    provider = PROVIDER_DUCKDUCKGO,
+                    provider = PROVIDER_WIKIPEDIA,
                 )
                 if (out.size >= maxResults) break
             }
@@ -1026,15 +1087,22 @@ object WebResearchEngine {
 
     /**
      * Cleans Jina Reader markdown output by stripping preamble boilerplate and embedded data-URI
-     * image bloat, returning crisp bounded LLM-ready Markdown.
+     * image bloat, returning crisp bounded LLM-ready Markdown. Rejects HTTP 4xx/5xx error warning
+     * responses (`#50`: e.g., `Warning: Target URL returned error 403`) so blocked responses are
+     * never ingested as valid read pages.
      */
     fun cleanJinaMarkdown(rawMarkdown: String, maxChars: Int = 2200): ExtractedPage {
         if (rawMarkdown.isBlank()) return ExtractedPage("", "", "")
         var title = ""
         val bodyLines = mutableListOf<String>()
         var inHeader = true
+        var sawHttpErrorWarning = false
         for (line in rawMarkdown.replace("\r\n", "\n").lines()) {
             val t = line.trim()
+            if (JINA_ERROR_WARNING_RE.containsMatchIn(t)) {
+                sawHttpErrorWarning = true
+                continue
+            }
             if (inHeader) {
                 when {
                     t.startsWith("Title:", ignoreCase = true) -> {
@@ -1043,7 +1111,8 @@ object WebResearchEngine {
                     }
                     t.startsWith("URL Source:", ignoreCase = true) ||
                         t.startsWith("Published Time:", ignoreCase = true) ||
-                        t.startsWith("Markdown Content:", ignoreCase = true) -> continue
+                        t.startsWith("Markdown Content:", ignoreCase = true) ||
+                        t.startsWith("Warning:", ignoreCase = true) -> continue
                     t.isEmpty() -> continue
                     else -> {
                         inHeader = false
@@ -1057,6 +1126,9 @@ object WebResearchEngine {
         val cleaned = JINA_DATA_IMG_RE.replace(bodyLines.joinToString("\n"), "")
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
+        if (cleaned.isBlank() || (sawHttpErrorWarning && cleaned.length < 300)) {
+            return ExtractedPage("", "", "")
+        }
         val bounded = if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars).trimEnd() + "…"
         val excerpt = bounded.replace(Regex("\\s+"), " ").trim().let {
             if (it.length <= 220) it else it.take(217).trimEnd() + "…"
@@ -1435,7 +1507,7 @@ object WebResearchEngine {
                 domain = domain,
                 snippet = page.excerpt.ifBlank { "Web page from $domain" },
                 extractedText = page.cleanText,
-                provider = PROVIDER_DUCKDUCKGO,
+                provider = PROVIDER_DIRECT_URL,
             )
             if (!shouldFallbackToJsReader(html, page.cleanText)) {
                 return@withContext directSrc

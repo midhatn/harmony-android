@@ -25,12 +25,15 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -79,7 +82,7 @@ sealed interface MdBlock {
     @Immutable
     data class Quote(val text: String) : MdBlock
     @Immutable
-    data class Paragraph(val text: String) : MdBlock
+    data class Paragraph(val text: String, val isHorizontalRule: Boolean = false) : MdBlock
 }
 
 object MarkdownParser {
@@ -89,6 +92,7 @@ object MarkdownParser {
     private val BULLET_RE = Regex("^[-*•]\\s+(.+)$")
     private val NUMBERED_RE = Regex("^(\\d+\\.)\\s+(.+)$")
     private val TABLE_SEP_RE = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
+    private val HR_RE = Regex("^([-*_])(?:\\s*\\1){2,}$")
 
     // Bounded 64-entry LRU cache for completed messages so 144 Hz scrolling does zero re-parsing.
     private val parsedCacheLock = Any()
@@ -158,6 +162,13 @@ object MarkdownParser {
                 continue
             }
 
+            // 2b. Thematic horizontal rule (---, ***, ___) — kept inside MdBlock.Paragraph(isHorizontalRule=true) so external exhaustive when(MdBlock) stays binary/source compatible!
+            if (HR_RE.matches(trimmed)) {
+                blocks += MdBlock.Paragraph(text = "", isHorizontalRule = true)
+                i++
+                continue
+            }
+
             // 3. GFM Pipe Table (header row + separator row)
             if (trimmed.contains("|") && i + 1 < n && TABLE_SEP_RE.matches(lines[i + 1].trim())) {
                 val headers = splitTableRow(trimmed)
@@ -216,6 +227,7 @@ object MarkdownParser {
                     ct.isEmpty() ||
                     ct.startsWith("```") ||
                     ct.startsWith(">") ||
+                    HR_RE.matches(ct) ||
                     HEADING_RE.matches(ct) ||
                     BULLET_RE.matches(ct) ||
                     NUMBERED_RE.matches(ct) ||
@@ -236,19 +248,68 @@ object MarkdownParser {
         return blocks
     }
 
-    private fun splitTableRow(row: String): List<String> {
-        val stripped = row.trim().removePrefix("|").removeSuffix("|")
-        return stripped.split("|").map { it.trim() }
+    /**
+     * Single-pass GFM table row splitter that respects backslash-escaped pipes (`\|` -> `|`)
+     * and pipes inside inline backtick code spans (`` `a | b` ``).
+     */
+    internal fun splitTableRow(row: String): List<String> {
+        var s = row.trim()
+        if (s.startsWith("|")) {
+            s = s.substring(1)
+        }
+        // Only strip a trailing unescaped pipe
+        if (s.endsWith("|")) {
+            var backslashes = 0
+            var idx = s.length - 2
+            while (idx >= 0 && s[idx] == '\\') {
+                backslashes++
+                idx--
+            }
+            if (backslashes % 2 == 0) {
+                s = s.dropLast(1)
+            }
+        }
+        val cells = mutableListOf<String>()
+        val buf = StringBuilder()
+        var inCode = false
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            if (ch == '\\' && i + 1 < s.length && s[i + 1] == '|') {
+                buf.append('|')
+                i += 2
+                continue
+            }
+            if (ch == '`') {
+                inCode = !inCode
+                buf.append(ch)
+                i++
+                continue
+            }
+            if (ch == '|' && !inCode) {
+                cells += buf.toString().trim()
+                buf.setLength(0)
+                i++
+                continue
+            }
+            buf.append(ch)
+            i++
+        }
+        cells += buf.toString().trim()
+        return cells
     }
 
     /**
-     * Suppresses dangling unclosed trailing `**`, `*`, or `` ` `` markers on the active
+     * Suppresses dangling unclosed trailing `**`, `__`, `*`, or `` ` `` markers on the active
      * streaming tail so bold/code styling never flickers mid-token.
      */
     fun stripDanglingInlineMarkers(text: String): String {
         var out = text
-        if (out.endsWith("**") || out.endsWith("__")) {
+        if (out.endsWith("**")) {
             val count = Regex("\\*\\*").findAll(out).count()
+            if (count % 2 == 1) out = out.dropLast(2)
+        } else if (out.endsWith("__")) {
+            val count = Regex("__").findAll(out).count()
             if (count % 2 == 1) out = out.dropLast(2)
         } else if (out.endsWith("*") && !out.endsWith("**")) {
             val singleCount = out.count { it == '*' }
@@ -262,9 +323,95 @@ object MarkdownParser {
 }
 
 private const val UNICODE_LRI: Char = '\u2066'
+private const val UNICODE_RLI: Char = '\u2067'
 private const val UNICODE_PDI: Char = '\u2069'
 private val INLINE_MATH_EXPR_RE = Regex("""\d+(?:[.,]\d+)?(?:\s*[+\-−×÷*/=<>^±≈≤≥]\s*\d+(?:[.,]\d+)?)+""")
 private val MATH_OPERATOR_RE = Regex("""[+\-−×÷*/=<>^±≈≤≥\\]""")
+
+/**
+ * Unicode UAX #9 first-strong BiDi character direction detector so bilingual chats render Arabic
+ * headings/paragraphs/bullets/quotes RTL and English blocks LTR regardless of the outer app UI locale.
+ */
+internal fun isRtlContent(text: String): Boolean {
+    var i = 0
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
+        val dir = Character.getDirectionality(cp)
+        when (dir) {
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
+            -> return true
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
+            -> return false
+        }
+        i += Character.charCount(cp)
+    }
+    return false
+}
+
+/**
+ * Wraps inline Arabic `#` / `//` comments inside LTR code lines with Unicode RLI..PDI isolates
+ * so mixed Arabic + embedded Latin identifier comments read naturally without scrambling.
+ */
+internal fun isolateArabicCommentsInCode(code: String): String {
+    if (code.none { Character.getDirectionality(it) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC }) {
+        return code
+    }
+    return code.lines().joinToString("\n") { line ->
+        val commentIdx = findLineCommentStart(line)
+        if (commentIdx < 0) {
+            line
+        } else {
+            val commentPart = line.substring(commentIdx)
+            val hasArabic = commentPart.any {
+                Character.getDirectionality(it) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC
+            }
+            if (!hasArabic) {
+                line
+            } else {
+                val prefix = line.substring(0, commentIdx)
+                val markerLen = if (commentPart.startsWith("//")) 2 else 1
+                val marker = commentPart.substring(0, markerLen)
+                val body = commentPart.substring(markerLen)
+                "$prefix$marker$UNICODE_RLI$body$UNICODE_PDI"
+            }
+        }
+    }
+}
+
+private fun findLineCommentStart(line: String): Int {
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    var i = 0
+    while (i < line.length) {
+        val ch = line[i]
+        if (escaped) {
+            escaped = false
+            i++
+            continue
+        }
+        if (ch == '\\' && (inSingle || inDouble)) {
+            escaped = true
+            i++
+            continue
+        }
+        if (ch == '\'' && !inDouble) {
+            inSingle = !inSingle
+        } else if (ch == '"' && !inSingle) {
+            inDouble = !inDouble
+        } else if (!inSingle && !inDouble) {
+            if (ch == '#') return i
+            if (ch == '/' && i + 1 < line.length && line[i + 1] == '/') return i
+        }
+        i++
+    }
+    return -1
+}
 
 fun buildInlineMarkdown(
     raw: String,
@@ -274,95 +421,162 @@ fun buildInlineMarkdown(
 ): AnnotatedString {
     val src = if (isStreamingTail) MarkdownParser.stripDanglingInlineMarkers(raw) else raw
     return buildAnnotatedString {
-        var i = 0
-        val n = src.length
-        while (i < n) {
-            // Inline code: `code` — isolated strictly LTR via Unicode LRI/PDI so equations/JSON never mirror in Arabic RTL
-            if (src[i] == '`') {
-                val end = src.indexOf('`', i + 1)
-                if (end > i + 1) {
-                    val startOut = length
+        appendInlineMarkdownSpan(
+            src = src,
+            inlineCodeBg = inlineCodeBg,
+            inlineCodeFg = inlineCodeFg,
+            depth = 0,
+        )
+    }
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
+    src: String,
+    inlineCodeBg: Color,
+    inlineCodeFg: Color,
+    depth: Int,
+) {
+    var i = 0
+    val n = src.length
+    while (i < n) {
+        // Inline code: `code` — isolated strictly LTR via Unicode LRI/PDI so equations/JSON/punctuation never mirror in Arabic RTL
+        if (src[i] == '`') {
+            val end = src.indexOf('`', i + 1)
+            if (end > i + 1) {
+                val startOut = length
+                append(UNICODE_LRI)
+                append(src.substring(i + 1, end))
+                append(UNICODE_PDI)
+                addStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = inlineCodeBg,
+                        color = inlineCodeFg,
+                        fontSize = 13.sp,
+                    ),
+                    startOut,
+                    length,
+                )
+                i = end + 1
+                continue
+            }
+        }
+        // Inline LaTeX math delimiters \( ... \) or \[ ... \] — isolate strictly LTR
+        if (src[i] == '\\' && i + 1 < n && (src[i + 1] == '(' || src[i + 1] == '[')) {
+            val closeToken = if (src[i + 1] == '(') "\\)" else "\\]"
+            val end = src.indexOf(closeToken, i + 2)
+            if (end > i + 2) {
+                append(UNICODE_LRI)
+                append(src.substring(i, end + 2))
+                append(UNICODE_PDI)
+                i = end + 2
+                continue
+            }
+        }
+        // Inline $...$ math span (must contain math operator & no edge whitespace so currency like "$50 and $100" stays untouched)
+        if (src[i] == '$' && i + 1 < n && !src[i + 1].isWhitespace() && src[i + 1] != '$') {
+            val end = src.indexOf('$', i + 1)
+            if (end > i + 1 && !src[end - 1].isWhitespace()) {
+                val inner = src.substring(i + 1, end)
+                if (!inner.contains('\n') && MATH_OPERATOR_RE.containsMatchIn(inner)) {
                     append(UNICODE_LRI)
-                    append(src.substring(i + 1, end))
+                    append(src.substring(i, end + 1))
                     append(UNICODE_PDI)
-                    addStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            background = inlineCodeBg,
-                            color = inlineCodeFg,
-                            fontSize = 13.sp,
-                        ),
-                        startOut,
-                        length,
-                    )
                     i = end + 1
                     continue
                 }
             }
-            // Inline LaTeX math delimiters \( ... \) or \[ ... \] — isolate strictly LTR
-            if (src[i] == '\\' && i + 1 < n && (src[i + 1] == '(' || src[i + 1] == '[')) {
-                val closeToken = if (src[i + 1] == '(') "\\)" else "\\]"
-                val end = src.indexOf(closeToken, i + 2)
-                if (end > i + 2) {
-                    append(UNICODE_LRI)
-                    append(src.substring(i, end + 2))
-                    append(UNICODE_PDI)
-                    i = end + 2
-                    continue
-                }
-            }
-            // Inline $...$ math span (must contain math operator & no edge whitespace so currency like "$50 and $100" stays untouched)
-            if (src[i] == '$' && i + 1 < n && !src[i + 1].isWhitespace() && src[i + 1] != '$') {
-                val end = src.indexOf('$', i + 1)
-                if (end > i + 1 && !src[end - 1].isWhitespace()) {
-                    val inner = src.substring(i + 1, end)
-                    if (!inner.contains('\n') && MATH_OPERATOR_RE.containsMatchIn(inner)) {
-                        append(UNICODE_LRI)
-                        append(src.substring(i, end + 1))
-                        append(UNICODE_PDI)
-                        i = end + 1
+        }
+        // Inline link: [label](url) -> render styled label cleanly without leaking raw brackets/URL syntax
+        if (src[i] == '[') {
+            val closeBracket = src.indexOf(']', i + 1)
+            if (closeBracket > i + 1 && closeBracket + 1 < n && src[closeBracket + 1] == '(') {
+                val closeParen = src.indexOf(')', closeBracket + 2)
+                if (closeParen > closeBracket + 2) {
+                    val labelText = src.substring(i + 1, closeBracket)
+                    val urlText = src.substring(closeBracket + 2, closeParen).trim()
+                    if (urlText.startsWith("http://") || urlText.startsWith("https://") || urlText.startsWith("mailto:")) {
+                        val startOut = length
+                        if (depth < 2) {
+                            appendInlineMarkdownSpan(labelText, inlineCodeBg, inlineCodeFg, depth + 1)
+                        } else {
+                            append(labelText)
+                        }
+                        addStyle(
+                            SpanStyle(
+                                color = inlineCodeFg,
+                                textDecoration = TextDecoration.Underline,
+                            ),
+                            startOut,
+                            length,
+                        )
+                        i = closeParen + 1
                         continue
                     }
                 }
             }
-            // Bold: **text**
-            if (i + 1 < n && src[i] == '*' && src[i + 1] == '*') {
-                val end = src.indexOf("**", i + 2)
-                if (end > i + 2) {
-                    val startOut = length
-                    val boldInner = src.substring(i + 2, end)
-                    append(isolateBareMathEquationsLtr(boldInner))
-                    addStyle(SpanStyle(fontWeight = FontWeight.Bold), startOut, length)
-                    i = end + 2
-                    continue
-                }
-            }
-            // Italic: *text* (only if not whitespace after opening *)
-            if (src[i] == '*' && i + 1 < n && !src[i + 1].isWhitespace() && src[i + 1] != '*') {
-                val end = src.indexOf('*', i + 1)
-                if (end > i + 1 && !src[end - 1].isWhitespace()) {
-                    val startOut = length
-                    val italicInner = src.substring(i + 1, end)
-                    append(isolateBareMathEquationsLtr(italicInner))
-                    addStyle(SpanStyle(fontStyle = FontStyle.Italic), startOut, length)
-                    i = end + 1
-                    continue
-                }
-            }
-            // Bare arithmetic equation (e.g. "17 × 23 = 391") inside RTL prose — isolate strictly LTR
-            if (src[i].isDigit()) {
-                val mathMatch = INLINE_MATH_EXPR_RE.matchAt(src, i)
-                if (mathMatch != null) {
-                    append(UNICODE_LRI)
-                    append(mathMatch.value)
-                    append(UNICODE_PDI)
-                    i = mathMatch.range.last + 1
-                    continue
-                }
-            }
-            append(src[i])
-            i++
         }
+        // Strikethrough: ~~text~~
+        if (i + 1 < n && src[i] == '~' && src[i + 1] == '~') {
+            val end = src.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                val startOut = length
+                val inner = src.substring(i + 2, end)
+                if (depth < 2) {
+                    appendInlineMarkdownSpan(inner, inlineCodeBg, inlineCodeFg, depth + 1)
+                } else {
+                    append(isolateBareMathEquationsLtr(inner))
+                }
+                addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), startOut, length)
+                i = end + 2
+                continue
+            }
+        }
+        // Bold: **text** (recursively parses nested `code` and *italic* spans!)
+        if (i + 1 < n && src[i] == '*' && src[i + 1] == '*') {
+            val end = src.indexOf("**", i + 2)
+            if (end > i + 2) {
+                val startOut = length
+                val boldInner = src.substring(i + 2, end)
+                if (depth < 2) {
+                    appendInlineMarkdownSpan(boldInner, inlineCodeBg, inlineCodeFg, depth + 1)
+                } else {
+                    append(isolateBareMathEquationsLtr(boldInner))
+                }
+                addStyle(SpanStyle(fontWeight = FontWeight.Bold), startOut, length)
+                i = end + 2
+                continue
+            }
+        }
+        // Italic: *text* (only if not whitespace after opening *)
+        if (src[i] == '*' && i + 1 < n && !src[i + 1].isWhitespace() && src[i + 1] != '*') {
+            val end = src.indexOf('*', i + 1)
+            if (end > i + 1 && !src[end - 1].isWhitespace()) {
+                val startOut = length
+                val italicInner = src.substring(i + 1, end)
+                if (depth < 2) {
+                    appendInlineMarkdownSpan(italicInner, inlineCodeBg, inlineCodeFg, depth + 1)
+                } else {
+                    append(isolateBareMathEquationsLtr(italicInner))
+                }
+                addStyle(SpanStyle(fontStyle = FontStyle.Italic), startOut, length)
+                i = end + 1
+                continue
+            }
+        }
+        // Bare arithmetic equation (e.g. "17 × 23 = 391") inside RTL prose — isolate strictly LTR
+        if (src[i].isDigit()) {
+            val mathMatch = INLINE_MATH_EXPR_RE.matchAt(src, i)
+            if (mathMatch != null) {
+                append(UNICODE_LRI)
+                append(mathMatch.value)
+                append(UNICODE_PDI)
+                i = mathMatch.range.last + 1
+                continue
+            }
+        }
+        append(src[i])
+        i++
     }
 }
 
@@ -435,11 +649,15 @@ fun MarkdownMessageBody(
                             2 -> MaterialTheme.typography.titleSmall
                             else -> MaterialTheme.typography.labelLarge
                         }
-                        Text(
-                            text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                            style = style.copy(textDirection = TextDirection.Content),
-                            fontWeight = FontWeight.Bold,
-                        )
+                        val blockDir = if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
+                        CompositionLocalProvider(LocalLayoutDirection provides blockDir) {
+                            Text(
+                                text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
+                                style = style.copy(textDirection = TextDirection.Content),
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
 
                     is MdBlock.CodeBlock -> {
@@ -719,20 +937,37 @@ fun MarkdownMessageBody(
                                                         Text(strings.copyLabel, fontSize = 11.sp)
                                                     }
                                                 }
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .horizontalScroll(rememberScrollState()),
-                                                ) {
-                                                    Text(
-                                                        text = block.code,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 12.sp,
-                                                        lineHeight = 17.sp,
-                                                        style = TextStyle(textDirection = TextDirection.Ltr),
-                                                        softWrap = false,
-                                                        color = codeFg,
-                                                    )
+                                                val inlineScroll = rememberScrollState()
+                                                val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
+                                                Box(modifier = Modifier.fillMaxWidth()) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .horizontalScroll(inlineScroll),
+                                                    ) {
+                                                        Text(
+                                                            text = displayCode,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 12.sp,
+                                                            lineHeight = 17.sp,
+                                                            style = TextStyle(textDirection = TextDirection.Ltr),
+                                                            softWrap = false,
+                                                            color = codeFg,
+                                                        )
+                                                    }
+                                                    if (inlineScroll.canScrollForward) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.CenterEnd)
+                                                                .width(24.dp)
+                                                                .height(36.dp)
+                                                                .background(
+                                                                    Brush.horizontalGradient(
+                                                                        listOf(Color.Transparent, codeBg),
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -741,6 +976,9 @@ fun MarkdownMessageBody(
                             }
                         } else {
                             // Standard non-artifact code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
+                            var wrapCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
+                            val codeScroll = rememberScrollState()
+                            val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 Surface(
                                     color = codeBg,
@@ -761,6 +999,16 @@ fun MarkdownMessageBody(
                                                 fontFamily = FontFamily.Monospace,
                                                 modifier = Modifier.weight(1f),
                                             )
+                                            TextButton(onClick = { wrapCode = !wrapCode }) {
+                                                Text(
+                                                    text = if (wrapCode) {
+                                                        if (strings.isArabic) "تمرير" else "Scroll"
+                                                    } else {
+                                                        if (strings.isArabic) "التفاف" else "Wrap"
+                                                    },
+                                                    fontSize = 11.sp,
+                                                )
+                                            }
                                             TextButton(onClick = { onCopyCode(block.code) }) {
                                                 Icon(
                                                     Icons.Default.ContentCopy,
@@ -771,20 +1019,37 @@ fun MarkdownMessageBody(
                                                 Text(strings.copyLabel, fontSize = 11.sp)
                                             }
                                         }
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                        ) {
-                                            Text(
-                                                text = block.code,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 12.sp,
-                                                lineHeight = 17.sp,
-                                                style = TextStyle(textDirection = TextDirection.Ltr),
-                                                softWrap = false,
-                                                color = codeFg,
-                                            )
+                                        Box(modifier = Modifier.fillMaxWidth()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .then(
+                                                        if (wrapCode) Modifier else Modifier.horizontalScroll(codeScroll),
+                                                    ),
+                                            ) {
+                                                Text(
+                                                    text = displayCode,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 17.sp,
+                                                    style = TextStyle(textDirection = TextDirection.Ltr),
+                                                    softWrap = wrapCode,
+                                                    color = codeFg,
+                                                )
+                                            }
+                                            if (!wrapCode && codeScroll.canScrollForward) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.CenterEnd)
+                                                        .width(28.dp)
+                                                        .height(40.dp)
+                                                        .background(
+                                                            Brush.horizontalGradient(
+                                                                listOf(Color.Transparent, codeBg),
+                                                            ),
+                                                        ),
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -795,23 +1060,26 @@ fun MarkdownMessageBody(
                     is MdBlock.BulletList -> {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             block.items.forEachIndexed { itemIdx, item ->
-                                Row(modifier = Modifier.fillMaxWidth()) {
-                                    Text(
-                                        text = "•",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(end = 8.dp),
-                                    )
-                                    Text(
-                                        text = buildInlineMarkdown(
-                                            item,
-                                            inlineBg,
-                                            inlineFg,
-                                            isTail && itemIdx == block.items.lastIndex,
-                                        ),
-                                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                val itemDir = if (isRtlContent(item)) LayoutDirection.Rtl else LayoutDirection.Ltr
+                                CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
+                                    Row(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = "•",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(end = 8.dp),
+                                        )
+                                        Text(
+                                            text = buildInlineMarkdown(
+                                                item,
+                                                inlineBg,
+                                                inlineFg,
+                                                isTail && itemIdx == block.items.lastIndex,
+                                            ),
+                                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -820,24 +1088,27 @@ fun MarkdownMessageBody(
                     is MdBlock.NumberedList -> {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             block.items.forEachIndexed { itemIdx, (num, item) ->
-                                Row(modifier = Modifier.fillMaxWidth()) {
-                                    Text(
-                                        text = num,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(end = 8.dp),
-                                    )
-                                    Text(
-                                        text = buildInlineMarkdown(
-                                            item,
-                                            inlineBg,
-                                            inlineFg,
-                                            isTail && itemIdx == block.items.lastIndex,
-                                        ),
-                                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                val itemDir = if (isRtlContent(item)) LayoutDirection.Rtl else LayoutDirection.Ltr
+                                CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
+                                    Row(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = num,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(end = 8.dp),
+                                        )
+                                        Text(
+                                            text = buildInlineMarkdown(
+                                                item,
+                                                inlineBg,
+                                                inlineFg,
+                                                isTail && itemIdx == block.items.lastIndex,
+                                            ),
+                                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -848,39 +1119,57 @@ fun MarkdownMessageBody(
                             headers = block.headers,
                             rows = block.rows,
                             tableBg = tableBg,
+                            inlineCodeBg = inlineBg,
+                            inlineCodeFg = inlineFg,
                             trailingLine = if (isTail) split.trailingTableLine else "",
                         )
                     }
 
                     is MdBlock.Quote -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Box(
+                        val quoteDir = if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
+                        CompositionLocalProvider(LocalLayoutDirection provides quoteDir) {
+                            Row(
                                 modifier = Modifier
-                                    .width(3.dp)
-                                    .height(20.dp)
-                                    .background(MaterialTheme.colorScheme.primary),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(20.dp)
+                                        .background(MaterialTheme.colorScheme.primary),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
+                                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
 
                     is MdBlock.Paragraph -> {
-                        Text(
-                            text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                        )
+                        if (block.isHorizontalRule) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                            )
+                        } else {
+                            val paraDir = if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
+                            CompositionLocalProvider(LocalLayoutDirection provides paraDir) {
+                                Text(
+                                    text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
+                                    style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                     }
                 }
             }

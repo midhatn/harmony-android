@@ -8,6 +8,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.UUID
 import java.util.zip.CRC32
 import kotlin.math.ln
 
@@ -119,6 +120,9 @@ class LocalLscFusedSearch(
                 }
             }
         }
+        if (records.size > MAX_RETAINED_RECORDS) {
+            compactToRetentionLimitLocked()
+        }
         LscLoadStats(
             validRecords = records.size,
             truncatedCorruptBytes = corruptTailBytes,
@@ -134,25 +138,16 @@ class LocalLscFusedSearch(
     ): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
-        val rec = LscRecord(
-            id = id.ifBlank { "lsc_${timestampMs}_${records.size}" },
-            source = source,
-            conversationId = conversationId,
-            text = trimmed.take(MAX_STORED_TEXT_CHARS),
-            timestampMs = timestampMs,
-        )
-        val payloadBytes = serializeRecordJson(rec).toByteArray(Charsets.UTF_8)
-        if (payloadBytes.size > MAX_RECORD_PAYLOAD_BYTES) return false
-        val crc = computeCrc32(payloadBytes, 0, payloadBytes.size)
-        val frame = ByteBuffer.allocate(FRAME_HEADER_BYTES + payloadBytes.size).order(ByteOrder.LITTLE_ENDIAN)
-        frame.put(MAGIC_BYTES)
-        frame.putInt(payloadBytes.size)
-        frame.putInt(crc.toInt())
-        frame.put(payloadBytes)
-        val frameBytes = frame.array()
-
         return synchronized(lock) {
-            runCatching {
+            val rec = LscRecord(
+                id = id.ifBlank { "lsc_${timestampMs}_${records.size}" },
+                source = source,
+                conversationId = conversationId,
+                text = trimmed.take(MAX_STORED_TEXT_CHARS),
+                timestampMs = timestampMs,
+            )
+            val frameBytes = encodeFrame(rec) ?: return@synchronized false
+            val ok = runCatching {
                 logFile.parentFile?.mkdirs()
                 FileOutputStream(logFile, true).use { fos ->
                     fos.write(frameBytes)
@@ -161,16 +156,76 @@ class LocalLscFusedSearch(
                 indexRecordLocked(rec)
                 true
             }.getOrDefault(false)
+            if (ok && records.size > MAX_RETAINED_RECORDS) {
+                compactToRetentionLimitLocked()
+            }
+            ok
         }
     }
 
     /**
-     * Fused BM25 lexical + bilingual EN/AR character-trigram search over all local LSC entries.
+     * Permanently removes all LSC records belonging to [conversationId] from both memory and
+     * `harmony_lsc.log` (atomic rewrite + fsync), preventing deleted chats from resurfacing in search.
+     */
+    fun deleteByConversationId(conversationId: String): Int {
+        val target = conversationId.trim()
+        if (target.isEmpty()) return 0
+        return synchronized(lock) {
+            val before = records.size
+            val kept = records.filterNot { it.conversationId == target }
+            val removed = before - kept.size
+            if (removed > 0) {
+                rebuildAndPersistLocked(kept)
+            }
+            removed
+        }
+    }
+
+    /** Alias for [deleteByConversationId]. */
+    fun deleteConversation(conversationId: String): Int = deleteByConversationId(conversationId)
+
+    /**
+     * Removes superseded LSC records for [conversationId] at or after [minTimestampMs] (e.g., on
+     * Edit & Resend or Regenerate) and atomically compacts `harmony_lsc.log`.
+     */
+    fun deleteRecordsFromTimestamp(conversationId: String, minTimestampMs: Long): Int {
+        val target = conversationId.trim()
+        if (target.isEmpty()) return 0
+        return synchronized(lock) {
+            val before = records.size
+            val kept = records.filterNot { it.conversationId == target && it.timestampMs >= minTimestampMs }
+            val removed = before - kept.size
+            if (removed > 0) {
+                rebuildAndPersistLocked(kept)
+            }
+            removed
+        }
+    }
+
+    /**
+     * Removes specific LSC records by ID and atomically compacts `harmony_lsc.log`.
+     */
+    fun deleteByIds(recordIds: Set<String>): Int {
+        if (recordIds.isEmpty()) return 0
+        return synchronized(lock) {
+            val before = records.size
+            val kept = records.filterNot { it.id in recordIds }
+            val removed = before - kept.size
+            if (removed > 0) {
+                rebuildAndPersistLocked(kept)
+            }
+            removed
+        }
+    }
+
+    /**
+     * Fused BM25 lexical + bilingual EN/AR per-token character-trigram search over all local LSC entries.
      */
     fun search(
         query: String,
         limit: Int = 8,
         sourceFilter: Set<LscSourceKind>? = null,
+        validConversationIds: Set<String>? = null,
     ): List<LscSearchHit> {
         val normQuery = normalizeForBilingualSearch(query)
         if (normQuery.isEmpty()) return emptyList()
@@ -187,6 +242,9 @@ class LocalLscFusedSearch(
             for (idx in records.indices) {
                 val rec = records[idx]
                 if (sourceFilter != null && rec.source !in sourceFilter) continue
+                if (validConversationIds != null && rec.conversationId.isNotEmpty() && rec.conversationId !in validConversationIds) {
+                    continue
+                }
 
                 val tfMap = docTermFreqs[idx]
                 val docLen = tfMap.values.sum().toDouble().coerceAtLeast(1.0)
@@ -200,8 +258,8 @@ class LocalLscFusedSearch(
                 }
 
                 val docTris = docTrigrams[idx]
+                var overlap = 0
                 val triScore = if (queryTrigrams.isNotEmpty() && docTris.isNotEmpty()) {
-                    var overlap = 0
                     for (t in queryTrigrams) {
                         if (t in docTris) overlap++
                     }
@@ -210,7 +268,13 @@ class LocalLscFusedSearch(
                     0.0
                 }
 
-                if (bm25 <= 0.0 && triScore < MIN_TRIGRAM_ONLY_THRESHOLD) continue
+                // Prevent single accidental 3-char substring matches (e.g. "ith" in "with" matching "github"):
+                // when bm25 == 0, require >= MIN_TRIGRAM_ONLY_THRESHOLD AND >= 2 overlapping trigrams
+                // whenever the query has at least 2 trigrams.
+                val minOverlapRequired = if (queryTrigrams.size >= 2) 2 else 1
+                if (bm25 <= 0.0 && (triScore < MIN_TRIGRAM_ONLY_THRESHOLD || overlap < minOverlapRequired)) {
+                    continue
+                }
                 val fused = bm25 * 0.72 + triScore * 3.2
                 hits += LscSearchHit(
                     record = rec,
@@ -236,6 +300,56 @@ class LocalLscFusedSearch(
             clearInMemoryLocked()
             runCatching { if (logFile.exists()) logFile.delete() }
         }
+    }
+
+    private fun compactToRetentionLimitLocked() {
+        val kept = records.takeLast(MAX_RETAINED_RECORDS)
+        rebuildAndPersistLocked(kept)
+    }
+
+    private fun rebuildAndPersistLocked(kept: List<LscRecord>) {
+        clearInMemoryLocked()
+        for (rec in kept) {
+            indexRecordLocked(rec)
+        }
+        if (kept.isEmpty()) {
+            runCatching { if (logFile.exists()) logFile.delete() }
+            return
+        }
+        val tmpFile = File(logFile.parentFile ?: File("."), "${logFile.name}.${UUID.randomUUID()}.tmp")
+        try {
+            logFile.parentFile?.mkdirs()
+            FileOutputStream(tmpFile, false).use { fos ->
+                for (rec in kept) {
+                    val frame = encodeFrame(rec) ?: continue
+                    fos.write(frame)
+                }
+                fos.fd.sync()
+            }
+            if (!tmpFile.renameTo(logFile)) {
+                // Windows/cross-FS fallback: overwrite directly and sync
+                FileOutputStream(logFile, false).use { fos ->
+                    fos.write(tmpFile.readBytes())
+                    fos.fd.sync()
+                }
+            }
+        } catch (_: Throwable) {
+            // Preserve in-memory consistency even if disk compaction encounters I/O error
+        } finally {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+        }
+    }
+
+    private fun encodeFrame(rec: LscRecord): ByteArray? {
+        val payloadBytes = serializeRecordJson(rec).toByteArray(Charsets.UTF_8)
+        if (payloadBytes.size > MAX_RECORD_PAYLOAD_BYTES) return null
+        val crc = computeCrc32(payloadBytes, 0, payloadBytes.size)
+        val frame = ByteBuffer.allocate(FRAME_HEADER_BYTES + payloadBytes.size).order(ByteOrder.LITTLE_ENDIAN)
+        frame.put(MAGIC_BYTES)
+        frame.putInt(payloadBytes.size)
+        frame.putInt(crc.toInt())
+        frame.put(payloadBytes)
+        return frame.array()
     }
 
     private fun clearInMemoryLocked() {
@@ -267,9 +381,10 @@ class LocalLscFusedSearch(
         private const val FRAME_HEADER_BYTES = 12
         private const val MAX_RECORD_PAYLOAD_BYTES = 512 * 1024
         private const val MAX_STORED_TEXT_CHARS = 16_000
+        private const val MAX_RETAINED_RECORDS = 4_000
         private const val BM25_K1 = 1.5
         private const val BM25_B = 0.75
-        private const val MIN_TRIGRAM_ONLY_THRESHOLD = 0.22
+        private const val MIN_TRIGRAM_ONLY_THRESHOLD = 0.55
 
         private val ARABIC_DIACRITICS_RE = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
         private val NON_WORD_RE = Regex("[^\\p{L}\\p{Nd}\\s]+")
@@ -297,12 +412,23 @@ class LocalLscFusedSearch(
         fun tokenizeNormalized(normalized: String): List<String> =
             if (normalized.isEmpty()) emptyList() else normalized.split(' ').filter { it.length >= 2 }
 
+        /**
+         * Extracts character trigrams strictly per whitespace-delimited token (never gluing
+         * separate words together across spaces, preventing cross-word false-positive floods).
+         */
         fun extractCharTrigrams(normalized: String): Set<String> {
-            val compact = normalized.replace(" ", "")
-            if (compact.length < 3) return if (compact.isEmpty()) emptySet() else setOf(compact)
-            val set = HashSet<String>(compact.length)
-            for (i in 0..(compact.length - 3)) {
-                set += compact.substring(i, i + 3)
+            if (normalized.isBlank()) return emptySet()
+            val tokens = normalized.split(' ').filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return emptySet()
+            val set = HashSet<String>()
+            for (tok in tokens) {
+                if (tok.length < 3) {
+                    if (tok.length >= 2) set += tok
+                } else {
+                    for (i in 0..(tok.length - 3)) {
+                        set += tok.substring(i, i + 3)
+                    }
+                }
             }
             return set
         }

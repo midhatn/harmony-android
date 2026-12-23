@@ -4,6 +4,9 @@
     <string name="app_name">Harmony: Offline Private AI</string>
     <string name="app_short_name">Harmony</string>
     <string name="tile_api_label">Harmony API</string>
+    <string name="tile_api_starting">Starting…</string>
+    <string name="tile_api_stopping">Stopping…</string>
+    <string name="tile_api_stopped">Stopped</string>
     <string name="process_text_label">Ask Harmony</string>
     <string name="shortcut_new_chat_short">New Chat</string>
     <string name="shortcut_new_chat_long">Start a new Harmony AI chat</string>
@@ -19,11 +22,11 @@
     <string name="hw_gate_ram_required_body">Your phone has %1$s of memory. Harmony\'s full offline AI needs at least 12 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model.</string>
     <string name="hw_gate_try_demo_cta">Try Interactive Demo</string>
     <string name="hw_gate_load_smaller_model_link">Load a smaller custom model</string>
-    <string name="hw_gate_cpu_slow_title">CPU-Only Mode (Slower Replies)</string>
-    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite (including Gen 5, Gen 6 &amp; Extreme) or 8 Gen 5 AI chip is recommended. On this device, Harmony runs on the main processor and replies will be noticeably slower — try the interactive demo first before downloading the ~39.4 GiB (42.3 GB) All-In-One suite.</string>
-    <string name="hw_gate_cpu_slow_dialog_title">Download ~39.4 GiB for CPU Mode?</string>
-    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, generating answers on the main processor is significantly slower and uses more battery. Preview the interactive demo first, or continue downloading ~39.4 GiB (42.3 GB).</string>
-    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~39.4 GiB)</string>
+    <string name="hw_gate_cpu_slow_title">Snapdragon AI Chip Recommended</string>
+    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite (including Gen 5, Gen 6 &amp; Extreme) or 8 Gen 5 AI chip is required for accelerated local 35B chat. Preview the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint before downloading the ~23.4 GiB (25.1 GB) Day-1 core suite (+~16.1 GiB on-demand Image Studio).</string>
+    <string name="hw_gate_cpu_slow_dialog_title">Download ~23.4 GiB Core Suite?</string>
+    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, local 35B chat is not accelerated on this device (try the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint instead). Continue downloading the ~23.4 GiB (25.1 GB) Day-1 core suite (~39.4 GiB full suite with on-demand Image Studio)?</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~23.4 GiB)</string>
     <string name="attach_file_title">Attach File</string>
     <string name="attach_file_subtitle">PDF, Markdown, HTML, Word, Excel, PowerPoint, EPUB &amp; code</string>
     <string name="api_hub_title">API Hub</string>
@@ -56,6 +59,7 @@
     <string name="api_hub_qr_title">QR Quick Pairing</string>
     <string name="api_hub_qr_desc">Scan to import the OpenAI endpoint URL, model ID, and active Bearer token offline.</string>
     <string name="api_hub_qr_lan_wait">Connect to Wi-Fi to generate a LAN pairing QR code.</string>
+    <string name="api_hub_qr_payload_too_large">Pairing payload exceeds QR capacity (271 B). Use Copy Pairing JSON below or regenerate a shorter token.</string>
     <string name="api_hub_qr_copy_payload">Copy Pairing JSON</string>
     <string name="api_hub_presets_title">1-Tap Agent Presets</string>
     <string name="api_hub_presets_desc">Copy ready-to-paste OpenAI-compatible configuration for your local coding agent.</string>

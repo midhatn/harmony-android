@@ -430,8 +430,18 @@ class HarmonyAppUnitTest {
         assertTrue(q4Bundle.any { it.filename == "engram_page4k_q4.q4e2" })
         assertFalse(q4Bundle.any { it.filename == "engram_page4k_i8.q4e2" })
 
+        val i8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(
+            id = "engram_q4e2_legacy",
+            name = "Legacy INT8 Engram",
+            filename = ModelCatalog.ENGRAM_I8_FILENAME,
+            role = ModelRole.ENGRAM,
+            sizeBytes = 21_140_000_000L,
+            sha256 = "f".repeat(64),
+            description = "Legacy compat test entry",
+            recommended = false,
+        )
         val i8Bundle = ModelCatalog.resolveOnboardingBundle(
-            ModelCatalog.defaultArtifacts,
+            i8Catalog,
             engramChoice = EngramChoice.I8_MAX,
             includeDflash2 = false,
             includeVision = false,

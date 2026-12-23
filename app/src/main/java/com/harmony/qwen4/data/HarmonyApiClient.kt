@@ -326,6 +326,8 @@ class HarmonyApiClient {
         draftAdaptive: Boolean = false,
         draftTree: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
         priorityHeader: String? = null,
+        toolsJson: JSONArray? = null,
+        stopSequences: List<String> = emptyList(),
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -351,6 +353,8 @@ class HarmonyApiClient {
                 draftAdaptive = draftAdaptive,
                 draftTree = draftTree,
                 includeHarmonyExtensions = endpoint.mode == EndpointMode.LOCAL_NPU,
+                toolsJson = toolsJson,
+                stopSequences = stopSequences,
             )
             val reqBuilder = Request.Builder()
                 .url(endpoint.chatCompletionsUrl)
@@ -544,6 +548,8 @@ class HarmonyApiClient {
             draftAdaptive: Boolean = false,
             draftTree: Boolean = HarmonyPreferences.DEFAULT_DRAFT_TREE,
             includeHarmonyExtensions: Boolean = true,
+            toolsJson: JSONArray? = null,
+            stopSequences: List<String> = emptyList(),
         ): String {
             val msgsArr = JSONArray()
             for (m in messages) {
@@ -591,32 +597,55 @@ class HarmonyApiClient {
                 msgsArr.put(obj)
             }
 
+            val normalizedEffort = reasoningEffort.trim().lowercase(Locale.ROOT)
             return JSONObject().apply {
                 put("model", model.ifBlank { "qwen4-35b-a3b" })
                 put("messages", msgsArr)
                 put("stream", true)
                 put("stream_options", JSONObject().put("include_usage", true))
-                put("reasoning_effort", reasoningEffort.lowercase())
-                if (thinkingBudget != null) {
-                    put("thinking_budget", thinkingBudget.coerceAtLeast(0))
-                    put(
-                        "chat_template_kwargs",
-                        JSONObject().apply {
-                            put("enable_thinking", thinkingBudget > 0)
-                            put("thinking_budget", thinkingBudget.coerceAtLeast(0))
-                        },
-                    )
+                if (includeHarmonyExtensions) {
+                    put("reasoning_effort", normalizedEffort)
+                    if (thinkingBudget != null) {
+                        val safeBudget = thinkingBudget.coerceAtLeast(0)
+                        put("thinking_budget", safeBudget)
+                        // Align enable_thinking with reasoningEffort (thinkingBudget == 0 means unlimited
+                        // in native q4_gen_params_t, NOT disabled — prevents HTTP 400 conflict!).
+                        val enableThinking = normalizedEffort != "off" && normalizedEffort != "none"
+                        put(
+                            "chat_template_kwargs",
+                            JSONObject().apply {
+                                put("enable_thinking", enableThinking)
+                                put("thinking_budget", safeBudget)
+                            },
+                        )
+                    }
+                    if (visionMaxTokens != null && messages.any { it.attachments.isNotEmpty() }) {
+                        put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                    }
+                    put("draft_adaptive", draftAdaptive)
+                    put("draft_tree", draftTree)
+                } else {
+                    // Strict OpenAI-compatible CUSTOM_URL endpoints: omit Harmony-specific fields
+                    // and omit reasoning_effort when "off" / "none".
+                    if (normalizedEffort.isNotEmpty() && normalizedEffort != "off" && normalizedEffort != "none") {
+                        put("reasoning_effort", normalizedEffort)
+                    }
                 }
-                if (visionMaxTokens != null && messages.any { it.attachments.isNotEmpty() }) {
-                    put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                if (toolsJson != null && toolsJson.length() > 0) {
+                    put("tools", toolsJson)
+                }
+                if (stopSequences.isNotEmpty()) {
+                    val stopArr = JSONArray()
+                    for (s in stopSequences) {
+                        if (s.isNotEmpty()) stopArr.put(s)
+                    }
+                    if (stopArr.length() > 0) {
+                        put("stop", stopArr)
+                    }
                 }
                 if (includeLogprobs) {
                     put("logprobs", true)
                     put("top_logprobs", topLogprobs.coerceIn(0, 5))
-                }
-                if (includeHarmonyExtensions) {
-                    put("draft_adaptive", draftAdaptive)
-                    put("draft_tree", draftTree)
                 }
                 put("max_tokens", maxTokens)
                 put("temperature", temperature)
@@ -750,6 +779,9 @@ class HarmonyApiClient {
             )
         }
 
+        private fun JSONObject.optNonNullString(key: String): String =
+            if (isNull(key)) "" else optString(key, "")
+
         fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> {
             val line = rawLine.trim()
             if (!line.startsWith("data:")) return emptyList()
@@ -768,11 +800,11 @@ class HarmonyApiClient {
             if (choices != null && choices.length() > 0) {
                 val delta = choices.optJSONObject(0)?.optJSONObject("delta")
                 if (delta != null) {
-                    val reasoning = delta.optString("reasoning_content", "")
+                    val reasoning = delta.optNonNullString("reasoning_content")
                     if (reasoning.isNotEmpty()) {
                         events += ChatStreamEvent.ReasoningDelta(reasoning)
                     }
-                    val content = delta.optString("content", "")
+                    val content = delta.optNonNullString("content")
                     if (content.isNotEmpty()) {
                         events += ChatStreamEvent.ContentDelta(content)
                     }
@@ -783,9 +815,9 @@ class HarmonyApiClient {
                             val fn = tc.optJSONObject("function")
                             events += ChatStreamEvent.ToolCallDelta(
                                 index = tc.optInt("index", i),
-                                id = tc.optString("id", "").takeIf { it.isNotEmpty() },
-                                name = fn?.optString("name", "")?.takeIf { it.isNotEmpty() },
-                                argumentsDelta = fn?.optString("arguments", "")?.takeIf { it.isNotEmpty() },
+                                id = tc.optNonNullString("id").takeIf { it.isNotEmpty() },
+                                name = fn?.optNonNullString("name")?.takeIf { it.isNotEmpty() },
+                                argumentsDelta = fn?.optNonNullString("arguments")?.takeIf { it.isNotEmpty() },
                             )
                         }
                     }

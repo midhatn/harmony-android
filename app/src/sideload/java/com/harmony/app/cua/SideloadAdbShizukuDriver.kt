@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.app.cua
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * Result of a bounded sideload shell execution (`ADB_TLS` or `SHIZUKU`).
@@ -42,21 +42,59 @@ class ProcessSideloadShellRunner : SideloadShellRunner {
             val proc = ProcessBuilder(command).redirectErrorStream(false).start()
             activeProcess.set(proc)
             val safeTimeout = timeoutMs.coerceIn(250L, 15_000L)
+            // Drain stdout and stderr concurrently BEFORE waitFor() so >64 KiB outputs
+            // (e.g. `uiautomator dump /dev/tty`) never deadlock on full OS pipes.
+            val outRef = AtomicReference("")
+            val errRef = AtomicReference("")
+            val outThread = thread(start = true, isDaemon = true, name = "harmony-cua-stdout") {
+                outRef.set(readBoundedUtf8(proc.inputStream, MAX_CAPTURED_BYTES))
+            }
+            val errThread = thread(start = true, isDaemon = true, name = "harmony-cua-stderr") {
+                errRef.set(readBoundedUtf8(proc.errorStream, MAX_CAPTURED_BYTES))
+            }
             val finished = proc.waitFor(safeTimeout, TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
                 activeProcess.compareAndSet(proc, null)
+                runCatching { outThread.join(200L) }
+                runCatching { errThread.join(200L) }
                 return SideloadShellResult(exitCode = -124, stderr = "command timed out", timedOut = true)
             }
-            val out = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { it.readText() }
-            val err = BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { it.readText() }
+            runCatching { outThread.join(500L) }
+            runCatching { errThread.join(500L) }
             activeProcess.compareAndSet(proc, null)
-            SideloadShellResult(exitCode = proc.exitValue(), stdout = out.trim(), stderr = err.trim())
+            SideloadShellResult(
+                exitCode = proc.exitValue(),
+                stdout = outRef.get().trim(),
+                stderr = errRef.get().trim(),
+            )
         } catch (t: Throwable) {
             SideloadShellResult(exitCode = -1, stderr = t.message ?: t.javaClass.simpleName)
         } finally {
             activeProcess.set(null)
         }
+    }
+
+    private fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String = runCatching {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        var total = 0
+        stream.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                val toKeep = minOf(n, (maxBytes - total).coerceAtLeast(0))
+                if (toKeep > 0) {
+                    out.write(buf, 0, toKeep)
+                    total += toKeep
+                }
+            }
+        }
+        out.toString(Charsets.UTF_8.name())
+    }.getOrDefault("")
+
+    companion object {
+        private const val MAX_CAPTURED_BYTES: Int = 512 * 1024
     }
 
     override fun cancelActive() {
@@ -107,7 +145,9 @@ class SideloadAdbShizukuDriver(
     fun buildWrappedCommand(deviceArgs: List<String>): List<String> {
         val prefix = buildShellPrefix()
         return if (prefix.last() == "-c") {
-            prefix + listOf(deviceArgs.joinToString(" "))
+            // Single-quote any argument containing shell metacharacters, globbing, comments,
+            // parentheses, or `$` inner-class names before passing to `rish -c` / `sh -c`.
+            prefix + listOf(deviceArgs.joinToString(" ") { quotePosixArgIfNeeded(it) })
         } else {
             prefix + deviceArgs
         }
@@ -117,14 +157,16 @@ class SideloadAdbShizukuDriver(
         val probeCmd = when (backend) {
             SideloadCuaBackend.ADB_TLS -> listOf("adb", "get-state")
             SideloadCuaBackend.SHIZUKU -> buildWrappedCommand(listOf("id"))
-            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> listOf("true")
+            // VirtualDisplay Mirror requires shell UID (uid=2000) for INJECT_EVENTS; never report ready under unprivileged app UID!
+            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> buildWrappedCommand(listOf("id"))
         }
         val res = shellRunner.run(probeCmd, timeoutMs = PROBE_TIMEOUT_MS)
         lastProbeOutput = res.stdout.ifBlank { res.stderr }
         return when (backend) {
             SideloadCuaBackend.ADB_TLS -> res.ok && res.stdout.contains("device", ignoreCase = true)
-            SideloadCuaBackend.SHIZUKU -> res.ok && (res.stdout.contains("uid=2000") || res.stdout.contains("uid=0"))
-            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> res.ok
+            // Enforce non-root shell UID (uid=2000) only — reject uid=0 root execution.
+            SideloadCuaBackend.SHIZUKU -> res.ok && res.stdout.contains("uid=2000") && !res.stdout.contains("uid=0(")
+            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR -> res.ok && res.stdout.contains("uid=2000") && !res.stdout.contains("uid=0(")
         }
     }
 
@@ -234,7 +276,13 @@ class SideloadAdbShizukuDriver(
 
         private val SAFE_ADB_ENDPOINT_RE = Regex("""^(127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+):\d{2,5}$""")
         private val SAFE_COMPONENT_RE = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+(/[A-Za-z0-9_.$]+)?$""")
+        private val SAFE_UNQUOTED_POSIX_TOKEN_RE = Regex("""^[A-Za-z0-9_./:%+=,-]+$""")
         private val SHELL_META_RE = Regex("""[;&|`$<>\\'"\n\r\t\u0000]""")
+
+        fun quotePosixArgIfNeeded(arg: String): String {
+            if (arg.isNotEmpty() && SAFE_UNQUOTED_POSIX_TOKEN_RE.matches(arg)) return arg
+            return "'" + arg.replace("'", "'\\''") + "'"
+        }
 
         fun sanitizeInputText(raw: String, maxLen: Int = 256): String {
             val stripped = SHELL_META_RE.replace(raw, "").trim().take(maxLen)

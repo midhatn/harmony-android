@@ -291,7 +291,7 @@ object ApiHubConfig {
 
             AgentPresetKind.CURL -> {
                 val authLine = if (endpoint.authRequired || endpoint.bearerToken.isNotBlank()) {
-                    " \\\n  -H \"Authorization: Bearer $effectiveKey\""
+                    " \\\n  -H ${posixSingleQuote("Authorization: Bearer $effectiveKey")}"
                 } else {
                     ""
                 }
@@ -307,12 +307,15 @@ object ApiHubConfig {
                         ),
                     )
                 }.toString()
-                "curl -sS ${endpoint.baseUrl}/chat/completions \\\n" +
-                    "  -H \"Content-Type: application/json\"$authLine \\\n" +
-                    "  -d '$reqJson'"
+                "curl -sS ${posixSingleQuote("${endpoint.baseUrl}/chat/completions")} \\\n" +
+                    "  -H 'Content-Type: application/json'$authLine \\\n" +
+                    "  -d ${posixSingleQuote(reqJson)}"
             }
         }
     }
+
+    private fun posixSingleQuote(raw: String): String =
+        "'" + raw.replace("\u0000", "").replace("'", "'\\''") + "'"
 
     /**
      * Compact JSON pairing payload encoded into the high-contrast QR matrix (`< 240 B`, fits QR <= v10).

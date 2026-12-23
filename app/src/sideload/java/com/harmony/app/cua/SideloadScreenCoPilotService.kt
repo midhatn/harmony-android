@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.app.cua
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -64,6 +66,50 @@ object CoPilotFramePolicy {
 
     fun shouldAcceptFrame(lastTimestampMs: Long, nowMs: Long, minIntervalMs: Long = MIN_FRAME_INTERVAL_MS): Boolean =
         lastTimestampMs <= 0L || (nowMs - lastTimestampMs) >= minIntervalMs
+
+    /**
+     * Copies an Android `ImageReader` RGBA_8888 plane row-by-row into a tightly packed
+     * `width * height * 4` byte array, preventing GPU `rowStride` crashes when `rowPadding` is not
+     * a multiple of `pixelStride` or when the final row omits trailing padding bytes.
+     */
+    fun packRgbaRowsTightly(
+        planeBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        pixelStride: Int,
+        rowStride: Int,
+    ): ByteArray? {
+        if (width <= 0 || height <= 0 || pixelStride < 4 || rowStride < width * pixelStride) return null
+        val rowBytesOut = width.toLong() * 4L
+        val totalOutLong = rowBytesOut * height.toLong()
+        if (totalOutLong <= 0L || totalOutLong > 64L * 1024L * 1024L) return null
+        val src = planeBuffer.duplicate()
+        val limit = src.limit()
+        val lastRowEnd = (height - 1).toLong() * rowStride.toLong() + (width - 1).toLong() * pixelStride.toLong() + 4L
+        if (lastRowEnd > limit.toLong()) return null
+
+        val out = ByteArray(totalOutLong.toInt())
+        val rowLen = width * 4
+        if (pixelStride == 4) {
+            for (y in 0 until height) {
+                src.position(y * rowStride)
+                src.get(out, y * rowLen, rowLen)
+            }
+        } else {
+            var dst = 0
+            for (y in 0 until height) {
+                val rowBase = y * rowStride
+                for (x in 0 until width) {
+                    val p = rowBase + x * pixelStride
+                    out[dst++] = src.get(p)
+                    out[dst++] = src.get(p + 1)
+                    out[dst++] = src.get(p + 2)
+                    out[dst++] = src.get(p + 3)
+                }
+            }
+        }
+        return out
+    }
 }
 
 /**
@@ -104,8 +150,19 @@ class SideloadScreenCoPilotService : Service() {
                 val rawW = intent.getIntExtra(EXTRA_WIDTH, 720)
                 val rawH = intent.getIntExtra(EXTRA_HEIGHT, 1280)
                 val dpi = intent.getIntExtra(EXTRA_DPI, 320).coerceIn(120, 640)
-                enterMediaProjectionForeground()
-                if (resultData == null || !startProjectionCapture(resultCode, resultData, rawW, rawH, dpi)) {
+                // Validate MediaProjection consent BEFORE calling startForeground(MEDIA_PROJECTION)
+                // so Android 14-16 does not throw SecurityException on missing/invalid consent.
+                if (resultCode != Activity.RESULT_OK || resultData == null) {
+                    teardownCapture()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (!enterMediaProjectionForeground()) {
+                    teardownCapture()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (!startProjectionCapture(resultCode, resultData, rawW, rawH, dpi)) {
                     teardownCapture()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -120,14 +177,17 @@ class SideloadScreenCoPilotService : Service() {
         super.onDestroy()
     }
 
-    private fun enterMediaProjectionForeground() {
+    private fun enterMediaProjectionForeground(): Boolean {
         ensureNotificationChannel()
         val notif = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     private fun ensureNotificationChannel() {
@@ -185,32 +245,30 @@ class SideloadScreenCoPilotService : Service() {
                     if (!CoPilotFramePolicy.shouldAcceptFrame(lastFrameMs.get(), now)) return@setOnImageAvailableListener
                     lastFrameMs.set(now)
                     val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = (rowStride - pixelStride * w).coerceAtLeast(0)
-                    val bmpW = w + (if (pixelStride > 0) rowPadding / pixelStride else 0)
-                    val rawBmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
+                    val packed = CoPilotFramePolicy.packRgbaRowsTightly(
+                        planeBuffer = plane.buffer,
+                        width = w,
+                        height = h,
+                        pixelStride = plane.pixelStride,
+                        rowStride = plane.rowStride,
+                    ) ?: return@setOnImageAvailableListener
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     try {
-                        rawBmp.copyPixelsFromBuffer(plane.buffer)
-                        val cropped = if (bmpW != w) Bitmap.createBitmap(rawBmp, 0, 0, w, h) else rawBmp
-                        try {
-                            val baos = ByteArrayOutputStream()
-                            if (cropped.compress(Bitmap.CompressFormat.JPEG, CoPilotFramePolicy.DEFAULT_JPEG_QUALITY, baos)) {
-                                publishFrame(
-                                    CoPilotCapturedFrame(
-                                        sequence = frameSeq.incrementAndGet(),
-                                        timestampMs = now,
-                                        width = w,
-                                        height = h,
-                                        jpegBytes = baos.toByteArray(),
-                                    ),
-                                )
-                            }
-                        } finally {
-                            if (cropped !== rawBmp && !cropped.isRecycled) cropped.recycle()
+                        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
+                        val baos = ByteArrayOutputStream()
+                        if (bmp.compress(Bitmap.CompressFormat.JPEG, CoPilotFramePolicy.DEFAULT_JPEG_QUALITY, baos)) {
+                            publishFrame(
+                                CoPilotCapturedFrame(
+                                    sequence = frameSeq.incrementAndGet(),
+                                    timestampMs = now,
+                                    width = w,
+                                    height = h,
+                                    jpegBytes = baos.toByteArray(),
+                                ),
+                            )
                         }
                     } finally {
-                        if (!rawBmp.isRecycled) rawBmp.recycle()
+                        if (!bmp.isRecycled) bmp.recycle()
                     }
                 } finally {
                     runCatching { img.close() }

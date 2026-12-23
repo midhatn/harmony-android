@@ -56,24 +56,36 @@ object ArabicPromptTypographyParser {
     private val ARABIC_DIGIT_RE = Regex("[\\u0660-\\u0669\\u06F0-\\u06F9]")
     private val LATIN_LETTER_RE = Regex("[A-Za-z]")
 
+    // Paired quote delimiters so English apostrophes (cafe's, King's, don't) never open a quote span
     private val QUOTED_SEGMENT_RE = Regex(
-        """(["'«“‘])([^"'»”’\n]{1,140})(["'»”’])""",
+        """"([^"\n]{1,140})"|«([^»\n]{1,140})»|“([^”\n]{1,140})”|(?<![\p{L}\p{N}])'([^'\n]{1,140})'(?![\p{L}\p{N}])|‘([^’\n]{1,140})’""",
     )
 
     private val EN_DIRECTIVE_ARABIC_RE = Regex(
-        """(?i)\b((?:sign|board|banner|poster|billboard|plaque|card|label|title|text|caption|mug|cup|book|cover|storefront)?\s*(?:saying|reads?|reading|written(?:\s+on\s+it)?|with\s+(?:the\s+)?(?:arabic\s+)?text|labeled|titled|caption(?:ed)?|showing(?:\s+the\s+text)?))\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
+        """(?i)\b((?:sign|board|banner|poster|billboard|plaque|card|label|title|text|caption|mug|cup|book|cover|storefront|sticker|badge|logo)?\s*(?:saying|reads?|reading|written(?:\s+on\s+it)?|with\s+(?:the\s+)?(?:arabic\s+)?(?:text|words?|phrase|title|caption)?|labeled|titled|caption(?:ed)?|showing(?:\s+the\s+text)?))\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
+    )
+
+    private val EN_COLON_SIGN_ARABIC_RE = Regex(
+        """(?i)\b((?:neon\s+)?(?:coffee\s+shop\s+|cafe\s+|street\s+|highway\s+|road\s+|wooden\s+|shop\s+|storefront\s+|restaurant\s+|event\s+|greeting\s+|eid\s+|book\s+)?(?:sign|board|banner|poster|billboard|plaque|card|label|title|cover|sticker|badge|logo|menu))\s*[:\-]\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
     )
 
     private val AR_DIRECTIVE_RE = Regex(
         """((?:مكتوب\s+(?:عليها|عليه|فيها|فيه)|مكتوباً?\s+(?:عليها|عليه)?|بعنوان|تقول|يكتب\s+(?:فيها|عليها)|بنص|بعبارة|عبارة|بكتابة|نصها|عليها\s+نص))\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
     )
 
+    // Natural unquoted Arabic signage prompts without explicit "مكتوب عليه" (e.g., "لوحة مقهى نيون أهلاً وسهلاً بكم", "لافتة مطعم بيت الكرم")
+    private val AR_SIGN_SUBJECT_RE = Regex(
+        """^(?:(?:ارسم|صمم|اصنع|ولد|انشئ|أنشئ|اعمل)(?:\s+لي)?\s+)?((?:لوحة|لافتة|بوستر|ملصق|شعار|غلاف\s+كتاب|بطاقة\s+تهنئة)(?:\s+(?:طريق|شارع|مقهى|كافيه|مطعم|محل|متجر|خشبية|زرقاء|خضراء|معدنية|نيون|مضيئة|إعلانية|اعلانية)){1,3})\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{1,96})""",
+    )
+
+    // Restrict trailing scene-style stripping to visual/style directives only — NEVER truncate
+    // domain phrases containing "في الرياض", "في الصحراء", "مع ", "عند ", or "على لوحة".
     private val AR_TRAILING_SCENE_SPLIT_RE = Regex(
-        """\s+(?:بأسلوب|بخط|على\s+خلفية|مع\s+|في\s+وقت|عند\s+|بألوان|بدقة|على\s+لوحة|في\s+الرياض|في\s+الصحراء|تحت\s+سماء|عند\s+الغروب|بإضاءة).*$""",
+        """\s+(?:بأسلوب|بخط|على\s+خلفية|في\s+وقت|عند\s+الغروب|بألوان|بدقة|تحت\s+سماء|بإضاءة).*$""",
     )
 
     private val EN_TRAILING_SCENE_SPLIT_RE = Regex(
-        """\s+(?:in\s+the|at\s+sunset|at\s+night|under\s+|with\s+|on\s+a|photorealistic|cinematic|realistic|8k|4k).*$""",
+        """\s+(?:in\s+(?:the|glowing|neon|gold|golden|arabic|calligraphy)|at\s+sunset|at\s+night|under\s+|with\s+|on\s+a|photorealistic|cinematic|realistic|8k|4k).*$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -235,7 +247,7 @@ object ArabicPromptTypographyParser {
         val englishQuotes = mutableListOf<String>()
 
         for (m in QUOTED_SEGMENT_RE.findAll(trimmed)) {
-            val inner = m.groupValues[2].trim()
+            val inner = extractQuotedInner(m)
             if (inner.isEmpty()) continue
             when {
                 containsArabicScript(inner) -> arabicQuotes += m
@@ -245,7 +257,7 @@ object ArabicPromptTypographyParser {
 
         if (arabicQuotes.isNotEmpty()) {
             val requestedArabic = arabicQuotes
-                .map { cleanExtractedArabic(it.groupValues[2]) }
+                .map { cleanExtractedArabic(extractQuotedInner(it)) }
                 .filter { it.isNotEmpty() }
                 .joinToString("\n")
 
@@ -266,14 +278,16 @@ object ArabicPromptTypographyParser {
             }
         }
 
-        // Unquoted English directive introducing Arabic text (e.g., "highway sign reading طريق الملك فهد")
-        EN_DIRECTIVE_ARABIC_RE.find(trimmed)?.let { m ->
+        // Unquoted English directive introducing Arabic text (e.g., "highway sign reading طريق الملك فهد" or "poster with أهلاً وسهلاً بكم")
+        (EN_DIRECTIVE_ARABIC_RE.find(trimmed) ?: EN_COLON_SIGN_ARABIC_RE.find(trimmed))?.let { m ->
             val rawCandidate = EN_TRAILING_SCENE_SPLIT_RE.replace(m.groupValues[2], "")
             val cleaned = cleanExtractedArabic(rawCandidate)
             if (cleaned.isNotEmpty() && containsArabicScript(cleaned)) {
                 val blankReplacement = buildBlankSurfaceClause(preset, hasEnglishCaptions = englishQuotes.isNotEmpty())
+                val matchedEndInSource = m.groups[2]?.range?.first?.plus(rawCandidate.length) ?: (m.range.last + 1)
+                val safeEnd = matchedEndInSource.coerceIn(m.range.first, trimmed.length)
                 val prefix = trimmed.substring(0, m.range.first).trimEnd()
-                val suffix = trimmed.substring(m.range.last + 1).trimStart()
+                val suffix = trimmed.substring(safeEnd).trimStart()
                 val rewritten = listOf(prefix, blankReplacement, suffix)
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
@@ -289,7 +303,7 @@ object ArabicPromptTypographyParser {
             }
         }
 
-        // Unquoted Arabic directive introducing lettering (e.g., "لوحة طريق مكتوب عليه طريق الملك فهد في الرياض")
+        // Unquoted Arabic directive introducing lettering (e.g., "لوحة طريق مكتوب عليها أهلاً بكم في الرياض")
         AR_DIRECTIVE_RE.find(trimmed)?.let { m ->
             val rawCandidate = AR_TRAILING_SCENE_SPLIT_RE.replace(m.groupValues[2], "")
             val cleaned = cleanExtractedArabic(rawCandidate)
@@ -314,6 +328,31 @@ object ArabicPromptTypographyParser {
             }
         }
 
+        // Natural Arabic signage prefix without explicit verb (e.g., "لوحة مقهى نيون أهلاً وسهلاً بكم", "لافتة مطعم بيت الكرم")
+        AR_SIGN_SUBJECT_RE.find(trimmed)?.let { m ->
+            val rawCandidate = AR_TRAILING_SCENE_SPLIT_RE.replace(m.groupValues[2], "")
+            val cleaned = cleanExtractedArabic(rawCandidate)
+            if (cleaned.isNotEmpty() && containsArabicScript(cleaned)) {
+                val blankReplacement = buildBlankSurfaceClause(preset, hasEnglishCaptions = englishQuotes.isNotEmpty())
+                val subjectPrefix = trimmed.substring(0, m.groups[1]?.range?.last?.plus(1) ?: m.range.first).trimEnd()
+                val matchedEndInSource = m.groups[2]?.range?.first?.plus(rawCandidate.length) ?: (m.range.last + 1)
+                val safeEnd = matchedEndInSource.coerceIn(subjectPrefix.length, trimmed.length)
+                val suffix = trimmed.substring(safeEnd).trimStart()
+                val rewritten = listOf(subjectPrefix, blankReplacement, suffix)
+                    .filter { it.isNotBlank() }
+                    .joinToString(", ")
+                    .replace(Regex("\\s{2,}"), " ")
+                    .trim()
+                return ArabicTypographyPlan(
+                    originalPrompt = raw,
+                    diffusionPrompt = rewritten,
+                    requestedArabicText = cleaned,
+                    preservedEnglishTexts = englishQuotes.distinct(),
+                    inferredPreset = preset,
+                )
+            }
+        }
+
         // Normal Arabic scene description requesting NO rendered Arabic lettering -> 100% untouched!
         return ArabicTypographyPlan(
             originalPrompt = raw,
@@ -322,6 +361,14 @@ object ArabicPromptTypographyParser {
             preservedEnglishTexts = englishQuotes.distinct(),
             inferredPreset = preset,
         )
+    }
+
+    private fun extractQuotedInner(m: MatchResult): String {
+        for (idx in 1..5) {
+            val v = m.groups[idx]?.value?.trim()
+            if (!v.isNullOrEmpty()) return v
+        }
+        return ""
     }
 
     private fun cleanExtractedArabic(raw: String): String =

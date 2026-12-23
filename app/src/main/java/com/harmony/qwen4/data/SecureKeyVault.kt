@@ -4,10 +4,13 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -46,11 +49,16 @@ class SecureKeyVault(
     fun getSecret(key: String): String {
         val stored = prefs.getString(key, null) ?: return ""
         if (stored.isBlank()) return ""
-        val secretKey = keyProvider() ?: return ""
-        return decryptFromBase64(secretKey, stored) ?: run {
-            // Recover gracefully from OEM keystore resets or corrupted ciphertext
-            prefs.edit().remove(key).apply()
-            ""
+        val secretKey = runCatching { keyProvider() }.getOrNull() ?: return ""
+        return when (val res = decryptDetailed(secretKey, stored)) {
+            is DecryptOutcome.Success -> res.plaintext
+            DecryptOutcome.PermanentCorruption -> {
+                // Only remove stored ciphertext on definitive tamper/corruption or permanent key invalidation;
+                // NEVER permanently destroy saved secrets on transient KeyStore/Binder/Direct-Boot errors!
+                prefs.edit().remove(key).apply()
+                ""
+            }
+            DecryptOutcome.TransientFailure -> ""
         }
     }
 
@@ -113,18 +121,41 @@ class SecureKeyVault(
             return Base64.getEncoder().encodeToString(combined)
         }
 
+        internal sealed interface DecryptOutcome {
+            data class Success(val plaintext: String) : DecryptOutcome
+            data object PermanentCorruption : DecryptOutcome
+            data object TransientFailure : DecryptOutcome
+        }
+
+        internal fun decryptDetailed(secretKey: SecretKey, encoded: String): DecryptOutcome {
+            val combined = try {
+                Base64.getDecoder().decode(encoded.trim())
+            } catch (_: IllegalArgumentException) {
+                return DecryptOutcome.PermanentCorruption
+            }
+            if (combined.size <= GCM_IV_LEN_BYTES + 16) {
+                return DecryptOutcome.PermanentCorruption
+            }
+            return try {
+                val iv = combined.copyOfRange(0, GCM_IV_LEN_BYTES)
+                val ct = combined.copyOfRange(GCM_IV_LEN_BYTES, combined.size)
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LEN_BITS, iv))
+                DecryptOutcome.Success(String(cipher.doFinal(ct), Charsets.UTF_8))
+            } catch (t: Throwable) {
+                val isPermanent = t is AEADBadTagException ||
+                    t is IllegalArgumentException ||
+                    t is KeyPermanentlyInvalidatedException ||
+                    t is InvalidKeyException
+                if (isPermanent) DecryptOutcome.PermanentCorruption else DecryptOutcome.TransientFailure
+            }
+        }
+
         /**
          * Pure JVM-testable AES-GCM-256 decryption; returns `null` cleanly on any tamper/reset error.
          */
-        fun decryptFromBase64(secretKey: SecretKey, encoded: String): String? = runCatching {
-            val combined = Base64.getDecoder().decode(encoded.trim())
-            if (combined.size <= GCM_IV_LEN_BYTES + 16) return@runCatching null
-            val iv = combined.copyOfRange(0, GCM_IV_LEN_BYTES)
-            val ct = combined.copyOfRange(GCM_IV_LEN_BYTES, combined.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LEN_BITS, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8)
-        }.getOrNull()
+        fun decryptFromBase64(secretKey: SecretKey, encoded: String): String? =
+            (decryptDetailed(secretKey, encoded) as? DecryptOutcome.Success)?.plaintext
 
         fun generateRandomIv(): ByteArray = ByteArray(GCM_IV_LEN_BYTES).also { SecureRandom().nextBytes(it) }
 

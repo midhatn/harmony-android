@@ -6,7 +6,12 @@ import java.util.Locale
 sealed interface ParsedIncomingEntry {
     data class ProcessText(val promptText: String, val readOnly: Boolean) : ParsedIncomingEntry
     data class SharedText(val text: String, val subject: String = "") : ParsedIncomingEntry
-    data class SharedMediaUris(val mimeType: String, val uriStrings: List<String>) : ParsedIncomingEntry
+    data class SharedMediaUris(
+        val mimeType: String,
+        val uriStrings: List<String>,
+        val companionText: String = "",
+        val companionSubject: String = "",
+    ) : ParsedIncomingEntry
     data class AssistEntry(
         val queryText: String = "",
         val assistPackage: String = "",
@@ -65,23 +70,20 @@ object IncomingIntentParser {
 
             "android.intent.action.SEND" -> {
                 val safeUri = sanitizeSafeShareUri(singleUriString)
-                when {
-                    safeUri != null && (mime.startsWith("image/") || mime.startsWith("video/") || !mime.startsWith("text/")) -> {
-                        ParsedIncomingEntry.SharedMediaUris(mime.ifBlank { "application/octet-stream" }, listOf(safeUri))
-                    }
-                    else -> {
-                        val cleanText = sanitizeIncomingText(extraText)
-                        val cleanSubject = sanitizeIncomingText(extraSubject, maxChars = 240)
-                        if (cleanText.isEmpty() && cleanSubject.isEmpty()) {
-                            if (safeUri != null) {
-                                ParsedIncomingEntry.SharedMediaUris(mime.ifBlank { "text/plain" }, listOf(safeUri))
-                            } else {
-                                ParsedIncomingEntry.Ignored
-                            }
-                        } else {
-                            ParsedIncomingEntry.SharedText(cleanText, cleanSubject)
-                        }
-                    }
+                val cleanText = sanitizeIncomingText(extraText)
+                val cleanSubject = sanitizeIncomingText(extraSubject, maxChars = 240)
+                if (safeUri != null) {
+                    // Always preserve EXTRA_STREAM attachments even for text/* shares alongside EXTRA_SUBJECT/EXTRA_TEXT (#135)
+                    ParsedIncomingEntry.SharedMediaUris(
+                        mimeType = mime.ifBlank { "application/octet-stream" },
+                        uriStrings = listOf(safeUri),
+                        companionText = cleanText,
+                        companionSubject = cleanSubject,
+                    )
+                } else if (cleanText.isNotEmpty() || cleanSubject.isNotEmpty()) {
+                    ParsedIncomingEntry.SharedText(cleanText, cleanSubject)
+                } else {
+                    ParsedIncomingEntry.Ignored
                 }
             }
 
@@ -90,11 +92,19 @@ object IncomingIntentParser {
                     .mapNotNull { sanitizeSafeShareUri(it) }
                     .distinct()
                     .take(MAX_MULTI_SHARE_ITEMS)
+                val cleanText = sanitizeIncomingText(extraText)
+                val cleanSubject = sanitizeIncomingText(extraSubject, maxChars = 240)
                 if (safeUris.isNotEmpty()) {
-                    ParsedIncomingEntry.SharedMediaUris(mime.ifBlank { "image/*" }, safeUris)
+                    ParsedIncomingEntry.SharedMediaUris(
+                        mimeType = mime.ifBlank { "image/*" },
+                        uriStrings = safeUris,
+                        companionText = cleanText,
+                        companionSubject = cleanSubject,
+                    )
+                } else if (cleanText.isNotEmpty() || cleanSubject.isNotEmpty()) {
+                    ParsedIncomingEntry.SharedText(cleanText, cleanSubject)
                 } else {
-                    val cleanText = sanitizeIncomingText(extraText)
-                    if (cleanText.isNotEmpty()) ParsedIncomingEntry.SharedText(cleanText) else ParsedIncomingEntry.Ignored
+                    ParsedIncomingEntry.Ignored
                 }
             }
 

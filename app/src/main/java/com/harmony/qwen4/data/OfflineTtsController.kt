@@ -9,6 +9,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -23,6 +24,7 @@ class SentenceSpeechQueue(
     private val clauseSplitThreshold: Int = 140,
 ) {
     private val buf = StringBuilder()
+    private var inCodeFence = false
 
     fun pushDelta(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
@@ -30,12 +32,41 @@ class SentenceSpeechQueue(
         val emitted = mutableListOf<String>()
 
         while (true) {
+            if (inCodeFence) {
+                val closeIdx = buf.indexOf("```")
+                if (closeIdx < 0) {
+                    // Keep only trailing backticks in case closing fence splits across deltas
+                    if (buf.length > 2) {
+                        val tail = buf.substring(buf.length - 2)
+                        buf.setLength(0)
+                        buf.append(tail)
+                    }
+                    break
+                }
+                buf.delete(0, closeIdx + 3)
+                inCodeFence = false
+                continue
+            }
+
+            val fenceIdx = buf.indexOf("```")
             val splitIdx = findSplitIndex(buf)
+            if (fenceIdx >= 0 && (splitIdx < 0 || fenceIdx < splitIdx)) {
+                val prefix = buf.substring(0, fenceIdx)
+                buf.delete(0, fenceIdx + 3)
+                val cleanedPrefix = OfflineTtsController.stripMarkdownForSpeech(prefix)
+                if (cleanedPrefix.isNotBlank() && OfflineTtsController.hasSpokenText(cleanedPrefix)) {
+                    emitted += cleanedPrefix
+                }
+                emitted += "code snippet."
+                inCodeFence = true
+                continue
+            }
+
             if (splitIdx < 0) break
             val rawChunk = buf.substring(0, splitIdx)
             buf.delete(0, splitIdx)
             val cleaned = OfflineTtsController.stripMarkdownForSpeech(rawChunk)
-            if (cleaned.isNotBlank()) {
+            if (cleaned.isNotBlank() && OfflineTtsController.hasSpokenText(cleaned)) {
                 emitted += cleaned
             }
         }
@@ -43,14 +74,21 @@ class SentenceSpeechQueue(
     }
 
     fun flush(): String {
+        if (inCodeFence) {
+            buf.clear()
+            inCodeFence = false
+            return ""
+        }
         if (buf.isEmpty()) return ""
         val remaining = buf.toString()
         buf.clear()
-        return OfflineTtsController.stripMarkdownForSpeech(remaining)
+        val cleaned = OfflineTtsController.stripMarkdownForSpeech(remaining)
+        return if (OfflineTtsController.hasSpokenText(cleaned)) cleaned else ""
     }
 
     fun reset() {
         buf.clear()
+        inCodeFence = false
     }
 
     private fun findSplitIndex(sb: StringBuilder): Int {
@@ -107,6 +145,7 @@ class OfflineTtsController(
     @Volatile
     private var initialized = false
     private val pendingQueue = ConcurrentLinkedQueue<Pair<String, String>>()
+    private val activeUtteranceIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingUtterances = AtomicInteger(0)
 
     @Volatile
@@ -126,7 +165,7 @@ class OfflineTtsController(
 
     fun speak(messageId: String, markdownText: String) {
         val spoken = stripMarkdownForSpeech(markdownText)
-        if (spoken.isBlank()) {
+        if (spoken.isBlank() || !hasSpokenText(spoken)) {
             stop()
             return
         }
@@ -156,7 +195,7 @@ class OfflineTtsController(
      */
     fun enqueueSentence(sentence: String, messageId: String = LIVE_VOICE_MESSAGE_ID) {
         val cleaned = stripMarkdownForSpeech(sentence)
-        if (cleaned.isBlank()) return
+        if (cleaned.isBlank() || !hasSpokenText(cleaned)) return
         if (activeMessageId == null) {
             activeMessageId = messageId
         }
@@ -199,6 +238,7 @@ class OfflineTtsController(
 
     private fun stopInternal(notify: Boolean) {
         pendingQueue.clear()
+        activeUtteranceIds.clear()
         pendingUtterances.set(0)
         streamEndedForActiveTurn = true
         activeMessageId = null
@@ -250,16 +290,16 @@ class OfflineTtsController(
                                     object : UtteranceProgressListener() {
                                         override fun onStart(utteranceId: String?) {}
                                         override fun onDone(utteranceId: String?) {
-                                            handleUtteranceFinished()
+                                            handleUtteranceFinished(utteranceId)
                                         }
 
                                         @Deprecated("Deprecated in Android API")
                                         override fun onError(utteranceId: String?) {
-                                            handleUtteranceFinished()
+                                            handleUtteranceFinished(utteranceId)
                                         }
 
                                         override fun onError(utteranceId: String?, errorCode: Int) {
-                                            handleUtteranceFinished()
+                                            handleUtteranceFinished(utteranceId)
                                         }
                                     },
                                 )
@@ -271,9 +311,15 @@ class OfflineTtsController(
                                 }
                             }
                         } else {
-                            synchronized(ttsLock) {
+                            // Clear failed TextToSpeech instance so subsequent calls retry cleanly
+                            // instead of wedging permanently and leaking into pendingQueue.
+                            val failedEngine = synchronized(ttsLock) {
                                 initialized = false
+                                val prev = tts
+                                tts = null
+                                prev
                             }
+                            runCatching { failedEngine?.shutdown() }
                             stopInternal(notify = true)
                         }
                     }
@@ -288,32 +334,40 @@ class OfflineTtsController(
 
     private fun speakOnEngine(engine: TextToSpeech, messageId: String, spoken: String, flushFirst: Boolean) {
         val maxLen = TextToSpeech.getMaxSpeechInputLength().coerceIn(500, 3800)
-        val bounded = if (spoken.length <= maxLen) spoken else spoken.take(maxLen)
-        val uttId = "${messageId}_${UUID.randomUUID()}"
-        val queueMode = if (flushFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-        pendingUtterances.incrementAndGet()
+        val chunks = splitIntoTtsChunks(spoken, maxLen)
+        if (chunks.isEmpty()) return
         requestAudioFocus()
-        runCatching {
-            val targetLocale = if (containsArabicScript(bounded)) {
-                Locale.forLanguageTag("ar")
-            } else {
-                Locale.getDefault()
+        chunks.forEachIndexed { idx, chunk ->
+            val uttId = "${messageId}_${UUID.randomUUID()}"
+            val queueMode = if (flushFirst && idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            activeUtteranceIds.add(uttId)
+            pendingUtterances.incrementAndGet()
+            runCatching {
+                val targetLocale = if (containsArabicScript(chunk)) {
+                    Locale.forLanguageTag("ar")
+                } else {
+                    Locale.getDefault()
+                }
+                val langRc = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                if (langRc == TextToSpeech.LANG_MISSING_DATA || langRc == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    runCatching { engine.language = Locale.getDefault() }
+                }
+                engine.setSpeechRate(speechRate)
+                val rc = engine.speak(chunk, queueMode, null, uttId)
+                if (rc != TextToSpeech.SUCCESS) {
+                    handleUtteranceFinished(uttId)
+                }
+            }.onFailure {
+                handleUtteranceFinished(uttId)
             }
-            val langRc = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-            if (langRc == TextToSpeech.LANG_MISSING_DATA || langRc == TextToSpeech.LANG_NOT_SUPPORTED) {
-                runCatching { engine.language = Locale.getDefault() }
-            }
-            engine.setSpeechRate(speechRate)
-            val rc = engine.speak(bounded, queueMode, null, uttId)
-            if (rc != TextToSpeech.SUCCESS) {
-                handleUtteranceFinished()
-            }
-        }.onFailure {
-            handleUtteranceFinished()
         }
     }
 
-    private fun handleUtteranceFinished() {
+    private fun handleUtteranceFinished(utteranceId: String?) {
+        // Ignore stale Binder callbacks from cancelled/superseded utterances.
+        if (utteranceId != null && !activeUtteranceIds.remove(utteranceId)) {
+            return
+        }
         val remaining = pendingUtterances.decrementAndGet().coerceAtLeast(0)
         if (remaining == 0) {
             pendingUtterances.set(0)
@@ -350,6 +404,7 @@ class OfflineTtsController(
         private val INLINE_CODE_RE = Regex("`([^`]+)`")
         private val MD_LINK_RE = Regex("\\[([^\\]]+)]\\([^)]+\\)")
         private val MD_IMAGE_RE = Regex("!\\[([^\\]]*)]\\([^)]+\\)")
+        private val BARE_URL_RE = Regex("https?://(?:www\\.)?([A-Za-z0-9.-]+)(?:/[^\\s)>\\]]*)?", RegexOption.IGNORE_CASE)
         private val HEADING_PREFIX_RE = Regex("(?m)^#{1,6}\\s+")
         private val QUOTE_PREFIX_RE = Regex("(?m)^>\\s?")
         private val TABLE_SEP_LINE_RE = Regex("(?m)^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
@@ -359,19 +414,94 @@ class OfflineTtsController(
         private val MULTI_NEWLINE_RE = Regex("\\n{2,}")
 
         /**
+         * Returns `true` when [text] contains at least one spoken letter or digit (prevents
+         * emoji-only or punctuation-only strings from triggering TTS gibberish).
+         */
+        fun hasSpokenText(text: String): Boolean = text.any { it.isLetterOrDigit() }
+
+        /**
+         * Splits long text into natural chunks <= [maxChunkLen] along sentence or whitespace
+         * boundaries so Read Aloud never silently truncates replies past `TextToSpeech` limits.
+         */
+        fun splitIntoTtsChunks(text: String, maxChunkLen: Int = 3800): List<String> {
+            val clean = text.trim()
+            if (clean.isEmpty()) return emptyList()
+            val limit = maxChunkLen.coerceAtLeast(100)
+            if (clean.length <= limit) return listOf(clean)
+            val out = mutableListOf<String>()
+            var pos = 0
+            while (pos < clean.length) {
+                val end = (pos + limit).coerceAtMost(clean.length)
+                if (end == clean.length) {
+                    val tail = clean.substring(pos).trim()
+                    if (tail.isNotEmpty()) out += tail
+                    break
+                }
+                var split = -1
+                for (i in end downTo (pos + limit / 2)) {
+                    val ch = clean[i - 1]
+                    if ((ch == '.' || ch == '!' || ch == '?' || ch == '\u061F' || ch == '\n') &&
+                        (i >= clean.length || clean[i].isWhitespace())
+                    ) {
+                        split = i
+                        break
+                    }
+                }
+                if (split < 0) {
+                    for (i in end downTo (pos + limit / 2)) {
+                        if (clean[i - 1].isWhitespace()) {
+                            split = i
+                            break
+                        }
+                    }
+                }
+                if (split <= pos) split = end
+                val piece = clean.substring(pos, split).trim()
+                if (piece.isNotEmpty()) out += piece
+                pos = split
+            }
+            return out
+        }
+
+        private fun stripEmojisAndPictographs(input: String): String {
+            val sb = StringBuilder(input.length)
+            var i = 0
+            while (i < input.length) {
+                val cp = input.codePointAt(i)
+                val step = Character.charCount(cp)
+                val isEmojiOrFormat = (cp in 0x1F000..0x1FAFF) ||
+                    (cp in 0x2600..0x27BF) ||
+                    (cp in 0xFE00..0xFE0F) ||
+                    cp == 0x200D ||
+                    cp == 0x20E3
+                if (isEmojiOrFormat) {
+                    sb.append(' ')
+                } else {
+                    sb.appendCodePoint(cp)
+                }
+                i += step
+            }
+            return sb.toString()
+        }
+
+        /**
          * Normalizes Markdown prose for natural spoken TTS playback:
          * - Replaces fenced code blocks with `"code snippet."`
-         * - Unwraps links `[label](url)` -> `label`, inline code, headings, bold/italic, tables
+         * - Unwraps links `[label](url)` -> `label`, simplifies bare URLs to domain, strips emojis,
+         *   inline code, headings, bold/italic, tables
          * - Preserves `snake_case` identifiers cleanly.
          */
         fun stripMarkdownForSpeech(markdown: String): String {
             if (markdown.isBlank()) return ""
-            var text = markdown
-                .replace("\r\n", "\n")
-                .replace(FENCED_CODE_RE, " code snippet. ")
-                .replace(MD_IMAGE_RE, "$1")
-                .replace(MD_LINK_RE, "$1")
-                .replace(INLINE_CODE_RE, "$1")
+            var text = stripEmojisAndPictographs(
+                markdown
+                    .replace("\r\n", "\n")
+                    .replace(FENCED_CODE_RE, " code snippet. ")
+                    .replace(MD_IMAGE_RE, "$1")
+                    .replace(MD_LINK_RE, "$1")
+                    .replace(BARE_URL_RE, "$1")
+                    .replace(INLINE_CODE_RE, "$1"),
+            )
                 .replace(TABLE_SEP_LINE_RE, "")
                 .replace(HEADING_PREFIX_RE, "")
                 .replace(QUOTE_PREFIX_RE, "")

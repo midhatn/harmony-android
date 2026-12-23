@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
@@ -45,12 +47,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,9 +68,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.harmony.qwen4.data.ImageGenPhase
 import com.harmony.qwen4.data.MediaCache
@@ -290,6 +298,7 @@ fun ImageGeneratingShimmerCard(
  * - Subtle "AI-generated locally" / "مُولَّد بالذكاء الاصطناعي محلياً" badge
  * - 1-Tap Save to Gallery (`Pictures/Harmony`, 0 storage perms), Share (`image/png`), Edit / Fix, and Flag/Report
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GeneratedImageResultCard(
     mediaRef: String,
@@ -396,43 +405,43 @@ fun GeneratedImageResultCard(
                 }
             }
 
-            // Clean 1-tap action strip: Save | Share | Edit / Fix | Report
-            Row(
+            // Clean 1-tap action strip: Save | Share | Edit / Fix | Report (wraps cleanly on narrow / 200% / Arabic screens)
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 TextButton(
                     onClick = onSaveToGallery,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(ig.saveToGalleryLabel, style = MaterialTheme.typography.labelSmall)
+                    Text(ig.saveToGalleryLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
                 TextButton(
                     onClick = onShareImage,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(strings.artifactShareLabel, style = MaterialTheme.typography.labelSmall)
+                    Text(strings.artifactShareLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
                 TextButton(
                     onClick = onEditFix,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(ig.editFixLabel, style = MaterialTheme.typography.labelSmall)
+                    Text(ig.editFixLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
                 TextButton(
                     onClick = onReportImage,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Icon(Icons.Default.Flag, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(ig.reportImageLabel, style = MaterialTheme.typography.labelSmall)
+                    Text(ig.reportImageLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
             }
 
@@ -478,10 +487,13 @@ fun ArabicTypographyAdjustDialog(
 ) {
     val strings = LocalAppStrings.current
     val ig = strings.imageGen
-    var textValue by remember(initialText) { mutableStateOf(initialText) }
-    var selectedPreset by remember(initialPreset) { mutableStateOf(initialPreset) }
-    var dxNorm by remember { mutableFloatStateOf(0f) }
-    var dyNorm by remember { mutableFloatStateOf(0f) }
+    var textValue by rememberSaveable(initialText) { mutableStateOf(initialText) }
+    var selectedPresetWire by rememberSaveable(initialPreset) { mutableStateOf(initialPreset.name) }
+    val selectedPreset = remember(selectedPresetWire) {
+        ArabicTypographyPreset.entries.firstOrNull { it.name == selectedPresetWire } ?: initialPreset
+    }
+    var dxNorm by rememberSaveable { mutableFloatStateOf(0f) }
+    var dyNorm by rememberSaveable { mutableFloatStateOf(0f) }
 
     val presetChoices = listOf(
         ArabicTypographyPreset.HIGHWAY_SIGN to ig.presetHighwaySign,
@@ -497,7 +509,10 @@ fun ArabicTypographyAdjustDialog(
         onDismissRequest = onDismiss,
         title = { Text(ig.arabicTypographyDialogTitle) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = textValue,
                     onValueChange = { textValue = it },
@@ -518,24 +533,51 @@ fun ArabicTypographyAdjustDialog(
                     presetChoices.forEach { (preset, label) ->
                         FilterChip(
                             selected = selectedPreset == preset,
-                            onClick = { selectedPreset = preset },
+                            onClick = { selectedPresetWire = preset.name },
                             label = { Text(label, style = MaterialTheme.typography.labelSmall) },
                         )
                     }
                 }
                 Text(
-                    text = "${ig.arabicTypographyPositionLabel} (${(dxNorm * 100).toInt()}%, ${(dyNorm * 100).toInt()}%)",
+                    text = "${ig.arabicTypographyPositionLabel} (\u2066${(dxNorm * 100).toInt()}%, ${(dyNorm * 100).toInt()}%\u2069)",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OutlinedButton(onClick = { dyNorm = (dyNorm - 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("↑") }
-                    OutlinedButton(onClick = { dyNorm = (dyNorm + 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("↓") }
-                    OutlinedButton(onClick = { dxNorm = (dxNorm - 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("←") }
-                    OutlinedButton(onClick = { dxNorm = (dxNorm + 0.05f).coerceIn(-0.4f, 0.4f) }, modifier = Modifier.weight(1f)) { Text("→") }
+                // Pin physical nudge arrows strictly LTR so ← always moves left and → always moves right even in Arabic RTL!
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    val upDesc = if (strings.isArabic) "تحريك للأعلى" else "Nudge up"
+                    val downDesc = if (strings.isArabic) "تحريك للأسفل" else "Nudge down"
+                    val leftDesc = if (strings.isArabic) "تحريك لليسار" else "Nudge left"
+                    val rightDesc = if (strings.isArabic) "تحريك لليمين" else "Nudge right"
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { dyNorm = (dyNorm - 0.05f).coerceIn(-0.4f, 0.4f) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = upDesc },
+                        ) { Text("↑") }
+                        OutlinedButton(
+                            onClick = { dyNorm = (dyNorm + 0.05f).coerceIn(-0.4f, 0.4f) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = downDesc },
+                        ) { Text("↓") }
+                        OutlinedButton(
+                            onClick = { dxNorm = (dxNorm - 0.05f).coerceIn(-0.4f, 0.4f) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = leftDesc },
+                        ) { Text("←") }
+                        OutlinedButton(
+                            onClick = { dxNorm = (dxNorm + 0.05f).coerceIn(-0.4f, 0.4f) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = rightDesc },
+                        ) { Text("→") }
+                    }
                 }
             }
         },
@@ -640,11 +682,13 @@ fun BboxLayerPresetDialog(
 ) {
     val strings = LocalAppStrings.current
     val isAr = strings.isArabic
-    var targetLabel by remember { mutableStateOf("main foreground subject") }
-    var x1Text by remember { mutableStateOf("180") }
-    var y1Text by remember { mutableStateOf("120") }
-    var x2Text by remember { mutableStateOf("820") }
-    var y2Text by remember { mutableStateOf("880") }
+    var targetLabel by rememberSaveable {
+        mutableStateOf(if (isAr) "العنصر الأمامي الرئيسي" else "main foreground subject")
+    }
+    var x1Text by rememberSaveable { mutableStateOf("180") }
+    var y1Text by rememberSaveable { mutableStateOf("120") }
+    var x2Text by rememberSaveable { mutableStateOf("820") }
+    var y2Text by rememberSaveable { mutableStateOf("880") }
 
     val parsedTargets = remember(targetLabel, x1Text, y1Text, x2Text, y2Text) {
         val ax1 = x1Text.trim().toIntOrNull()?.coerceIn(0, 999) ?: 180
@@ -668,13 +712,16 @@ fun BboxLayerPresetDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(if (isAr) "تفكيك الطبقات بالإحداثيات (BBox)" else "BBox Layer Decomposition (Ming)")
+            Text(if (isAr) "تفكيك الطبقات بالإحداثيات (\u2066BBox\u2069)" else "BBox Layer Decomposition (Ming)")
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
                     text = if (isAr) {
-                        "حدد العنصر الأمامي وإحداثياته المعيارية (0–999 xyxy) لفصله عن الخلفية بدقة."
+                        "حدد العنصر الأمامي وإحداثياته المعيارية (\u20660–999 xyxy\u2069) لفصله عن الخلفية بدقة."
                     } else {
                         "Pick a foreground target and normalized 0–999 (xyxy) box to isolate it cleanly from the background."
                     },
@@ -686,22 +733,22 @@ fun BboxLayerPresetDialog(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     FilterChip(
-                        selected = x1Text == "180" && x2Text == "820",
+                        selected = isBboxPresetExactMatch(x1Text, y1Text, x2Text, y2Text, "180", "120", "820", "880"),
                         onClick = { x1Text = "180"; y1Text = "120"; x2Text = "820"; y2Text = "880" },
                         label = { Text(if (isAr) "الوسط" else "Center", style = MaterialTheme.typography.labelSmall) },
                     )
                     FilterChip(
-                        selected = x1Text == "40" && x2Text == "480",
+                        selected = isBboxPresetExactMatch(x1Text, y1Text, x2Text, y2Text, "40", "120", "480", "900"),
                         onClick = { x1Text = "40"; y1Text = "120"; x2Text = "480"; y2Text = "900" },
                         label = { Text(if (isAr) "اليسار" else "Left", style = MaterialTheme.typography.labelSmall) },
                     )
                     FilterChip(
-                        selected = x1Text == "520" && x2Text == "960",
+                        selected = isBboxPresetExactMatch(x1Text, y1Text, x2Text, y2Text, "520", "120", "960", "900"),
                         onClick = { x1Text = "520"; y1Text = "120"; x2Text = "960"; y2Text = "900" },
                         label = { Text(if (isAr) "اليمين" else "Right", style = MaterialTheme.typography.labelSmall) },
                     )
                     FilterChip(
-                        selected = y1Text == "40" && y2Text == "320",
+                        selected = isBboxPresetExactMatch(x1Text, y1Text, x2Text, y2Text, "80", "40", "920", "320"),
                         onClick = { x1Text = "80"; y1Text = "40"; x2Text = "920"; y2Text = "320" },
                         label = { Text(if (isAr) "العنوان العلوي" else "Top Banner", style = MaterialTheme.typography.labelSmall) },
                     )
@@ -713,38 +760,48 @@ fun BboxLayerPresetDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OutlinedTextField(
-                        value = x1Text,
-                        onValueChange = { x1Text = it.filter(Char::isDigit).take(3) },
-                        label = { Text("x1") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = y1Text,
-                        onValueChange = { y1Text = it.filter(Char::isDigit).take(3) },
-                        label = { Text("y1") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = x2Text,
-                        onValueChange = { x2Text = it.filter(Char::isDigit).take(3) },
-                        label = { Text("x2") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = y2Text,
-                        onValueChange = { y2Text = it.filter(Char::isDigit).take(3) },
-                        label = { Text("y2") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
+                // Always lay out x1, y1, x2, y2 strictly LTR in a 2x2 grid (200% font scale & RTL safe)
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = x1Text,
+                                onValueChange = { x1Text = it.filter(Char::isDigit).take(3) },
+                                label = { Text("x1") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = y1Text,
+                                onValueChange = { y1Text = it.filter(Char::isDigit).take(3) },
+                                label = { Text("y1") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = x2Text,
+                                onValueChange = { x2Text = it.filter(Char::isDigit).take(3) },
+                                label = { Text("x2") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = y2Text,
+                                onValueChange = { y2Text = it.filter(Char::isDigit).take(3) },
+                                label = { Text("y2") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -777,3 +834,14 @@ fun BboxLayerPresetDialog(
         },
     )
 }
+
+internal fun isBboxPresetExactMatch(
+    x1: String,
+    y1: String,
+    x2: String,
+    y2: String,
+    ex1: String,
+    ey1: String,
+    ex2: String,
+    ey2: String,
+): Boolean = x1.trim() == ex1 && y1.trim() == ey1 && x2.trim() == ex2 && y2.trim() == ey2

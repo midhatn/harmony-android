@@ -24,8 +24,8 @@ data class MingLayerCoordinates(
 
     /** Converts normalized `[0..1]` center-size box to a `[0..1000]` 4-corner [SignQuad] for [ArabicTypographyHarmonizer]. */
     fun toNormQuad1000(): SignQuad {
-        val x1 = ((cx - w * 0.5f) * 1000f).coerceIn(0f, 1000f)
-        val y1 = ((cy - h * 0.5f) * 1000f).coerceIn(0f, 1000f)
+        val x1 = ((cx - w * 0.5f) * 1000f).coerceIn(0f, 999f)
+        val y1 = ((cy - h * 0.5f) * 1000f).coerceIn(0f, 999f)
         val x2 = ((cx + w * 0.5f) * 1000f).coerceIn(x1 + 1f, 1000f)
         val y2 = ((cy + h * 0.5f) * 1000f).coerceIn(y1 + 1f, 1000f)
         return SignQuad(x1, y1, x2, y1, x2, y2, x1, y2)
@@ -154,6 +154,7 @@ data class MingEnhancedPromptResult(
     val arabicHandoff: ExtractedArabicLayerHandoff?,
     val transparentRgbaApplied: Boolean,
     val fallbackReason: String = "",
+    val arabicHandoffs: List<ExtractedArabicLayerHandoff> = listOfNotNull(arabicHandoff),
 )
 
 /**
@@ -413,7 +414,14 @@ object MingPromptEnhancer {
      */
     fun parseAndValidateFigmaJson(rawOutput: String?): MingFigmaCaption? {
         if (rawOutput.isNullOrBlank()) return null
-        val jsonText = extractFirstJsonObject(rawOutput) ?: return null
+        val candidates = extractAllTopLevelJsonObjects(stripThinkBlocks(rawOutput))
+        for (jsonText in candidates) {
+            parseSingleFigmaJson(jsonText)?.let { return it }
+        }
+        return null
+    }
+
+    private fun parseSingleFigmaJson(jsonText: String): MingFigmaCaption? {
         return try {
             val root = JSONObject(jsonText)
             val topKeys = root.keys().asSequence().toSet()
@@ -541,8 +549,8 @@ object MingPromptEnhancer {
             )
         }
 
-        // Scan layers for quoted/explicit Arabic text to hand off exact Figma-JSON box + color_specs to HarfBuzz
-        var arabicHandoff: ExtractedArabicLayerHandoff? = null
+        // Scan layers for quoted/explicit Arabic text to hand off EVERY Arabic layer's exact Figma-JSON box + color_specs to HarfBuzz
+        val arabicHandoffs = mutableListOf<ExtractedArabicLayerHandoff>()
         val updatedLayers = parsed.layers.mapIndexed { idx, rawLayer ->
             val layer = rawLayer.copy(description = stripRewriterMetaDirectives(rawLayer.description))
             if (!enableArabicTypographyHarmonizer) {
@@ -558,16 +566,14 @@ object MingPromptEnhancer {
                     } else {
                         userPlan!!.requestedArabicText
                     }
-                    if (arabicHandoff == null) {
-                        arabicHandoff = ExtractedArabicLayerHandoff(
-                            arabicText = extractedText,
-                            layerIndex = idx,
-                            coordinates = layer.coordinates,
-                            normQuad1000 = layer.coordinates.toNormQuad1000(),
-                            colorSpecs = layer.colorSpecs,
-                            inferredPreset = ArabicPromptTypographyParser.inferPreset("$rawUserPrompt ${layer.description}"),
-                        )
-                    }
+                    arabicHandoffs += ExtractedArabicLayerHandoff(
+                        arabicText = extractedText,
+                        layerIndex = idx,
+                        coordinates = layer.coordinates,
+                        normQuad1000 = layer.coordinates.toNormQuad1000(),
+                        colorSpecs = layer.colorSpecs,
+                        inferredPreset = ArabicPromptTypographyParser.inferPreset("$rawUserPrompt ${layer.description}"),
+                    )
                     val rewrittenDesc = if (layerPlan.hasRequestedArabicText) {
                         layerPlan.diffusionPrompt
                     } else {
@@ -588,38 +594,58 @@ object MingPromptEnhancer {
             finalDiffusionPrompt = finalPrompt,
             usedEnhancedJson = true,
             parsedCaption = finalCaption,
-            arabicHandoff = arabicHandoff,
+            arabicHandoff = arabicHandoffs.firstOrNull(),
             transparentRgbaApplied = transparentRgba,
+            arabicHandoffs = arabicHandoffs,
         )
     }
 
-    private fun extractFirstJsonObject(text: String): String? {
-        val start = text.indexOf('{')
-        if (start < 0) return null
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until text.length) {
-            val c = text[i]
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                } else if (c == '\\') {
-                    escaped = true
-                } else if (c == '"') {
-                    inString = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inString = true
-                    '{' -> depth++
-                    '}' -> {
-                        depth--
-                        if (depth == 0) return text.substring(start, i + 1)
+    private val THINK_BLOCK_RE = Regex("""(?is)<think>.*?</think>""")
+
+    private fun stripThinkBlocks(text: String): String =
+        THINK_BLOCK_RE.replace(text, " ")
+
+    private fun extractAllTopLevelJsonObjects(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < text.length) {
+            val start = text.indexOf('{', idx)
+            if (start < 0) break
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var foundEnd = -1
+            for (i in start until text.length) {
+                val c = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                foundEnd = i
+                                break
+                            }
+                        }
                     }
                 }
             }
+            if (foundEnd >= start) {
+                out += text.substring(start, foundEnd + 1)
+                idx = foundEnd + 1
+            } else {
+                break
+            }
         }
-        return null
+        return out
     }
 }

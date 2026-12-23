@@ -601,6 +601,8 @@ class HarmonyEngineService : Service() {
         val seed = intent.getLongExtra(EXTRA_IMAGE_SEED, System.currentTimeMillis())
         val requiredMb = intent.getLongExtra(EXTRA_IMAGE_REQUIRED_MB, ImageHandoffLeasePolicy.DEFAULT_FLUX2_REQUIRED_MB)
         val isIncognito = intent.getBooleanExtra(EXTRA_IMAGE_IS_INCOGNITO, false)
+        val outputRgba = intent.getBooleanExtra(EXTRA_IMAGE_OUTPUT_RGBA, false)
+        val layerCount = intent.getIntExtra(EXTRA_IMAGE_LAYER_COUNT, 1).coerceIn(1, 16)
         val targetServiceClass = intent.getStringExtra(EXTRA_EPHEMERAL_SERVICE_CLASS)
             ?.takeIf { it.isNotBlank() } ?: HarmonyImageService::class.java.name
         val workerProcessSuffix = intent.getStringExtra(EXTRA_EPHEMERAL_PROCESS_SUFFIX)
@@ -780,6 +782,8 @@ class HarmonyEngineService : Service() {
                                     putInt(HarmonyImageService.KEY_HEIGHT, height)
                                     putInt(HarmonyImageService.KEY_STEPS, steps)
                                     putLong(HarmonyImageService.KEY_SEED, seed)
+                                    putBoolean(HarmonyImageService.KEY_OUTPUT_RGBA, outputRgba)
+                                    putInt(HarmonyImageService.KEY_LAYER_COUNT, layerCount)
                                 }
                             }
                             remoteMessenger.send(req)
@@ -1290,6 +1294,8 @@ class HarmonyEngineService : Service() {
         const val EXTRA_IMAGE_SEED = "extra_image_seed"
         const val EXTRA_IMAGE_REQUIRED_MB = "extra_image_required_mb"
         const val EXTRA_IMAGE_IS_INCOGNITO = "extra_image_is_incognito"
+        const val EXTRA_IMAGE_OUTPUT_RGBA = "extra_image_output_rgba"
+        const val EXTRA_IMAGE_LAYER_COUNT = "extra_image_layer_count"
         const val EXTRA_IMAGE_PHASE = "extra_image_phase"
         const val EXTRA_IMAGE_STEP = "extra_image_step"
         const val EXTRA_IMAGE_TOTAL_STEPS = "extra_image_total_steps"
@@ -1494,6 +1500,8 @@ class HarmonyEngineService : Service() {
             seed: Long,
             requiredMb: Long,
             isIncognito: Boolean,
+            outputRgba: Boolean = false,
+            layerCount: Int = 1,
         ): Intent = Intent(context, HarmonyEngineService::class.java).apply {
             action = ACTION_RUN_IMAGE_GENERATION
             putExtra(EXTRA_IMAGE_JOB_ID, jobId)
@@ -1510,6 +1518,8 @@ class HarmonyEngineService : Service() {
             putExtra(EXTRA_IMAGE_SEED, seed)
             putExtra(EXTRA_IMAGE_REQUIRED_MB, requiredMb)
             putExtra(EXTRA_IMAGE_IS_INCOGNITO, isIncognito)
+            putExtra(EXTRA_IMAGE_OUTPUT_RGBA, outputRgba)
+            putExtra(EXTRA_IMAGE_LAYER_COUNT, layerCount.coerceIn(1, 16))
         }
 
         fun buildCancelImageGenerationIntent(context: Context): Intent =

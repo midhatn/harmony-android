@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Release Verify & OIDC Provenance Attestation
+name: Release Verify (SHA256SUMS & SLSA Provenance)
 
 on:
   release:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Published GitHub release tag to verify and attest (blank = latest published release)"
+        description: "Published GitHub release tag to verify (blank = latest published release)"
         required: false
         default: ""
         type: string
@@ -17,14 +17,16 @@ concurrency:
   group: release-attest-${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
   cancel-in-progress: false
 
+# Read-only verification workflow: NEVER re-attests downloaded release assets post-hoc.
+# Genuine SLSA build provenance attestations are generated strictly inside .github/workflows/release.yml
+# directly on artifacts built in that same trusted workflow job before upload.
 permissions:
   contents: read
-  id-token: write
-  attestations: write
+  attestations: read
 
 jobs:
-  verify-and-attest:
-    name: Verify SHA256SUMS.txt & Generate Sigstore OIDC Attestations
+  verify-release:
+    name: Verify SHA256SUMS.txt & SLSA Build Provenance
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -45,7 +47,7 @@ jobs:
             echo "ERROR: Could not resolve a published release tag." >&2
             exit 1
           fi
-          if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
             echo "ERROR: Invalid release tag format: ${TAG}" >&2
             exit 1
           fi
@@ -145,7 +147,7 @@ jobs:
               tag = os.environ.get("RELEASE_TAG", "")
               owner = os.environ.get("REPO_OWNER", "")
               lines = [
-                  f"## Release `{tag}` — `SHA256SUMS.txt` Verification & OIDC Attestation",
+                  f"## Release `{tag}` — `SHA256SUMS.txt` & SLSA Provenance Verification",
                   "",
                   f"Verified **{len(rows)}** release assets against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets).",
                   "",
@@ -158,7 +160,7 @@ jobs:
                   "",
                   "### Local Verification Command",
                   "```bash",
-                  f"gh attestation verify <asset-filename> --owner {owner}",
+                  f"gh attestation verify <asset-filename> --owner {owner} --signer-workflow {owner}/harmony-android/.github/workflows/release.yml",
                   "```",
                   "",
               ]
@@ -166,7 +168,27 @@ jobs:
                   sf.write("\n".join(lines))
           PYEOF
 
-      - name: Generate keyless Sigstore OIDC build provenance attestations
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: release-assets/*
+      - name: Verify existing SLSA build provenance attestations from release.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          verified=0
+          for fp in release-assets/*; do
+            [[ -f "${fp}" ]] || continue
+            fname="$(basename "${fp}")"
+            if [[ "${fname}" == "SHA256SUMS.txt" ]]; then
+              continue
+            fi
+            echo "Verifying SLSA build provenance for ${fname}..."
+            gh attestation verify "${fp}" \
+              --repo "${GH_REPO}" \
+              --signer-workflow "${GH_REPO}/.github/workflows/release.yml"
+            verified=$((verified + 1))
+          done
+          if [[ "${verified}" -eq 0 ]]; then
+            echo "ERROR: Found zero build artifacts to verify provenance for." >&2
+            exit 1
+          fi
+          echo "Verified SLSA provenance for ${verified} release artifact(s) built by release.yml."

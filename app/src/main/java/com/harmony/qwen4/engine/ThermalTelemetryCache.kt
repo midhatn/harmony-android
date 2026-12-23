@@ -77,6 +77,7 @@ class ThermalTelemetryCache(
     private val clockMs: () -> Long = ::defaultMonotonicClockMs,
     val headroomTtlMs: Long = HEADROOM_CACHE_TTL_MS,
     val statusTtlMs: Long = STATUS_CACHE_TTL_MS,
+    val maxHeadroomStalenessMs: Long = MAX_HEADROOM_STALENESS_MS,
 ) {
     private val lock = Any()
 
@@ -125,6 +126,17 @@ class ThermalTelemetryCache(
             lastStatusAtMs = nowMs
         }
 
+        // Expire stale cached headroom once it exceeds maxHeadroomStalenessMs so an old hot/cool
+        // reading can never stay pinned indefinitely while HAL returns NaN.
+        if (lastValidHeadroom != null &&
+            (lastValidHeadroomAtMs == Long.MIN_VALUE ||
+                nowMs < lastValidHeadroomAtMs ||
+                (nowMs - lastValidHeadroomAtMs) >= maxHeadroomStalenessMs)
+        ) {
+            lastValidHeadroom = null
+            lastValidHeadroomAtMs = Long.MIN_VALUE
+        }
+
         // 3. Enforce >= 11,000 ms spacing on getThermalHeadroom(30) to avoid Android's 10 s NaN rate limit
         val withinHeadroomTtl = lastHeadroomAttemptAtMs != Long.MIN_VALUE &&
             nowMs >= lastHeadroomAttemptAtMs &&
@@ -144,6 +156,7 @@ class ThermalTelemetryCache(
                 raw
             } else {
                 // NEVER convert NaN or negative headroom to 0.0f!
+                // Reuse lastValidHeadroom only while still within maxHeadroomStalenessMs.
                 usedFallback = true
                 lastValidHeadroom
             }
@@ -228,6 +241,7 @@ class ThermalTelemetryCache(
     companion object {
         const val FORECAST_SECONDS: Int = 30
         const val HEADROOM_CACHE_TTL_MS: Long = 11_000L
+        const val MAX_HEADROOM_STALENESS_MS: Long = 45_000L
         const val STATUS_CACHE_TTL_MS: Long = 1_500L
         const val MODERATE_FALLBACK_HEADROOM: Float = 0.85f
         const val SEVERE_FALLBACK_HEADROOM: Float = 1.0f

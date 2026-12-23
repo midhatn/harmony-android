@@ -28,6 +28,8 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4DF: Int = 0x46443451 // "Q4DF"
     const val MAGIC_Q4V1: Int = 0x31563451 // "Q4V1"
     const val MAGIC_Q4IM: Int = 0x4D493451 // "Q4IM" (.q4img Maximum-Quality Image Container)
+    const val MAGIC_Q4AU: Int = 0x55413451 // "Q4AU" (.q4aud Offline Audio Container)
+    const val MAGIC_Q4RF: Int = 0x46523451 // "Q4RF" (.q4rf Tier-0 Reflex Container)
     const val MAGIC_GGUF: Int = 0x46554747 // "GGUF"
     const val MAGIC_ELF: Int = 0x464C457F  // "\x7fELF"
 
@@ -448,6 +450,93 @@ object HarmonyBinaryValidator {
                         headerBytes = headerBytes,
                         fileName = fileName,
                         requireCommercialLicense = false,
+                    )
+                }
+            }
+            ModelRole.AUDIO_PACK -> {
+                if (fileName.endsWith(".json", ignoreCase = true)) {
+                    val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    if (trimmed.startsWith("{")) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = "JSON",
+                            badgeLabel = "Audio Companion Manifest JSON",
+                        )
+                    } else {
+                        ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid audio companion JSON header in $fileName",
+                        )
+                    }
+                } else if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "Audio pack must use .q4aud container extension: $fileName",
+                    )
+                } else {
+                    val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
+                    if (hdr != null &&
+                        hdr.version == AudioModelCatalog.Q4AU_VERSION_1 &&
+                        hdr.modelKind != null &&
+                        hdr.sampleRate > 0 &&
+                        hdr.nTensors > 0
+                    ) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = AudioModelCatalog.Q4AU_MAGIC,
+                            badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4AU (.q4aud audio pack)", actualMagic = magic, fileName = fileName)
+                    }
+                }
+            }
+            ModelRole.OCR_PACK -> {
+                if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "OCR pack must use .q4ocr container extension: $fileName",
+                    )
+                } else if (com.harmony.qwen4.ocr.WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
+                    ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.OCR_PACK,
+                        magicTag = com.harmony.qwen4.ocr.WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
+                        badgeLabel = "Q4OCR Pack",
+                    )
+                } else {
+                    mismatchError(expected = "Q4OCR (.q4ocr OCR pack)", actualMagic = magic, fileName = fileName)
+                }
+            }
+            ModelRole.REFLEX -> {
+                if (!fileName.endsWith(".q4rf", ignoreCase = true)) {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "Tier-0 Reflex pack must use .q4rf container extension: $fileName",
+                    )
+                } else {
+                    ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.REFLEX,
+                        magicTag = if (magic == MAGIC_Q4RF) "Q4RF" else magicToReadableTag(magic),
+                        badgeLabel = "Tier-0 Reflex (.q4rf)",
+                    )
+                }
+            }
+            ModelRole.PROFILE -> {
+                if (!fileName.endsWith(".q4p", ignoreCase = true)) {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "Routing profile must use .q4p container extension: $fileName",
+                    )
+                } else {
+                    ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.PROFILE,
+                        magicTag = "Q4P",
+                        badgeLabel = "Routing Profile (.q4p)",
                     )
                 }
             }

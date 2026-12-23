@@ -226,9 +226,10 @@ data class TaskCapabilityEnvelope(
         }
 
         val host = extractNormalizedHost(trimmed) ?: return false
+        if (isPrivateOrLoopbackHost(host)) return false
         return allowedDomains.any { allowed ->
             val cleanAllowed = allowed.trim().lowercase(Locale.ROOT).trimStart('.')
-            if (cleanAllowed.isEmpty()) {
+            if (cleanAllowed.isEmpty() || isPrivateOrLoopbackHost(cleanAllowed)) {
                 false
             } else if (host == cleanAllowed) {
                 true
@@ -250,6 +251,42 @@ data class TaskCapabilityEnvelope(
     companion object {
         private val URL_RE = Regex("https?://[^\\s\"'<>\\])]+", RegexOption.IGNORE_CASE)
         private val HANDLE_RE = Regex("(?<![A-Za-z0-9._-])@([a-zA-Z][a-zA-Z0-9_-]{0,19})\\b")
+        private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+        private val INTEGER_HOST_RE = Regex("^\\d+$")
+
+        /**
+         * Rejects loopback, link-local, RFC1918 private LAN, and IPv6 ULA/loopback targets so
+         * WebView CUA cannot pivot into `127.0.0.1` (`Qwen4` local API) or internal LAN services.
+         */
+        fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
+            val h = rawHost.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]").trimEnd('.')
+            if (h.isEmpty()) return true
+            if (h == "localhost" || h.endsWith(".localhost") || h == "ip6-localhost" || h == "0.0.0.0") return true
+            if (INTEGER_HOST_RE.matches(h) || h.startsWith("0x")) return true
+            val m = IPV4_RE.matchEntire(h)
+            if (m != null) {
+                val a = m.groupValues[1].toIntOrNull() ?: return true
+                val b = m.groupValues[2].toIntOrNull() ?: return true
+                val c = m.groupValues[3].toIntOrNull() ?: return true
+                val d = m.groupValues[4].toIntOrNull() ?: return true
+                if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
+                return a == 0 ||
+                    a == 10 ||
+                    a == 127 ||
+                    (a == 169 && b == 254) ||
+                    (a == 172 && b in 16..31) ||
+                    (a == 192 && b == 168) ||
+                    (a == 100 && b in 64..127)
+            }
+            if (h.contains(':')) {
+                val cleanV6 = h.substringBefore('%')
+                if (cleanV6 == "::1" || cleanV6 == "::" || cleanV6 == "0:0:0:0:0:0:0:1") return true
+                if (cleanV6.startsWith("fc") || cleanV6.startsWith("fd") || cleanV6.startsWith("fe80") || cleanV6.startsWith("::ffff:")) {
+                    return true
+                }
+            }
+            return false
+        }
 
         fun extractNormalizedHost(rawUrlOrHost: String): String? {
             val trimmed = rawUrlOrHost.trim()

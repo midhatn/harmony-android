@@ -95,6 +95,8 @@ interface FullDuplexPlaybackSink {
     fun resumeSoft()
     fun flushImmediately()
     fun release()
+    fun setPlaybackSpeed(speed: Float) {}
+    fun awaitDrain(epoch: Long, isCancelled: () -> Boolean = { false }) {}
 }
 
 interface FullDuplexTurnCallbacks {
@@ -158,6 +160,7 @@ class FullDuplexVoiceSession(
     private var consecutiveSpeechFrames = 0
     private var consecutiveSilenceFrames = 0
     private var tentativeSpeechFramesTotal = 0
+    private var streamDoneForEpoch: Long = -1L
     private var spokenClausesCurrentTurn = StringBuilder()
 
     @Volatile
@@ -195,7 +198,9 @@ class FullDuplexVoiceSession(
     }
 
     fun setSpeechRate(rate: Float) {
-        speechRate = HarmonyPreferences.clampSpeechRate(rate)
+        val clamped = HarmonyPreferences.clampSpeechRate(rate)
+        speechRate = clamped
+        runCatching { playbackSink.setPlaybackSpeed(clamped) }
     }
 
     fun setVoicePreset(preset: NeuralVoicePreset) {
@@ -224,10 +229,12 @@ class FullDuplexVoiceSession(
             consecutiveSpeechFrames = 0
             consecutiveSilenceFrames = 0
             tentativeSpeechFramesTotal = 0
+            streamDoneForEpoch = -1L
             splitter.reset()
             spokenClausesCurrentTurn.clear()
             drainPendingTtsQueueLocked()
             ensureTtsWorkerLocked()
+            runCatching { playbackSink.setPlaybackSpeed(speechRate) }
             backend.vadReset(audioEngineHandleProvider())
             _snapshot.value = _snapshot.value.copy(
                 state = FullDuplexState.LISTENING,
@@ -251,6 +258,7 @@ class FullDuplexVoiceSession(
         val handle = audioEngineHandleProvider()
         synchronized(lock) {
             turnEpoch.incrementAndGet()
+            streamDoneForEpoch = -1L
             drainPendingTtsQueueLocked()
             playbackSink.flushImmediately()
             preRollFrames.clear()
@@ -270,6 +278,7 @@ class FullDuplexVoiceSession(
 
     fun beginAssistantTurn(): Long = synchronized(lock) {
         val ep = turnEpoch.incrementAndGet()
+        streamDoneForEpoch = -1L
         drainPendingTtsQueueLocked()
         ensureTtsWorkerLocked()
         splitter.reset()
@@ -301,6 +310,7 @@ class FullDuplexVoiceSession(
                 FullDuplexState.TENTATIVE_BARGE_IN,
                 -> {
                     val newEpoch = turnEpoch.incrementAndGet()
+                    streamDoneForEpoch = -1L
                     val interrupted = buildInterruptedContextMarker(spokenClausesCurrentTurn.toString())
                     drainPendingTtsQueueLocked()
                     splitter.reset()
@@ -413,6 +423,7 @@ class FullDuplexVoiceSession(
                         if (tentativeSpeechFramesTotal >= commitBargeInFrames) {
                             // Stage 2: COMMITTED_BARGE_IN -> flush AudioTrack, bump epoch, abort Qwen4 & native TTS, capture utterance!
                             val newEpoch = turnEpoch.incrementAndGet()
+                            streamDoneForEpoch = -1L
                             val interrupted = buildInterruptedContextMarker(spokenClausesCurrentTurn.toString())
                             drainPendingTtsQueueLocked()
                             splitter.reset()
@@ -435,13 +446,19 @@ class FullDuplexVoiceSession(
                     } else {
                         consecutiveSilenceFrames++
                         if (consecutiveSilenceFrames >= tentativeResumeSilenceFrames) {
-                            // Cough / click / backchannel dropped before commit -> smoothly resume AudioTrack!
+                            // Cough / click / backchannel dropped before commit -> smoothly resume AudioTrack,
+                            // or transition directly to LISTENING if StreamDone already fired for this epoch!
                             consecutiveSpeechFrames = 0
                             consecutiveSilenceFrames = 0
                             tentativeSpeechFramesTotal = 0
+                            val curEp = turnEpoch.get()
                             playbackSink.resumeSoft()
                             _snapshot.value = _snapshot.value.copy(
-                                state = FullDuplexState.THINKING_AND_SPEAKING,
+                                state = if (streamDoneForEpoch == curEp) {
+                                    FullDuplexState.LISTENING
+                                } else {
+                                    FullDuplexState.THINKING_AND_SPEAKING
+                                },
                                 vadProbability = prob,
                             )
                         } else {
@@ -595,6 +612,7 @@ class FullDuplexVoiceSession(
         val handle = audioEngineHandleProvider()
         synchronized(lock) {
             turnEpoch.incrementAndGet()
+            streamDoneForEpoch = -1L
             drainPendingTtsQueueLocked()
             splitter.reset()
             playbackSink.flushImmediately()
@@ -607,6 +625,7 @@ class FullDuplexVoiceSession(
         var scopeToCancel: CoroutineScope? = null
         synchronized(lock) {
             turnEpoch.incrementAndGet()
+            streamDoneForEpoch = -1L
             drainPendingTtsQueueLocked()
             playbackSink.flushImmediately()
             preRollFrames.clear()
@@ -659,11 +678,19 @@ class FullDuplexVoiceSession(
                             }
                         }
                         is TtsQueueItem.StreamDone -> {
+                            // Wait for hardware AudioTrack buffer to finish draining before reopening
+                            // LISTENING VAD (prevents echo re-capture and mid-sentence tail cutoff).
+                            if (item.epoch == turnEpoch.get()) {
+                                runCatching {
+                                    playbackSink.awaitDrain(item.epoch) { item.epoch != turnEpoch.get() }
+                                }
+                            }
                             synchronized(lock) {
-                                if (item.epoch == turnEpoch.get() &&
-                                    _snapshot.value.state == FullDuplexState.THINKING_AND_SPEAKING
-                                ) {
-                                    _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+                                if (item.epoch == turnEpoch.get()) {
+                                    streamDoneForEpoch = item.epoch
+                                    if (_snapshot.value.state == FullDuplexState.THINKING_AND_SPEAKING) {
+                                        _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+                                    }
                                 }
                             }
                         }
@@ -991,11 +1018,17 @@ class AndroidFullDuplexAudioDriver(
 
     private val running = AtomicBoolean(false)
     private val softPaused = AtomicBoolean(false)
+    private val playbackBusy = AtomicBoolean(false)
+    private val totalFramesWritten = AtomicLong(0L)
+    private val flushGenerationCounter = AtomicLong(0L)
     private val recordRef = AtomicReference<AudioRecord?>(null)
     private val aecRef = AtomicReference<AcousticEchoCanceler?>(null)
     private val nsRef = AtomicReference<NoiseSuppressor?>(null)
     private val trackRef = AtomicReference<AudioTrack?>(null)
     private val playbackQueue = BoundedEpochPcmQueue(PLAYBACK_QUEUE_CAPACITY)
+
+    @Volatile
+    private var playbackSpeed: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE
 
     private var prevAudioMode: Int = AudioManager.MODE_NORMAL
     private var commDeviceApplied: Boolean = false
@@ -1038,6 +1071,7 @@ class AndroidFullDuplexAudioDriver(
         if (!running.compareAndSet(false, true)) return true
         softPaused.set(false)
         micPausedForTts = false
+        totalFramesWritten.set(0L)
         activeMediaFriendlyMode = mediaFriendlyMode
         playbackQueue.reset()
         return try {
@@ -1133,20 +1167,29 @@ class AndroidFullDuplexAudioDriver(
                     val item = playbackQueue.poll(40L) ?: continue
                     if (!playbackQueue.isChunkCurrent(item)) continue
                     val track = trackRef.get() ?: continue
-                    if (activeMediaFriendlyMode) micPausedForTts = true
-                    var pos = 0
-                    while (pos < item.pcm.size && running.get() && playbackQueue.isChunkCurrent(item)) {
-                        if (softPaused.get()) {
-                            runCatching { Thread.sleep(10L) }
-                            continue
+                    playbackBusy.set(true)
+                    try {
+                        if (activeMediaFriendlyMode) micPausedForTts = true
+                        var pos = 0
+                        while (pos < item.pcm.size && running.get() && playbackQueue.isChunkCurrent(item)) {
+                            if (softPaused.get()) {
+                                runCatching { Thread.sleep(10L) }
+                                continue
+                            }
+                            val chunk = minOf(640, item.pcm.size - pos)
+                            val written = runCatching { track.write(item.pcm, pos, chunk) }.getOrDefault(-1)
+                            if (written <= 0) break
+                            totalFramesWritten.addAndGet(written.toLong())
+                            pos += written
                         }
-                        val chunk = minOf(640, item.pcm.size - pos)
-                        val written = runCatching { track.write(item.pcm, pos, chunk) }.getOrDefault(-1)
-                        if (written <= 0) break
-                        pos += written
+                    } finally {
+                        playbackBusy.set(false)
                     }
                     if (activeMediaFriendlyMode && playbackQueue.isEmpty) {
-                        micPausedForTts = false
+                        waitForTrackHardwareDrain(track) { !running.get() || !playbackQueue.isEmpty }
+                        if (playbackQueue.isEmpty) {
+                            micPausedForTts = false
+                        }
                     }
                 }
             }
@@ -1253,6 +1296,12 @@ class AndroidFullDuplexAudioDriver(
             return null
         }
         val playStarted = runCatching {
+            val spd = playbackSpeed
+            if (kotlin.math.abs(spd - 1.0f) >= 0.02f) {
+                runCatching {
+                    track.playbackParams = track.playbackParams.setSpeed(spd)
+                }
+            }
             track.play()
             true
         }.getOrDefault(false)
@@ -1283,8 +1332,57 @@ class AndroidFullDuplexAudioDriver(
         }
     }
 
+    override fun setPlaybackSpeed(speed: Float) {
+        val clamped = HarmonyPreferences.clampSpeechRate(speed)
+        playbackSpeed = clamped
+        trackRef.get()?.let { track ->
+            runCatching {
+                track.playbackParams = track.playbackParams.setSpeed(clamped)
+            }
+        }
+    }
+
+    override fun awaitDrain(epoch: Long, isCancelled: () -> Boolean) {
+        if (!running.get() || isCancelled()) return
+        val startFlushGen = flushGenerationCounter.get()
+        val queueDeadline = System.nanoTime() + 8_000L * 1_000_000L
+        while (running.get() && !isCancelled() && flushGenerationCounter.get() == startFlushGen) {
+            if (playbackQueue.isEmpty && !playbackBusy.get()) break
+            if (System.nanoTime() >= queueDeadline) break
+            runCatching { Thread.sleep(12L) }
+        }
+        if (!running.get() || isCancelled() || flushGenerationCounter.get() != startFlushGen) return
+        val track = trackRef.get() ?: return
+        waitForTrackHardwareDrain(track) {
+            !running.get() || isCancelled() || flushGenerationCounter.get() != startFlushGen
+        }
+    }
+
+    private fun waitForTrackHardwareDrain(track: AudioTrack, shouldAbort: () -> Boolean) {
+        val targetFrames = totalFramesWritten.get()
+        if (targetFrames <= 0L) return
+        val rate = activeSampleRateHz.coerceAtLeast(8_000)
+        val spd = playbackSpeed.coerceIn(0.5f, 2.0f)
+        val initialHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
+        val remainingFrames = (targetFrames - initialHead).coerceAtLeast(0L)
+        if (remainingFrames <= 0L) return
+        val maxWaitMs = (((remainingFrames * 1000L) / rate.toLong()) / spd).toLong().coerceIn(50L, 4_000L) + 200L
+        val deadline = System.nanoTime() + maxWaitMs * 1_000_000L
+        while (!shouldAbort() && System.nanoTime() < deadline) {
+            if (softPaused.get()) {
+                runCatching { Thread.sleep(15L) }
+                continue
+            }
+            val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
+            if (head >= targetFrames) break
+            runCatching { Thread.sleep(12L) }
+        }
+    }
+
     override fun flushImmediately() {
+        flushGenerationCounter.incrementAndGet()
         playbackQueue.flush()
+        totalFramesWritten.set(0L)
         softPaused.set(false)
         trackRef.get()?.let { track ->
             runCatching {

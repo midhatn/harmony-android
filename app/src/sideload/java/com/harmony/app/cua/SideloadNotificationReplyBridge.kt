@@ -34,6 +34,11 @@ data class CapturedReplyableNotification(
 object SideloadNotificationReplyStore {
     const val MAX_CACHED_NOTIFICATIONS: Int = 32
 
+    private val OTP_CONTEXT_RE = Regex(
+        "(?i)(?:otp|code|passcode|verification|2fa|mfa|pin|token|رمز(?:\\s+التحقق)?)[^\\d\\n]{0,20}(\\d{4,8})\\b|" +
+            "\\b(\\d{4,8})\\b(?=[^\\n]{0,24}(?i:is your|verification|otp|code|passcode|2fa|رمز))",
+    )
+
     private val lock = Any()
     private val entries = LinkedHashMap<String, CapturedReplyableNotification>()
     private val dispatchers = ConcurrentHashMap<String, (String) -> Boolean>()
@@ -41,14 +46,22 @@ object SideloadNotificationReplyStore {
     private val _notifications = MutableStateFlow<List<CapturedReplyableNotification>>(emptyList())
     val notifications: StateFlow<List<CapturedReplyableNotification>> = _notifications.asStateFlow()
 
+    fun redactNotificationText(raw: String): String {
+        val secretRedacted = McpLocalServerHandler.redactSecrets(raw.trim())
+        return OTP_CONTEXT_RE.replace(secretRedacted) { m ->
+            val code = m.groupValues[1].ifEmpty { m.groupValues[2] }
+            if (code.isNotEmpty()) m.value.replace(code, "[REDACTED_OTP]") else "[REDACTED_OTP]"
+        }
+    }
+
     fun upsert(
         item: CapturedReplyableNotification,
         replyDispatcher: (String) -> Boolean,
     ) {
         synchronized(lock) {
             val redacted = item.copy(
-                senderTitle = McpLocalServerHandler.redactSecrets(item.senderTitle.trim()).take(120),
-                previewText = McpLocalServerHandler.redactSecrets(item.previewText.trim()).take(400),
+                senderTitle = redactNotificationText(item.senderTitle).take(120),
+                previewText = redactNotificationText(item.previewText).take(400),
             )
             entries.remove(redacted.key)
             entries[redacted.key] = redacted
@@ -82,7 +95,13 @@ object SideloadNotificationReplyStore {
         if (!userConfirmed) return false
         val cleanReply = replyText.trim().take(1024)
         if (cleanReply.isEmpty()) return false
-        val dispatcher = dispatchers[key] ?: return false
+        // Consume the entry atomically so a captured PendingIntent can never be replayed twice.
+        val dispatcher = synchronized(lock) {
+            val d = dispatchers.remove(key) ?: return false
+            entries.remove(key)
+            _notifications.value = entries.values.toList().reversed()
+            d
+        }
         return runCatching { dispatcher(cleanReply) }.getOrDefault(false)
     }
 
@@ -106,6 +125,8 @@ class SideloadNotificationReplyBridge : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val statusBarNotif = sbn ?: return
+        // Never capture or reply to Harmony's own notifications.
+        if (statusBarNotif.packageName == packageName) return
         val notif = statusBarNotif.notification ?: return
         val actions = notif.actions ?: return
         for (action in actions) {

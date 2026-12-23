@@ -45,7 +45,13 @@ class HardwareLeaseSchedulerUnitTest {
         override val defersSuspendAndMemCheckToService: Boolean = false,
         var onSuspend: () -> Unit = {},
         var onResume: () -> Unit = {},
-        var llmHandler: (AgentStage.LlmStage, PipelineBlackboard) -> String = { _, _ -> "" },
+        var llmHandler: (AgentStage.LlmStage, PipelineBlackboard) -> String = { stage, _ ->
+            if (stage.requiresVision) {
+                """{"safety_ok":true,"anatomy_ok":true,"identity_match":1.0,"prompt_match":0.95}"""
+            } else {
+                ""
+            }
+        },
         var imageHandler: (List<ImageRenderJob>, PipelineBlackboard) -> List<ImageRenderSlotResult> = { jobs, _ ->
             jobs.map { j ->
                 ImageRenderSlotResult(
@@ -281,14 +287,17 @@ class HardwareLeaseSchedulerUnitTest {
         // Case 1: MODERATE thermal flips after initial render -> optionalSkippable surgical edit is skipped!
         val execModerate = FakeLeaseExecutor()
         execModerate.llmHandler = { stage, _ ->
-            if (stage.stageId == "vit_anatomy_critic") {
-                execModerate.thermalSnapshot = execModerate.thermalSnapshot.copy(
-                    thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
-                    thermalHeadroom30s = 0.88f,
-                )
-                """{"safety_ok":true,"anatomy_ok":false,"prompt_match":0.60,"fix_mode":"edit","defect_summary":"hand blur","retry_prompt":"Refine hand"}"""
-            } else {
-                ""
+            when (stage.stageId) {
+                "vit_anatomy_critic" -> {
+                    execModerate.thermalSnapshot = execModerate.thermalSnapshot.copy(
+                        thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+                        thermalHeadroom30s = 0.88f,
+                    )
+                    """{"safety_ok":true,"anatomy_ok":false,"prompt_match":0.60,"fix_mode":"edit","defect_summary":"hand blur","retry_prompt":"Refine hand"}"""
+                }
+                "vit_safety_final" ->
+                    """{"safety_ok":true,"anatomy_ok":true,"identity_match":1.0,"prompt_match":0.95}"""
+                else -> ""
             }
         }
         val schedulerMod = HardwareLeaseScheduler(execModerate)

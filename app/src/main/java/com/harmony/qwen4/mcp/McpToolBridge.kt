@@ -62,9 +62,11 @@ data class McpToolExecutionOutcome(
     fun toQwenToolResponseBlock(nonceOverride: String? = null): String {
         val nonce = nonceOverride?.takeIf { it.isNotBlank() } ?: McpToolBridge.generateOutputNonce()
         val capped = McpToolBridge.capAndSanitizeOutput(textSummary)
+        val safeHandle = McpToolBridge.sanitizeBoundaryAttr(serverHandle)
+        val safeTool = McpToolBridge.sanitizeBoundaryAttr(toolName)
         val obj = JSONObject().apply {
-            put("name", toolName)
-            put("server", serverHandle)
+            put("name", safeTool)
+            put("server", safeHandle)
             put("status", if (!allowed) "blocked" else if (isError) "error" else "ok")
             put("output", capped)
             if (mediaAttachments.isNotEmpty()) {
@@ -72,7 +74,7 @@ data class McpToolExecutionOutcome(
             }
         }
         return "<tool_response>\n" +
-            "<untrusted_mcp_output nonce=\"$nonce\" server=\"$serverHandle\" tool=\"$toolName\">\n" +
+            "<untrusted_mcp_output nonce=\"$nonce\" server=\"$safeHandle\" tool=\"$safeTool\">\n" +
             obj.toString() + "\n" +
             "</untrusted_mcp_output>\n" +
             "</tool_response>"
@@ -144,6 +146,24 @@ class McpToolBridge(
      *   server tool-count directory.
      * Returns `""` when no MCP tools are enabled/discovered (`0` prompt overhead).
      */
+    /**
+     * Builds an OpenAI-compatible `tools` JSON array for the active Two-Zone tool set
+     * (either all `<= 12` inline tools, or the 2 compact BM25 search meta-tools in Zone 2)
+     * so OpenAI-compatible and native `q4-npu-cpu` endpoints can emit structured `tool_calls`.
+     */
+    fun buildOpenAiToolsJson(servers: List<McpServerConfig> = store.loadServers()): JSONArray {
+        val active = collectActiveTools(servers)
+        val schemas = JSONArray()
+        if (active.isEmpty()) return schemas
+        if (active.size <= INLINE_TOOL_THRESHOLD) {
+            for (item in active) schemas.put(buildFunctionSchemaEntry(item))
+        } else {
+            schemas.put(buildMetaToolSearchSchema())
+            schemas.put(buildMetaOutputSearchSchema())
+        }
+        return schemas
+    }
+
     fun buildQwenToolSystemPrompt(servers: List<McpServerConfig> = store.loadServers()): String {
         val active = collectActiveTools(servers)
         if (active.isEmpty()) return ""
@@ -811,14 +831,33 @@ class McpToolBridge(
             return bytes.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
         }
 
+        val TOOL_CALL_STOP_SEQUENCES: List<String> = listOf(
+            "</tool_call>",
+            "</invoke>",
+            "<function_results>",
+        )
+
+        private val PROMPT_BREAKOUT_TAG_RE = Regex(
+            "</?(?:untrusted_mcp_output|tool_response|tool_call|invoke|function_results|function_calls|function)[^>]*>",
+            RegexOption.IGNORE_CASE,
+        )
+        private val CHATML_CONTROL_TOKEN_RE = Regex(
+            "<\\|(?:im_start|im_end|endoftext|tool_call|tool_response|object_ref_start|object_ref_end|vision_start|vision_end)\\|>",
+            RegexOption.IGNORE_CASE,
+        )
+
+        internal fun sanitizeBoundaryAttr(raw: String): String =
+            McpContentSanitizer.sanitize(raw).sanitizedText
+                .replace(Regex("""["'<>\r\n]"""), "")
+                .trim()
+                .take(96)
+
         fun capAndSanitizeOutput(raw: String, maxChars: Int = MAX_INLINE_OUTPUT_CHARS): String {
             // Strip invisible Unicode Cf / non-whitespace Cc tool-poisoning characters first
             val cfCcClean = McpContentSanitizer.sanitize(raw).sanitizedText
-            // Defuse any embedded closing untrusted_mcp_output tag inside untrusted tool responses
-            val sanitized = cfCcClean.replace(
-                Regex("</?untrusted_mcp_output[^>]*>", RegexOption.IGNORE_CASE),
-                "[filtered_tag]",
-            )
+            // Defuse any embedded XML tool/boundary tags and Qwen ChatML special tokens
+            val noBreakoutTags = PROMPT_BREAKOUT_TAG_RE.replace(cfCcClean, "[filtered_tag]")
+            val sanitized = CHATML_CONTROL_TOKEN_RE.replace(noBreakoutTags, "[filtered_token]")
             if (sanitized.length <= maxChars) return sanitized
             val suffix = "…[truncated]"
             val keep = (maxChars - suffix.length).coerceAtLeast(0)
@@ -830,23 +869,70 @@ class McpToolBridge(
         private const val OPEN_TOOL_CALL_TAG = "<tool_call>"
         private const val CLOSE_TOOL_CALL_TAG = "</tool_call>"
 
+        private val XML_QWEN_TOOL_CALL_RE = Regex(
+            """<tool_call>\s*<function\s*=\s*["']?([^"'>\s]+)["']?\s*>([\s\S]*?)</function>\s*</tool_call>""",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+        private val XML_QWEN_PARAM_RE = Regex(
+            """<parameter\s*=\s*["']?([^"'>\s]+)["']?\s*>([\s\S]*?)</parameter>""",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+        private val XML_INVOKE_CALL_RE = Regex(
+            """<invoke\s+name\s*=\s*["']([^"']+)["']\s*>([\s\S]*?)</invoke>""",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+        private val XML_INVOKE_PARAM_RE = Regex(
+            """<parameter\s+name\s*=\s*["']([^"']+)["']\s*>([\s\S]*?)</parameter>""",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+        private val HALLUCINATED_WRAPPER_RE = Regex(
+            """<(?:function_results|function_calls)\b[^>]*>[\s\S]*?</(?:function_results|function_calls)>""",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+
         private data class InlineToolCallSpan(
             val tagStart: Int,
             val tagEndExclusive: Int,
-            val jsonPayload: String,
+            val name: String,
+            val arguments: JSONObject,
+            val explicitId: String = "",
         )
 
         /**
-         * JSON-string-aware balanced-brace scanner for `<tool_call>{...}</tool_call>` blocks.
-         * Safely ignores braces and `}</tool_call>` sequences nested inside JSON string literals
-         * (including escaped quotes and backslashes) so complex tool arguments are never truncated.
+         * Parses XML parameter values cleanly: preserves JSON objects/arrays/booleans/integers when
+         * exact-parsed cleanly, otherwise keeps the trimmed string value.
+         */
+        private fun parseXmlParameterValue(rawValue: String): Any {
+            val trimmed = rawValue.trim()
+            if (trimmed.isEmpty()) return ""
+            if (trimmed == "true") return true
+            if (trimmed == "false") return false
+            if (Regex("^-?(?:0|[1-9][0-9]*)$").matches(trimmed)) {
+                trimmed.toLongOrNull()?.let { num ->
+                    return if (num in Int.MIN_VALUE..Int.MAX_VALUE) num.toInt() else num
+                }
+            }
+            if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+                runCatching {
+                    return if (trimmed.startsWith("{")) JSONObject(trimmed) else JSONArray(trimmed)
+                }
+            }
+            return trimmed
+        }
+
+        /**
+         * Unified scanner supporting all 3 inline tool-call encodings emitted by Qwen4-35B-A3B:
+         * 1. JSON-string-aware balanced-brace `<tool_call>{...}</tool_call>`
+         * 2. Native Qwen4 XML `<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`
+         * 3. XML `<invoke name="NAME"><parameter name="KEY">VAL</parameter></invoke>`
          */
         private fun findInlineToolCallSpans(text: String): List<InlineToolCallSpan> {
             if (text.isEmpty()) return emptyList()
             val spans = mutableListOf<InlineToolCallSpan>()
+
+            // 1. JSON-string-aware balanced-brace `<tool_call>{...}</tool_call>`
             var searchFrom = 0
             val len = text.length
-
             while (searchFrom < len) {
                 val openIdx = text.indexOf(OPEN_TOOL_CALL_TAG, startIndex = searchFrom, ignoreCase = true)
                 if (openIdx < 0) break
@@ -907,16 +993,79 @@ class McpToolBridge(
                     )
                 ) {
                     val tagEnd = afterJson + CLOSE_TOOL_CALL_TAG.length
-                    spans += InlineToolCallSpan(
-                        tagStart = openIdx,
-                        tagEndExclusive = tagEnd,
-                        jsonPayload = text.substring(jsonStart, jsonEnd + 1),
-                    )
+                    val jsonPayload = text.substring(jsonStart, jsonEnd + 1).trim()
+                    val obj = runCatching { JSONObject(jsonPayload) }.getOrNull()
+                    val name = obj?.optString("name", "")?.trim().orEmpty()
+                    if (obj != null && name.isNotEmpty()) {
+                        val argsObj = when (val rawArgs = obj.opt("arguments")) {
+                            is JSONObject -> rawArgs
+                            is String -> runCatching { JSONObject(rawArgs) }.getOrElse { JSONObject() }
+                            else -> JSONObject()
+                        }
+                        spans += InlineToolCallSpan(
+                            tagStart = openIdx,
+                            tagEndExclusive = tagEnd,
+                            name = name,
+                            arguments = argsObj,
+                            explicitId = obj.optString("id", "").trim(),
+                        )
+                    }
                     searchFrom = tagEnd
                 } else {
                     searchFrom = openIdx + OPEN_TOOL_CALL_TAG.length
                 }
             }
+
+            fun overlapsExisting(start: Int, endExclusive: Int): Boolean =
+                spans.any { start < it.tagEndExclusive && endExclusive > it.tagStart }
+
+            // 2. Qwen4 native XML `<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`
+            for (m in XML_QWEN_TOOL_CALL_RE.findAll(text)) {
+                val start = m.range.first
+                val endEx = m.range.last + 1
+                if (overlapsExisting(start, endEx)) continue
+                val fnName = m.groupValues[1].trim()
+                if (fnName.isEmpty()) continue
+                val body = m.groupValues[2]
+                val argsObj = JSONObject()
+                for (pm in XML_QWEN_PARAM_RE.findAll(body)) {
+                    val key = pm.groupValues[1].trim()
+                    if (key.isNotEmpty()) {
+                        argsObj.put(key, parseXmlParameterValue(pm.groupValues[2]))
+                    }
+                }
+                spans += InlineToolCallSpan(
+                    tagStart = start,
+                    tagEndExclusive = endEx,
+                    name = fnName,
+                    arguments = argsObj,
+                )
+            }
+
+            // 3. XML `<invoke name="NAME"><parameter name="KEY">VAL</parameter></invoke>`
+            for (m in XML_INVOKE_CALL_RE.findAll(text)) {
+                val start = m.range.first
+                val endEx = m.range.last + 1
+                if (overlapsExisting(start, endEx)) continue
+                val fnName = m.groupValues[1].trim()
+                if (fnName.isEmpty()) continue
+                val body = m.groupValues[2]
+                val argsObj = JSONObject()
+                for (pm in XML_INVOKE_PARAM_RE.findAll(body)) {
+                    val key = pm.groupValues[1].trim()
+                    if (key.isNotEmpty()) {
+                        argsObj.put(key, parseXmlParameterValue(pm.groupValues[2]))
+                    }
+                }
+                spans += InlineToolCallSpan(
+                    tagStart = start,
+                    tagEndExclusive = endEx,
+                    name = fnName,
+                    arguments = argsObj,
+                )
+            }
+
+            spans.sortBy { it.tagStart }
             return spans
         }
 
@@ -1024,19 +1173,10 @@ class McpToolBridge(
 
             var seq = 1
             for (span in findInlineToolCallSpans(assistantContent)) {
-                val jsonText = span.jsonPayload.trim()
-                val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: continue
-                val name = obj.optString("name", "").trim()
-                if (name.isEmpty()) continue
-                val argsObj = when (val rawArgs = obj.opt("arguments")) {
-                    is JSONObject -> rawArgs
-                    is String -> runCatching { JSONObject(rawArgs) }.getOrElse { JSONObject() }
-                    else -> JSONObject()
-                }
                 out += ParsedMcpToolCall(
-                    id = obj.optString("id", "").ifBlank { "qwen_tc_${seq++}" },
-                    rawName = name,
-                    arguments = argsObj,
+                    id = span.explicitId.ifBlank { "qwen_tc_${seq++}" },
+                    rawName = span.name,
+                    arguments = span.arguments,
                 )
             }
             return out
@@ -1044,19 +1184,23 @@ class McpToolBridge(
 
         fun stripInlineToolCallTags(assistantContent: String): String {
             val spans = findInlineToolCallSpans(assistantContent)
-            if (spans.isEmpty()) return assistantContent.trim()
-            val sb = StringBuilder(assistantContent.length)
-            var cursor = 0
-            for (span in spans) {
-                if (span.tagStart > cursor) {
-                    sb.append(assistantContent, cursor, span.tagStart)
+            val withoutCalls = if (spans.isEmpty()) {
+                assistantContent
+            } else {
+                val sb = StringBuilder(assistantContent.length)
+                var cursor = 0
+                for (span in spans) {
+                    if (span.tagStart > cursor) {
+                        sb.append(assistantContent, cursor, span.tagStart)
+                    }
+                    cursor = span.tagEndExclusive
                 }
-                cursor = span.tagEndExclusive
+                if (cursor < assistantContent.length) {
+                    sb.append(assistantContent, cursor, assistantContent.length)
+                }
+                sb.toString()
             }
-            if (cursor < assistantContent.length) {
-                sb.append(assistantContent, cursor, assistantContent.length)
-            }
-            return sb.toString().trim()
+            return HALLUCINATED_WRAPPER_RE.replace(withoutCalls, "").trim()
         }
     }
 }

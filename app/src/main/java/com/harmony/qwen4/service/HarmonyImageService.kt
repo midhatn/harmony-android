@@ -14,6 +14,7 @@ import android.os.SystemClock
 import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.models.HarmonyBinaryValidator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +26,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Ephemeral `android:process=":image"` bound Service (`exported="false"`).
@@ -42,6 +44,8 @@ class HarmonyImageService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cancelled = AtomicBoolean(false)
     private val killingSelf = AtomicBoolean(false)
+    private val generationCounter = AtomicLong(0L)
+    private val activeGenerationId = AtomicLong(0L)
     private var activeJob: Job? = null
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
@@ -81,11 +85,25 @@ class HarmonyImageService : Service() {
     }
 
     private fun startGeneration(args: Bundle, replyTo: Messenger?) {
-        activeJob?.cancel()
+        // Reject overlapping MSG_GENERATE while busy instead of triggering a cancelled-job
+        // finally { scheduleSelfKill() } race that kills the replacement job 75 ms later!
+        if (activeJob?.isActive == true) {
+            sendResult(
+                replyTo = replyTo,
+                success = false,
+                outPngPath = "",
+                errorMsg = "Image worker is busy with an active generation; cancel or await completion first.",
+                elapsedMs = 0L,
+            )
+            return
+        }
         cancelled.set(false)
+        val myGenId = generationCounter.incrementAndGet()
+        activeGenerationId.set(myGenId)
         activeJob = scope.launch {
             val t0 = SystemClock.elapsedRealtime()
             var opened = false
+            val writtenSlotFiles = mutableListOf<File>()
             try {
                 val ditPath = args.getString(KEY_DIT_PATH).orEmpty()
                 val tePath = args.getString(KEY_TE_PATH).orEmpty()
@@ -99,6 +117,8 @@ class HarmonyImageService : Service() {
                 val height = args.getInt(KEY_HEIGHT, 1024).coerceIn(256, 1536)
                 val steps = args.getInt(KEY_STEPS, 4).coerceIn(1, 32)
                 val seed = args.getLong(KEY_SEED, System.currentTimeMillis())
+                val outputRgba = args.getBoolean(KEY_OUTPUT_RGBA, false)
+                val layerCount = args.getInt(KEY_LAYER_COUNT, 1).coerceIn(1, 8)
 
                 data class SlotSpec(
                     val slotId: String,
@@ -204,26 +224,56 @@ class HarmonyImageService : Service() {
                     val outFile = File(slot.outPath)
                     outFile.parentFile?.mkdirs()
 
-                    val genRc = HarmonyImageNative.safeImageGenerate(
-                        prompt = slot.prompt,
-                        refImagePath = slot.refPath,
-                        width = slot.width,
-                        height = slot.height,
-                        steps = slot.steps,
-                        seed = slot.seed,
-                        outPngPath = outFile.absolutePath,
-                        callback = HarmonyImageNative.ImageProgressCallback { step, total, rgbBytes, pw, ph ->
-                            sendProgress(
-                                replyTo = replyTo,
-                                step = slotIdx * slot.steps + step,
-                                totalSteps = (slots.size * total.coerceAtLeast(1)).coerceAtLeast(1),
-                                previewRgbBytes = rgbBytes,
-                                previewWidth = pw,
-                                previewHeight = ph,
+                    val progressCb = HarmonyImageNative.ImageProgressCallback { step, total, rgbBytes, pw, ph ->
+                        sendProgress(
+                            replyTo = replyTo,
+                            step = slotIdx * slot.steps + step,
+                            totalSteps = (slots.size * total.coerceAtLeast(1)).coerceAtLeast(1),
+                            previewRgbBytes = rgbBytes,
+                            previewWidth = pw,
+                            previewHeight = ph,
+                        )
+                        !cancelled.get()
+                    }
+                    val genRc = if (outputRgba || layerCount > 1) {
+                        val layeredRc = HarmonyImageNative.safeImageGenerateLayered(
+                            prompt = slot.prompt,
+                            refImagePath = slot.refPath,
+                            width = slot.width,
+                            height = slot.height,
+                            steps = slot.steps,
+                            seed = slot.seed,
+                            layerCount = layerCount,
+                            outputRgba = outputRgba,
+                            outPngPath = outFile.absolutePath,
+                            callback = progressCb,
+                        )
+                        if (layeredRc == HarmonyImageNative.RC_UNSUPPORTED_SYMBOL && layerCount == 1) {
+                            HarmonyImageNative.safeImageGenerate(
+                                prompt = slot.prompt,
+                                refImagePath = slot.refPath,
+                                width = slot.width,
+                                height = slot.height,
+                                steps = slot.steps,
+                                seed = slot.seed,
+                                outPngPath = outFile.absolutePath,
+                                callback = progressCb,
                             )
-                            !cancelled.get()
-                        },
-                    )
+                        } else {
+                            layeredRc
+                        }
+                    } else {
+                        HarmonyImageNative.safeImageGenerate(
+                            prompt = slot.prompt,
+                            refImagePath = slot.refPath,
+                            width = slot.width,
+                            height = slot.height,
+                            steps = slot.steps,
+                            seed = slot.seed,
+                            outPngPath = outFile.absolutePath,
+                            callback = progressCb,
+                        )
+                    }
 
                     if (cancelled.get()) {
                         runCatching { outFile.delete() }
@@ -248,6 +298,7 @@ class HarmonyImageService : Service() {
                         )
                     } else {
                         anySuccess = true
+                        writtenSlotFiles += outFile
                         if (firstOutPath.isBlank()) firstOutPath = outFile.absolutePath
                         outResults.put(
                             JSONObject().apply {
@@ -261,6 +312,8 @@ class HarmonyImageService : Service() {
 
                 val elapsed = SystemClock.elapsedRealtime() - t0
                 if (cancelled.get()) {
+                    // Clean up ALL previously written batch slot PNGs on cancellation (zero orphans!)
+                    cleanupWrittenSlotFiles(writtenSlotFiles)
                     sendResult(
                         replyTo = replyTo,
                         success = false,
@@ -281,7 +334,19 @@ class HarmonyImageService : Service() {
                     elapsedMs = elapsed,
                     batchResultsJson = outResults.toString(),
                 )
+            } catch (ce: CancellationException) {
+                cleanupWrittenSlotFiles(writtenSlotFiles)
+                sendResult(
+                    replyTo = replyTo,
+                    success = false,
+                    outPngPath = "",
+                    errorMsg = "Cancelled",
+                    elapsedMs = SystemClock.elapsedRealtime() - t0,
+                    cancelled = true,
+                )
+                throw ce
             } catch (t: Throwable) {
+                cleanupWrittenSlotFiles(writtenSlotFiles)
                 sendResult(
                     replyTo = replyTo,
                     success = false,
@@ -293,8 +358,10 @@ class HarmonyImageService : Service() {
                 if (opened) {
                     HarmonyImageNative.safeImageClose()
                 }
-                // Ephemeral :image process termination: guarantee 100% OS reclamation of Scudo/Vulkan/DMA-BUF/VTCM
-                scheduleSelfKill(delayMs = 75L)
+                // Only self-kill if this job is still the active generation owner!
+                if (activeGenerationId.compareAndSet(myGenId, 0L)) {
+                    scheduleSelfKill(delayMs = 75L)
+                }
             }
         }
     }
@@ -378,6 +445,8 @@ class HarmonyImageService : Service() {
         const val KEY_HEIGHT = "height"
         const val KEY_STEPS = "steps"
         const val KEY_SEED = "seed"
+        const val KEY_OUTPUT_RGBA = "output_rgba"
+        const val KEY_LAYER_COUNT = "layer_count"
         const val KEY_STEP = "step"
         const val KEY_TOTAL_STEPS = "total_steps"
         const val KEY_PREVIEW_RGB = "preview_rgb"
@@ -387,5 +456,11 @@ class HarmonyImageService : Service() {
         const val KEY_CANCELLED = "cancelled"
         const val KEY_ERROR_MSG = "error_msg"
         const val KEY_ELAPSED_MS = "elapsed_ms"
+
+        internal fun cleanupWrittenSlotFiles(files: Collection<File>) {
+            for (f in files) {
+                runCatching { if (f.exists()) f.delete() }
+            }
+        }
     }
 }

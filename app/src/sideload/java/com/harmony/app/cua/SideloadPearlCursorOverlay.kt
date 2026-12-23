@@ -6,6 +6,8 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -27,6 +29,7 @@ class SideloadPearlCursorOverlay(
     private val appContext: Context = context.applicationContext ?: context
     private val windowManager: WindowManager? =
         runCatching { appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
+    private val mainHandler: Handler? = runCatching { Handler(Looper.getMainLooper()) }.getOrNull()
 
     private var rootView: LinearLayout? = null
     private var labelView: TextView? = null
@@ -38,6 +41,15 @@ class SideloadPearlCursorOverlay(
 
     fun canDrawOverlays(): Boolean =
         runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
+
+    private fun runOnMainThread(action: () -> Unit) {
+        val looper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (looper == null || Looper.myLooper() == looper) {
+            action()
+        } else {
+            mainHandler?.post(action)
+        }
+    }
 
     @SuppressLint("RtlHardcoded")
     fun showOrUpdate(
@@ -52,6 +64,23 @@ class SideloadPearlCursorOverlay(
         val wm = windowManager ?: return false
         if (!canDrawOverlays()) return false
 
+        val looper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (looper != null && Looper.myLooper() != looper) {
+            mainHandler?.post {
+                showOrUpdateOnMain(wm, state, screenWidthPx, screenHeightPx)
+            }
+            return true
+        }
+        return showOrUpdateOnMain(wm, state, screenWidthPx, screenHeightPx)
+    }
+
+    @SuppressLint("RtlHardcoded")
+    private fun showOrUpdateOnMain(
+        wm: WindowManager,
+        state: PearlCursorOverlayState,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+    ): Boolean {
         val (px, py) = computeOverlayPixelPosition(
             normX = state.normX,
             normY = state.normY,
@@ -128,12 +157,14 @@ class SideloadPearlCursorOverlay(
     }
 
     fun hide() {
-        val v = rootView ?: return
-        rootView = null
-        labelView = null
-        layoutParams = null
-        isAttached = false
-        runCatching { windowManager?.removeViewImmediate(v) }
+        runOnMainThread {
+            val v = rootView ?: return@runOnMainThread
+            rootView = null
+            labelView = null
+            layoutParams = null
+            isAttached = false
+            runCatching { windowManager?.removeViewImmediate(v) }
+        }
     }
 
     private fun dp(value: Int): Int =

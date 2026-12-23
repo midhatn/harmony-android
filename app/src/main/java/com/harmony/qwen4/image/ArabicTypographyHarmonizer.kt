@@ -21,6 +21,7 @@ import com.harmony.qwen4.data.SignQuad
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -65,6 +66,7 @@ data class ArabicTypographyOptions(
     val offsetNormY: Float = 0f,
     val scaleFactor: Float = 1.0f,
     val enableRelightOcrGuard: Boolean = true,
+    val inpaintBeforeComposite: Boolean = false,
 )
 
 /**
@@ -132,6 +134,18 @@ object ArabicTypographyHarmonizer {
     const val DEFAULT_MAX_ALLOWED_CER: Float = 0.0f
 
     private val ARABIC_DIACRITICS_RE = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640\\u2066-\\u2069\\u200E\\u200F]")
+    private val ARABIC_HARAQAT_RE = Regex("[\\u064B-\\u0652\\u0670]")
+
+    /**
+     * Detects spurious Arabic diacritics (e.g. hallucinated fatha on undiacritized text like
+     * `العَربية` when `العربية` was requested) so diffusion artifacts cannot slip past base-CER.
+     */
+    fun hasSpuriousDiacriticHallucination(expected: String, observed: String): Boolean {
+        if (expected.isBlank() || observed.isBlank()) return false
+        val expectedHasHaraqat = ARABIC_HARAQAT_RE.containsMatchIn(expected)
+        val observedHasHaraqat = ARABIC_HARAQAT_RE.containsMatchIn(observed)
+        return !expectedHasHaraqat && observedHasHaraqat
+    }
 
     /**
      * Clamps all 4 corners of [quad] strictly inside `[marginPx, imageWidth - marginPx] x
@@ -654,8 +668,10 @@ object ArabicTypographyHarmonizer {
     ): OcrVerificationDecision {
         val expNorm = normalizeArabicForOcrComparison(expectedArabic)
         val obsNorm = normalizeArabicForOcrComparison(ocrObservedText)
-        val cer = computeNormalizedArabicCer(expectedArabic, ocrObservedText)
-        val ok = obsNorm.isNotEmpty() && cer <= maxAllowedCer.coerceAtLeast(0f)
+        val rawCer = computeNormalizedArabicCer(expectedArabic, ocrObservedText)
+        val spuriousDiacritic = hasSpuriousDiacriticHallucination(expectedArabic, ocrObservedText)
+        val cer = if (spuriousDiacritic && rawCer == 0f) 0.05f else rawCer
+        val ok = obsNorm.isNotEmpty() && !spuriousDiacritic && cer <= maxAllowedCer.coerceAtLeast(0f)
         return OcrVerificationDecision(
             accepted = ok,
             cer = cer,
@@ -933,11 +949,16 @@ object ArabicTypographyHarmonizer {
             val baos = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
             val bytes = baos.toByteArray()
-            val tmp = File(outFile.parentFile, "${outFile.name}.refcard.tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(outFile)) {
-                outFile.writeBytes(bytes)
+            val tmp = File(outFile.parentFile, "${outFile.name}.${UUID.randomUUID()}.refcard.tmp")
+            try {
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(outFile)) {
+                    outFile.writeBytes(bytes)
+                    runCatching { tmp.delete() }
+                }
+            } catch (t: Throwable) {
                 runCatching { tmp.delete() }
+                throw t
             }
             return outFile
         } finally {
@@ -973,7 +994,8 @@ object ArabicTypographyHarmonizer {
         }
         val obsNorm = normalizeArabicForOcrComparison(recognized)
         val cer = computeNormalizedArabicCer(expectedArabic, recognized)
-        return obsNorm.isNotEmpty() && cer <= DEFAULT_MAX_ALLOWED_CER
+        val spuriousDiacritic = hasSpuriousDiacriticHallucination(expectedArabic, recognized)
+        return obsNorm.isNotEmpty() && !spuriousDiacritic && cer <= DEFAULT_MAX_ALLOWED_CER
     }
 
     /**
@@ -1029,6 +1051,13 @@ object ArabicTypographyHarmonizer {
         options: ArabicTypographyOptions,
     ): Bitmap {
         val outBmp = sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+            ?: Bitmap.createBitmap(
+                sourceBitmap.width.coerceAtLeast(1),
+                sourceBitmap.height.coerceAtLeast(1),
+                Bitmap.Config.ARGB_8888,
+            ).also { fallback ->
+                Canvas(fallback).drawBitmap(sourceBitmap, 0f, 0f, null)
+            }
         val cleanText = options.arabicText.trim()
         if (cleanText.isEmpty()) return outBmp
 
@@ -1046,6 +1075,9 @@ object ArabicTypographyHarmonizer {
         }
 
         val lighting = sampleSurfaceLightingModel(srcPixels, w, h, targetQuad)
+        if (options.inpaintBeforeComposite) {
+            inpaintQuadCleanPlate(srcPixels, w, h, targetQuad, lighting)
+        }
         val ink = selectContrastAwareInk(lighting, options.preset)
 
         // 1. Render 2x supersampled HarfBuzz RTL glyph layer with Fasila Sans variable font
@@ -1210,17 +1242,54 @@ object ArabicTypographyHarmonizer {
                 bytes = baos.toByteArray(),
                 modelLabel = modelLabel,
             )
-            val tmp = File(pngFile.parentFile, "${pngFile.name}.arharm.tmp")
-            tmp.writeBytes(withXmp)
-            if (!tmp.renameTo(pngFile)) {
-                pngFile.writeBytes(withXmp)
+            val tmp = File(pngFile.parentFile, "${pngFile.name}.${UUID.randomUUID()}.arharm.tmp")
+            try {
+                tmp.writeBytes(withXmp)
+                if (!tmp.renameTo(pngFile)) {
+                    pngFile.writeBytes(withXmp)
+                    runCatching { tmp.delete() }
+                }
+            } catch (t: Throwable) {
                 runCatching { tmp.delete() }
+                throw t
             }
             true
         } catch (_: Throwable) {
             false
         } finally {
             if (!harmonized.isRecycled) harmonized.recycle()
+        }
+    }
+
+    /**
+     * Erases garbled diffusion lettering inside [quad] using bilinearly interpolated perimeter
+     * lighting colors before HarfBuzz fallback compositing (`#74` F=2 fallback clean-plate).
+     */
+    private fun inpaintQuadCleanPlate(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        quad: SignQuad,
+        lighting: SurfaceLightingModel,
+    ) {
+        val qMinX = min(min(quad.x0, quad.x1), min(quad.x2, quad.x3)).toInt().coerceIn(0, width - 1)
+        val qMaxX = max(max(quad.x0, quad.x1), max(quad.x2, quad.x3)).toInt().coerceIn(qMinX, width - 1)
+        val qMinY = min(min(quad.y0, quad.y1), min(quad.y2, quad.y3)).toInt().coerceIn(0, height - 1)
+        val qMaxY = max(max(quad.y0, quad.y1), max(quad.y2, quad.y3)).toInt().coerceIn(qMinY, height - 1)
+        val spanX = max(1, qMaxX - qMinX).toFloat()
+        val spanY = max(1, qMaxY - qMinY).toFloat()
+        for (y in qMinY..qMaxY) {
+            val v = (y - qMinY) / spanY
+            val vCol = ArabicTextOverlayCompositor.lerpArgb(lighting.topArgb, lighting.bottomArgb, v)
+            val rowOff = y * width
+            for (x in qMinX..qMaxX) {
+                val origA = (pixels[rowOff + x] ushr 24) and 0xFF
+                if (origA == 0) continue
+                val u = (x - qMinX) / spanX
+                val hCol = ArabicTextOverlayCompositor.lerpArgb(lighting.leftArgb, lighting.rightArgb, u)
+                val fillRgb = ArabicTextOverlayCompositor.lerpArgb(vCol, hCol, 0.5f) and 0x00FFFFFF
+                pixels[rowOff + x] = (origA shl 24) or fillRgb
+            }
         }
     }
 
@@ -1232,14 +1301,30 @@ object ArabicTypographyHarmonizer {
         return (topX + (botX - topX) * v) to (topY + (botY - topY) * v)
     }
 
-    private fun alphaBlendOver(dstArgb: Int, srcArgb: Int): Int {
+    /**
+     * Porter-Duff source-over alpha blend that preserves transparency on RGBA cutouts (`dstA < 255`).
+     */
+    internal fun alphaBlendOver(dstArgb: Int, srcArgb: Int): Int {
         val sa = (srcArgb ushr 24) and 0xFF
         if (sa == 0) return dstArgb
         if (sa == 255) return (0xFF shl 24) or (srcArgb and 0x00FFFFFF)
-        val inv = 255 - sa
-        val r = (((srcArgb ushr 16) and 0xFF) * sa + ((dstArgb ushr 16) and 0xFF) * inv + 127) / 255
-        val g = (((srcArgb ushr 8) and 0xFF) * sa + ((dstArgb ushr 8) and 0xFF) * inv + 127) / 255
-        val b = ((srcArgb and 0xFF) * sa + (dstArgb and 0xFF) * inv + 127) / 255
-        return (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
+        val da = (dstArgb ushr 24) and 0xFF
+        if (da == 0) return srcArgb
+        val invSa = 255 - sa
+        val outA = sa + (da * invSa + 127) / 255
+        if (outA <= 0) return 0
+        val sr = (srcArgb ushr 16) and 0xFF
+        val sg = (srcArgb ushr 8) and 0xFF
+        val sb = srcArgb and 0xFF
+        val dr = (dstArgb ushr 16) and 0xFF
+        val dg = (dstArgb ushr 8) and 0xFF
+        val db = dstArgb and 0xFF
+        val r = (sr * sa + (dr * da * invSa + 127) / 255 + outA / 2) / outA
+        val g = (sg * sa + (dg * da * invSa + 127) / 255 + outA / 2) / outA
+        val b = (sb * sa + (db * da * invSa + 127) / 255 + outA / 2) / outA
+        return (outA.coerceIn(0, 255) shl 24) or
+            (r.coerceIn(0, 255) shl 16) or
+            (g.coerceIn(0, 255) shl 8) or
+            b.coerceIn(0, 255)
     }
 }

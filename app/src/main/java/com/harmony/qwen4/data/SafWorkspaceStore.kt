@@ -6,7 +6,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.DocumentsContract
-import java.net.URLDecoder
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 data class SafWorkspaceInfo(
@@ -30,7 +30,7 @@ data class SafWorkspaceInfo(
  */
 object SafPathSecurity {
 
-    private val FORBIDDEN_RAW_PATTERNS = listOf("..", "\\", "\u0000")
+    private val FORBIDDEN_RAW_CHARS = listOf("\\", "\u0000")
 
     fun parseTreeUriMetadata(treeUriString: String): SafWorkspaceInfo? {
         val raw = treeUriString.trim()
@@ -39,13 +39,13 @@ object SafPathSecurity {
         val slash = afterScheme.indexOf('/')
         if (slash <= 0) return null
         val authority = afterScheme.substring(0, slash).trim()
-        val path = afterScheme.substring(slash)
+        val path = afterScheme.substring(slash).substringBefore('?').substringBefore('#')
         val treeMarker = "/tree/"
         val treeIdx = path.indexOf(treeMarker)
         if (treeIdx < 0) return null
         val encodedTreeId = path.substring(treeIdx + treeMarker.length).substringBefore('/')
         if (encodedTreeId.isBlank()) return null
-        val decodedTreeId = decodeStrict(encodedTreeId) ?: return null
+        val decodedTreeId = percentDecodeRfc3986(encodedTreeId)
         if (containsTraversalOrUnsafe(decodedTreeId)) return null
         val display = decodedTreeId.substringAfterLast(':').substringAfterLast('/').ifBlank { decodedTreeId }
         return SafWorkspaceInfo(
@@ -59,10 +59,11 @@ object SafPathSecurity {
     /**
      * Resolves a user/agent-supplied relative path strictly inside [workspace] and returns
      * the normalized child SAF document ID, or `null` on ANY traversal/escape attempt.
+     * Preserves literal `+`, `%`, and non-traversal `..` inside filenames (e.g. `C++`, `100%_final.pdf`, `draft..v2.txt`, `#125`).
      */
     fun resolveSafeChildDocumentId(workspace: SafWorkspaceInfo, relativePath: String): String? {
         if (!workspace.isConfigured) return null
-        val decoded = decodeMultiPass(relativePath) ?: return null
+        val decoded = decodeSingleOrDoubleTraversalCheck(relativePath) ?: return null
         val trimmed = decoded.trim()
         if (trimmed.isEmpty()) return workspace.rootTreeDocId
         if (trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.contains(':')) return null
@@ -95,15 +96,15 @@ object SafPathSecurity {
         val authority = afterScheme.substring(0, slash).trim()
         if (!authority.equals(workspace.authority, ignoreCase = true)) return false
 
-        val path = afterScheme.substring(slash)
+        val path = afterScheme.substring(slash).substringBefore('?').substringBefore('#')
         val docMarker = "/document/"
         val treeMarker = "/tree/"
         val encodedDocId = when {
-            path.contains(docMarker) -> path.substringAfter(docMarker).substringBefore('?')
-            path.contains(treeMarker) -> path.substringAfter(treeMarker).substringBefore('?')
+            path.contains(docMarker) -> path.substringAfter(docMarker)
+            path.contains(treeMarker) -> path.substringAfter(treeMarker)
             else -> return false
         }
-        val decodedDocId = decodeMultiPass(encodedDocId) ?: return false
+        val decodedDocId = decodeSingleOrDoubleTraversalCheck(encodedDocId) ?: return false
         if (containsTraversalOrUnsafe(decodedDocId)) return false
         return isDocumentIdContainedInRoot(workspace.rootTreeDocId, decodedDocId)
     }
@@ -123,26 +124,52 @@ object SafPathSecurity {
 
     private fun containsTraversalOrUnsafe(text: String): Boolean {
         val lower = text.lowercase(Locale.ROOT)
-        for (bad in FORBIDDEN_RAW_PATTERNS) {
+        for (bad in FORBIDDEN_RAW_CHARS) {
             if (lower.contains(bad)) return true
         }
-        if (lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")) return true
+        // Reject encoded traversal sequences (%2e%2e, %2f, %5c, %00) even if still encoded
+        if (lower.contains("%2e%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")) {
+            return true
+        }
+        // Check `..` / `.` strictly at path-segment granularity so filenames like `draft..v2.txt` are allowed (#125)
         val parts = text.split('/', '\\')
         return parts.any { it == ".." || it == "." }
     }
 
-    private fun decodeStrict(s: String): String? = runCatching {
-        URLDecoder.decode(s, "UTF-8")
-    }.getOrNull()
-
-    private fun decodeMultiPass(raw: String): String? {
-        var cur = raw
-        repeat(2) {
-            val next = decodeStrict(cur) ?: return null
-            if (next == cur) return cur
-            cur = next
+    /**
+     * RFC 3986 percent-decoder that decodes valid `%XX` UTF-8 sequences, preserves literal `+`
+     * (never converting `+` to space like `URLDecoder`), and leaves malformed literal `%` (e.g.
+     * `100%_final.pdf`) intact instead of throwing `IllegalArgumentException` (`#125`).
+     */
+    internal fun percentDecodeRfc3986(raw: String): String {
+        if (!raw.contains('%')) return raw
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        val n = raw.length
+        while (i < n) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < n) {
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i++
         }
-        return cur
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun decodeSingleOrDoubleTraversalCheck(raw: String): String? {
+        val once = percentDecodeRfc3986(raw)
+        // Check double-encoded traversal smuggling (e.g. %252e%252e) without corrupting valid single-pass strings
+        val twice = percentDecodeRfc3986(once)
+        if (twice != once && containsTraversalOrUnsafe(twice)) return null
+        return once
     }
 }
 

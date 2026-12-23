@@ -40,7 +40,11 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null &&
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        ) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val state by vm.ui.collectAsStateWithLifecycle()
@@ -74,6 +78,11 @@ class MainActivity : ComponentActivity() {
         vm.refreshSideloadCuaState()
     }
 
+    override fun onResume() {
+        super.onResume()
+        vm.refreshSideloadCuaState()
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         if (SideloadCuaController.isSupported) {
             SideloadCuaController.onDispatchTouchEvent(ev)
@@ -88,7 +97,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
             vm.onUiMemoryTrim(level)
         }
     }
@@ -101,21 +110,28 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val action = intent?.action ?: return
+        val externalCaller = isUntrustedExternalCaller()
+        var handled = false
         when (action) {
             HarmonyViewModel.SHORTCUT_NEW_CHAT,
             HarmonyViewModel.SHORTCUT_PHOTO_QA,
             HarmonyViewModel.SHORTCUT_TOGGLE_API,
             -> {
-                vm.handleShortcutAction(action)
-                return
+                vm.handleShortcutAction(action, requireExplicitConfirmation = externalCaller)
+                handled = true
             }
             Intent.ACTION_VIEW -> {
                 val dataUri = intent.data
                 if (dataUri != null && dataUri.scheme.equals("harmony-mcp", ignoreCase = true)) {
-                    vm.handleMcpPairDeepLink(dataUri.toString())
-                    return
+                    // Never silently overwrite/pair or pre-pin TLS certs from a BROWSABLE deep link!
+                    vm.requestMcpPairDeepLinkConfirmation(dataUri.toString())
+                    handled = true
                 }
             }
+        }
+        if (handled) {
+            consumeHandledIntent()
+            return
         }
 
         val parsed = IncomingIntentParser.parse(
@@ -128,37 +144,84 @@ class MainActivity : ComponentActivity() {
             singleUriString = extractStreamUri(intent)?.toString(),
             multipleUriStrings = extractMultipleStreamUris(intent).map { it.toString() },
             assistPackage = intent.getStringExtra(Intent.EXTRA_ASSIST_PACKAGE),
-            assistLaunchVoice = intent.getBooleanExtra("harmony_assist_voice", false),
+            // Never allow third-party apps to silently trigger microphone capture via ACTION_ASSIST.
+            assistLaunchVoice = false,
         )
 
         when (parsed) {
-            is ParsedIncomingEntry.AssistEntry -> vm.handleAssistLaunch(
-                queryText = parsed.queryText,
-                assistPackage = parsed.assistPackage,
-                launchVoice = parsed.launchVoice,
-            )
-            is ParsedIncomingEntry.ProcessText -> vm.handleIncomingProcessText(parsed.promptText)
+            is ParsedIncomingEntry.AssistEntry -> {
+                vm.handleAssistLaunch(
+                    queryText = parsed.queryText,
+                    assistPackage = parsed.assistPackage,
+                    launchVoice = false,
+                )
+                vm.requestNavigateToChat()
+                consumeHandledIntent()
+            }
+            is ParsedIncomingEntry.ProcessText -> {
+                vm.handleIncomingProcessText(parsed.promptText)
+                vm.requestNavigateToChat()
+                consumeHandledIntent()
+            }
             is ParsedIncomingEntry.SharedText -> {
                 val combined = if (parsed.subject.isNotBlank() && !parsed.text.contains(parsed.subject)) {
                     "${parsed.subject}\n${parsed.text}".trim()
                 } else {
                     parsed.text
                 }
-                if (combined.isNotBlank()) vm.handleIncomingShareText(combined)
+                if (combined.isNotBlank()) {
+                    vm.handleIncomingShareText(combined)
+                    vm.requestNavigateToChat()
+                }
+                consumeHandledIntent()
             }
             is ParsedIncomingEntry.SharedMediaUris -> {
-                val mime = parsed.mimeType
+                val companion = if (parsed.companionSubject.isNotBlank() &&
+                    !parsed.companionText.contains(parsed.companionSubject)
+                ) {
+                    "${parsed.companionSubject}\n${parsed.companionText}".trim()
+                } else {
+                    parsed.companionText.trim()
+                }
+                if (companion.isNotBlank()) {
+                    vm.handleIncomingShareText(companion)
+                }
+                val outerMime = parsed.mimeType
                 for (uriStr in parsed.uriStrings) {
                     val uri = Uri.parse(uriStr)
+                    val resolvedMime = runCatching { contentResolver.getType(uri) }
+                        .getOrNull()
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && it != "*/*" && it != "application/octet-stream" }
+                        ?: outerMime
                     when {
-                        mime.startsWith("image/") -> vm.attachImageUri(uri)
-                        mime.startsWith("video/") -> vm.attachVideoUri(uri)
-                        else -> vm.attachDocumentUri(uri, mimeHint = mime)
+                        resolvedMime.startsWith("image/") -> vm.attachImageUri(uri)
+                        resolvedMime.startsWith("video/") -> vm.attachVideoUri(uri)
+                        else -> vm.attachDocumentUri(uri, mimeHint = resolvedMime)
                     }
                 }
+                vm.requestNavigateToChat()
+                consumeHandledIntent()
             }
             ParsedIncomingEntry.Ignored -> Unit
         }
+    }
+
+    private fun consumeHandledIntent() {
+        setIntent(Intent(Intent.ACTION_MAIN))
+    }
+
+    private fun isUntrustedExternalCaller(): Boolean {
+        val ref = runCatching { referrer }.getOrNull() ?: return false
+        val host = ref.host.orEmpty()
+        if (host.isBlank() || host == packageName) return false
+        // Allow trusted Android home launchers for pinned app shortcuts, block arbitrary 3rd-party apps.
+        val isHomeLauncher = runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolvedHome = packageManager.resolveActivity(homeIntent, 0)?.activityInfo?.packageName
+            resolvedHome != null && resolvedHome == host
+        }.getOrDefault(false)
+        return !isHomeLauncher
     }
 
     @Suppress("DEPRECATION")

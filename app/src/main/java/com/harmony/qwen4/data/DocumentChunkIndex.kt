@@ -281,13 +281,30 @@ object DocumentPromptComposer {
     private val MEMORY_BLOCK_RE = Regex("(?s)<memory_context>[\\s\\S]*?</memory_context>")
     private val ATTACHED_FILE_BLOCK_RE = Regex("(?s)<attached_file\\b[^>]*>[\\s\\S]*?</attached_file>")
     private val DOC_CHUNKS_BLOCK_RE = Regex("(?s)<document_chunks\\b[^>]*>[\\s\\S]*?</document_chunks>")
+    private val EMBEDDED_BOUNDARY_TAG_RE = Regex(
+        "</?(?:attached_file|document_chunks|memory_context)\\b[^>]*>",
+        RegexOption.IGNORE_CASE,
+    )
     private val SUMMARY_INTENT_RE = Regex("(?i)\\b(summarize|summary|overview|key points|tl;?dr|main ideas)\\b|لخص|لخّص|ملخص|أهم النقاط|نظرة عامة")
 
+    /**
+     * Neutralizes literal `<attached_file>`, `</attached_file>`, `<document_chunks>`,
+     * `</document_chunks>`, `<memory_context>`, and `</memory_context>` tags inside untrusted
+     * document payloads so they can NEVER prematurely close the wrapper block and leak private
+     * attached document text into outgoing web-search queries.
+     */
+    fun sanitizeEmbeddedDocumentTags(raw: String): String =
+        EMBEDDED_BOUNDARY_TAG_RE.replace(raw, "[filtered_doc_tag]")
+
+    private fun sanitizeAttrValue(raw: String): String =
+        raw.replace(Regex("""["'<>\r\n]"""), "'").trim()
+
     fun buildSmallDocumentBlock(doc: AttachedDocument): String {
-        val safeName = doc.displayName.replace("\"", "'")
+        val safeName = sanitizeAttrValue(doc.displayName)
+        val safeBody = sanitizeEmbeddedDocumentTags(doc.extractedText.trim())
         return buildString {
             appendLine("<attached_file name=\"$safeName\" type=\"${doc.kind.label}\" pages=\"${doc.pageOrSectionCount}\">")
-            appendLine(doc.extractedText.trim())
+            appendLine(safeBody)
             append("</attached_file>")
         }
     }
@@ -424,17 +441,17 @@ object DocumentPromptComposer {
             included += c
             usedTokens += tok
         }
-        val idsAttr = included.joinToString(",") { it.id }
-        val safeName = docName.replace("\"", "'")
+        val idsAttr = included.joinToString(",") { sanitizeAttrValue(it.id) }
+        val safeName = sanitizeAttrValue(docName)
         return buildString {
             appendLine("<document_chunks name=\"$safeName\" ids=\"$idsAttr\">")
             if (outline.isNotBlank()) {
-                appendLine(outline)
+                appendLine(sanitizeEmbeddedDocumentTags(outline))
                 appendLine()
             }
             included.forEachIndexed { i, c ->
                 if (i > 0) appendLine()
-                appendLine(c.text.trim())
+                appendLine(sanitizeEmbeddedDocumentTags(c.text.trim()))
             }
             append("</document_chunks>")
         }

@@ -16,11 +16,26 @@ object DiagnosticReportBuilder {
     const val MAX_REPORT_BYTES: Int = 160 * 1024 // 160 KiB hard ceiling
     private const val TRUNCATION_NOTICE = "\n...[truncated at 160 KB safety limit]"
 
+    private val PEM_PRIVATE_KEY_RE = Regex(
+        """-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----""",
+    )
+    private val JSON_QUOTED_SECRET_RE = Regex(
+        """(?i)("(?:\s*(?:authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd|pwd|token|cookie)\s*)"\s*:\s*")([^"\\]{4,})(")""",
+    )
     private val AUTH_HEADER_RE = Regex(
-        """(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+|x-api-key\s*[:=]\s*|api[_-]?key\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})""",
+        """(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+|x-api-key\s*[:=]\s*|api[_-]?key\s*[:=]\s*|access[_-]?token\s*[:=]\s*|refresh[_-]?token\s*[:=]\s*|password\s*[:=]\s*|secret\s*[:=]\s*)([A-Za-z0-9._~+/=-]{6,})""",
+    )
+    private val URL_BASIC_AUTH_RE = Regex(
+        """(?i)(https?://|wss?://)([^/\s:@]{1,64}):([^/\s@]{1,128})@""",
+    )
+    private val URL_QUERY_SECRET_RE = Regex(
+        """(?i)([?&](?:token|api[_-]?key|key|access[_-]?token|refresh[_-]?token|secret|password|auth)=)([^&\s"'<>)\]]+)""",
+    )
+    private val JWT_TOKEN_RE = Regex(
+        """\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""",
     )
     private val KNOWN_SECRET_TOKEN_RE = Regex(
-        """\b(?:hrm_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9_-]{12,})\b""",
+        """\b(?:hrm_[A-Za-z0-9_-]{12,}|hmcp_[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{16,}|tvly-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{12,})\b""",
     )
     private val URI_RE = Regex("""(?i)\b(?:content|file)://[^\s"'<>)\]]+""")
     private val UNIX_PATH_RE = Regex(
@@ -28,18 +43,47 @@ object DiagnosticReportBuilder {
     )
     private val WIN_PATH_RE = Regex("""(?i)\b[A-Z]:\\[^\s"'<>)\],;]+""")
     private val IPV4_RE = Regex("""\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b""")
+    private val IPV6_CANDIDATE_RE = Regex(
+        """(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:\.\d{1,3}){0,3}(?:%[A-Za-z0-9._-]+)?(?![0-9A-Fa-f:])""",
+    )
 
     /**
-     * Redacts API keys/tokens, `content://`/`file://` URIs, filesystem paths, and non-loopback
-     * IPv4 addresses while preserving `127.0.0.1` and `0.0.0.0`.
+     * Redacts API keys/tokens (including JSON-quoted fields, URL Basic Auth, query secrets, JWTs,
+     * PEM keys), `content://`/`file://` URIs, filesystem paths, and non-loopback IPv4/IPv6 addresses
+     * while preserving loopback `127.0.0.1`, `0.0.0.0`, and `::1`.
      */
     fun redactSensitiveText(raw: String): String {
         if (raw.isEmpty()) return ""
-        var out = AUTH_HEADER_RE.replace(raw) { m -> "${m.groupValues[1]}[REDACTED_TOKEN]" }
+        var out = PEM_PRIVATE_KEY_RE.replace(raw, "[REDACTED_PRIVATE_KEY]")
+        out = JSON_QUOTED_SECRET_RE.replace(out) { m -> "${m.groupValues[1]}[REDACTED_TOKEN]${m.groupValues[3]}" }
+        out = URL_BASIC_AUTH_RE.replace(out) { m -> "${m.groupValues[1]}[REDACTED_CRED]@" }
+        out = URL_QUERY_SECRET_RE.replace(out) { m -> "${m.groupValues[1]}[REDACTED_TOKEN]" }
+        out = AUTH_HEADER_RE.replace(out) { m -> "${m.groupValues[1]}[REDACTED_TOKEN]" }
+        out = JWT_TOKEN_RE.replace(out, "[REDACTED_TOKEN]")
         out = KNOWN_SECRET_TOKEN_RE.replace(out, "[REDACTED_TOKEN]")
         out = URI_RE.replace(out, "[REDACTED_URI]")
         out = UNIX_PATH_RE.replace(out, "[REDACTED_PATH]")
         out = WIN_PATH_RE.replace(out, "[REDACTED_PATH]")
+        out = IPV6_CANDIDATE_RE.replace(out) { m ->
+            val candidate = m.value
+            val withoutZone = candidate.substringBefore('%')
+            val lower = withoutZone.lowercase(Locale.ROOT)
+            // Keep loopback ::1 and unspecified ::; skip plain HH:MM:SS timestamps (3 colon-separated 2-digit groups)
+            if (lower == "::1" || lower == "::") {
+                candidate
+            } else if (Regex("^\\d{1,2}:\\d{2}:\\d{2}$").matches(withoutZone)) {
+                candidate
+            } else if (withoutZone.count { it == ':' } < 2 || withoutZone.all { it == ':' }) {
+                candidate
+            } else {
+                val parsed = runCatching { java.net.InetAddress.getByName(withoutZone) }.getOrNull()
+                if (parsed is java.net.Inet6Address && !parsed.isLoopbackAddress && !parsed.isAnyLocalAddress) {
+                    "[REDACTED_IP]"
+                } else {
+                    candidate
+                }
+            }
+        }
         out = IPV4_RE.replace(out) { m ->
             val a = m.groupValues[1].toIntOrNull() ?: return@replace m.value
             val b = m.groupValues[2].toIntOrNull() ?: return@replace m.value

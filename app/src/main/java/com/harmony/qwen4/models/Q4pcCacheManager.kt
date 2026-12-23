@@ -50,6 +50,7 @@ object Q4pcCacheManager {
     const val BACKPRESSURE_SHRINK_FREE_BYTES: Long = 3L * 1024L * 1024L * 1024L
     const val BACKPRESSURE_PAUSE_FREE_BYTES: Long = 1536L * 1024L * 1024L // 1.5 GiB
     const val TTL_MS: Long = 14L * 24L * 60L * 60L * 1000L
+    const val STORAGE_STATS_UNKNOWN: Long = -1L
 
     private const val MIB: Long = 1024L * 1024L
 
@@ -119,8 +120,9 @@ object Q4pcCacheManager {
             )
         }
         val baseMb = baseCapMbForTotalStorage(totalStorageBytes)
-        if (availableBytes <= 0L) {
-            // StatFs unavailable in unit-test or edge environments: fall back safely to base cap
+        if (availableBytes < 0L) {
+            // StatFs unavailable (STORAGE_STATS_UNKNOWN sentinel): fall back safely to base cap.
+            // Note: availableBytes == 0L is a real full disk and MUST pause writes below!
             return CacheBudgetDecision(
                 effectiveEnabled = true,
                 pauseDiskWrites = false,
@@ -162,13 +164,15 @@ object Q4pcCacheManager {
     }
 
     /**
-     * Reads `(availableBytes, totalBytes)` for [path] using `StatFs`, returning `(0L, 0L)` on error.
+     * Reads `(availableBytes, totalBytes)` for [path] using `StatFs`, returning
+     * `(STORAGE_STATS_UNKNOWN, STORAGE_STATS_UNKNOWN)` (`-1L, -1L`) on error so a genuinely full
+     * disk (`0L` free) is never confused with unavailable `StatFs`.
      */
     fun queryStorageStats(path: File): Pair<Long, Long> = runCatching {
         val target = if (path.exists()) path else (path.parentFile ?: path)
         val sf = StatFs(target.absolutePath)
         sf.availableBytes to sf.totalBytes
-    }.getOrDefault(0L to 0L)
+    }.getOrDefault(STORAGE_STATS_UNKNOWN to STORAGE_STATS_UNKNOWN)
 
     /**
      * Reads `model_fp_sha256[32]` at exact offset `112` from a `Q4ST` (v2) or `Q4PC` (v1) binary file.
@@ -406,7 +410,7 @@ object Q4pcCacheManager {
         availableBytes: Long = Long.MAX_VALUE,
     ): Boolean {
         if (isIncognito) return false
-        if (availableBytes in 1L until BACKPRESSURE_PAUSE_FREE_BYTES) return false
+        if (availableBytes in 0L until BACKPRESSURE_PAUSE_FREE_BYTES) return false
         val safeName = sanitizeSnapshotFilename(filename) ?: return false
         if (!q4pcDir.exists() && !q4pcDir.mkdirs()) return false
         val dest = File(q4pcDir, safeName)

@@ -185,13 +185,24 @@ object MediaEncoder {
 
     /**
      * Computes true effective `fps = extractedFrameCount / durationSec` (bounded safely to
-     * `0.05..30.0` so short 16-frame clips up to 8+ fps and long 60s clips both keep accurate
-     * wall-clock midpoint timestamps `<t seconds>`).
+     * `0.001..30.0` so both short 16-frame clips up to 8+ fps and long 10+ minute videos keep
+     * accurate wall-clock midpoint timestamps `<t seconds>` without desync).
      */
     fun computeEffectiveVideoFps(extractedFrameCount: Int, durationMs: Long): Double {
         val count = extractedFrameCount.coerceAtLeast(1).toDouble()
         val durationSec = durationMs.coerceAtLeast(500L).toDouble() / 1_000.0
-        return (count / durationSec).coerceIn(0.05, 30.0)
+        return (count / durationSec).coerceIn(0.001, 30.0)
+    }
+
+    /**
+     * Guarantees an even frame count (`>= 2`) matching `Q4V1`'s `TEMPORAL_PATCH_SIZE = 2` contract
+     * even when individual timestamps fail to decode (`#135`).
+     */
+    internal fun normalizeEvenVideoFrames(frames: List<String>): List<String> = when {
+        frames.isEmpty() -> emptyList()
+        frames.size == 1 -> listOf(frames[0], frames[0])
+        frames.size % 2 == 1 -> frames.dropLast(1)
+        else -> frames
     }
 
     /**
@@ -219,33 +230,57 @@ object MediaEncoder {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
+                val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+                if (hasVideo != null && !hasVideo.equals("yes", ignoreCase = true)) {
+                    return@withContext Result.failure(IllegalStateException("Selected file has no video track"))
+                }
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull()
                     ?.coerceAtLeast(500L)
                     ?: 4000L
+                val safeMaxDim = maxDim.coerceIn(64, 2048)
                 val plan = computeAdaptiveVideoSamplingPlan(durMs, preset)
                 val jpegQuality = if (plan.frameCount >= 12) 78 else 80
                 val uris = ArrayList<String>(plan.frameCount)
+                var consecutiveMisses = 0
                 for (timeUs in plan.timestampsUs) {
                     val bmp = extractFrameWithClosestFallback(timeUs) { ts, opt ->
-                        if (opt != null) retriever.getFrameAtTime(ts, opt) else retriever.getFrameAtTime(ts)
+                        if (opt != null) {
+                            runCatching { retriever.getScaledFrameAtTime(ts, opt, safeMaxDim, safeMaxDim) }.getOrNull()
+                        } else {
+                            runCatching {
+                                retriever.getScaledFrameAtTime(
+                                    ts,
+                                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                    safeMaxDim,
+                                    safeMaxDim,
+                                )
+                            }.getOrNull()
+                        }
                     }
                     if (bmp != null) {
-                        val scaled = scaleBitmap(bmp, maxDim)
+                        consecutiveMisses = 0
+                        val scaled = scaleBitmap(bmp, safeMaxDim)
                         uris += bitmapToJpegDataUri(scaled, quality = jpegQuality)
                         if (scaled !== bmp) scaled.recycle()
                         bmp.recycle()
+                    } else {
+                        consecutiveMisses++
+                        if (uris.isEmpty() && consecutiveMisses >= 3) {
+                            break
+                        }
                     }
                 }
-                if (uris.isEmpty()) {
+                val evenUris = normalizeEvenVideoFrames(uris)
+                if (evenUris.isEmpty()) {
                     return@withContext Result.failure(IllegalStateException("Could not extract video frames"))
                 }
-                val fps = computeEffectiveVideoFps(uris.size, plan.durationMs)
+                val fps = computeEffectiveVideoFps(evenUris.size, plan.durationMs)
                 Result.success(
                     MediaAttachment(
                         kind = MediaAttachment.Kind.VIDEO,
-                        label = "Video (${uris.size}f)",
-                        dataUris = uris,
+                        label = "Video (${evenUris.size}f)",
+                        dataUris = evenUris,
                         fps = fps,
                     ),
                 )

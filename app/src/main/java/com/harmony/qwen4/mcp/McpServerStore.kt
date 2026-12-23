@@ -377,7 +377,7 @@ class McpServerStore(
         for ((k, v) in headers) {
             val ck = k.trim()
             val cv = v.trim()
-            if (ck.isNotEmpty() && cv.isNotEmpty()) cleanMap[ck] = cv
+            if (isSafeCustomHeader(ck, cv)) cleanMap[ck] = cv
         }
         val ok = if (cleanMap.isEmpty()) {
             secrets.clearSecret(customHeadersSecretKey(serverId))
@@ -469,12 +469,24 @@ class McpServerStore(
     companion object {
         const val LOCAL_PHONE_HANDLE = "@me"
 
-        private val FORBIDDEN_CUSTOM_HEADER_NAMES = setOf(
+        internal val FORBIDDEN_CUSTOM_HEADER_NAMES = setOf(
             "host",
             "content-length",
             "transfer-encoding",
             "connection",
         )
+
+        private val SAFE_HEADER_NAME_RE = Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+        fun isSafeCustomHeader(name: String, value: String): Boolean {
+            val ck = name.trim()
+            val cv = value.trim()
+            if (ck.isEmpty() || cv.isEmpty()) return false
+            if (ck.lowercase(Locale.ROOT) in FORBIDDEN_CUSTOM_HEADER_NAMES) return false
+            if (!SAFE_HEADER_NAME_RE.matches(ck)) return false
+            if (cv.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+            return true
+        }
 
         /**
          * Parses user-entered custom header lines (`Header-Name: secret-value` or `Header-Name=secret-value`)
@@ -489,9 +501,7 @@ class McpServerStore(
                 if (sepIdx <= 0) continue
                 val k = trimmed.substring(0, sepIdx).trim()
                 val v = trimmed.substring(sepIdx + 1).trim()
-                if (k.isEmpty() || v.isEmpty()) continue
-                if (k.lowercase(Locale.ROOT) in FORBIDDEN_CUSTOM_HEADER_NAMES) continue
-                if (k.any { it == '\r' || it == '\n' } || v.any { it == '\r' || it == '\n' }) continue
+                if (!isSafeCustomHeader(k, v)) continue
                 out[k] = v
             }
             return out
@@ -503,7 +513,8 @@ class McpServerStore(
 
         /**
          * Creates a short, memorable device preset (`@pc`, `@mac`, `@server`) pre-filling default
-         * LAN/Tailscale `:8765/mcp` and `balanced` risk-tier policy profile.
+         * LAN/Tailscale `:8765/mcp` and `balanced` risk-tier policy profile. Preserves IPv6 literals
+         * (`::1`, `fd7a:115c:a1e0::1`, `[fd7a::1]`) with RFC 3986 brackets.
          */
         fun createDevicePreset(
             kind: McpDevicePresetKind,
@@ -513,12 +524,21 @@ class McpServerStore(
             authMode: McpAuthMode = kind.defaultAuthMode,
             policyProfile: McpPolicyProfile = McpPolicyProfile.BALANCED,
         ): McpServerConfig {
-            val cleanHost = host.trim()
+            val stripped = host.trim()
                 .removePrefix("https://")
                 .removePrefix("http://")
                 .substringBefore("/")
-                .substringBefore(":")
-                .ifBlank { "127.0.0.1" }
+                .trim()
+            val cleanHost = when {
+                stripped.isEmpty() -> "127.0.0.1"
+                stripped.startsWith("[") -> {
+                    val close = stripped.indexOf(']')
+                    val inner = if (close > 1) stripped.substring(1, close).trim() else ""
+                    if (inner.isNotEmpty()) "[$inner]" else "127.0.0.1"
+                }
+                stripped.count { it == ':' } > 1 -> "[$stripped]"
+                else -> stripped.substringBefore(":").trim().ifBlank { "127.0.0.1" }
+            }
             val safePort = port.coerceIn(1, 65535)
             val scheme = if (useHttps) "https" else "http"
             val presetKind = when (kind) {
@@ -634,6 +654,7 @@ object McpConfigImporter {
         keys.sort()
 
         var suggestedPort = 8766
+        val seenIds = hashSetOf<String>()
         for (key in keys) {
             val entry = mapObj.optJSONObject(key)
             if (entry == null) {
@@ -643,6 +664,15 @@ object McpConfigImporter {
             val rawHandle = entry.optString("handle", "").trim().ifBlank { key }
             val handle = McpServerStore.normalizeHandle(rawHandle)
             val id = McpServerStore.sanitizeServerId(handle)
+
+            if (handle.equals(McpServerStore.LOCAL_PHONE_HANDLE, ignoreCase = true)) {
+                errors += "Entry '$key': handle '${McpServerStore.LOCAL_PHONE_HANDLE}' is reserved for Harmony's local on-device MCP server."
+                continue
+            }
+            if (!seenIds.add(id)) {
+                errors += "Entry '$key': duplicate server handle '$handle' (id '$id') collides with an earlier entry."
+                continue
+            }
 
             val url = entry.optString("url", "").trim()
                 .ifBlank { entry.optString("serverUrl", "").trim() }
@@ -657,18 +687,32 @@ object McpConfigImporter {
                 val headersObj = entry.optJSONObject("headers")
                 val customHeaders = linkedMapOf<String, String>()
                 var bearer = ""
+                var invalidHeaderFound = false
                 if (headersObj != null) {
                     val hk = headersObj.keys()
                     while (hk.hasNext()) {
                         val hName = hk.next()
                         val hVal = headersObj.optString(hName, "").trim()
                         if (hVal.isEmpty()) continue
+                        if (hName.any { it == '\r' || it == '\n' || it == '\u0000' } ||
+                            hVal.any { it == '\r' || it == '\n' || it == '\u0000' }
+                        ) {
+                            errors += "$handle: rejected header '$hName' containing illegal control characters (CR/LF/NUL)."
+                            invalidHeaderFound = true
+                            continue
+                        }
                         if (hName.equals("Authorization", ignoreCase = true) && hVal.startsWith("Bearer ", ignoreCase = true)) {
                             bearer = hVal.substring(7).trim()
-                        } else {
+                        } else if (McpServerStore.isSafeCustomHeader(hName, hVal)) {
                             customHeaders[hName.trim()] = hVal
+                        } else {
+                            errors += "$handle: rejected forbidden or malformed HTTP header '$hName'."
+                            invalidHeaderFound = true
                         }
                     }
+                }
+                if (invalidHeaderFound && customHeaders.isEmpty() && bearer.isEmpty()) {
+                    continue
                 }
                 val authMode = when {
                     bearer.isNotEmpty() -> McpAuthMode.BEARER
@@ -696,9 +740,9 @@ object McpConfigImporter {
 
             val cmd = entry.optString("command", "").trim()
             if (cmd.isNotEmpty()) {
-                val argsArr = entry.optJSONArray("args")
-                val argsList = buildList {
+                val rawArgs = buildList {
                     add(cmd)
+                    val argsArr = entry.optJSONArray("args")
                     if (argsArr != null) {
                         for (i in 0 until argsArr.length()) {
                             val a = argsArr.optString(i, "").trim()
@@ -706,9 +750,13 @@ object McpConfigImporter {
                         }
                     }
                 }
-                val fullCmd = argsList.joinToString(" ") { shellQuoteIfNeeded(it) }
+                if (rawArgs.any { token -> token.any { it == '\r' || it == '\n' || it == '\u0000' } }) {
+                    errors += "$handle: rejected stdio command/args containing control characters (CR/LF/NUL)."
+                    continue
+                }
+                val fullCmd = rawArgs.joinToString(" ") { shellQuoteIfNeeded(it) }
                 val port = suggestedPort++
-                val sg = "npx -y supergateway --stdio ${shellQuoteAlways(fullCmd)} --port $port --outputTransport streamableHttp"
+                val sg = "npx -y supergateway --stdio ${posixSingleQuote(fullCmd)} --port $port --outputTransport streamableHttp"
                 val mp = "uvx mcp-proxy --host 127.0.0.1 --port $port -- $fullCmd"
                 stdio += McpStdioBridgeSuggestion(
                     serverKey = key,
@@ -744,9 +792,15 @@ object McpConfigImporter {
         return parsed
     }
 
-    private fun shellQuoteIfNeeded(token: String): String =
-        if (token.any { it.isWhitespace() || it == '"' || it == '\'' }) shellQuoteAlways(token) else token
+    private val SAFE_UNQUOTED_SHELL_TOKEN_RE = Regex("^[A-Za-z0-9._/@:+-]+$")
 
-    private fun shellQuoteAlways(s: String): String =
-        "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    private fun shellQuoteIfNeeded(token: String): String =
+        if (SAFE_UNQUOTED_SHELL_TOKEN_RE.matches(token)) token else posixSingleQuote(token)
+
+    /**
+     * Strict POSIX single-quoting prevents ALL shell variable expansion (`$VAR`, `$(...)`),
+     * backtick command substitution (`` `...` ``), globbing, and history expansion in bash/zsh/sh.
+     */
+    private fun posixSingleQuote(s: String): String =
+        "'" + s.replace("'", "'\\''") + "'"
 }

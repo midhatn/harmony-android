@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Reviewer Instructions (App Access / Review Notes — `v3.0.0`)
+# Google Play Reviewer Instructions (App Access / Review Notes — `v3.0.1`)
 
-Copy and paste the text below into **Google Play Console -> App content -> App access -> Instructions** (and Release Review Notes for `v3.0.0`, `versionCode = 16`):
+Copy and paste the text below into **Google Play Console -> App content -> App access -> Instructions** (and Release Review Notes for `v3.0.1`, `versionCode = 17`):
 
 ---
 
@@ -10,14 +10,14 @@ NO LOGIN, ACCOUNT, OR SUBSCRIPTION REQUIRED.
 Harmony: Offline Private AI works completely without user accounts, sign-in, or cloud registration.
 
 === WORKS CLEANLY ON ANY GOOGLE TEST DEVICE (ZERO MULTI-GB DOWNLOAD REQUIRED) ===
-Full local All-In-One Day-1 neural weights (~39.4 GiB / 42.3 GB across 14 SHA-256-verified files: Core Qwen4 V6-B Brain 22.0 GiB + Ming-Image-0.2-Design Image Studio 16.1 GiB + Offline Voice Bundle 1.0 GiB + Tier-0 Reflex 0.8B & Waraqa Turath H=96 OCR Pro 0.4 GiB) target >= 12 GB RAM Qualcomm Snapdragon flagships (SM8850 Hexagon v81 live-silicon verified; Zero-Day Beta skeletons bundled for SM8845/SM8835 v81, SM8750 v79, and SM8950/SM8975 v85).
+Full local Day-1 Core neural weights (~23.4 GiB / 25.1 GB across 10 SHA-256-verified artifacts / 11 files: Core Qwen4 V6-B Brain 22.0 GiB + Offline Voice Bundle 1.0 GiB + Tier-0 Reflex 0.8B & Waraqa Turath H=96 OCR Pro 0.4 GiB; plus 16.05 GiB Ming-Image-0.2-Design Image Studio downloaded lazily on first use, ~39.4 GiB combined) target >= 12 GB RAM Qualcomm Snapdragon flagships (SM8850 Hexagon v81 live-silicon verified; Zero-Day Beta skeletons bundled for SM8845/SM8835 v81, SM8750 v79, and SM8950/SM8975 v85).
 Nothing downloads automatically in the background unless the user explicitly taps Download. So that reviewers and automated Pre-Launch Report devices (including 4–8 GB Pixels or emulators) can verify every flow immediately with zero crashes and 0 B model download:
 
 1. First-Launch Disclosure & Privacy Policy:
    - On launch, review the Welcome disclosure (offline-by-default AI, explicit opt-in consent prompts, AI accuracy & generated-image notice, independent non-affiliation, and clickable "Privacy Policy" button). Tap "Continue".
 
 2. Automatic Non-Crashing Hardware Compatibility Screen & 30-Second Demo:
-   - On < 12 GB RAM test phones/emulators (e.g., 8 GB Pixel devices), Harmony automatically detects physical RAM, displays a friendly "12 GB RAM Required" notice preventing accidental ~39.4 GiB OOM downloads, and places "Try Interactive Demo" directly as the primary button (with a secondary "Load a smaller custom model" link).
+   - On < 12 GB RAM test phones/emulators (e.g., 8 GB Pixel devices), Harmony automatically detects physical RAM, displays a friendly "12 GB RAM Required" notice preventing accidental ~23.4 GiB OOM downloads, and places "Try Interactive Demo" directly as the primary button (with a secondary "Load a smaller custom model" link).
    - On >= 12 GB phones without a supported Snapdragon NPU, Harmony displays a "CPU-Only Mode (Slower Replies)" notice and promotes "Preview demo first" above the download button.
    - Tap "Try Interactive Demo" (or "Preview demo first") to enter zero-download Offline Preview Mode immediately.
    - Send the pre-filled prompt ("What is 17 times 23? Show Harmony preview.") to verify:
@@ -34,7 +34,7 @@ Nothing downloads automatically in the background unless the user explicitly tap
 
 4. Dedicated Local API Hub, @me 11-Tool MCP Server & Models & Storage Inspection:
    - Open Drawer (≡) -> "API Hub" to inspect the local OpenAI-compatible server & `@me` 11-tool local MCP server (`4` core AI + `7` Play-safe explicit-confirmation phone tools) — disabled by default; defaults to USB loopback `127.0.0.1:8080/v1`; opt-in Local Wi-Fi / LAN mode enforces a locally generated 128-bit Bearer token + offline QR code + zero-`CAMERA` Play Services Code Scanner + 0 location permissions.
-   - Open Drawer (≡) -> "Models & Storage" to inspect the user-initiated All-In-One Day-1 suite (`~39.4 GiB` / `42.3 GB` Q4 across 14 files, including Core Brain `22.0 GiB`, MIT `Ming-Image-0.2-Design` `FP8_E4M3` `16.1 GiB`, Voice Bundle `1.0 GiB`, and Reflex/OCR Pro `0.4 GiB`) plus on-demand Pro packs — nothing downloads automatically unless the user explicitly taps Download.
+   - Open Drawer (≡) -> "Models & Storage" to inspect the user-initiated Day-1 Core suite (`~23.4 GiB` / `25.1 GB` Q4 across 10 artifacts: Core Brain `22.0 GiB`, Voice Bundle `1.0 GiB`, Reflex/OCR Pro `0.4 GiB`) plus on-demand `Ming-Image-0.2-Design` `FP8_E4M3` Image Studio (`16.05 GiB`) and Pro packs — nothing downloads automatically unless the user explicitly taps Download.
 
 5. In-App Local Data Deletion & Privacy Policy:
    - Drawer (≡) -> Settings -> Privacy, Permissions & Legal -> "Open Privacy Policy" and "Clear All Local Chats & Media".

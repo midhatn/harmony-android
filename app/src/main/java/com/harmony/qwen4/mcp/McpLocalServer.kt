@@ -9,6 +9,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -135,19 +136,45 @@ class McpLocalServerHandler(
     private val sessionTtlMs: Long = DEFAULT_SESSION_TTL_MS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val localControlConfirmCallback: (suspend (toolName: String, summary: String) -> Boolean)? = null,
+    private val onTaskCancel: ((taskId: String) -> Unit)? = null,
 ) {
+    private data class SessionRecord(
+        val lastSeenMs: Long,
+        val protocolVersion: String,
+    )
+
     private val sessionLock = Any()
-    // Bounded access-order LRU map (sessionId -> lastSeenMs) preventing unbounded growth
-    private val activeSessions = object : LinkedHashMap<String, Long>(maxActiveSessions.coerceAtLeast(4), 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+    // Bounded access-order LRU map (sessionId -> SessionRecord) preventing unbounded growth
+    private val activeSessions = object : LinkedHashMap<String, SessionRecord>(maxActiveSessions.coerceAtLeast(4), 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SessionRecord>?): Boolean =
             size > maxActiveSessions.coerceAtLeast(1)
     }
-    private val taskStates = java.util.concurrent.ConcurrentHashMap<String, McpTaskStatus>()
+    private val taskLock = Any()
+    private val taskStates = object : LinkedHashMap<String, McpTaskStatus>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, McpTaskStatus>?): Boolean {
+            if (size > MAX_TRACKED_TASKS) {
+                eldest?.key?.let { taskCancelActions.remove(it) }
+                return true
+            }
+            return false
+        }
+    }
+    private val taskCancelActions = HashMap<String, () -> Unit>()
     private val secureRandom = SecureRandom()
 
     fun registerTaskStatus(task: McpTaskStatus) {
         if (task.taskId.isNotBlank()) {
-            taskStates[task.taskId] = task
+            synchronized(taskLock) {
+                taskStates[task.taskId] = task
+            }
+        }
+    }
+
+    fun registerTaskCancelAction(taskId: String, cancelAction: () -> Unit) {
+        if (taskId.isNotBlank()) {
+            synchronized(taskLock) {
+                taskCancelActions[taskId] = cancelAction
+            }
         }
     }
 
@@ -184,25 +211,27 @@ class McpLocalServerHandler(
         activeSessions.containsKey(sessionId)
     }
 
-    private fun registerSession(sessionId: String) = synchronized(sessionLock) {
+    private fun registerSession(
+        sessionId: String,
+        protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_LATEST,
+    ) = synchronized(sessionLock) {
         val now = clockMs()
         pruneExpiredSessionsLocked(now)
-        activeSessions[sessionId] = now
+        activeSessions[sessionId] = SessionRecord(lastSeenMs = now, protocolVersion = protocolVersion)
     }
 
-    private fun touchSession(sessionId: String?) {
-        if (sessionId.isNullOrBlank()) return
-        synchronized(sessionLock) {
-            val now = clockMs()
-            pruneExpiredSessionsLocked(now)
-            if (activeSessions.containsKey(sessionId)) {
-                activeSessions[sessionId] = now
-            }
-        }
+    private fun touchActiveSession(sessionId: String): SessionRecord? = synchronized(sessionLock) {
+        val now = clockMs()
+        pruneExpiredSessionsLocked(now)
+        val existing = activeSessions[sessionId] ?: return@synchronized null
+        val updated = existing.copy(lastSeenMs = now)
+        activeSessions[sessionId] = updated
+        updated
     }
 
-    private fun removeSession(sessionId: String) = synchronized(sessionLock) {
-        activeSessions.remove(sessionId)
+    private fun removeSession(sessionId: String): Boolean = synchronized(sessionLock) {
+        pruneExpiredSessionsLocked(clockMs())
+        activeSessions.remove(sessionId) != null
     }
 
     private fun pruneExpiredSessionsLocked(nowMs: Long) {
@@ -210,7 +239,7 @@ class McpLocalServerHandler(
         val it = activeSessions.entries.iterator()
         while (it.hasNext()) {
             val entry = it.next()
-            if (nowMs - entry.value >= ttl) {
+            if (nowMs - entry.value.lastSeenMs >= ttl) {
                 it.remove()
             }
         }
@@ -460,14 +489,44 @@ class McpLocalServerHandler(
         ),
     )
 
-    suspend fun handleHttpRequest(
+    /**
+     * Validates HTTP framing headers, DNS-rebinding `Host`/`Origin` headers, endpoint path,
+     * HTTP method, Bearer authentication, and `Mcp-Session-Id` syntax **before** any request
+     * body is read from the socket (eliminating pre-auth OOM/allocation DoS).
+     *
+     * Returns `null` when the request is cleared to proceed, or an immediate error [McpHttpResponse].
+     */
+    fun validateRequestPreBody(
         method: String,
         path: String,
         headers: Map<String, String>,
-        body: String,
-    ): McpHttpResponse {
+    ): McpHttpResponse? {
         val cleanPath = path.substringBefore('?').trimEnd('/').ifBlank { "/" }
-        val normalizedHeaders = headers.entries.associate { (k, v) -> k.lowercase(Locale.ROOT) to v }
+        val normalizedHeaders = LinkedHashMap<String, String>(headers.size)
+        for ((k, v) in headers) {
+            val lowerK = k.lowercase(Locale.ROOT)
+            if (lowerK in SINGLE_VALUE_SECURITY_HEADERS && normalizedHeaders.containsKey(lowerK)) {
+                return McpHttpResponse(
+                    statusCode = 400,
+                    statusReason = "Bad Request",
+                    bodyBytes = JSONObject()
+                        .put("error", "Bad Request: duplicate '$k' header rejected")
+                        .toString()
+                        .toByteArray(Charsets.UTF_8),
+                )
+            }
+            normalizedHeaders[lowerK] = v
+        }
+        if (normalizedHeaders.containsKey("content-length") && normalizedHeaders.containsKey("transfer-encoding")) {
+            return McpHttpResponse(
+                statusCode = 400,
+                statusReason = "Bad Request",
+                bodyBytes = JSONObject()
+                    .put("error", "Bad Request: conflicting Content-Length and Transfer-Encoding headers rejected")
+                    .toString()
+                    .toByteArray(Charsets.UTF_8),
+            )
+        }
 
         // DNS-Rebinding Protection (MCP 2025-11-25 & 2026-07-28) enforced on ALL endpoints (including /health):
         // 1. Require non-empty Host header and validate against loopback (or private LAN IP/Tailnet when LAN mode is enabled).
@@ -497,19 +556,14 @@ class McpLocalServerHandler(
         }
 
         if (method.equals("GET", ignoreCase = true) && cleanPath == "/health") {
-            val health = JSONObject()
-                .put("status", "ok")
-                .put("service", "harmony-mcp")
-                .put("protocol_version", McpProtocolConstants.PROTOCOL_VERSION_LATEST)
-                .put("tools", advertisedTools().size)
-            return McpHttpResponse(200, "OK", bodyBytes = health.toString().toByteArray(Charsets.UTF_8))
+            return null
         }
 
         if (cleanPath != "/mcp") {
             return jsonErrorHttp(404, "Not Found", -32004, "Unknown endpoint '$cleanPath'; use POST /mcp")
         }
 
-        // Enforce Bearer token authentication whenever required or configured
+        // Enforce Bearer token authentication BEFORE reading request body
         val expectedToken = bearerTokenProvider().trim()
         val mustAuth = requireAuthProvider() || expectedToken.isNotEmpty()
         if (mustAuth) {
@@ -529,19 +583,70 @@ class McpLocalServerHandler(
             }
         }
 
-        if (method.equals("DELETE", ignoreCase = true)) {
-            val sid = normalizedHeaders[McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT)].orEmpty()
-            if (sid.isNotBlank()) removeSession(sid)
-            return McpHttpResponse(204, "No Content")
-        }
-
-        if (!method.equals("POST", ignoreCase = true)) {
+        if (!method.equals("POST", ignoreCase = true) && !method.equals("DELETE", ignoreCase = true)) {
             return McpHttpResponse(
                 statusCode = 405,
                 statusReason = "Method Not Allowed",
                 bodyBytes = JSONObject().put("error", "Method $method not allowed; use POST /mcp").toString().toByteArray(Charsets.UTF_8),
                 extraHeaders = mapOf("Allow" to "POST, DELETE"),
             )
+        }
+
+        val sessionKey = McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT)
+        if (normalizedHeaders.containsKey(sessionKey)) {
+            val rawSid = normalizedHeaders[sessionKey].orEmpty().trim()
+            if (!isValidSessionIdFormat(rawSid)) {
+                return McpHttpResponse(
+                    statusCode = 400,
+                    statusReason = "Bad Request",
+                    bodyBytes = JSONObject()
+                        .put("error", "Bad Request: invalid Mcp-Session-Id header syntax")
+                        .toString()
+                        .toByteArray(Charsets.UTF_8),
+                )
+            }
+        }
+        return null
+    }
+
+    suspend fun handleHttpRequest(
+        method: String,
+        path: String,
+        headers: Map<String, String>,
+        body: String,
+    ): McpHttpResponse {
+        validateRequestPreBody(method, path, headers)?.let { return it }
+
+        val cleanPath = path.substringBefore('?').trimEnd('/').ifBlank { "/" }
+        val normalizedHeaders = headers.entries.associate { (k, v) -> k.lowercase(Locale.ROOT) to v }
+
+        if (method.equals("GET", ignoreCase = true) && cleanPath == "/health") {
+            val health = JSONObject()
+                .put("status", "ok")
+                .put("service", "harmony-mcp")
+                .put("protocol_version", McpProtocolConstants.PROTOCOL_VERSION_LATEST)
+                .put("tools", advertisedTools().size)
+            return McpHttpResponse(200, "OK", bodyBytes = health.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val sessionKey = McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT)
+        val hasSessionHeader = normalizedHeaders.containsKey(sessionKey)
+        val incomingSessionId = normalizedHeaders[sessionKey]?.trim()
+
+        if (method.equals("DELETE", ignoreCase = true)) {
+            if (!hasSessionHeader || incomingSessionId.isNullOrEmpty()) {
+                return McpHttpResponse(
+                    statusCode = 400,
+                    statusReason = "Bad Request",
+                    bodyBytes = JSONObject().put("error", "Missing Mcp-Session-Id header for DELETE /mcp").toString().toByteArray(Charsets.UTF_8),
+                )
+            }
+            val existed = removeSession(incomingSessionId)
+            return if (existed) {
+                McpHttpResponse(204, "No Content")
+            } else {
+                jsonErrorHttp(404, "Not Found", -32001, "Unknown, expired, or already revoked MCP session")
+            }
         }
 
         val reqObj = runCatching { JSONObject(body) }.getOrElse {
@@ -562,22 +667,34 @@ class McpLocalServerHandler(
         val accept = normalizedHeaders["accept"].orEmpty().lowercase(Locale.ROOT)
         val preferSse = accept.contains(McpProtocolConstants.CONTENT_TYPE_SSE) &&
             !accept.contains(McpProtocolConstants.CONTENT_TYPE_JSON)
-        val incomingSessionId = normalizedHeaders[McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT)]?.trim()
-        touchSession(incomingSessionId)
+
+        // Enforce strict MCP session lifecycle: any non-initialize request carrying Mcp-Session-Id
+        // MUST reference an active, non-expired, non-revoked session (otherwise HTTP 404 Not Found).
+        var negotiatedProtocolVersion = McpProtocolConstants.PROTOCOL_VERSION_LATEST
+        if (rpcMethod != "initialize" && hasSessionHeader) {
+            val sid = incomingSessionId.orEmpty()
+            val activeRecord = touchActiveSession(sid)
+                ?: return jsonErrorHttp(
+                    404,
+                    "Not Found",
+                    -32001,
+                    "MCP session not found, expired, or revoked; call initialize to start a new session",
+                )
+            negotiatedProtocolVersion = activeRecord.protocolVersion
+        }
 
         // JSON-RPC notifications (no id)
         if (!hasId) {
             return McpHttpResponse(
                 statusCode = 202,
                 statusReason = "Accepted",
-                extraHeaders = buildSessionHeaders(incomingSessionId),
+                extraHeaders = buildSessionHeaders(incomingSessionId, negotiatedProtocolVersion),
             )
         }
 
         return when (rpcMethod) {
             "initialize" -> {
                 val sid = generateSessionId()
-                registerSession(sid)
                 val clientProto = params.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_LATEST)
                 val negotiated = when (clientProto) {
                     McpProtocolConstants.PROTOCOL_VERSION_2026 -> McpProtocolConstants.PROTOCOL_VERSION_2026
@@ -585,6 +702,7 @@ class McpLocalServerHandler(
                     McpProtocolConstants.PROTOCOL_VERSION_COMPAT -> McpProtocolConstants.PROTOCOL_VERSION_COMPAT
                     else -> McpProtocolConstants.PROTOCOL_VERSION_LATEST
                 }
+                registerSession(sid, negotiated)
                 val result = JSONObject().apply {
                     put("protocolVersion", negotiated)
                     put(
@@ -608,6 +726,7 @@ class McpLocalServerHandler(
                     result = result,
                     preferSse = preferSse,
                     sessionId = sid,
+                    protocolVersion = negotiated,
                 )
             }
 
@@ -616,6 +735,7 @@ class McpLocalServerHandler(
                 result = JSONObject(),
                 preferSse = preferSse,
                 sessionId = incomingSessionId,
+                protocolVersion = negotiatedProtocolVersion,
             )
 
             "tools/list" -> {
@@ -626,6 +746,7 @@ class McpLocalServerHandler(
                     result = JSONObject().put("tools", arr),
                     preferSse = preferSse,
                     sessionId = incomingSessionId,
+                    protocolVersion = negotiatedProtocolVersion,
                 )
             }
 
@@ -638,6 +759,7 @@ class McpLocalServerHandler(
                     result = toolResult.toJson(),
                     preferSse = preferSse,
                     sessionId = incomingSessionId,
+                    protocolVersion = negotiatedProtocolVersion,
                 )
             }
 
@@ -649,6 +771,7 @@ class McpLocalServerHandler(
                     result = JSONObject().put("resources", arr),
                     preferSse = preferSse,
                     sessionId = incomingSessionId,
+                    protocolVersion = negotiatedProtocolVersion,
                 )
             }
 
@@ -665,6 +788,7 @@ class McpLocalServerHandler(
                         result = JSONObject().put("contents", JSONArray().put(item)),
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 } else {
                     jsonRpcResponse(
@@ -674,6 +798,7 @@ class McpLocalServerHandler(
                         errorMessage = "Resource not found: $uri",
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 }
             }
@@ -686,6 +811,7 @@ class McpLocalServerHandler(
                     result = JSONObject().put("prompts", arr),
                     preferSse = preferSse,
                     sessionId = incomingSessionId,
+                    protocolVersion = negotiatedProtocolVersion,
                 )
             }
 
@@ -711,6 +837,7 @@ class McpLocalServerHandler(
                             .put("messages", JSONArray().put(promptMsg.toJson())),
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 } else {
                     jsonRpcResponse(
@@ -720,19 +847,21 @@ class McpLocalServerHandler(
                         errorMessage = "Unknown prompt: $pName",
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 }
             }
 
             "tasks/get" -> {
                 val taskId = params.optString("taskId", "").trim()
-                val task = taskStates[taskId]
+                val task = synchronized(taskLock) { taskStates[taskId] }
                 if (task != null) {
                     jsonRpcResponse(
                         id = rpcId,
                         result = task.toJson(),
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 } else {
                     jsonRpcResponse(
@@ -742,21 +871,30 @@ class McpLocalServerHandler(
                         errorMessage = "Task not found: $taskId",
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 }
             }
 
             "tasks/cancel" -> {
                 val taskId = params.optString("taskId", "").trim()
-                val existing = taskStates[taskId]
-                if (existing != null) {
-                    val cancelled = existing.copy(status = "cancelled", statusMessage = "Cancelled by MCP client")
-                    taskStates[taskId] = cancelled
+                var cancelAction: (() -> Unit)? = null
+                val cancelled = synchronized(taskLock) {
+                    val existing = taskStates[taskId] ?: return@synchronized null
+                    cancelAction = taskCancelActions.remove(taskId)
+                    val updated = existing.copy(status = "cancelled", statusMessage = "Cancelled by MCP client")
+                    taskStates[taskId] = updated
+                    updated
+                }
+                if (cancelled != null) {
+                    runCatching { cancelAction?.invoke() }
+                    runCatching { onTaskCancel?.invoke(taskId) }
                     jsonRpcResponse(
                         id = rpcId,
                         result = cancelled.toJson(),
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 } else {
                     jsonRpcResponse(
@@ -766,6 +904,7 @@ class McpLocalServerHandler(
                         errorMessage = "Task not found: $taskId",
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
                     )
                 }
             }
@@ -777,6 +916,7 @@ class McpLocalServerHandler(
                 errorMessage = "Method not found: $rpcMethod",
                 preferSse = preferSse,
                 sessionId = incomingSessionId,
+                protocolVersion = negotiatedProtocolVersion,
             )
         }
     }
@@ -975,6 +1115,7 @@ class McpLocalServerHandler(
         errorMessage: String = "",
         preferSse: Boolean,
         sessionId: String?,
+        protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_LATEST,
     ): McpHttpResponse {
         val envelope = JSONObject().apply {
             put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
@@ -985,7 +1126,7 @@ class McpLocalServerHandler(
                 put("error", JSONObject().put("code", errorCode).put("message", errorMessage))
             }
         }
-        val extra = buildSessionHeaders(sessionId)
+        val extra = buildSessionHeaders(sessionId, protocolVersion)
         return if (preferSse) {
             val ssePayload = "event: message\ndata: ${envelope}\n\n"
             McpHttpResponse(
@@ -1017,8 +1158,11 @@ class McpLocalServerHandler(
         )
     }
 
-    private fun buildSessionHeaders(sessionId: String?): Map<String, String> = buildMap {
-        put(McpProtocolConstants.HEADER_PROTOCOL_VERSION, McpProtocolConstants.PROTOCOL_VERSION_LATEST)
+    private fun buildSessionHeaders(
+        sessionId: String?,
+        protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_LATEST,
+    ): Map<String, String> = buildMap {
+        put(McpProtocolConstants.HEADER_PROTOCOL_VERSION, protocolVersion.ifBlank { McpProtocolConstants.PROTOCOL_VERSION_LATEST })
         if (!sessionId.isNullOrBlank()) {
             put(McpProtocolConstants.HEADER_SESSION_ID, sessionId)
         }
@@ -1032,7 +1176,17 @@ class McpLocalServerHandler(
 
     companion object {
         const val MAX_ACTIVE_SESSIONS = 64
+        const val MAX_TRACKED_TASKS = 256
+        const val MAX_SESSION_ID_LENGTH = 128
         const val DEFAULT_SESSION_TTL_MS = 30L * 60L * 1000L // 30 minutes
+        private val SINGLE_VALUE_SECURITY_HEADERS = setOf(
+            "host",
+            "origin",
+            "authorization",
+            "content-length",
+            "transfer-encoding",
+            McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT),
+        )
         const val TOOL_HARMONY_CHAT = "harmony_chat"
         const val TOOL_HARMONY_OCR_ARABIC = "harmony_ocr_arabic"
         const val TOOL_HARMONY_GENERATE_IMAGE = "harmony_generate_image"
@@ -1070,9 +1224,10 @@ class McpLocalServerHandler(
 
         private val SECRET_REDACT_PATTERNS: List<Pair<Regex, String>> = listOf(
             Regex("""\bhrm_[A-Za-z0-9]{16,}\b""") to "[REDACTED_HARMONY_KEY]",
-            Regex("""(?i)\bBearer\s+[A-Za-z0-9._\-]{12,}\b""") to "Bearer [REDACTED]",
-            Regex("""\b(?:sk|hf|ghp|gho|AIza|xoxb|xoxp)[A-Za-z0-9_\-]{12,}\b""") to "[REDACTED_SECRET]",
+            Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b""") to "Bearer [REDACTED]",
+            Regex("""\b(?:sk-proj-|sk-|hf_|ghp_|gho_|github_pat_|AIza|AKIA|xox[baprs]-|tvly-|hmcp_)[A-Za-z0-9_\-]{12,}\b""") to "[REDACTED_SECRET]",
             Regex("""(?i)(password|passcode|otp|pin|secret|token)\s*[:=]\s*\S+""") to "$1=[REDACTED]",
+            Regex("""(?i)\b(?:verification|security|login|auth|one[- ]time|2fa|otp)\s+(?:code|pin|number)(?:\s+is)?\s*[:#-]?\s*\d{4,8}\b""") to "[REDACTED_OTP]",
         )
 
         fun redactSecrets(input: String): String {
@@ -1080,7 +1235,19 @@ class McpLocalServerHandler(
             for ((re, repl) in SECRET_REDACT_PATTERNS) {
                 out = re.replace(out, repl)
             }
-            return out
+            return McpAuditLogger.scrubSecretsInString(out)
+        }
+
+        /**
+         * Validates `Mcp-Session-Id` syntax per MCP Streamable HTTP spec:
+         * strictly visible ASCII (`0x21..0x7E`), length `1..128` (zero whitespace/CR/LF/control chars).
+         */
+        fun isValidSessionIdFormat(sessionId: String): Boolean {
+            if (sessionId.isEmpty() || sessionId.length > MAX_SESSION_ID_LENGTH) return false
+            for (ch in sessionId) {
+                if (ch.code !in 0x21..0x7E) return false
+            }
+            return true
         }
 
         fun isSafePhoneLaunchUrl(rawUrl: String): Boolean {
@@ -1130,6 +1297,7 @@ class McpLocalHttpServer(
     private val handler: McpLocalServerHandler,
 ) {
     private val lock = Any()
+    private val connectionSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
@@ -1174,8 +1342,31 @@ class McpLocalHttpServer(
                 } catch (_: Throwable) {
                     break
                 }
+                if (!connectionSemaphore.tryAcquire()) {
+                    runCatching {
+                        client.use { sock ->
+                            sock.soTimeout = 2_000
+                            writeHttpResponse(
+                                sock.getOutputStream(),
+                                McpHttpResponse(
+                                    statusCode = 503,
+                                    statusReason = "Service Unavailable",
+                                    bodyBytes = JSONObject()
+                                        .put("error", "Too many concurrent MCP connections")
+                                        .toString()
+                                        .toByteArray(Charsets.UTF_8),
+                                ),
+                            )
+                        }
+                    }
+                    continue
+                }
                 srvScope.launch {
-                    handleConnection(client)
+                    try {
+                        handleConnection(client)
+                    } finally {
+                        connectionSemaphore.release()
+                    }
                 }
             }
         }
@@ -1224,8 +1415,9 @@ class McpLocalHttpServer(
             val path = parts[1]
 
             val headers = linkedMapOf<String, String>()
+            val seenSingleHeaders = hashSetOf<String>()
             var headerCount = 0
-            var sawHostHeader = false
+            var totalHeaderBytes = requestLine.length
             var sawHeaderTerminator = false
             while (headerCount < MAX_HEADERS) {
                 val line = try {
@@ -1245,26 +1437,45 @@ class McpLocalHttpServer(
                     sawHeaderTerminator = true
                     break
                 }
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    val k = line.substring(0, colon).trim()
-                    val v = line.substring(colon + 1).trim()
-                    if (k.equals("Host", ignoreCase = true)) {
-                        if (sawHostHeader) {
-                            writeHttpResponse(
-                                output,
-                                McpHttpResponse(
-                                    400,
-                                    "Bad Request",
-                                    bodyBytes = JSONObject().put("error", "Duplicate Host header rejected").toString().toByteArray(Charsets.UTF_8),
-                                ),
-                            )
-                            return
-                        }
-                        sawHostHeader = true
-                    }
-                    headers[k] = v
+                totalHeaderBytes += line.length + 2
+                if (totalHeaderBytes > MAX_TOTAL_HEADER_BYTES) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            431,
+                            "Request Header Fields Too Large",
+                            bodyBytes = JSONObject().put("error", "Total HTTP headers exceed $MAX_TOTAL_HEADER_BYTES byte cap").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
                 }
+                val colon = line.indexOf(':')
+                if (colon <= 0) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            400,
+                            "Bad Request",
+                            bodyBytes = JSONObject().put("error", "Malformed HTTP header line").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
+                }
+                val k = line.substring(0, colon).trim()
+                val v = line.substring(colon + 1).trim()
+                val lowerK = k.lowercase(Locale.ROOT)
+                if (lowerK in SINGLE_VALUE_HTTP_HEADERS && !seenSingleHeaders.add(lowerK)) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            400,
+                            "Bad Request",
+                            bodyBytes = JSONObject().put("error", "Duplicate $k header rejected").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
+                }
+                headers[k] = v
                 headerCount++
             }
             if (!sawHeaderTerminator && headerCount >= MAX_HEADERS) {
@@ -1279,9 +1490,18 @@ class McpLocalHttpServer(
                 return
             }
 
-            val transferEncoding = headers.entries
+            // Enforce Host, Origin, path, method, Bearer auth, and header hygiene BEFORE reading any body bytes!
+            handler.validateRequestPreBody(method = method, path = path, headers = headers)?.let { preAuthErr ->
+                writeHttpResponse(output, preAuthErr)
+                return
+            }
+
+            val transferEncodingEntry = headers.entries
                 .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
-                ?.value.orEmpty().lowercase(Locale.ROOT)
+            val contentLengthEntry = headers.entries
+                .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
+
+            val transferEncoding = transferEncodingEntry?.value.orEmpty().lowercase(Locale.ROOT)
 
             val bodyBytes = if (transferEncoding.contains("chunked")) {
                 try {
@@ -1292,7 +1512,7 @@ class McpLocalHttpServer(
                         McpHttpResponse(
                             413,
                             "Payload Too Large",
-                            bodyBytes = """{"error":"${e.message}"}""".toByteArray(Charsets.UTF_8),
+                            bodyBytes = JSONObject().put("error", e.message ?: "Chunked payload too large").toString().toByteArray(Charsets.UTF_8),
                         ),
                     )
                     return
@@ -1300,21 +1520,32 @@ class McpLocalHttpServer(
                     writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
                     return
                 }
-            } else {
-                val contentLength = headers.entries
-                    .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-                    ?.value?.trim()?.toIntOrNull() ?: 0
-                if (contentLength < 0 || contentLength > MAX_REQUEST_BODY_BYTES) {
+            } else if (contentLengthEntry != null) {
+                val rawCl = contentLengthEntry.value.trim()
+                if (rawCl.isEmpty() || !rawCl.all { it in '0'..'9' }) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            400,
+                            "Bad Request",
+                            bodyBytes = JSONObject().put("error", "Invalid Content-Length header").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
+                }
+                val contentLengthLong = rawCl.toLongOrNull()
+                if (contentLengthLong == null || contentLengthLong > MAX_REQUEST_BODY_BYTES.toLong()) {
                     writeHttpResponse(
                         output,
                         McpHttpResponse(
                             413,
                             "Payload Too Large",
-                            bodyBytes = """{"error":"Request exceeds $MAX_REQUEST_BODY_BYTES byte cap"}""".toByteArray(Charsets.UTF_8),
+                            bodyBytes = JSONObject().put("error", "Request exceeds $MAX_REQUEST_BODY_BYTES byte cap").toString().toByteArray(Charsets.UTF_8),
                         ),
                     )
                     return
                 }
+                val contentLength = contentLengthLong.toInt()
                 if (contentLength > 0) {
                     readExactBytes(input, contentLength) ?: run {
                         writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
@@ -1323,6 +1554,8 @@ class McpLocalHttpServer(
                 } else {
                     ByteArray(0)
                 }
+            } else {
+                ByteArray(0)
             }
 
             val resp = handler.handleHttpRequest(
@@ -1356,14 +1589,21 @@ class McpLocalHttpServer(
 
     private class ChunkPayloadTooLargeException(message: String) : IOException(message)
 
-    private fun readChunkedBody(input: InputStream, maxBytes: Int): ByteArray {
+    internal fun readChunkedBody(input: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
+        val scratch = ByteArray(STREAM_BUFFER_BYTES)
         while (true) {
             val sizeLine = readAsciiLine(input) ?: throw IOException("Unexpected EOF in chunked body")
             val hexPart = sizeLine.substringBefore(';').trim()
-            val chunkSize = hexPart.toIntOrNull(16) ?: throw IOException("Invalid chunk size '$hexPart'")
-            if (chunkSize < 0) throw IOException("Negative chunk size")
-            if (chunkSize == 0) {
+            if (hexPart.isEmpty() || !hexPart.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                throw IOException("Invalid chunk size '$hexPart'")
+            }
+            if (hexPart.length > 15) {
+                throw ChunkPayloadTooLargeException("Chunked request exceeds $maxBytes byte cap")
+            }
+            val chunkSizeLong = hexPart.toLongOrNull(16) ?: throw IOException("Invalid chunk size '$hexPart'")
+            if (chunkSizeLong < 0L) throw IOException("Negative chunk size")
+            if (chunkSizeLong == 0L) {
                 // Consume optional trailer headers until terminating blank line
                 var trailers = 0
                 while (trailers < MAX_HEADERS) {
@@ -1373,11 +1613,18 @@ class McpLocalHttpServer(
                 }
                 break
             }
-            if (out.size() + chunkSize > maxBytes) {
+            // Overflow-safe subtraction in Long prevents Int32 wraparound (e.g. out.size()=1 + 0x7fffffff -> -2^31)
+            val remainingAllowed = (maxBytes - out.size()).toLong()
+            if (chunkSizeLong > remainingAllowed) {
                 throw ChunkPayloadTooLargeException("Chunked request exceeds $maxBytes byte cap")
             }
-            val chunk = readExactBytes(input, chunkSize) ?: throw IOException("Truncated chunk data")
-            out.write(chunk)
+            var remaining = chunkSizeLong.toInt()
+            while (remaining > 0) {
+                val n = input.read(scratch, 0, minOf(remaining, scratch.size))
+                if (n <= 0) throw IOException("Truncated chunk data")
+                out.write(scratch, 0, n)
+                remaining -= n
+            }
             // Consume CRLF following chunk data
             val crlf = readAsciiLine(input) ?: throw IOException("Missing CRLF after chunk")
             if (crlf.isNotEmpty()) throw IOException("Unexpected bytes after chunk data")
@@ -1386,14 +1633,16 @@ class McpLocalHttpServer(
     }
 
     private fun readExactBytes(input: InputStream, count: Int): ByteArray? {
-        val buf = ByteArray(count)
-        var off = 0
-        while (off < count) {
-            val n = input.read(buf, off, count - off)
+        val out = ByteArrayOutputStream(minOf(count, STREAM_BUFFER_BYTES))
+        val scratch = ByteArray(minOf(count, STREAM_BUFFER_BYTES))
+        var remaining = count
+        while (remaining > 0) {
+            val n = input.read(scratch, 0, minOf(remaining, scratch.size))
             if (n <= 0) return null
-            off += n
+            out.write(scratch, 0, n)
+            remaining -= n
         }
-        return buf
+        return out.toByteArray()
     }
 
     private fun writeHttpResponse(output: OutputStream, resp: McpHttpResponse) {
@@ -1415,8 +1664,19 @@ class McpLocalHttpServer(
 
     companion object {
         private const val SOCKET_TIMEOUT_MS = 30_000
+        private const val MAX_CONCURRENT_CONNECTIONS = 16
         private const val MAX_HEADERS = 64
         private const val MAX_HEADER_LINE_BYTES = 8192
+        private const val MAX_TOTAL_HEADER_BYTES = 32_768
+        private const val STREAM_BUFFER_BYTES = 8192
         private const val MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB max (supports base64 OCR images)
+        private val SINGLE_VALUE_HTTP_HEADERS = setOf(
+            "host",
+            "origin",
+            "authorization",
+            "content-length",
+            "transfer-encoding",
+            McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT),
+        )
     }
 }

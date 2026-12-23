@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <data-extraction-rules>
-    <!-- Exclude ALL local app data from Android Cloud Backup and Device-to-Device transfer -->
+    <!--
+        Exclude ALL local app data across every Android storage domain from Cloud Backup and
+        Android 12+ Device-to-Device transfer (including chat media, harmony_noca_agents.db,
+        mcp_audit.jsonl, harmony_lsc.log, ai_flag_reports.json, harmony_mcp_servers.xml,
+        and multi-GB BYOM models).
+    -->
     <cloud-backup>
         <exclude domain="root" path="." />
         <exclude domain="database" path="." />

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Store Launch Checklist & First-Time Personal Account Walkthrough (`v3.0.0`)
+# Google Play Store Launch Checklist & First-Time Personal Account Walkthrough (`v3.0.1`)
 
-Complete step-by-step guide for publishing **`com.harmony.qwen4` (`v3.0.0`, `versionCode = 16`)** from a newly verified **personal Google Play Developer account** through **Closed Testing (`12 testers x 14 consecutive days`)** to **Production**.
+Complete step-by-step guide for publishing **`com.harmony.qwen4` (`v3.0.1`, `versionCode = 17`)** from a newly verified **personal Google Play Developer account** through **Closed Testing (`12 testers x 14 consecutive days`)** to **Production**.
 
 ---
 
@@ -48,10 +48,10 @@ Complete every section **before** sending your Closed Testing release for review
 - [ ] **Advertising ID:** Select **No** (zero ad or tracking SDKs).
 - [ ] **Foreground Service Permissions (`specialUse`):** Paste the exact justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and attach the 45–60s continuous screen recording showing **API Hub -> Start Local Engine -> Ongoing Notification -> 1-tap Stop**.
 - [ ] **AI-Generated Content Declaration:** Confirm on-device `ContentSafetyFilter`, first-launch disclosure, per-message & per-image Flag & Hide (`FlagOutputDialog`), local-only open-weight downloads, and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
-- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `< 12 GB` RAM devices (`< 12,288 MB`) per `play-store/DEVICE_CATALOG_TARGETING.md`.
+- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `<= 8 GB` / `<= 10 GB` RAM devices (`< 10,000 MiB` / `~10,486 MB` kernel-reported RAM — not `< 12,288 MB`, so real `12 GB` flagships reporting `~10.5–11.8 GiB` stay eligible) per `play-store/DEVICE_CATALOG_TARGETING.md`.
 
 ### Step D — Complete Main Store Listing (EN + AR) & Visual Assets
-- [ ] **English (`en-US`) & Arabic (`ar`) Copy:** Paste Title, Short Description, Full Description, and What's New (`v3.0.0`) verbatim from `play-store/STORE_LISTING.md`.
+- [ ] **English (`en-US`) & Arabic (`ar`) Copy:** Paste Title, Short Description, Full Description, and What's New (`v3.0.1`) verbatim from `play-store/STORE_LISTING.md`.
 - [ ] **App Icon:** `512 x 512 px` 32-bit PNG (max 1 MB).
 - [ ] **Feature Graphic:** `1024 x 500 px` PNG or JPEG (max 15 MB).
 - [ ] **Phone Screenshots (minimum 2 required by Play; recommended 6–8, 16:9 or 9:16, min 320 px, max 3840 px):**
@@ -68,7 +68,7 @@ Complete every section **before** sending your Closed Testing release for review
 > **CRITICAL FOR PERSONAL ACCOUNTS:** Google Play's mandatory tester countdown ONLY counts **Closed Testing** (NOT Internal Testing!). Do not confuse the two tracks.
 1. Go to **Test and release -> Testing -> Closed testing** -> click **Manage track** on the default **Alpha / Closed testing** track (or create a closed track).
 2. Under **Countries / regions**, select the countries where your testers live (or all supported countries).
-3. Under **Releases -> Create new release**, upload `app-play-release.aab` (`v3.0.0`, `versionCode = 16`), paste the `v3.0.0` What's New notes (EN + AR), click **Next -> Save -> Send changes for review**.
+3. Under **Releases -> Create new release**, upload `app-play-release.aab` (`v3.0.1`, `versionCode = 17`), paste the `v3.0.1` What's New notes (EN + AR), click **Next -> Save -> Send changes for review**.
 4. Wait for Google Play review of the Closed Testing release (typically 1–3 days for a first-time personal account).
 
 ### Step F — Complete the Exact **12 Testers x 14 Consecutive Days** Rule

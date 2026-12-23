@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
@@ -33,6 +34,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +71,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -79,8 +84,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -91,6 +98,7 @@ import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.OfflineSpeechPolicy
 import com.harmony.qwen4.data.TtsVoiceQualityMode
+import com.harmony.qwen4.models.LocalModelFile
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -236,7 +244,7 @@ fun LiveVoiceDialog(
             }.onFailure {
                 isListening = false
                 autoListen = false
-                onToast("Could not start voice input")
+                onToast(if (isArabic) "تعذّر بدء الإدخال الصوتي" else "Could not start voice input")
             }
         },
         onToast = onToast,
@@ -245,7 +253,13 @@ fun LiveVoiceDialog(
 
     val launchListening: () -> Unit = {
         if (!voiceAvailable) {
-            onToast("On-device speech recognition is unavailable on this device")
+            onToast(
+                if (isArabic) {
+                    "التعرف على الكلام على الجهاز غير متاح على هذا الجهاز"
+                } else {
+                    "On-device speech recognition is unavailable on this device"
+                },
+            )
         } else {
             liveVoiceGate.requestVoiceLaunch()
         }
@@ -288,7 +302,7 @@ fun LiveVoiceDialog(
         }.onFailure {
             pendingCameraPath?.let { p -> runCatching { File(p).delete() } }
             pendingCameraPath = null
-            onToast("Camera unavailable on this device")
+            onToast(if (isArabic) "الكاميرا غير متاحة على هذا الجهاز" else "Camera unavailable on this device")
         }
     }
 
@@ -379,19 +393,43 @@ fun LiveVoiceDialog(
         LiveOrbState.SPEAKING -> strings.liveStatusSpeaking
     }
 
+    val closeLiveVoiceNow: () -> Unit = {
+        vm.stopFullDuplexLiveVoice()
+        vm.releaseAudioNativeSession()
+        vm.stopSpeaking()
+        if (state.isGenerating) vm.abortGeneration()
+        onDismiss()
+    }
+    val fontScale = LocalDensity.current.fontScale
+    val showLegacyOdePill = remember(state.localFiles) {
+        shouldShowLegacyOdeStepChip(state.localFiles)
+    }
+
     Dialog(
-        onDismissRequest = {
-            vm.stopFullDuplexLiveVoice()
-            vm.releaseAudioNativeSession()
-            vm.stopSpeaking()
-            if (state.isGenerating) vm.abortGeneration()
-            onDismiss()
-        },
+        onDismissRequest = closeLiveVoiceNow,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
+            dismissOnBackPress = true,
         ),
     ) {
+        // Explicit BackHandler guarantees Android system Back stops FullDuplexVoiceSession & dismisses cleanly even in Landscape!
+        BackHandler(enabled = true) {
+            closeLiveVoiceNow()
+        }
+
+        // Enforce crisp light status/nav icons over AMOLED #000000 even when the app theme is Light Mode!
+        val dialogView = LocalView.current
+        SideEffect {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window
+            if (window != null) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                insetsController.isAppearanceLightStatusBars = false
+                insetsController.isAppearanceLightNavigationBars = false
+            }
+        }
+
         Surface(
             color = Color(0xFF000000),
             modifier = Modifier.fillMaxSize(),
@@ -399,11 +437,14 @@ fun LiveVoiceDialog(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .safeDrawingPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // Top Bar: Row 1 = Harmony Live + Offline badge + CC button; Row 2 = horizontally scrollable secondary pills
+                // Top Bar: Row 1 = Harmony Live + Offline badge (hidden inline at >=1.5x font scale) + 48dp CC button;
+                // Row 2 = horizontally scrollable secondary pills so title NEVER crushes at 100%-200% scale in EN or AR!
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -430,10 +471,11 @@ fun LiveVoiceDialog(
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color(0xFFF8FAFC),
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (!liveVoiceGate.usingSystemFallback || state.isIncognito) {
+                            if (fontScale < 1.45f && (!liveVoiceGate.usingSystemFallback || state.isIncognito)) {
                                 Surface(
                                     color = Color(0xFF14171F),
                                     shape = RoundedCornerShape(50),
@@ -442,7 +484,7 @@ fun LiveVoiceDialog(
                                     Text(
                                         text = strings.offlineBadge,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF94A3B8),
+                                        color = Color(0xFFCBD5E1),
                                         maxLines = 1,
                                         softWrap = false,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -451,25 +493,25 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Live Captions toggle (CC)
+                        // Live Captions toggle (CC) — >= 48dp WCAG 2.2 touch target
                         Surface(
                             color = if (showCaptions) Color(0xFF1E293B) else Color(0xFF14171F),
                             shape = CircleShape,
                             border = BorderStroke(
                                 1.dp,
-                                if (showCaptions) Color(0xFF38BDF8).copy(alpha = 0.55f) else Color(0xFF242834),
+                                if (showCaptions) Color(0xFF38BDF8).copy(alpha = 0.65f) else Color(0xFF3B4254),
                             ),
                             onClick = { showCaptions = !showCaptions },
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
-                                modifier = Modifier.size(40.dp),
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.ClosedCaption,
-                                    contentDescription = if (showCaptions) "Hide captions" else "Show captions",
-                                    tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF64748B),
-                                    modifier = Modifier.size(18.dp),
+                                    contentDescription = if (showCaptions) strings.hideCaptionsDesc else strings.showCaptionsDesc,
+                                    tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
@@ -483,16 +525,34 @@ fun LiveVoiceDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (fontScale >= 1.45f && (!liveVoiceGate.usingSystemFallback || state.isIncognito)) {
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                            ) {
+                                Text(
+                                    text = strings.offlineBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFCBD5E1),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                         // Import Audio / Voice Note (SAF audio/* — zero RECORD_AUDIO permission!)
                         Surface(
                             color = Color(0xFF14171F),
                             shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
                             onClick = {
                                 runCatching {
                                     liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
                                 }.onFailure {
-                                    onToast("Audio picker unavailable on this device")
+                                    onToast(
+                                        if (isArabic) "منتقي الملفات الصوتية غير متاح على هذا الجهاز" else "Audio picker unavailable on this device",
+                                    )
                                 }
                             },
                         ) {
@@ -511,14 +571,14 @@ fun LiveVoiceDialog(
                         Surface(
                             color = Color(0xFF14171F),
                             shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
                             onClick = {
                                 val next = vm.cycleNeuralVoicePreset()
                                 onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
                             },
                         ) {
                             Text(
-                                text = state.neuralVoicePreset.shortPill,
+                                text = isolateLtr(state.neuralVoicePreset.shortPill),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color(0xFF6EE7B7),
@@ -528,48 +588,50 @@ fun LiveVoiceDialog(
                             )
                         }
 
-                        // Conversational 10-step Sway vs Studio 16-step quality pill
-                        val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
-                        Surface(
-                            color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF242834),
-                            ),
-                            onClick = {
-                                val next = if (isStudioMode) {
-                                    TtsVoiceQualityMode.CONVERSATIONAL_10
-                                } else {
-                                    TtsVoiceQualityMode.STUDIO_16
-                                }
-                                vm.setTtsVoiceQualityMode(next)
-                                onToast(
-                                    if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
-                                    else aw.voiceQualityConversational,
+                        // Legacy SILMA ODE step pill shown ONLY when a legacy SILMA pack is installed without Audar-TTS
+                        if (showLegacyOdePill) {
+                            val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
+                            Surface(
+                                color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF3B4254),
+                                ),
+                                onClick = {
+                                    val next = if (isStudioMode) {
+                                        TtsVoiceQualityMode.CONVERSATIONAL_10
+                                    } else {
+                                        TtsVoiceQualityMode.STUDIO_16
+                                    }
+                                    vm.setTtsVoiceQualityMode(next)
+                                    onToast(
+                                        if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
+                                        else aw.voiceQualityConversational,
+                                    )
+                                },
+                            ) {
+                                Text(
+                                    text = isolateLtr(if (isStudioMode) "16-step" else "10-step"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                                 )
-                            },
-                        ) {
-                            Text(
-                                text = if (isStudioMode) "16-step" else "10-step",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            )
+                            }
                         }
 
-                        // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x)
+                        // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x) — isolated strictly LTR so 1.25x never wraps or reverses!
                         Surface(
                             color = Color(0xFF14171F),
                             shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
                             onClick = { vm.cycleTtsSpeechRate() },
                         ) {
                             Text(
-                                text = HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate),
+                                text = isolateLtr(HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate)),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = Color(0xFFE2E8F0),
@@ -595,10 +657,11 @@ fun LiveVoiceDialog(
                             shape = RoundedCornerShape(50),
                             border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.55f)),
                         ) {
+                            val rateStr = isolateLtr("${fdSnap.playbackSampleRateHz / 1000}kHz")
                             val aecLabel = if (fdSnap.aecActive) {
-                                " · ${aw.hardwareAecBadge} ${fdSnap.playbackSampleRateHz / 1000}kHz"
+                                " · ${aw.hardwareAecBadge} $rateStr"
                             } else {
-                                " · ${fdSnap.playbackSampleRateHz / 1000}kHz"
+                                " · $rateStr"
                             }
                             Text(
                                 text = "${aw.fullDuplexBadge}$aecLabel",
@@ -642,17 +705,17 @@ fun LiveVoiceDialog(
                     }
                 }
 
-                // Adaptive body: 2-pane landscape/tabletop Row vs calm portrait Column
+                // Adaptive body: 2-pane landscape/tabletop Row (strictly when wide enough & not huge font scale) vs scrollable portrait Column
                 BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
-                    val useTwoPane = maxHeight < 520.dp || adaptive.isTabletop
-                    val orbDiameter = if (useTwoPane) {
-                        minOf(150.dp, (maxHeight * 0.45f).coerceAtLeast(88.dp))
-                    } else {
-                        230.dp
+                    val useTwoPane = (maxHeight < 460.dp && maxWidth >= 560.dp && fontScale < 1.5f) || adaptive.isTabletop
+                    val orbDiameter = when {
+                        useTwoPane -> minOf(128.dp, (maxHeight * 0.42f).coerceAtLeast(80.dp))
+                        fontScale >= 1.5f || maxHeight < 520.dp -> 124.dp
+                        else -> 210.dp
                     }
 
                     @Composable
@@ -802,14 +865,14 @@ fun LiveVoiceDialog(
                             Surface(
                                 color = Color(0xFF171A22),
                                 shape = CircleShape,
-                                border = BorderStroke(1.dp, Color(0xFF262B38)),
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
                                 onClick = launchLiveCamera,
                                 modifier = Modifier.size(buttonSizeDp.dp),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Outlined.PhotoCamera,
-                                        contentDescription = "Snap photo and ask",
+                                        contentDescription = strings.snapPhotoAndAskDesc,
                                         tint = Color(0xFFF1F5F9),
                                         modifier = Modifier.size(24.dp),
                                     )
@@ -818,7 +881,7 @@ fun LiveVoiceDialog(
                             Surface(
                                 color = Color(0xFF171A22),
                                 shape = CircleShape,
-                                border = BorderStroke(1.dp, Color(0xFF262B38)),
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
                                 onClick = {
                                     if (fdSnap.usingFullDuplex) {
                                         // Cleanly pause active Full-Duplex session without firing half-duplex RecognizerIntent
@@ -826,8 +889,8 @@ fun LiveVoiceDialog(
                                         autoListen = false
                                         vm.stopFullDuplexLiveVoice()
                                         vm.stopSpeaking()
-                                    } else if (fullDuplexPaused) {
-                                        // Cleanly resume paused Full-Duplex session
+                                    } else if (fullDuplexPaused || (hasRecordAudioPermission() && !autoListen)) {
+                                        // Cleanly resume paused Full-Duplex session without ever calling Google SpeechRecognizer
                                         fullDuplexPaused = false
                                         autoListen = true
                                         requestOrStartFullDuplex()
@@ -844,7 +907,7 @@ fun LiveVoiceDialog(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = if (isActiveSession) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = if (isActiveSession) "Pause listening" else "Resume listening",
+                                        contentDescription = if (isActiveSession) strings.pauseListeningDesc else strings.resumeListeningDesc,
                                         tint = Color(0xFFF1F5F9),
                                         modifier = Modifier.size(26.dp),
                                     )
@@ -854,19 +917,13 @@ fun LiveVoiceDialog(
                                 color = Color(0xFF3A1519),
                                 shape = CircleShape,
                                 border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
-                                onClick = {
-                                    vm.stopFullDuplexLiveVoice()
-                                    vm.releaseAudioNativeSession()
-                                    vm.stopSpeaking()
-                                    if (state.isGenerating) vm.abortGeneration()
-                                    onDismiss()
-                                },
+                                onClick = closeLiveVoiceNow,
                                 modifier = Modifier.size(buttonSizeDp.dp),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
-                                        contentDescription = "End live voice",
+                                        contentDescription = strings.endLiveVoiceDesc,
                                         tint = Color(0xFFFCA5A5),
                                         modifier = Modifier.size(26.dp),
                                     )
@@ -876,53 +933,90 @@ fun LiveVoiceDialog(
                     }
 
                     if (useTwoPane) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(top = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            OrbAndStatusBlock(
+                            Row(
                                 modifier = Modifier
-                                    .weight(0.45f)
-                                    .fillMaxHeight(),
-                            )
-                            Column(
-                                modifier = Modifier
-                                    .weight(0.55f)
-                                    .fillMaxHeight(),
-                                verticalArrangement = Arrangement.SpaceBetween,
-                                horizontalAlignment = Alignment.CenterHorizontally,
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
+                                OrbAndStatusBlock(
+                                    modifier = Modifier
+                                        .weight(0.45f)
+                                        .fillMaxHeight(),
+                                )
                                 CaptionsBlock(
                                     modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                )
-                                ControlThumbBar(
-                                    buttonSizeDp = 52,
-                                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+                                        .weight(0.55f)
+                                        .fillMaxHeight(),
                                 )
                             }
+                            ControlThumbBar(
+                                buttonSizeDp = 52,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 16.dp),
+                            )
                         }
                     } else {
                         Column(
                             modifier = Modifier.fillMaxSize(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Spacer(Modifier.weight(1f))
-                            OrbAndStatusBlock()
-                            Spacer(Modifier.height(18.dp))
-                            CaptionsBlock(
+                            Column(
                                 modifier = Modifier
+                                    .weight(1f)
                                     .fillMaxWidth()
-                                    .height(140.dp),
-                            )
-                            Spacer(Modifier.weight(1f))
+                                    .verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                OrbAndStatusBlock(modifier = Modifier.padding(vertical = 8.dp))
+                                Spacer(Modifier.height(12.dp))
+                                if (showCaptions) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 8.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (state.liveVoiceCaptionUser.isNotBlank()) {
+                                            Text(
+                                                text = state.liveVoiceCaptionUser,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = Color(0xFF94A3B8),
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (state.liveVoiceCaptionAssistant.isNotBlank()) {
+                                            Text(
+                                                text = state.liveVoiceCaptionAssistant,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = Color(0xFFF8FAFC),
+                                                textAlign = TextAlign.Center,
+                                                lineHeight = 23.sp,
+                                            )
+                                        } else if (state.liveVoiceCaptionUser.isBlank()) {
+                                            Text(
+                                                text = strings.liveEmptyHint,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = Color(0xFF94A3B8),
+                                                textAlign = TextAlign.Center,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             ControlThumbBar(
-                                buttonSizeDp = 60,
-                                modifier = Modifier.padding(bottom = 14.dp),
+                                buttonSizeDp = 58,
+                                modifier = Modifier.padding(top = 10.dp, bottom = 18.dp),
                             )
                         }
                     }
@@ -1003,3 +1097,14 @@ fun LiveVoiceDialog(
 
 internal fun reconcileFullDuplexConsentBody(body: String, cancelLabel: String): String =
     body.replace("If you choose Not now", "If you choose $cancelLabel")
+
+/**
+ * Hides the legacy SILMA Euler ODE step-count pill (`10-step` / `16-step`) whenever default
+ * `Audar-TTS-V1-Flash` is active (since `q4_tts_audar.c` ignores SILMA ODE steps).
+ */
+internal fun shouldShowLegacyOdeStepChip(localFiles: List<LocalModelFile>): Boolean {
+    val installedNames = localFiles.filter { !it.isPartial }.map { it.file.name.lowercase() }
+    val hasSilma = installedNames.any { it.contains("silma_tts") }
+    val hasAudar = installedNames.any { it.contains("audar_tts") }
+    return hasSilma && !hasAudar
+}

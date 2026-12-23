@@ -31,17 +31,18 @@ object NetworkMonitor {
 
     /**
      * Pure JVM-testable network capability classifier:
-     * - `WIFI_UNMETERED` when `hasInternet && (hasWifi || isNotMetered)`
-     * - `CELLULAR_OR_METERED` when `hasInternet && !hasWifi && !isNotMetered`
-     * - `OFFLINE` otherwise
+     * - `OFFLINE` when `!hasInternet || !isValidated` (blocks captive portals / dead routers)
+     * - `WIFI_UNMETERED` strictly when `isNotMetered` (metered Wi-Fi hotspots NEVER bypass mobile-data warnings!)
+     * - `CELLULAR_OR_METERED` otherwise
      */
     fun classifyNetworkCapabilities(
         hasInternet: Boolean,
-        hasWifi: Boolean,
+        @Suppress("UNUSED_PARAMETER") hasWifi: Boolean,
         isNotMetered: Boolean,
+        isValidated: Boolean = true,
     ): NetworkStatus = when {
-        !hasInternet -> NetworkStatus.OFFLINE
-        hasWifi || isNotMetered -> NetworkStatus.WIFI_UNMETERED
+        !hasInternet || !isValidated -> NetworkStatus.OFFLINE
+        isNotMetered -> NetworkStatus.WIFI_UNMETERED
         else -> NetworkStatus.CELLULAR_OR_METERED
     }
 
@@ -61,11 +62,11 @@ object NetworkMonitor {
 
     fun currentNetworkStatus(context: Context): NetworkStatus = runCatching {
         val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return@runCatching NetworkStatus.WIFI_UNMETERED
+            ?: return@runCatching NetworkStatus.CELLULAR_OR_METERED
         val network = cm.activeNetwork ?: return@runCatching NetworkStatus.OFFLINE
         val caps = cm.getNetworkCapabilities(network) ?: return@runCatching NetworkStatus.OFFLINE
         classifyCapabilities(caps)
-    }.getOrDefault(NetworkStatus.WIFI_UNMETERED)
+    }.getOrDefault(NetworkStatus.CELLULAR_OR_METERED)
 
     fun observeNetworkStatus(context: Context): Flow<NetworkStatus> = callbackFlow {
         val appCtx = context.applicationContext
@@ -105,12 +106,14 @@ object NetworkMonitor {
 
     private fun classifyCapabilities(caps: NetworkCapabilities): NetworkStatus {
         val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         val isNotMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         return classifyNetworkCapabilities(
             hasInternet = hasInternet,
             hasWifi = hasWifi,
             isNotMetered = isNotMetered,
+            isValidated = isValidated,
         )
     }
 }

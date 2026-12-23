@@ -90,7 +90,7 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
             ImageOrchestrator.extractRequestedArabicText("Photo of a Saudi highway sign reading طريق الملك فهد"),
         )
         assertEquals(
-            "مخرج 5 الرياض",
+            "مخرج 5 الرياض في الصحراء",
             ImageOrchestrator.extractRequestedArabicText("صمم لافتة طريق مكتوب عليها مخرج 5 الرياض في الصحراء"),
         )
         // Normal Arabic & English visual scenes without rendered text requests MUST return null
@@ -256,8 +256,8 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
 
     @Test
     fun updatedImageModelCatalogPromotesSingleFlagshipMingFp8HidesFlux2FromDefaultPickerAndKeepsLegacyCompat() {
-        // Built-in Day-1 Image Studio MUST be enabled by default on first launch (#1707) and resolve to single flagship Ming-Image-0.2-Design (17,234,043,413 B, MIT)
-        assertTrue(HarmonyUiState().onboardingIncludeImagePack)
+        // v3.0.1: 16.05 GiB Image Studio is lazy on-demand (excluded from Day-1 onboarding default) and resolves to single flagship Ming-Image-0.2-Design (17,234,043,413 B, MIT)
+        assertFalse(HarmonyUiState().onboardingIncludeImagePack)
 
         val defaultPack = ImageModelCatalog.defaultOfficialPack()
         assertEquals(ImageModelCatalog.MING_IMAGE_02_PACK, defaultPack)

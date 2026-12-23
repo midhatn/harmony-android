@@ -3,7 +3,9 @@ package com.harmony.qwen4.image
 
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.roundToLong
 
 data class ImageTimingKey(
@@ -21,8 +23,11 @@ data class ImageTimingProfile(
     val decodeMs: Double,
     val samples: Int,
 ) {
-    fun totalMs(steps: Int): Long =
-        (encodeMs + perStepMs * steps.coerceAtLeast(1) + decodeMs).roundToLong().coerceAtLeast(0L)
+    fun totalMs(steps: Int): Long {
+        if (!encodeMs.isFinite() || !perStepMs.isFinite() || !decodeMs.isFinite()) return 0L
+        val total = encodeMs + perStepMs * steps.coerceAtLeast(1) + decodeMs
+        return if (total.isFinite()) total.roundToLong().coerceAtLeast(0L) else 0L
+    }
 }
 
 enum class ImageEtaStage {
@@ -50,6 +55,9 @@ class ImageTimingEstimator(
         perStepMs: Double,
         decodeMs: Double,
     ): ImageTimingProfile {
+        if (!encodeMs.isFinite() || !perStepMs.isFinite() || !decodeMs.isFinite()) {
+            return getProfileOrPrior(key)
+        }
         val enc = encodeMs.coerceIn(50.0, 600_000.0)
         val step = perStepMs.coerceIn(20.0, 120_000.0)
         val dec = decodeMs.coerceIn(50.0, 300_000.0)
@@ -100,7 +108,7 @@ class ImageTimingEstimator(
             ImageEtaStage.DENOISING -> prof.perStepMs * remSteps + prof.decodeMs
             ImageEtaStage.DECODING -> prof.decodeMs
         }
-        return remMs.roundToLong().coerceAtLeast(0L)
+        return if (remMs.isFinite()) remMs.roundToLong().coerceAtLeast(0L) else 0L
     }
 
     fun formatEtaLabel(remainingMs: Long, isArabic: Boolean = false): String {
@@ -166,12 +174,20 @@ class ImageTimingEstimator(
                 put("version", 1)
                 put("profiles", obj)
             }
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+            val tmp = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.tmp")
+            try {
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(root.toString().toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
             }
         }
     }

@@ -3,7 +3,9 @@ package com.harmony.qwen4.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,8 +16,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,6 +49,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,14 +60,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.R
@@ -106,13 +119,18 @@ fun ApiHubScreen(
     }
 
     val bindMode = if (state.lanEnabled) ApiHubBindMode.LOCAL_LAN else ApiHubBindMode.USB_LOOPBACK
-    val endpoint = remember(bindMode, state.port, state.localLanIpv4, state.apiKey, state.telemetry.modelProfile) {
-        ApiHubConfig.buildEndpoint(
+    val endpoint = remember(bindMode, state.port, state.mcpLocalServerPort, state.localLanIpv4, state.apiKey, state.telemetry.modelProfile) {
+        val base = ApiHubConfig.buildEndpoint(
             mode = bindMode,
             port = state.port,
             lanIpv4 = state.localLanIpv4,
             bearerToken = state.apiKey,
             modelProfile = state.telemetry.modelProfile,
+        )
+        val effectiveMcpPort = resolveEffectiveMcpPort(httpPort = base.port, configuredMcpPort = state.mcpLocalServerPort)
+        base.copy(
+            mcpPort = effectiveMcpPort,
+            mcpEndpointUrl = "http://${base.advertiseHost}:$effectiveMcpPort/mcp",
         )
     }
     val isPreviewDemo = remember(state.endpointMode, state.telemetry) {
@@ -128,11 +146,27 @@ fun ApiHubScreen(
     val selectedPreset = remember(selectedPresetId) {
         AgentPresetKind.entries.firstOrNull { it.id == selectedPresetId } ?: AgentPresetKind.PI
     }
-    val presetSnippet = remember(selectedPreset, endpoint) {
+    val rawPresetSnippet = remember(selectedPreset, endpoint) {
         ApiHubConfig.buildPresetSnippet(selectedPreset, endpoint)
     }
+    val copyablePresetSnippet = remember(rawPresetSnippet, selectedPreset, endpoint.bearerToken) {
+        formatApiHubPresetSnippet(
+            rawSnippet = rawPresetSnippet,
+            preset = selectedPreset,
+            bearerToken = endpoint.bearerToken,
+            revealToken = true,
+        )
+    }
+    val displayPresetSnippet = remember(rawPresetSnippet, selectedPreset, endpoint.bearerToken, revealToken) {
+        formatApiHubPresetSnippet(
+            rawSnippet = rawPresetSnippet,
+            preset = selectedPreset,
+            bearerToken = endpoint.bearerToken,
+            revealToken = revealToken,
+        )
+    }
     val pairingPayload = remember(endpoint) {
-        ApiHubConfig.buildPairingPayloadJson(endpoint)
+        unescapeJsonSlashes(ApiHubConfig.buildPairingPayloadJson(endpoint))
     }
     val qrMatrix: QrMatrix? = remember(pairingPayload, endpoint.lanReady) {
         if (!endpoint.lanReady) {
@@ -141,6 +175,7 @@ fun ApiHubScreen(
             runCatching { QrCodeEncoder.encode(pairingPayload) }.getOrNull()
         }
     }
+    val qrPayloadTooLarge = endpoint.lanReady && qrMatrix == null
 
     val copyWithFeedback: (String, String) -> Unit = { label, text ->
         clipboard.setText(AnnotatedString(text))
@@ -274,6 +309,7 @@ fun ApiHubScreen(
                         ApiHubQrPairingCard(
                             endpoint = endpoint,
                             qrMatrix = qrMatrix,
+                            qrPayloadTooLarge = qrPayloadTooLarge,
                             onCopyPayload = {
                                 copyWithFeedback(
                                     context.getString(R.string.api_hub_qr_copy_payload),
@@ -283,9 +319,9 @@ fun ApiHubScreen(
                         )
                         ApiHubPresetsCard(
                             selectedPreset = selectedPreset,
-                            snippet = presetSnippet,
+                            snippet = displayPresetSnippet,
                             onSelectPreset = { selectedPresetId = it.id },
-                            onCopySnippet = { label -> copyWithFeedback(label, presetSnippet) },
+                            onCopySnippet = { label -> copyWithFeedback(label, copyablePresetSnippet) },
                         )
                     }
                 }
@@ -342,6 +378,7 @@ fun ApiHubScreen(
                 ApiHubQrPairingCard(
                     endpoint = endpoint,
                     qrMatrix = qrMatrix,
+                    qrPayloadTooLarge = qrPayloadTooLarge,
                     onCopyPayload = {
                         copyWithFeedback(
                             context.getString(R.string.api_hub_qr_copy_payload),
@@ -351,9 +388,9 @@ fun ApiHubScreen(
                 )
                 ApiHubPresetsCard(
                     selectedPreset = selectedPreset,
-                    snippet = presetSnippet,
+                    snippet = displayPresetSnippet,
                     onSelectPreset = { selectedPresetId = it.id },
-                    onCopySnippet = { label -> copyWithFeedback(label, presetSnippet) },
+                    onCopySnippet = { label -> copyWithFeedback(label, copyablePresetSnippet) },
                 )
             }
 
@@ -393,6 +430,7 @@ private fun ApiHubStatusCard(
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val isArabic = LocalIsArabic.current
+    val fontScale = LocalDensity.current.fontScale
     val statusText = when {
         isPreviewDemo -> if (isArabic) "معاينة تجريبية (الخادم متوقف)" else "Preview Demo (Server Stopped)"
         engineStatus == ApiHubEngineStatus.RUNNING -> stringResource(R.string.api_hub_status_running)
@@ -454,6 +492,7 @@ private fun ApiHubStatusCard(
                     Button(
                         onClick = onStart,
                         shape = RoundedCornerShape(20.dp),
+                        modifier = if (fontScale >= 1.5f) Modifier.fillMaxWidth() else Modifier,
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -468,6 +507,7 @@ private fun ApiHubStatusCard(
                     OutlinedButton(
                         onClick = onStop,
                         shape = RoundedCornerShape(20.dp),
+                        modifier = if (fontScale >= 1.5f) Modifier.fillMaxWidth() else Modifier,
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -496,16 +536,21 @@ private fun ApiHubStatusCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Text(
-                            text = endpoint.baseUrl,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = endpoint.baseUrl,
+                                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    IconButton(onClick = onCopyBaseUrl) {
+                    IconButton(
+                        onClick = onCopyBaseUrl,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
                             contentDescription = stringResource(R.string.api_hub_copy),
@@ -609,13 +654,18 @@ private fun ApiHubConnectionModeCard(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = endpoint.adbForwardCommand,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(onClick = onCopyAdbForward, modifier = Modifier.size(36.dp)) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = endpoint.adbForwardCommand,
+                                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        IconButton(
+                            onClick = onCopyAdbForward,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCopy,
                                 contentDescription = stringResource(R.string.api_hub_copy),
@@ -660,6 +710,10 @@ private fun ApiHubConnectionModeCard(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                val rawTokenLabel = stringResource(R.string.api_hub_token_label)
+                val accurateTokenLabel = remember(rawTokenLabel, endpoint.bearerToken) {
+                    formatBearerTokenBitLengthLabel(rawTokenLabel, endpoint.bearerToken)
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -671,7 +725,7 @@ private fun ApiHubConnectionModeCard(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = stringResource(R.string.api_hub_token_label),
+                        text = accurateTokenLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -680,8 +734,7 @@ private fun ApiHubConnectionModeCard(
                 val shownToken = if (revealToken) {
                     endpoint.bearerToken
                 } else {
-                    val t = endpoint.bearerToken
-                    if (t.length >= 10) "${t.take(6)}••••••••••••${t.takeLast(4)}" else "••••••••"
+                    maskBearerTokenForDisplay(endpoint.bearerToken)
                 }
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -692,15 +745,20 @@ private fun ApiHubConnectionModeCard(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = shownToken,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(onClick = onCopyToken, modifier = Modifier.size(36.dp)) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = shownToken,
+                                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        IconButton(
+                            onClick = onCopyToken,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCopy,
                                 contentDescription = stringResource(R.string.api_hub_copy),
@@ -749,6 +807,12 @@ private fun ApiHubKeepAwakeCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .toggleable(
+                    value = enabled,
+                    role = Role.Switch,
+                    onValueChange = onToggle,
+                )
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -767,7 +831,7 @@ private fun ApiHubKeepAwakeCard(
             }
             Switch(
                 checked = enabled,
-                onCheckedChange = onToggle,
+                onCheckedChange = null,
             )
         }
     }
@@ -777,8 +841,10 @@ private fun ApiHubKeepAwakeCard(
 private fun ApiHubQrPairingCard(
     endpoint: ApiHubEndpoint,
     qrMatrix: QrMatrix?,
+    qrPayloadTooLarge: Boolean,
     onCopyPayload: () -> Unit,
 ) {
+    val qrContentDesc = stringResource(R.string.api_hub_qr_title)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(20.dp),
@@ -825,17 +891,19 @@ private fun ApiHubQrPairingCard(
                         matrix = qrMatrix,
                         modifier = Modifier
                             .padding(12.dp)
-                            .size(188.dp),
+                            .size(188.dp)
+                            .semantics { contentDescription = qrContentDesc },
                     )
                 }
-                OutlinedButton(
-                    onClick = onCopyPayload,
-                    shape = RoundedCornerShape(18.dp),
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.api_hub_qr_copy_payload), style = MaterialTheme.typography.labelSmall)
-                }
+            } else if (qrPayloadTooLarge) {
+                Text(
+                    text = stringResource(R.string.api_hub_qr_payload_too_large),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                )
             } else {
                 Text(
                     text = stringResource(R.string.api_hub_qr_lan_wait),
@@ -845,6 +913,18 @@ private fun ApiHubQrPairingCard(
                         .fillMaxWidth()
                         .padding(vertical = 8.dp),
                 )
+            }
+
+            // Always keep Copy Pairing JSON available whenever LAN/endpoint is ready (even if QR > 271 B!)
+            if (endpoint.lanReady) {
+                OutlinedButton(
+                    onClick = onCopyPayload,
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.api_hub_qr_copy_payload), style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
     }
@@ -943,25 +1023,47 @@ private fun ApiHubPresetsCard(
                 }
             }
 
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(12.dp),
+            // Force strict LTR layout & text direction on JSON/curl snippets so Arabic RTL never mirrors brackets or clips keys!
+            val snippetBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            val snippetScroll = rememberScrollState()
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Surface(
+                    color = snippetBg,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = snippet,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                        ),
-                    )
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(snippetScroll)
+                                .padding(12.dp),
+                        ) {
+                            Text(
+                                text = snippet,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    textDirection = TextDirection.Ltr,
+                                ),
+                                softWrap = false,
+                            )
+                        }
+                        if (snippetScroll.canScrollForward) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .width(24.dp)
+                                    .height(48.dp)
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(Color.Transparent, MaterialTheme.colorScheme.surfaceVariant),
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -993,7 +1095,7 @@ private fun ApiHubLocalMcpCard(
 ) {
     val mcpUrl = "http://${endpoint.advertiseHost}:$mcpPort/mcp"
     val mcpSnippet = remember(endpoint, mcpPort) {
-        ApiHubConfig.buildMcpClientSnippet(endpoint, mcpPort)
+        unescapeJsonSlashes(ApiHubConfig.buildMcpClientSnippet(endpoint, mcpPort))
     }
 
     Card(
@@ -1057,18 +1159,26 @@ private fun ApiHubLocalMcpCard(
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = mcpUrl,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    IconButton(onClick = { onCopyEndpoint(mcpUrl) }, modifier = Modifier.size(40.dp)) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = mcpUrl,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = TextDirection.Ltr,
+                            ),
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(
+                        onClick = { onCopyEndpoint(mcpUrl) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.ContentCopy,
                             contentDescription = stringResource(R.string.api_hub_copy),
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -1087,7 +1197,9 @@ private fun ApiHubLocalMcpCard(
                 Button(
                     onClick = { onToggleRunning(!running) },
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
                 ) {
                     Icon(
                         imageVector = if (running) Icons.Default.Stop else Icons.Default.PlayArrow,
@@ -1105,7 +1217,9 @@ private fun ApiHubLocalMcpCard(
                 OutlinedButton(
                     onClick = { onCopyConfig(mcpSnippet) },
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
                 ) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
@@ -1119,4 +1233,54 @@ private fun ApiHubLocalMcpCard(
             }
         }
     }
+}
+
+internal fun resolveEffectiveMcpPort(httpPort: Int, configuredMcpPort: Int): Int {
+    val safeHttp = httpPort.coerceIn(1024, 65535)
+    val safeMcp = configuredMcpPort.coerceIn(1024, 65535)
+    if (safeMcp != safeHttp) return safeMcp
+    return if (safeHttp == 65535) 65534 else safeHttp + 1
+}
+
+internal fun unescapeJsonSlashes(raw: String): String = raw.replace("\\/", "/")
+
+internal fun maskBearerTokenForDisplay(token: String): String {
+    val t = token.trim()
+    return if (t.length >= 10) "${t.take(6)}••••••••••••${t.takeLast(4)}" else "••••••••"
+}
+
+internal fun computeBearerTokenEntropyBits(token: String): Int {
+    val clean = token.trim()
+    val hexPart = clean.removePrefix(ApiHubConfig.BEARER_TOKEN_PREFIX)
+    val isHex = hexPart.isNotEmpty() && hexPart.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    return if (isHex && hexPart.length >= 32) hexPart.length * 4 else 128
+}
+
+internal fun formatBearerTokenBitLengthLabel(baseLabel: String, token: String): String {
+    val bits = computeBearerTokenEntropyBits(token)
+    if (bits == 128) return baseLabel
+    return baseLabel.replace("128", bits.toString())
+}
+
+private fun posixSingleQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
+
+internal fun formatApiHubPresetSnippet(
+    rawSnippet: String,
+    preset: AgentPresetKind,
+    bearerToken: String,
+    revealToken: Boolean,
+): String {
+    var out = unescapeJsonSlashes(rawSnippet)
+    if (preset == AgentPresetKind.CURL) {
+        // Replace double-quoted Authorization header with POSIX single-quoted form so $, `, ", \ never expand in shells!
+        val authDoubleRe = Regex("""-H\s+"Authorization:\s*Bearer\s+([^"]*)"""")
+        out = authDoubleRe.replace(out) { m ->
+            val tok = m.groupValues[1]
+            "-H ${posixSingleQuote("Authorization: Bearer $tok")}"
+        }
+    }
+    if (!revealToken && bearerToken.isNotBlank()) {
+        out = out.replace(bearerToken, maskBearerTokenForDisplay(bearerToken))
+    }
+    return out
 }

@@ -65,9 +65,19 @@ enum class VisionPreset(
 object RepetitionLoopBreaker {
     const val TAIL_WINDOW = 512
     const val CHAR_RUN_THRESHOLD = 24
+    const val DECORATIVE_DIVIDER_THRESHOLD = 160
     const val PHRASE_MIN_LEN = 12
     const val PHRASE_MAX_LEN = 64
     const val PHRASE_REPEAT_THRESHOLD = 4
+
+    /**
+     * Decorative / comment divider characters commonly emitted in 40–100 char runs inside CSS,
+     * Markdown horizontal rules, ASCII tables, and code section banners (`#67`).
+     */
+    fun isDecorativeDividerChar(ch: Char): Boolean = when (ch) {
+        '─', '━', '═', '—', '–', '-', '=', '*', '_', '#', '~', '.', '·', '/', '|', '+', ':' -> true
+        else -> false
+    }
 
     sealed interface LoopTrigger {
         val trimChars: Int
@@ -90,7 +100,8 @@ object RepetitionLoopBreaker {
         val tail = text.substring(start)
         val n = tail.length
 
-        // 1. Check trailing repeated single non-whitespace character run (>= 24x)
+        // 1. Check trailing repeated single non-whitespace character run
+        //    (>= 24x for normal characters; >= 160x for decorative divider/rule glyphs)
         val lastChar = tail[n - 1]
         if (!lastChar.isWhitespace()) {
             var run = 1
@@ -99,7 +110,12 @@ object RepetitionLoopBreaker {
                 run++
                 i--
             }
-            if (run >= CHAR_RUN_THRESHOLD) {
+            val threshold = if (isDecorativeDividerChar(lastChar)) {
+                DECORATIVE_DIVIDER_THRESHOLD
+            } else {
+                CHAR_RUN_THRESHOLD
+            }
+            if (run >= threshold) {
                 return LoopTrigger.CharRun(lastChar, run)
             }
         }
@@ -118,7 +134,10 @@ object RepetitionLoopBreaker {
                     tail.regionMatches(p0, tail, p3, len)
                 ) {
                     val sample = tail.substring(p0, n)
-                    if (sample.any { !it.isWhitespace() }) {
+                    val nonWs = sample.filter { !it.isWhitespace() }
+                    // Ignore purely decorative divider lines unless genuinely runaway (>= DECORATIVE_DIVIDER_THRESHOLD)
+                    val purelyDecorative = nonWs.isNotEmpty() && nonWs.all { isDecorativeDividerChar(it) }
+                    if (nonWs.isNotEmpty() && (!purelyDecorative || len * PHRASE_REPEAT_THRESHOLD >= DECORATIVE_DIVIDER_THRESHOLD)) {
                         return LoopTrigger.PhraseRepeat(len, PHRASE_REPEAT_THRESHOLD)
                     }
                 }
@@ -142,6 +161,7 @@ object RepetitionLoopBreaker {
 class StreamingThinkTracker {
     private val pendingTagBuf = StringBuilder()
     private var insideInlineThink = false
+    private var insideCodeFence = false
 
     var thinkingStartedMs: Long? = null
         private set
@@ -173,26 +193,38 @@ class StreamingThinkTracker {
         while (pendingTagBuf.isNotEmpty()) {
             val s = pendingTagBuf.toString()
             if (!insideInlineThink) {
-                val openIdx = s.indexOf(OPEN_TAG)
-                if (openIdx >= 0) {
-                    val before = s.substring(0, openIdx)
-                    if (before.isNotEmpty()) cOut.append(before)
-                    pendingTagBuf.delete(0, openIdx + OPEN_TAG.length)
-                    insideInlineThink = true
-                    if (thinkingStartedMs == null) thinkingStartedMs = nowMs
-                    hasReasoning = true
-                } else {
-                    val hold = partialPrefixLength(s, OPEN_TAG)
-                    val emitLen = s.length - hold
-                    if (emitLen > 0) {
-                        cOut.append(s, 0, emitLen)
-                        pendingTagBuf.delete(0, emitLen)
-                    } else {
-                        break
+                val fenceIdx = s.indexOf(CODE_FENCE)
+                val openIdx = if (insideCodeFence) -1 else s.indexOf(OPEN_TAG, ignoreCase = true)
+                when {
+                    fenceIdx >= 0 && (openIdx < 0 || fenceIdx < openIdx) -> {
+                        val endFence = fenceIdx + CODE_FENCE.length
+                        cOut.append(s, 0, endFence)
+                        pendingTagBuf.delete(0, endFence)
+                        insideCodeFence = !insideCodeFence
+                    }
+                    openIdx >= 0 -> {
+                        val before = s.substring(0, openIdx)
+                        if (before.isNotEmpty()) cOut.append(before)
+                        pendingTagBuf.delete(0, openIdx + OPEN_TAG.length)
+                        insideInlineThink = true
+                        if (thinkingStartedMs == null) thinkingStartedMs = nowMs
+                        hasReasoning = true
+                    }
+                    else -> {
+                        val holdFence = partialPrefixLength(s, CODE_FENCE, ignoreCase = false)
+                        val holdOpen = if (insideCodeFence) 0 else partialPrefixLength(s, OPEN_TAG, ignoreCase = true)
+                        val hold = maxOf(holdFence, holdOpen)
+                        val emitLen = s.length - hold
+                        if (emitLen > 0) {
+                            cOut.append(s, 0, emitLen)
+                            pendingTagBuf.delete(0, emitLen)
+                        } else {
+                            break
+                        }
                     }
                 }
             } else {
-                val closeIdx = s.indexOf(CLOSE_TAG)
+                val closeIdx = s.indexOf(CLOSE_TAG, ignoreCase = true)
                 if (closeIdx >= 0) {
                     val inside = s.substring(0, closeIdx)
                     if (inside.isNotEmpty()) rOut.append(inside)
@@ -200,7 +232,7 @@ class StreamingThinkTracker {
                     insideInlineThink = false
                     if (thinkingFinishedMs == null) thinkingFinishedMs = nowMs
                 } else {
-                    val hold = partialPrefixLength(s, CLOSE_TAG)
+                    val hold = partialPrefixLength(s, CLOSE_TAG, ignoreCase = true)
                     val emitLen = s.length - hold
                     if (emitLen > 0) {
                         rOut.append(s, 0, emitLen)
@@ -259,11 +291,12 @@ class StreamingThinkTracker {
     companion object {
         private const val OPEN_TAG = "<think>"
         private const val CLOSE_TAG = "</think>"
+        private const val CODE_FENCE = "```"
 
-        private fun partialPrefixLength(text: String, tag: String): Int {
+        private fun partialPrefixLength(text: String, tag: String, ignoreCase: Boolean): Int {
             val max = minOf(text.length, tag.length - 1)
             for (k in max downTo 1) {
-                if (text.endsWith(tag.substring(0, k))) return k
+                if (text.regionMatches(text.length - k, tag, 0, k, ignoreCase = ignoreCase)) return k
             }
             return 0
         }
@@ -357,17 +390,33 @@ enum class ContextPreset(
 object ContextMeter {
     const val SOFT_WARNING_THRESHOLD = 0.85f
 
+    /**
+     * Script-aware token estimator (`#132`): ASCII/Latin averages ~4 chars/token, whereas
+     * Arabic, CJK, and other non-Latin scripts average ~1.5–2 chars/token under BPE tokenizers.
+     */
     fun estimateTokens(text: String): Int {
         if (text.isBlank()) return 0
-        return ((text.length + 3) / 4).coerceAtLeast(1)
+        var asciiChars = 0L
+        var denseScriptChars = 0L
+        for (ch in text) {
+            val code = ch.code
+            if (code >= 0x0600) {
+                denseScriptChars++
+            } else {
+                asciiChars++
+            }
+        }
+        // ~0.25 tok/char for ASCII + ~0.60 tok/char for Arabic/CJK/non-Latin scripts
+        val weightedUnits = asciiChars * 25L + denseScriptChars * 60L
+        return ((weightedUnits + 99L) / 100L).toInt().coerceAtLeast(1)
     }
 
     fun formatCompact(tokens: Int): String = when {
         tokens >= 1_048_576 && tokens % 1_048_576 == 0 -> "${tokens / 1_048_576}M"
-        tokens >= 1_000_000 -> String.format("%.1fM", tokens / 1_048_576.0)
+        tokens >= 1_000_000 -> String.format(java.util.Locale.US, "%.1fM", tokens / 1_048_576.0)
         tokens >= 1_024 && tokens % 1_024 == 0 -> "${tokens / 1_024}K"
-        tokens >= 10_000 -> String.format("%.0fK", tokens / 1000.0)
-        tokens >= 1_000 -> String.format("%.1fK", tokens / 1000.0)
+        tokens >= 10_000 -> String.format(java.util.Locale.US, "%.0fK", tokens / 1000.0)
+        tokens >= 1_000 -> String.format(java.util.Locale.US, "%.1fK", tokens / 1000.0)
         else -> tokens.toString()
     }
 }

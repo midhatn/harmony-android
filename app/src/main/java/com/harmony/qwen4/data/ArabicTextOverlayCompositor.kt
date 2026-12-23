@@ -22,6 +22,7 @@ import androidx.core.content.res.ResourcesCompat
 import com.harmony.qwen4.R
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -488,6 +489,16 @@ object ArabicTextOverlayCompositor {
         val cornerRadius: Float,
     )
 
+    private fun safeMutableArgbCopy(sourceBitmap: Bitmap): Bitmap =
+        sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+            ?: Bitmap.createBitmap(
+                sourceBitmap.width.coerceAtLeast(1),
+                sourceBitmap.height.coerceAtLeast(1),
+                Bitmap.Config.ARGB_8888,
+            ).also { fallback ->
+                Canvas(fallback).drawBitmap(sourceBitmap, 0f, 0f, null)
+            }
+
     /**
      * Renders connected cursive RTL Arabic typography onto a mutable copy of [sourceBitmap]
      * using Android's OS HarfBuzz + `StaticLayout` (`TextDirectionHeuristics.RTL`) + bundled `Fasila Sans`.
@@ -497,7 +508,7 @@ object ArabicTextOverlayCompositor {
         sourceBitmap: Bitmap,
         spec: ArabicOverlaySpec,
     ): Bitmap {
-        val outBmp = sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val outBmp = safeMutableArgbCopy(sourceBitmap)
         val canvas = Canvas(outBmp)
 
         val fasilaTypeface = runCatching {
@@ -508,41 +519,56 @@ object ArabicTextOverlayCompositor {
             Typeface.create(fasilaTypeface, Typeface.BOLD)
         }.getOrDefault(fasilaTypeface)
 
+        val innerWidth = (spec.plateWidth - spec.paddingPx * 2f).toInt().coerceAtLeast(48)
+        val maxPlateHeight = (outBmp.height * 0.48f).coerceAtLeast(spec.paddingPx * 2f + 24f)
+        val maxContentHeight = (maxPlateHeight - spec.paddingPx * 2f).coerceAtLeast(24f)
+
+        var activeTextSize = spec.textSizePx
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = spec.textColorArgb
-            textSize = spec.textSizePx
+            textSize = activeTextSize
             typeface = boldArabicTypeface
             setShadowLayer(4f, 0f, 2f, 0x80000000.toInt())
         }
 
-        val innerWidth = (spec.plateWidth - spec.paddingPx * 2f).toInt().coerceAtLeast(48)
-        val layout = StaticLayout.Builder.obtain(
-            spec.rtlBidiWrapped,
-            0,
-            spec.rtlBidiWrapped.length,
-            textPaint,
-            innerWidth,
-        )
-            .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setTextDirection(TextDirectionHeuristics.RTL)
-            .setIncludePad(false)
-            .setLineSpacing(0f, 1.18f)
-            .build()
+        var layout: StaticLayout
+        var subtitleExtraH: Float
+        while (true) {
+            textPaint.textSize = activeTextSize
+            layout = StaticLayout.Builder.obtain(
+                spec.rtlBidiWrapped,
+                0,
+                spec.rtlBidiWrapped.length,
+                textPaint,
+                innerWidth,
+            )
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setTextDirection(TextDirectionHeuristics.RTL)
+                .setIncludePad(false)
+                .setLineSpacing(0f, 1.18f)
+                .build()
+            subtitleExtraH = if (spec.subtitleEn.isNotBlank()) {
+                (activeTextSize * 0.56f).coerceAtLeast(14f) * 1.45f
+            } else {
+                0f
+            }
+            if (layout.height + subtitleExtraH <= maxContentHeight || activeTextSize <= 14f) break
+            activeTextSize *= 0.88f
+        }
 
         val subtitlePaint = if (spec.subtitleEn.isNotBlank()) {
             TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = spec.textColorArgb
                 alpha = 225
-                textSize = (spec.textSizePx * 0.56f).coerceAtLeast(14f)
+                textSize = (activeTextSize * 0.56f).coerceAtLeast(14f)
                 typeface = boldArabicTypeface
                 textAlign = Paint.Align.CENTER
             }
         } else {
             null
         }
-        val subtitleExtraH = if (subtitlePaint != null) subtitlePaint.textSize * 1.45f else 0f
         val requiredPlateH = (layout.height + subtitleExtraH + spec.paddingPx * 2f)
-            .coerceAtMost(outBmp.height * 0.48f)
+            .coerceAtMost(maxPlateHeight)
 
         val plateTop = when (spec.placement) {
             OverlayPlacement.TOP_BAND -> spec.plateTop
@@ -585,16 +611,21 @@ object ArabicTextOverlayCompositor {
             )
         }
 
-        // Draw HarfBuzz-shaped RTL Arabic text centered inside plate
-        val contentStartY = plateRect.top + (plateRect.height() - (layout.height + subtitleExtraH)) * 0.5f
+        // Draw HarfBuzz-shaped RTL Arabic text strictly clipped inside plate bounds
+        val contentStartY = (plateRect.top + (plateRect.height() - (layout.height + subtitleExtraH)) * 0.5f)
+            .coerceAtLeast(plateRect.top + spec.paddingPx * 0.5f)
         canvas.save()
+        canvas.clipRect(plateRect)
         canvas.translate(plateRect.left + spec.paddingPx, contentStartY)
         layout.draw(canvas)
         canvas.restore()
 
         if (subtitlePaint != null) {
+            canvas.save()
+            canvas.clipRect(plateRect)
             val subY = contentStartY + layout.height + subtitlePaint.textSize * 1.15f
             canvas.drawText(spec.subtitleEn, plateRect.centerX(), subY, subtitlePaint)
+            canvas.restore()
         }
 
         return outBmp
@@ -646,11 +677,7 @@ object ArabicTextOverlayCompositor {
         pxQuad: SignQuad,
         subtitleEn: String = "",
     ): Bitmap {
-        val outBmp = if (sourceBitmap.isMutable && sourceBitmap.config == Bitmap.Config.ARGB_8888) {
-            sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
-        } else {
-            sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
-        }
+        val outBmp = safeMutableArgbCopy(sourceBitmap)
         val canvas = Canvas(outBmp)
 
         // 1. Sample 2–6 px perimeter inner rings for clean-plate top/bottom lighting gradient
@@ -904,11 +931,16 @@ object ArabicTextOverlayCompositor {
                 styleOverride = styleOverride,
                 signQuadNorm = signQuadNorm,
             )
-            val tmp = File(pngFile.parentFile, "${pngFile.name}.ar.tmp")
-            tmp.writeBytes(updated)
-            if (!tmp.renameTo(pngFile)) {
-                pngFile.writeBytes(updated)
+            val tmp = File(pngFile.parentFile, "${pngFile.name}.${UUID.randomUUID()}.ar.tmp")
+            try {
+                tmp.writeBytes(updated)
+                if (!tmp.renameTo(pngFile)) {
+                    pngFile.writeBytes(updated)
+                    runCatching { tmp.delete() }
+                }
+            } catch (t: Throwable) {
                 runCatching { tmp.delete() }
+                throw t
             }
             true
         }.getOrDefault(false)

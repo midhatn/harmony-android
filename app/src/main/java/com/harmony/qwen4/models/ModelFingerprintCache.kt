@@ -3,7 +3,9 @@ package com.harmony.qwen4.models
 
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
 
 data class CachedFileFingerprint(
     val path: String,
@@ -49,13 +51,21 @@ class ModelFingerprintCache(
         val freshSha = computeSha(file).trim().lowercase(Locale.ROOT)
         synchronized(lock) {
             ensureLoadedLocked()
-            entries[key] = CachedFileFingerprint(
-                path = key,
-                sizeBytes = size,
-                lastModifiedMs = mtime,
-                sha256 = freshSha,
-            )
-            persistLocked()
+            // Re-stat before caching so concurrent replacement/mutation during multi-GB hashing
+            // cannot poison the cache with a mismatched (size, mtime, sha256) tuple.
+            if (file.isFile &&
+                file.length() == size &&
+                file.lastModified() == mtime &&
+                freshSha.length == 64
+            ) {
+                entries[key] = CachedFileFingerprint(
+                    path = key,
+                    sizeBytes = size,
+                    lastModifiedMs = mtime,
+                    sha256 = freshSha,
+                )
+                persistLocked()
+            }
         }
         return freshSha to false
     }
@@ -139,9 +149,13 @@ class ModelFingerprintCache(
                 put("version", 1)
                 put("entries", mapObj)
             }
-            val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (cacheFile.exists()) cacheFile.delete()
+            val tmp = File(cacheFile.parentFile, "${cacheFile.name}.${UUID.randomUUID()}.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(root.toString().toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            // Atomic POSIX rename replaces destination without deleting first.
             if (!tmp.renameTo(cacheFile)) {
                 tmp.copyTo(cacheFile, overwrite = true)
                 tmp.delete()

@@ -9,6 +9,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 
 @Immutable
@@ -181,7 +182,7 @@ class ChatHistoryStore(context: Context) :
                 runCatching {
                     db.execSQL("DELETE FROM messages_fts")
                     db.execSQL(
-                        "INSERT INTO messages_fts(msg_id, conv_id, content) SELECT id, conv_id, content FROM messages",
+                        "INSERT INTO messages_fts(msg_id, conv_id, content) SELECT id, conv_id, content FROM messages WHERE redacted = 0",
                     )
                 }.onFailure {
                     ftsReady = false
@@ -536,9 +537,14 @@ class ChatHistoryStore(context: Context) :
     }
 
     /**
-     * Restores a deleted conversation + all its messages atomically (powers Drawer Undo Delete).
+     * Restores a deleted conversation + all its messages (and optional RAG document chunks)
+     * atomically (powers Drawer Undo Delete).
      */
-    fun restoreConversationSnapshot(summary: ConversationSummary, messages: List<StoredMessage>) {
+    fun restoreConversationSnapshot(
+        summary: ConversationSummary,
+        messages: List<StoredMessage>,
+        docChunks: List<DocumentChunk> = emptyList(),
+    ) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -559,6 +565,33 @@ class ChatHistoryStore(context: Context) :
             db.insertWithOnConflict("conversations", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             for (m in messages) {
                 upsertMessageInTx(db, m.copy(convId = summary.id))
+            }
+            for (c in docChunks) {
+                val chunkCv = ContentValues().apply {
+                    put("id", c.id)
+                    put("conv_id", summary.id)
+                    put("doc_id", c.docId)
+                    put("doc_name", c.docName)
+                    put("chunk_index", c.chunkIndex)
+                    put("section_label", c.sectionLabel)
+                    put("text", c.text)
+                    put("normalized_text", c.normalizedText)
+                    put("created_at", c.createdAtMs)
+                }
+                db.insertWithOnConflict("doc_chunks", null, chunkCv, SQLiteDatabase.CONFLICT_REPLACE)
+                if (docChunksFtsMode != MEM_FTS_NONE) {
+                    runCatching {
+                        db.delete("doc_chunks_fts", "chunk_id = ?", arrayOf(c.id))
+                        val ftsCv = ContentValues().apply {
+                            put("chunk_id", c.id)
+                            put("conv_id", summary.id)
+                            put("normalized_text", c.normalizedText)
+                        }
+                        db.insert("doc_chunks_fts", null, ftsCv)
+                    }.onFailure {
+                        docChunksFtsMode = MEM_FTS_NONE
+                    }
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -610,7 +643,7 @@ class ChatHistoryStore(context: Context) :
         if (ftsReady) {
             runCatching {
                 db.delete("messages_fts", "msg_id = ?", arrayOf(m.id))
-                if (m.content.isNotBlank()) {
+                if (!m.redacted && m.content.isNotBlank()) {
                     val ftsCv = ContentValues().apply {
                         put("msg_id", m.id)
                         put("conv_id", m.convId)
@@ -632,7 +665,7 @@ class ChatHistoryStore(context: Context) :
                             c.compacted_summary, c.compacted_up_to_seq, c.memory_snapshot
             FROM conversations c
             LEFT JOIN messages m ON m.conv_id = c.id
-            WHERE c.title LIKE ? OR m.content LIKE ?
+            WHERE c.title LIKE ? OR (m.redacted = 0 AND m.content LIKE ?)
             ORDER BY c.pinned DESC, c.updated_at DESC
             LIMIT 200
             """.trimIndent(),
@@ -765,6 +798,19 @@ class ChatHistoryStore(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
+            // If an active row with a different ID shares this content_hash, clean its FTS row
+            // before CONFLICT_REPLACE removes it on the unique partial index idx_memories_active_hash.
+            if (item.active && memoryFtsMode != MEM_FTS_NONE) {
+                db.rawQuery(
+                    "SELECT id FROM memories WHERE active = 1 AND content_hash = ? AND id != ?",
+                    arrayOf(item.contentHash, item.id),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val displacedId = c.getString(0) ?: continue
+                        runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(displacedId)) }
+                    }
+                }
+            }
             val cv = ContentValues().apply {
                 put("id", item.id)
                 put("category", item.category.wire)
@@ -922,13 +968,20 @@ class ChatHistoryStore(context: Context) :
         try {
             val existing = getMemoryById(id)
             if (existing != null) {
-                val cv = ContentValues().apply {
-                    put("active", 1)
-                    put("superseded_by", "")
-                    put("updated_at", nowMs)
+                val activeConflict = findActiveMemoryByHash(existing.contentHash)
+                if (activeConflict != null && activeConflict.id != existing.id) {
+                    // Another active memory already holds this content_hash; avoid SQLiteConstraintException
+                    // on idx_memories_active_hash while ensuring FTS stays synced with the active row.
+                    syncMemoryFtsInTx(db, activeConflict)
+                } else {
+                    val cv = ContentValues().apply {
+                        put("active", 1)
+                        put("superseded_by", "")
+                        put("updated_at", nowMs)
+                    }
+                    db.update("memories", cv, "id = ?", arrayOf(id))
+                    syncMemoryFtsInTx(db, existing.copy(active = true, supersededBy = "", updatedAtMs = nowMs))
                 }
-                db.update("memories", cv, "id = ?", arrayOf(id))
-                syncMemoryFtsInTx(db, existing.copy(active = true, supersededBy = "", updatedAtMs = nowMs))
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1569,7 +1622,7 @@ class ChatHistoryStore(context: Context) :
                         continue
                     }
                     if (m.reasoning.isNotBlank()) {
-                        val sec = String.format("%.1fs", m.thinkingMs / 1000.0)
+                        val sec = String.format(Locale.US, "%.1fs", m.thinkingMs / 1000.0)
                         appendLine("<details><summary>Thought for $sec</summary>")
                         appendLine()
                         appendLine(m.reasoning)

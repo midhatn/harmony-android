@@ -3,13 +3,15 @@ package com.harmony.qwen4.data
 
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
+import org.xml.sax.ext.LexicalHandler
 import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.StringReader
+import java.net.URLDecoder
+import java.util.Locale
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.SAXParserFactory
 
@@ -99,11 +101,12 @@ object OfficeDocumentExtractor {
     }
 
     private fun shouldRetainEntry(format: Format, path: String): Boolean {
-        val lower = path.lowercase()
+        val lower = path.lowercase(Locale.ROOT)
         return when (format) {
             Format.DOCX -> lower == "word/document.xml"
             Format.XLSX -> lower == "xl/sharedstrings.xml" ||
                 lower == "xl/workbook.xml" ||
+                lower == "xl/_rels/workbook.xml.rels" ||
                 SHEET_NUM_RE.containsMatchIn(lower)
             Format.PPTX -> SLIDE_NUM_RE.containsMatchIn(lower)
             Format.ODT -> lower == "content.xml"
@@ -156,7 +159,9 @@ object OfficeDocumentExtractor {
         val bounded = BoundedCountingInputStream(input, maxCompressedBytes)
         val kept = LinkedHashMap<String, ByteArray>()
         var entryCount = 0
+        var retainedDecompressed = 0L
         var totalDecompressed = 0L
+        val maxTotalScanBytes = maxOf(maxDecompressedBytes, maxCompressedBytes * 2L)
         val buf = ByteArray(8192)
 
         ZipInputStream(bounded).use { zis ->
@@ -181,9 +186,16 @@ object OfficeDocumentExtractor {
                     if (n <= 0) break
                     entryDecompressed += n.toLong()
                     totalDecompressed += n.toLong()
-                    if (totalDecompressed > maxDecompressedBytes) {
+                    if (keep) {
+                        retainedDecompressed += n.toLong()
+                        if (retainedDecompressed > maxDecompressedBytes) {
+                            throw UnsafeArchiveException(
+                                "Decompressed archive content exceeds ${maxDecompressedBytes / (1024 * 1024)} MiB limit",
+                            )
+                        }
+                    } else if (totalDecompressed > maxTotalScanBytes) {
                         throw UnsafeArchiveException(
-                            "Decompressed archive content exceeds ${maxDecompressedBytes / (1024 * 1024)} MiB limit",
+                            "Decompressed archive content exceeds ${maxTotalScanBytes / (1024 * 1024)} MiB limit",
                         )
                     }
                     val entryCompressedDelta = (bounded.bytesRead - compressedBefore).coerceAtLeast(1L)
@@ -191,7 +203,7 @@ object OfficeDocumentExtractor {
                         val entryRatio = entryDecompressed.toDouble() / entryCompressedDelta.toDouble()
                         if (entryRatio > maxCompressionRatio) {
                             throw UnsafeArchiveException(
-                                "Suspicious ZIP compression ratio (${String.format("%.1f", entryRatio)}x > ${maxCompressionRatio.toInt()}x)",
+                                "Suspicious ZIP compression ratio (${String.format(Locale.US, "%.1f", entryRatio)}x > ${maxCompressionRatio.toInt()}x)",
                             )
                         }
                     }
@@ -199,7 +211,7 @@ object OfficeDocumentExtractor {
                         val totalRatio = totalDecompressed.toDouble() / bounded.bytesRead.coerceAtLeast(1L).toDouble()
                         if (totalRatio > maxCompressionRatio) {
                             throw UnsafeArchiveException(
-                                "Suspicious archive compression ratio (${String.format("%.1f", totalRatio)}x > ${maxCompressionRatio.toInt()}x)",
+                                "Suspicious archive compression ratio (${String.format(Locale.US, "%.1f", totalRatio)}x > ${maxCompressionRatio.toInt()}x)",
                             )
                         }
                     }
@@ -214,12 +226,24 @@ object OfficeDocumentExtractor {
         return kept
     }
 
+    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String {
+        val charset = when {
+            xmlBytes.size >= 2 && xmlBytes[0] == 0xFF.toByte() && xmlBytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            xmlBytes.size >= 2 && xmlBytes[0] == 0xFE.toByte() && xmlBytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            xmlBytes.size >= 4 && xmlBytes[0] == 0x00.toByte() && xmlBytes[1] == '<'.code.toByte() -> Charsets.UTF_16BE
+            xmlBytes.size >= 4 && xmlBytes[0] == '<'.code.toByte() && xmlBytes[1] == 0x00.toByte() -> Charsets.UTF_16LE
+            else -> Charsets.UTF_8
+        }
+        return String(xmlBytes, charset)
+    }
+
     /**
-     * Parses XML bytes strictly safely: rejects `<!DOCTYPE` / `<!ENTITY` upfront and configures
-     * SAX with external entities, DTDs, and XInclude disabled.
+     * Parses XML bytes strictly safely: detects UTF-8 & UTF-16 BOM/encodings before rejecting
+     * `<!DOCTYPE` / `<!ENTITY` upfront, attaches a `LexicalHandler.startDTD` blocker, and
+     * configures SAX with external entities, DTDs, and XInclude disabled.
      */
     fun parseXmlSafe(xmlBytes: ByteArray, handler: DefaultHandler) {
-        val rawStr = xmlBytes.toString(Charsets.UTF_8)
+        val rawStr = decodeXmlBytesForSecurityScan(xmlBytes)
         if (DOCTYPE_OR_ENTITY_RE.containsMatchIn(rawStr)) {
             throw UnsafeArchiveException("XML contains disallowed DOCTYPE or ENTITY declaration (XXE guard)")
         }
@@ -233,6 +257,23 @@ object OfficeDocumentExtractor {
             runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
         }
         val parser = factory.newSAXParser()
+        val xmlReader = parser.xmlReader
+        runCatching {
+            xmlReader.setProperty(
+                "http://xml.org/sax/properties/lexical-handler",
+                object : LexicalHandler {
+                    override fun startDTD(name: String?, publicId: String?, systemId: String?) {
+                        throw UnsafeArchiveException("XML DTD declaration blocked (XXE guard)")
+                    }
+                    override fun endDTD() = Unit
+                    override fun startEntity(name: String?) = Unit
+                    override fun endEntity(name: String?) = Unit
+                    override fun startCDATA() = Unit
+                    override fun endCDATA() = Unit
+                    override fun comment(ch: CharArray?, start: Int, length: Int) = Unit
+                },
+            )
+        }
         val guarded = object : DefaultHandler() {
             override fun resolveEntity(publicId: String?, systemId: String?): InputSource {
                 throw UnsafeArchiveException("External XML entity resolution blocked")
@@ -270,6 +311,12 @@ object OfficeDocumentExtractor {
         return null
     }
 
+    private class TableParseFrame(
+        val rows: MutableList<List<String>> = ArrayList(),
+        var curRow: MutableList<String>? = null,
+        var curCell: StringBuilder? = null,
+    )
+
     // ---- DOCX ----
 
     private fun extractDocx(entries: Map<String, ByteArray>): ExtractionResult {
@@ -277,10 +324,7 @@ object OfficeDocumentExtractor {
             ?: throw IOException("DOCX archive is missing word/document.xml")
 
         val blocks = ArrayList<String>()
-        var inTable = false
-        val tableRows = ArrayList<List<String>>()
-        var curRow: MutableList<String>? = null
-        var curCell: StringBuilder? = null
+        val tableStack = ArrayDeque<TableParseFrame>()
         var curPara: StringBuilder? = null
         var headingLevel = 0
         var isListItem = false
@@ -290,17 +334,15 @@ object OfficeDocumentExtractor {
             docBytes,
             object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    val activeTable = tableStack.lastOrNull()
                     when (localTag(localName, qName)) {
-                        "tbl" -> {
-                            inTable = true
-                            tableRows.clear()
-                        }
-                        "tr" -> if (inTable) curRow = ArrayList()
-                        "tc" -> if (inTable) curCell = StringBuilder()
+                        "tbl" -> tableStack.addLast(TableParseFrame())
+                        "tr" -> if (activeTable != null) activeTable.curRow = ArrayList()
+                        "tc" -> if (activeTable != null) activeTable.curCell = StringBuilder()
                         "p" -> {
                             headingLevel = 0
                             isListItem = false
-                            if (!inTable) curPara = StringBuilder()
+                            if (activeTable == null) curPara = StringBuilder()
                         }
                         "pStyle" -> {
                             val v = findAttrByLocal(attributes, "val").orEmpty()
@@ -309,23 +351,24 @@ object OfficeDocumentExtractor {
                         }
                         "numPr" -> isListItem = true
                         "t" -> inTextRun = true
-                        "tab" -> (if (inTable) curCell else curPara)?.append('\t')
-                        "br" -> (if (inTable) curCell else curPara)?.append(if (inTable) " " else "\n")
+                        "tab" -> (activeTable?.curCell ?: curPara)?.append('\t')
+                        "br" -> (activeTable?.curCell ?: curPara)?.append(if (activeTable != null) " " else "\n")
                     }
                 }
 
                 override fun characters(ch: CharArray?, start: Int, length: Int) {
                     if (!inTextRun || ch == null || length <= 0) return
-                    val dst = if (inTable) curCell else curPara
+                    val dst = tableStack.lastOrNull()?.curCell ?: curPara
                     dst?.append(ch, start, length)
                 }
 
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    val activeTable = tableStack.lastOrNull()
                     when (localTag(localName, qName)) {
                         "t" -> inTextRun = false
                         "p" -> {
-                            if (inTable) {
-                                curCell?.let { if (it.isNotEmpty() && !it.endsWith(" ")) it.append(' ') }
+                            if (activeTable != null) {
+                                activeTable.curCell?.let { if (it.isNotEmpty() && !it.endsWith(" ")) it.append(' ') }
                             } else {
                                 val text = curPara?.toString()?.trim().orEmpty()
                                 curPara = null
@@ -339,27 +382,38 @@ object OfficeDocumentExtractor {
                             }
                         }
                         "tc" -> {
-                            if (inTable) {
-                                val cellTxt = curCell?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                            if (activeTable != null) {
+                                val cellTxt = activeTable.curCell?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
                                     .replace("|", "\\|")
-                                curRow?.add(cellTxt)
-                                curCell = null
+                                activeTable.curRow?.add(cellTxt)
+                                activeTable.curCell = null
                             }
                         }
                         "tr" -> {
-                            if (inTable) {
-                                val row = curRow
-                                curRow = null
+                            if (activeTable != null) {
+                                val row = activeTable.curRow
+                                activeTable.curRow = null
                                 if (!row.isNullOrEmpty() && row.any { it.isNotBlank() }) {
-                                    tableRows += row
+                                    activeTable.rows += row
                                 }
                             }
                         }
                         "tbl" -> {
-                            inTable = false
-                            if (tableRows.isNotEmpty()) {
-                                blocks += formatMarkdownTable(tableRows)
-                                tableRows.clear()
+                            val finished = if (tableStack.isNotEmpty()) tableStack.removeLast() else null
+                            if (finished != null && finished.rows.isNotEmpty()) {
+                                val parentCell = tableStack.lastOrNull()?.curCell
+                                if (parentCell != null) {
+                                    // Flatten nested table cleanly into its parent cell without corrupting outer rows (#112)
+                                    val nestedFlat = finished.rows.joinToString("; ") { r ->
+                                        r.filter { it.isNotBlank() }.joinToString(" / ")
+                                    }
+                                    if (nestedFlat.isNotBlank()) {
+                                        if (parentCell.isNotEmpty() && !parentCell.endsWith(" ")) parentCell.append(' ')
+                                        parentCell.append(nestedFlat)
+                                    }
+                                } else {
+                                    blocks += formatMarkdownTable(finished.rows)
+                                }
                             }
                         }
                     }
@@ -414,7 +468,27 @@ object OfficeDocumentExtractor {
             )
         }
 
-        val sheetNames = ArrayList<String>()
+        // Map rId -> normalized worksheet path via xl/_rels/workbook.xml.rels so reordered/deleted sheets stay labeled accurately (#112)
+        val relTargets = LinkedHashMap<String, String>()
+        entries.entries.firstOrNull { it.key.equals("xl/_rels/workbook.xml.rels", ignoreCase = true) }?.value?.let { relBytes ->
+            parseXmlSafe(
+                relBytes,
+                object : DefaultHandler() {
+                    override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                        if (localTag(localName, qName) == "Relationship") {
+                            val id = findAttrByLocal(attributes, "Id")?.trim().orEmpty()
+                            val target = findAttrByLocal(attributes, "Target")?.trim().orEmpty()
+                            if (id.isNotEmpty() && target.isNotEmpty()) {
+                                val resolved = resolveRelativeZipPath("xl", target)
+                                if (resolved != null) relTargets[id] = resolved
+                            }
+                        }
+                    }
+                },
+            )
+        }
+
+        val workbookSheetDefs = ArrayList<Pair<String, String?>>() // (sheetName, resolvedPath?)
         entries.entries.firstOrNull { it.key.equals("xl/workbook.xml", ignoreCase = true) }?.value?.let { wbBytes ->
             parseXmlSafe(
                 wbBytes,
@@ -422,29 +496,52 @@ object OfficeDocumentExtractor {
                     override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
                         if (localTag(localName, qName) == "sheet") {
                             val name = findAttrByLocal(attributes, "name")?.trim().orEmpty()
-                            if (name.isNotEmpty()) sheetNames += name
+                            val rId = findAttrByLocal(attributes, "id")?.trim().orEmpty()
+                            if (name.isNotEmpty()) {
+                                workbookSheetDefs += name to relTargets[rId]
+                            }
                         }
                     }
                 },
             )
         }
 
-        val sheets = entries.entries
+        val sheetsByLowerPath = LinkedHashMap<String, Triple<Int, String, ByteArray>>()
+        val numericSheets = entries.entries
             .mapNotNull { (k, v) ->
                 val m = SHEET_NUM_RE.find(k) ?: return@mapNotNull null
                 val num = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
-                Triple(num, k, v)
+                Triple(num, k, v).also { sheetsByLowerPath[k.lowercase(Locale.ROOT)] = it }
             }
             .sortedBy { it.first }
 
-        if (sheets.isEmpty()) {
+        if (numericSheets.isEmpty()) {
             throw IOException("XLSX archive contains no worksheets")
+        }
+
+        val orderedSheets = ArrayList<Triple<String, Int, ByteArray>>()
+        val usedPaths = HashSet<String>()
+        if (workbookSheetDefs.any { it.second != null }) {
+            for ((name, targetPath) in workbookSheetDefs) {
+                val key = targetPath?.lowercase(Locale.ROOT) ?: continue
+                val found = sheetsByLowerPath[key] ?: continue
+                if (usedPaths.add(key)) {
+                    orderedSheets += Triple(name, found.first, found.third)
+                }
+            }
+        }
+        // Fallback / append any remaining worksheets in numeric order
+        numericSheets.forEachIndexed { idx, (sheetNum, path, bytes) ->
+            if (usedPaths.add(path.lowercase(Locale.ROOT))) {
+                val label = workbookSheetDefs.getOrNull(idx)?.first ?: "Sheet $sheetNum"
+                orderedSheets += Triple(label, sheetNum, bytes)
+            }
         }
 
         val sections = ArrayList<String>()
         var anyTruncated = false
 
-        sheets.forEachIndexed { sheetIdx, (sheetNum, _, sheetBytes) ->
+        orderedSheets.forEach { (label, _, sheetBytes) ->
             val rows = ArrayList<List<String>>()
             var curRowCells: MutableMap<Int, String>? = null
             var curColIdx = 0
@@ -498,8 +595,12 @@ object OfficeDocumentExtractor {
                                     "b" -> if (raw == "1") "TRUE" else "FALSE"
                                     else -> raw
                                 }.replace(Regex("\\s+"), " ").trim().replace("|", "\\|")
-                                if (decoded.isNotEmpty() && curColIdx in 0..63) {
-                                    map[curColIdx] = decoded
+                                if (decoded.isNotEmpty()) {
+                                    if (curColIdx in 0..63) {
+                                        map[curColIdx] = decoded
+                                    } else {
+                                        anyTruncated = true
+                                    }
                                 }
                                 curColIdx++
                             }
@@ -507,7 +608,7 @@ object OfficeDocumentExtractor {
                                 val map = curRowCells ?: return
                                 curRowCells = null
                                 if (map.isNotEmpty()) {
-                                    val maxCol = map.keys.max().coerceAtMost(31)
+                                    val maxCol = map.keys.max().coerceAtMost(63)
                                     rows += (0..maxCol).map { map[it].orEmpty() }
                                 }
                             }
@@ -516,18 +617,17 @@ object OfficeDocumentExtractor {
                 },
             )
 
-            val label = sheetNames.getOrNull(sheetIdx) ?: "Sheet $sheetNum"
             if (rows.isNotEmpty()) {
                 val note = if (rows.size >= MAX_XLSX_ROWS_PER_SHEET) "\n_(Showing first $MAX_XLSX_ROWS_PER_SHEET rows)_" else ""
-                sections += "## Sheet: $label\n\n${formatMarkdownTable(rows)}$note"
+                sections += "## Sheet: $label\n\n${formatMarkdownTable(rows, maxCols = 64)}$note"
             }
         }
 
         return ExtractionResult(
             markdown = sections.joinToString("\n\n").trim(),
             formatLabel = Format.XLSX.label,
-            sectionCount = sheets.size,
-            sectionUnit = if (sheets.size == 1) "sheet" else "sheets",
+            sectionCount = orderedSheets.size,
+            sectionUnit = if (orderedSheets.size == 1) "sheet" else "sheets",
             truncated = anyTruncated,
         )
     }
@@ -704,6 +804,40 @@ object OfficeDocumentExtractor {
 
     // ---- EPUB ----
 
+    private fun percentDecodeUriPath(raw: String): String {
+        val stripped = raw.substringBefore('#').substringBefore('?').trim()
+        if (stripped.isEmpty()) return ""
+        return runCatching {
+            URLDecoder.decode(stripped.replace("+", "%2B"), Charsets.UTF_8.name())
+        }.getOrDefault(stripped)
+    }
+
+    private fun resolveRelativeZipPath(baseDir: String, rawHref: String): String? {
+        val decoded = percentDecodeUriPath(rawHref).replace('\\', '/')
+        if (decoded.isEmpty() || decoded.contains('\u0000') || decoded.contains(':')) return null
+        val combined = if (decoded.startsWith("/")) {
+            decoded.trimStart('/')
+        } else if (baseDir.isEmpty()) {
+            decoded
+        } else {
+            "$baseDir/$decoded"
+        }
+        val stack = ArrayDeque<String>()
+        for (seg in combined.split('/')) {
+            when (seg) {
+                "", "." -> Unit
+                ".." -> {
+                    if (stack.isEmpty()) return null // Escapes archive root!
+                    stack.removeLast()
+                }
+                else -> stack.addLast(seg)
+            }
+        }
+        val normalized = stack.joinToString("/")
+        if (normalized.isEmpty()) return null
+        return runCatching { validateZipEntryPath(normalized) }.getOrNull()
+    }
+
     private fun extractEpub(entries: Map<String, ByteArray>): ExtractionResult {
         var opfPath: String? = null
         entries.entries.firstOrNull { it.key.equals("META-INF/container.xml", ignoreCase = true) }?.value?.let { containerBytes ->
@@ -714,7 +848,8 @@ object OfficeDocumentExtractor {
                         if (localTag(localName, qName) == "rootfile" && opfPath == null) {
                             val fullPath = findAttrByLocal(attributes, "full-path")?.trim()
                             if (!fullPath.isNullOrEmpty()) {
-                                opfPath = validateZipEntryPath(fullPath)
+                                opfPath = resolveRelativeZipPath("", fullPath)
+                                    ?: validateZipEntryPath(percentDecodeUriPath(fullPath))
                             }
                         }
                     }
@@ -722,7 +857,7 @@ object OfficeDocumentExtractor {
             )
         }
         val resolvedOpfPath = opfPath
-            ?: entries.keys.firstOrNull { it.lowercase().endsWith(".opf") }
+            ?: entries.keys.firstOrNull { it.lowercase(Locale.ROOT).endsWith(".opf") }
             ?: throw IOException("EPUB archive is missing package .opf manifest")
 
         val opfBytes = entries.entries.firstOrNull { it.key.equals(resolvedOpfPath, ignoreCase = true) }?.value
@@ -755,28 +890,32 @@ object OfficeDocumentExtractor {
 
         val orderedChapterPaths = ArrayList<String>()
         for (idref in spineIds) {
-            val href = manifest[idref]?.substringBefore('#')?.trim() ?: continue
-            val combined = if (opfDir.isEmpty()) href else "$opfDir/$href"
-            val safe = runCatching { validateZipEntryPath(combined) }.getOrNull() ?: continue
+            val href = manifest[idref] ?: continue
+            val safe = resolveRelativeZipPath(opfDir, href) ?: continue
             orderedChapterPaths += safe
-        }
-        // Fallback if spine was empty: sorted xhtml/html entries
-        if (orderedChapterPaths.isEmpty()) {
-            orderedChapterPaths += entries.keys
-                .filter { k ->
-                    val l = k.lowercase()
-                    l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm")
-                }
-                .sorted()
         }
 
         val chapters = ArrayList<String>()
-        for (chapPath in orderedChapterPaths) {
-            val rawBytes = entries.entries.firstOrNull { it.key.equals(chapPath, ignoreCase = true) }?.value ?: continue
-            val md = HtmlToMarkdown.convert(rawBytes.toString(Charsets.UTF_8))
-            if (md.isNotBlank()) {
-                chapters += md
+        fun appendChaptersFromPaths(paths: List<String>) {
+            for (chapPath in paths) {
+                val rawBytes = entries.entries.firstOrNull { it.key.equals(chapPath, ignoreCase = true) }?.value ?: continue
+                val md = HtmlToMarkdown.convert(rawBytes.toString(Charsets.UTF_8))
+                if (md.isNotBlank()) {
+                    chapters += md
+                }
             }
+        }
+
+        appendChaptersFromPaths(orderedChapterPaths)
+        // Fallback if spine was empty OR no spine paths resolved to readable entries (#97)
+        if (chapters.isEmpty()) {
+            val fallbackPaths = entries.keys
+                .filter { k ->
+                    val l = k.lowercase(Locale.ROOT)
+                    l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm")
+                }
+                .sorted()
+            appendChaptersFromPaths(fallbackPaths)
         }
 
         return ExtractionResult(
@@ -787,9 +926,9 @@ object OfficeDocumentExtractor {
         )
     }
 
-    private fun formatMarkdownTable(rows: List<List<String>>): String {
+    private fun formatMarkdownTable(rows: List<List<String>>, maxCols: Int = 32): String {
         if (rows.isEmpty()) return ""
-        val colCount = rows.maxOf { it.size }.coerceIn(1, 32)
+        val colCount = rows.maxOf { it.size }.coerceIn(1, maxCols.coerceAtLeast(1))
         val sb = StringBuilder()
         fun pad(r: List<String>): String = (0 until colCount).joinToString(" | ", "| ", " |") { i ->
             r.getOrElse(i) { "" }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import java.util.Locale
+
 /**
  * Portable Markdown export input decoupled from Compose UI state for pure JVM testability.
  */
@@ -9,6 +11,8 @@ data class ExportableChatTurn(
     val content: String,
     val reasoning: String = "",
     val timestampLabel: String = "",
+    val redacted: Boolean = false,
+    val flagCategory: String = "",
 )
 
 enum class MarkdownShareDeliveryMode {
@@ -38,6 +42,8 @@ object ConversationMarkdownExporter {
 
     const val MAX_BINDER_INTENT_BYTES: Int = 180 * 1024 // 180 KiB safe Binder limit
     private val THINK_BLOCK_RE = Regex("""(?is)<think>(.*?)</think>""")
+    private val CODE_FENCE_OR_THINK_RE = Regex("""(?is)(```[\s\S]*?```|<think>(.*?)</think>)""")
+    private val CLOSE_DETAILS_RE = Regex("""(?i)</details>""")
 
     fun exportConversation(
         title: String,
@@ -50,7 +56,7 @@ object ConversationMarkdownExporter {
             appendLine(cleanTitle)
             appendLine()
             for (turn in turns) {
-                val roleHeading = when (turn.role.trim().lowercase()) {
+                val roleHeading = when (turn.role.trim().lowercase(Locale.ROOT)) {
                     "user" -> "User"
                     "assistant" -> "Assistant"
                     "system" -> "System"
@@ -66,17 +72,37 @@ object ConversationMarkdownExporter {
                 appendLine()
                 appendLine()
 
+                // Never leak flagged & locally redacted replies or reasoning into exported Markdown (#135)
+                if (turn.redacted) {
+                    val cat = turn.flagCategory.trim()
+                    if (cat.isNotEmpty()) {
+                        appendLine("_[Output flagged & hidden locally: $cat]_")
+                    } else {
+                        appendLine("_[Redacted locally]_")
+                    }
+                    appendLine()
+                    continue
+                }
+
                 val inlineThinks = mutableListOf<String>()
-                val cleanedContent = THINK_BLOCK_RE.replace(turn.content) { m ->
-                    val thought = m.groupValues[1].trim()
-                    if (thought.isNotEmpty()) inlineThinks += thought
-                    ""
+                // Preserve fenced code blocks untouched so code examples containing `<think>` are never stripped (#132)
+                val cleanedContent = CODE_FENCE_OR_THINK_RE.replace(turn.content) { m ->
+                    val raw = m.value
+                    if (raw.startsWith("```")) {
+                        raw
+                    } else {
+                        val thought = m.groupValues[2].trim()
+                        if (thought.isNotEmpty()) inlineThinks += thought
+                        ""
+                    }
                 }.trim()
 
                 val allReasoning = buildList {
                     if (turn.reasoning.isNotBlank()) add(turn.reasoning.trim())
                     addAll(inlineThinks)
-                }.joinToString("\n\n")
+                }.joinToString("\n\n").let { r ->
+                    CLOSE_DETAILS_RE.replace(r, "&lt;/details&gt;")
+                }
 
                 if (allReasoning.isNotEmpty()) {
                     appendLine("<details>")
@@ -102,7 +128,7 @@ object ConversationMarkdownExporter {
             MarkdownShareDeliveryMode.FILE_OR_CLIPBOARD_FALLBACK
         }
         val slug = cleanTitle
-            .lowercase()
+            .lowercase(Locale.ROOT)
             .replace(Regex("""[^a-z0-9\u0600-\u06FF]+"""), "-")
             .trim('-')
             .take(40)

@@ -71,7 +71,7 @@ enum class CrossDeviceWorkflowTemplate(
             "Qwen4 bilingual summary & Markdown/Slide formatting",
             "Push Markdown / Slide deck to paired desktop",
         ),
-        remoteToolName = "write_workspace_file",
+        remoteToolName = "fs_write",
         requiresRemoteWriteConfirmation = true,
     ),
     VOICE_NOTE_TO_ACTION_PLAN(
@@ -83,19 +83,19 @@ enum class CrossDeviceWorkflowTemplate(
             "Qwen4 structured EN/AR action plan extraction",
             "Save action plan to paired desktop or local notes",
         ),
-        remoteToolName = "save_action_plan",
+        remoteToolName = "fs_write",
         requiresRemoteWriteConfirmation = true,
     ),
     DEEP_LOCAL_RESEARCH_TO_DESKTOP(
         id = "deep_local_research_to_desktop",
-        defaultTitleEn = "Deep Local Research -> Desktop Brief",
-        defaultTitleAr = "بحث محلي عميق -> ملخص للحاسوب",
+        defaultTitleEn = "Deep Local Research → Desktop Brief",
+        defaultTitleAr = "بحث محلي عميق ← ملخص للحاسوب",
         stepLabels = listOf(
             "Local Qwen4 deep synthesis",
             "Format structured Markdown executive brief",
             "Push formatted brief to paired PC/Mac",
         ),
-        remoteToolName = "write_workspace_file",
+        remoteToolName = "fs_write",
         requiresRemoteWriteConfirmation = true,
     );
 
@@ -350,6 +350,16 @@ class CrossDeviceWorkflowEngine(
                 appendLine()
                 appendLine(cleanBody)
             }.trim()
+        }
+
+        fun defaultDesktopFilePath(template: CrossDeviceWorkflowTemplate, requestId: String): String {
+            val safeId = requestId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16).ifBlank { "note" }
+            val prefix = when (template) {
+                CrossDeviceWorkflowTemplate.SCAN_AND_SEND_TO_PC -> "harmony_scan"
+                CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN -> "harmony_action_plan"
+                CrossDeviceWorkflowTemplate.DEEP_LOCAL_RESEARCH_TO_DESKTOP -> "harmony_research_brief"
+            }
+            return "harmony_exports/${prefix}_$safeId.md"
         }
 
         private fun sha256Hex(raw: String): String {

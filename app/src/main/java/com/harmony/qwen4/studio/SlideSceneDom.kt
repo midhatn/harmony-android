@@ -218,7 +218,15 @@ object SlideSceneDom {
     fun normalizeHex(raw: String?, default: String = "000000"): String {
         if (raw.isNullOrBlank()) return default
         var s = raw.trim().removePrefix("#")
-        if (s.length == 8) s = s.substring(0, 6)
+        if (s.length == 8 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            val upper = s.uppercase(Locale.ROOT)
+            // Preserve RGB whether caller supplies Android #AARRGGBB (e.g. #FF1E293B) or CSS #RRGGBBAA (e.g. #1E293BFF)
+            s = if (upper.endsWith("FF") && !upper.startsWith("FF")) {
+                upper.substring(0, 6)
+            } else {
+                upper.substring(2, 8)
+            }
+        }
         if (s.length == 3 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
             s = buildString(6) {
                 for (ch in s) {

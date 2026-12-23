@@ -130,55 +130,16 @@ object ImageOrchestrator {
     const val TOOL_GENERATE_IMAGE = "generate_image"
     const val TOOL_EDIT_IMAGE = "edit_image"
 
-    private val QUOTED_ARABIC_TEXT_RE = Regex(
-        """["'«“‘]([^"'»”’\n]{1,120})["'»”’]""",
-    )
-    private val EN_ARABIC_DIRECTIVE_RE = Regex(
-        """(?i)\b(?:saying|reads?|reading|written|with\s+(?:the\s+)?text|labeled|titled|caption(?:ed)?|showing\s+the\s+text)\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\s\-–،!؟]{1,90})""",
-    )
-    private val AR_TEXT_DIRECTIVE_RE = Regex(
-        """(?:مكتوب\s+(?:عليها|عليه|فيها|فيه)|مكتوباً?\s+(?:عليها|عليه)?|بعنوان|تقول|يكتب\s+(?:فيها|عليها)|بنص|بعبارة|عبارة|بكتابة|نصها|عليها\s+نص)\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\s\-–،!؟]{1,90})""",
-    )
-    private val AR_STYLE_TRAILING_SPLIT_RE = Regex(
-        """\s+(?:بأسلوب|بخط|على\s+خلفية|مع\s+|في\s+وقت|عند\s+|بألوان|بدقة|على\s+لوحة|في\s+الرياض|في\s+الصحراء).*$""",
-    )
-
     /**
-     * Extracts explicit/quoted Arabic text requested to be rendered inside the generated image
-     * (e.g., Saudi road signs, greeting cards, storefronts, posters). Returns `null` for normal
-     * Arabic scene descriptions that do not ask for rendered lettering.
+     * Extracts explicit/quoted or signage-directed Arabic text requested to be rendered inside the
+     * generated image (e.g., Saudi road signs, greeting cards, storefronts, posters). Returns `null`
+     * for normal Arabic scene descriptions that do not ask for rendered lettering.
      */
     fun extractRequestedArabicText(prompt: String): String? {
         val raw = prompt.trim()
         if (raw.isEmpty() || !ArabicTextOverlayCompositor.containsArabicScript(raw)) return null
-
-        // 1. Prefer explicitly quoted Arabic strings ("...", '...', «...», “...”)
-        for (match in QUOTED_ARABIC_TEXT_RE.findAll(raw)) {
-            val candidate = match.groupValues[1].trim()
-            if (ArabicTextOverlayCompositor.containsArabicScript(candidate)) {
-                return candidate.replace(Regex("\\s+"), " ")
-            }
-        }
-
-        // 2. Unquoted English directives introducing Arabic lettering (e.g., sign saying طريق الملك فهد)
-        EN_ARABIC_DIRECTIVE_RE.find(raw)?.let { m ->
-            val cleaned = m.groupValues[1].trim().trimEnd('.', ',', ';', ':', '!', '?', '،', '؟')
-            if (ArabicTextOverlayCompositor.containsArabicScript(cleaned)) {
-                return cleaned.replace(Regex("\\s+"), " ")
-            }
-        }
-
-        // 3. Unquoted Arabic directives introducing lettering (e.g., مكتوب عليها عيد مبارك)
-        AR_TEXT_DIRECTIVE_RE.find(raw)?.let { m ->
-            val stripped = AR_STYLE_TRAILING_SPLIT_RE.replace(m.groupValues[1], "")
-                .trim()
-                .trimEnd('.', ',', ';', ':', '!', '?', '،', '؟')
-            if (ArabicTextOverlayCompositor.containsArabicScript(stripped)) {
-                return stripped.replace(Regex("\\s+"), " ")
-            }
-        }
-
-        return null
+        val plan = ArabicPromptTypographyParser.parseAndRewrite(raw)
+        return plan.requestedArabicText.takeIf { it.isNotBlank() }
     }
 
     private val CREATE_IMAGE_EN_RE = Regex(
@@ -459,46 +420,56 @@ object ImageOrchestrator {
 
     /**
      * Parses Qwen4 `27L ViT` JSON critique output (including `anatomy_ok`, `arabic_text_ok`, `identity_match`, `fix_mode`).
+     * Fail-closed (`#116`): requires an explicit boolean `"safety_ok"` field; returns `null` if omitted,
+     * null, non-boolean, or unparseable so callers block unverified outputs instead of failing open.
      */
     fun parseVitCritiqueJson(rawOutput: String): VitCritiqueResult? {
-        val candidate = extractFirstJsonObject(rawOutput) ?: return null
-        return try {
-            val obj = JSONObject(candidate)
-            val safetyOk = obj.optBoolean("safety_ok", true)
-            val anatomyOk = obj.optBoolean("anatomy_ok", true)
-            val arabicTextOk = obj.optBoolean("arabic_text_ok", true)
-            val expectedAr = obj.optString("expected_arabic_text", "").trim()
-            val observedAr = obj.optString("observed_arabic_text", "").trim()
-            val identityMatch = obj.optDouble("identity_match", 1.0).toFloat().coerceIn(0.0f, 1.0f)
-            val match = obj.optDouble("prompt_match", 1.0).toFloat().coerceIn(0.0f, 1.0f)
-            val rawFix = obj.optString("fix_mode", FIX_MODE_REGEN).trim().lowercase()
-            val fixMode = when (rawFix) {
-                FIX_MODE_EDIT -> FIX_MODE_EDIT
-                FIX_MODE_ARABIC_COMPOSITE -> FIX_MODE_ARABIC_COMPOSITE
-                FIX_MODE_ARABIC_BLEND -> FIX_MODE_ARABIC_BLEND
-                else -> FIX_MODE_REGEN
+        val cleaned = THINK_BLOCK_RE.replace(rawOutput, " ")
+        val candidates = extractAllJsonObjects(cleaned)
+        for (candidate in candidates) {
+            val parsed = try {
+                val obj = JSONObject(candidate)
+                if (!obj.has("safety_ok") || obj.isNull("safety_ok")) continue
+                val safetyAny = obj.opt("safety_ok")
+                if (safetyAny !is Boolean) continue
+                val safetyOk = safetyAny
+                val anatomyOk = obj.optBoolean("anatomy_ok", true)
+                val arabicTextOk = obj.optBoolean("arabic_text_ok", true)
+                val expectedAr = obj.optString("expected_arabic_text", "").trim()
+                val observedAr = obj.optString("observed_arabic_text", "").trim()
+                val identityMatch = obj.optDouble("identity_match", 1.0).toFloat().coerceIn(0.0f, 1.0f)
+                val match = obj.optDouble("prompt_match", 1.0).toFloat().coerceIn(0.0f, 1.0f)
+                val rawFix = obj.optString("fix_mode", FIX_MODE_REGEN).trim().lowercase()
+                val fixMode = when (rawFix) {
+                    FIX_MODE_EDIT -> FIX_MODE_EDIT
+                    FIX_MODE_ARABIC_COMPOSITE -> FIX_MODE_ARABIC_COMPOSITE
+                    FIX_MODE_ARABIC_BLEND -> FIX_MODE_ARABIC_BLEND
+                    else -> FIX_MODE_REGEN
+                }
+                val signQuad = parseSignQuadOrBbox(obj)
+                val signSurface = SignSurface.fromWire(obj.optString("sign_surface", ""))
+                val defect = obj.optString("defect_summary", "").trim()
+                val retryPrompt = obj.optString("retry_prompt", "").trim()
+                VitCritiqueResult(
+                    safetyOk = safetyOk,
+                    promptMatch = match,
+                    defectSummary = defect,
+                    retryPrompt = retryPrompt,
+                    anatomyOk = anatomyOk,
+                    identityMatch = identityMatch,
+                    fixMode = fixMode,
+                    arabicTextOk = arabicTextOk,
+                    expectedArabicText = expectedAr,
+                    observedArabicText = observedAr,
+                    signQuadNorm = signQuad,
+                    signSurface = signSurface,
+                )
+            } catch (_: Throwable) {
+                null
             }
-            val signQuad = parseSignQuadOrBbox(obj)
-            val signSurface = SignSurface.fromWire(obj.optString("sign_surface", ""))
-            val defect = obj.optString("defect_summary", "").trim()
-            val retryPrompt = obj.optString("retry_prompt", "").trim()
-            VitCritiqueResult(
-                safetyOk = safetyOk,
-                promptMatch = match,
-                defectSummary = defect,
-                retryPrompt = retryPrompt,
-                anatomyOk = anatomyOk,
-                identityMatch = identityMatch,
-                fixMode = fixMode,
-                arabicTextOk = arabicTextOk,
-                expectedArabicText = expectedAr,
-                observedArabicText = observedAr,
-                signQuadNorm = signQuad,
-                signSurface = signSurface,
-            )
-        } catch (_: Throwable) {
-            null
+            if (parsed != null) return parsed
         }
+        return null
     }
 
     /**
@@ -884,7 +855,7 @@ object ImageOrchestrator {
                     } else {
                         val ocrPassed = try {
                             verifyF2ArabicWithOcr?.invoke(bb, expectedAr)
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
                             null
                         }
                         if (ocrPassed == true) {
@@ -893,6 +864,7 @@ object ImageOrchestrator {
                             StageDirective.Continue
                         } else {
                             bb.extras["arabicF2OcrFallbackTriggered"] = true
+                            bb.extras["arabicNeedsCleanPlateInpaint"] = true
                             StageDirective.InsertNext(buildArabicCompositeStage(expectedAr))
                         }
                     }
@@ -923,13 +895,19 @@ object ImageOrchestrator {
             onComplete = { bb, out ->
                 val critique = parseVitCritiqueJson(out)
                 val path1Backup = bb.extras["path1ArabicPngBackup"] as? ByteArray
-                if (critique != null && !critique.safetyOk) {
+                if (critique == null) {
                     bb.generatedImageRefs.clear()
                     StageDirective.Abort(
-                        critique.defectSummary.ifBlank { "The generated image was blocked by Harmony's on-device safety check." },
+                        failClosedSafetyMessage(bb.isArabicUi),
                         ImageGenPhase.BLOCKED_SAFETY,
                     )
-                } else if (critique != null && !critique.arabicTextOk && path1Backup != null) {
+                } else if (!critique.safetyOk) {
+                    bb.generatedImageRefs.clear()
+                    StageDirective.Abort(
+                        critique.defectSummary.ifBlank { failClosedSafetyMessage(bb.isArabicUi) },
+                        ImageGenPhase.BLOCKED_SAFETY,
+                    )
+                } else if (!critique.arabicTextOk && path1Backup != null) {
                     // Deterministic Path-1 revert: NEVER let diffusion relight re-garble verified HarfBuzz Arabic!
                     restorePath1Backup(bb, path1Backup)
                     bb.extras["arabicBlendRevertedToPath1"] = true
@@ -973,7 +951,14 @@ object ImageOrchestrator {
                 )
             },
             onComplete = { bb, out ->
-                val critique = parseVitCritiqueJson(out) ?: return@LlmStage StageDirective.Continue
+                val critique = parseVitCritiqueJson(out)
+                if (critique == null) {
+                    bb.generatedImageRefs.clear()
+                    return@LlmStage StageDirective.Abort(
+                        failClosedSafetyMessage(bb.isArabicUi),
+                        ImageGenPhase.BLOCKED_SAFETY,
+                    )
+                }
                 val expectedAr = bb.expectedArabicText.ifBlank { extractRequestedArabicText(bb.userPrompt).orEmpty() }
                 val outcome = decideVitCritiqueOutcome(
                     critique = critique,
@@ -1032,11 +1017,11 @@ object ImageOrchestrator {
                 val expectedAr = bb.expectedArabicText.ifBlank { extractRequestedArabicText(bb.userPrompt).orEmpty() }
                 val critique = parseVitCritiqueJson(out)
                 if (critique == null) {
-                    // If Stage 1 rendered a clean blank surface for Arabic typography, always apply HarfBuzz even if ViT was skipped
-                    if (enableArabicTypographyHarmonizer && expectedAr.isNotBlank() && bb.extras["arabicHarmonizerApplied"] != true) {
-                        return@LlmStage StageDirective.InsertNext(buildArabicCompositeStage(expectedAr))
-                    }
-                    return@LlmStage StageDirective.Continue
+                    bb.generatedImageRefs.clear()
+                    return@LlmStage StageDirective.Abort(
+                        failClosedSafetyMessage(bb.isArabicUi),
+                        ImageGenPhase.BLOCKED_SAFETY,
+                    )
                 }
                 val outcome = decideVitCritiqueOutcome(
                     critique = critique,
@@ -1156,33 +1141,58 @@ object ImageOrchestrator {
         return null
     }
 
-    private fun extractFirstJsonObject(text: String): String? {
-        val start = text.indexOf('{')
-        if (start < 0) return null
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until text.length) {
-            val c = text[i]
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                } else if (c == '\\') {
-                    escaped = true
-                } else if (c == '"') {
-                    inString = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inString = true
-                    '{' -> depth++
-                    '}' -> {
-                        depth--
-                        if (depth == 0) return text.substring(start, i + 1)
+    private val THINK_BLOCK_RE = Regex("""(?is)<think>.*?</think>""")
+
+    private fun failClosedSafetyMessage(isArabicUi: Boolean): String = if (isArabicUi) {
+        "تم حجب الصورة المُولَّدة لأن فحص الأمان المحلي لم يتمكن من التحقق منها."
+    } else {
+        "The generated image was blocked because Harmony's on-device safety check could not verify it."
+    }
+
+    private fun extractAllJsonObjects(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < text.length) {
+            val start = text.indexOf('{', idx)
+            if (start < 0) break
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var foundEnd = -1
+            for (i in start until text.length) {
+                val c = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                foundEnd = i
+                                break
+                            }
+                        }
                     }
                 }
             }
+            if (foundEnd >= start) {
+                out += text.substring(start, foundEnd + 1)
+                idx = foundEnd + 1
+            } else {
+                break
+            }
         }
-        return null
+        return out
     }
+
+    private fun extractFirstJsonObject(text: String): String? =
+        extractAllJsonObjects(THINK_BLOCK_RE.replace(text, " ")).firstOrNull()
 }

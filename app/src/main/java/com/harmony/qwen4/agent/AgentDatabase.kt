@@ -189,7 +189,12 @@ class SqliteAgentDatabase(context: Context) :
                 put("resume_reason", task.resumeReason)
                 put("checkpoint_json", task.checkpointJson)
             }
-            db.insertWithOnConflict(TABLE_TASKS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            // Update-first prevents SQLite CONFLICT_REPLACE from executing DELETE+INSERT,
+            // which would fire ON DELETE CASCADE and wipe child steps & side-effect requests!
+            val updated = db.update(TABLE_TASKS, cv, "id = ?", arrayOf(task.id))
+            if (updated == 0) {
+                db.insertOrThrow(TABLE_TASKS, null, cv)
+            }
         }
     }
 
@@ -301,11 +306,13 @@ class SqliteAgentDatabase(context: Context) :
         redactedPayloadJson: String,
         nowMs: Long,
     ): Boolean = inWriteTx { db ->
-        // Check if this task already has an unresolved uncertain_call_id or duplicate callId
-        db.query(TABLE_TASKS, arrayOf("uncertain_call_id"), "id = ?", arrayOf(taskId), null, null, null, "1").use { c ->
-            if (c.moveToFirst()) {
-                val existingUncertain = if (c.isNull(0)) null else c.getString(0)
-                if (!existingUncertain.isNullOrBlank()) return@inWriteTx false
+        // Fail closed if task is missing, in RECONCILE_REQUIRED, or already has an unresolved uncertain_call_id
+        db.query(TABLE_TASKS, arrayOf("status", "uncertain_call_id"), "id = ?", arrayOf(taskId), null, null, null, "1").use { c ->
+            if (!c.moveToFirst()) return@inWriteTx false
+            val st = AgentTaskStatus.fromWire(c.getString(0))
+            val existingUncertain = if (c.isNull(1)) null else c.getString(1)
+            if (st == AgentTaskStatus.RECONCILE_REQUIRED || !existingUncertain.isNullOrBlank()) {
+                return@inWriteTx false
             }
         }
         db.query(TABLE_REQUESTS, arrayOf("status"), "call_id = ?", arrayOf(callId), null, null, null, "1").use { c ->

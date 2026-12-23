@@ -200,16 +200,18 @@ internal val AmoledDarkPalette = darkColorScheme(
     surface = Color(0xFF0E1015),
     onSurface = Color(0xFFF4F4F6),
     surfaceVariant = Color(0xFF171A22),
-    onSurfaceVariant = Color(0xFFA1A7B5),
+    onSurfaceVariant = Color(0xFFB4BCCB),
     surfaceContainerLowest = Color(0xFF000000),
     surfaceContainerLow = Color(0xFF0E1015),
     surfaceContainer = Color(0xFF13161D),
     surfaceContainerHigh = Color(0xFF171A22),
     surfaceContainerHighest = Color(0xFF1E222D),
-    outline = Color(0xFF525B70),
-    outlineVariant = Color(0xFF1B1F2A),
+    outline = Color(0xFF8B92A5),
+    outlineVariant = Color(0xFF242834),
     error = Color(0xFFF87171),
     onError = Color(0xFF3B0909),
+    errorContainer = Color(0xFF5C1519),
+    onErrorContainer = Color(0xFFFFDAD6),
 )
 
 internal val LightPalette = lightColorScheme(
@@ -237,6 +239,8 @@ internal val LightPalette = lightColorScheme(
     outlineVariant = Color(0xFFE2E8F0),
     error = Color(0xFFDC2626),
     onError = Color.White,
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF7F1D1D),
 )
 
 @Composable

@@ -24,6 +24,7 @@ data class DownloadTransferStatus(
     val etaSeconds: Long = -1L,
     val error: String = "",
     val backend: String = "uidt",
+    val profileId: String = "",
 )
 
 object DownloadProgressBus {
