@@ -133,6 +133,7 @@ jobs:
               "FreeJsReaderAndSearxngV071UnitTest.kt",
               "McpClientAndServerV110UnitTest.kt",
               "WaveV31Mcp04Aud02Img01UnitTest.kt",
+              "QaSecurityHardeningUnitTest.kt",
               "android-ci.yml",
               "ci-verify.yml",
           }
