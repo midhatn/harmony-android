@@ -98,7 +98,7 @@ data class ModelArtifact(
                 id = "${id}_manifest",
                 name = "$name (Manifest)",
                 filename = cf,
-                role = ModelRole.OTHER,
+                role = role,
                 sizeBytes = companionSizeBytes,
                 sha256 = companionSha256,
                 description = "Companion manifest required alongside $filename.",

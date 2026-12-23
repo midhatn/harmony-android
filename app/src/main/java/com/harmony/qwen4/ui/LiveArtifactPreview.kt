@@ -694,6 +694,141 @@ object ArtifactExtractor {
         }
     }
 
+    /**
+     * Injects a strict zero-network Content-Security-Policy `<meta>` tag into arbitrary HTML
+     * (reused by Creative Studio's sandboxed WebView preview) using comment-aware tag scanning so
+     * HTML comments like `<!-- <head> -->` can NEVER trap the CSP directive inside a comment.
+     */
+    fun injectStrictOfflineCsp(rawHtml: String): String {
+        val cspMeta = """<meta http-equiv="Content-Security-Policy" content="$STRICT_OFFLINE_CSP">"""
+        return injectSecurityHead(rawHtml, cspMeta)
+    }
+
+    /**
+     * Safely injects [headSnippet] into an HTML document while skipping all HTML comments
+     * (`<!-- ... -->`) and ensuring injection occurs BEFORE any `<script>` or active content tag
+     * so `<!-- <head> -->` / `<!-- <html> -->` tricks cannot neutralize CSP or security shims.
+     */
+    fun injectSecurityHead(rawHtml: String, headSnippet: String): String {
+        val doc = rawHtml
+        if (doc.isBlank()) {
+            return "<!DOCTYPE html><html lang=\"en\"><head>\n$headSnippet\n</head><body></body></html>"
+        }
+        val scan = scanHtmlInsertionPointsOutsideComments(doc)
+        val scriptPos = scan.firstActiveTagStart
+        if (scan.headTagEnd != null && (scriptPos == null || scan.headTagEnd <= scriptPos)) {
+            val idx = scan.headTagEnd
+            return doc.substring(0, idx) + "\n$headSnippet\n" + doc.substring(idx)
+        }
+        if (scan.htmlTagEnd != null && (scriptPos == null || scan.htmlTagEnd <= scriptPos)) {
+            val idx = scan.htmlTagEnd
+            return doc.substring(0, idx) + "\n<head>\n$headSnippet\n</head>\n" + doc.substring(idx)
+        }
+        if (scan.doctypeEnd != null && (scriptPos == null || scan.doctypeEnd <= scriptPos)) {
+            val idx = scan.doctypeEnd
+            return doc.substring(0, idx) + "\n<head>\n$headSnippet\n</head>\n" + doc.substring(idx)
+        }
+        return "<head>\n$headSnippet\n</head>\n$doc"
+    }
+
+    private data class HtmlScanPoints(
+        val hasFullDoc: Boolean,
+        val doctypeEnd: Int?,
+        val htmlTagEnd: Int?,
+        val headTagEnd: Int?,
+        val firstActiveTagStart: Int?,
+    )
+
+    private fun scanHtmlInsertionPointsOutsideComments(doc: String): HtmlScanPoints {
+        val len = doc.length
+        var i = 0
+        var doctypeEnd: Int? = null
+        var htmlTagEnd: Int? = null
+        var headTagEnd: Int? = null
+        var firstActiveTagStart: Int? = null
+
+        while (i < len) {
+            if (doc[i] != '<') {
+                i++
+                continue
+            }
+            // Skip HTML comments <!-- ... --> (unclosed comment runs to EOF per HTML5 spec)
+            if (i + 3 < len && doc[i + 1] == '!' && doc[i + 2] == '-' && doc[i + 3] == '-') {
+                val closeIdx = doc.indexOf("-->", i + 4)
+                i = if (closeIdx >= 0) closeIdx + 3 else len
+                continue
+            }
+            // Match <!DOCTYPE ...> outside comments
+            if (doctypeEnd == null && doc.regionMatches(i, "<!doctype", 0, 9, ignoreCase = true)) {
+                val endGt = doc.indexOf('>', i + 9)
+                if (endGt >= 0) {
+                    doctypeEnd = endGt + 1
+                    i = endGt + 1
+                    continue
+                }
+            }
+            // Parse opening tag name (ASCII letters)
+            if (i + 1 < len && doc[i + 1].isLetter()) {
+                var nameEnd = i + 1
+                while (nameEnd < len && (doc[nameEnd].isLetterOrDigit() || doc[nameEnd] == '-')) {
+                    nameEnd++
+                }
+                val tagName = doc.substring(i + 1, nameEnd).lowercase()
+                val tagClose = findHtmlTagClose(doc, nameEnd)
+                if (tagClose >= 0) {
+                    when (tagName) {
+                        "html" -> if (htmlTagEnd == null) htmlTagEnd = tagClose + 1
+                        "head" -> if (headTagEnd == null) headTagEnd = tagClose + 1
+                        "script", "iframe", "img", "link", "svg", "object", "embed", "base", "meta" -> {
+                            if (firstActiveTagStart == null) firstActiveTagStart = i
+                        }
+                    }
+                    // Skip raw-text content inside <script> / <style> so "<head>" in JS strings is ignored
+                    if (tagName == "script" || tagName == "style") {
+                        val closeTag = "</$tagName"
+                        val rawClose = doc.indexOf(closeTag, tagClose + 1, ignoreCase = true)
+                        if (rawClose >= 0) {
+                            val rawEnd = doc.indexOf('>', rawClose + closeTag.length)
+                            i = if (rawEnd >= 0) rawEnd + 1 else len
+                            continue
+                        }
+                    }
+                    i = tagClose + 1
+                    continue
+                }
+            }
+            i++
+        }
+
+        val hasFullDoc = doctypeEnd != null || htmlTagEnd != null
+        return HtmlScanPoints(
+            hasFullDoc = hasFullDoc,
+            doctypeEnd = doctypeEnd,
+            htmlTagEnd = htmlTagEnd,
+            headTagEnd = headTagEnd,
+            firstActiveTagStart = firstActiveTagStart,
+        )
+    }
+
+    private fun findHtmlTagClose(doc: String, startIdx: Int): Int {
+        var i = startIdx
+        var quote: Char = 0.toChar()
+        while (i < doc.length) {
+            val c = doc[i]
+            if (quote != 0.toChar()) {
+                if (c == quote) quote = 0.toChar()
+            } else {
+                if (c == '"' || c == '\'') {
+                    quote = c
+                } else if (c == '>') {
+                    return i
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
     private fun buildSandboxedHtmlDocument(artifact: WebArtifact, securityHead: String): String {
         val raw = artifact.htmlBody
         val cssTag = if (artifact.stitchedCss.isNotBlank()) {
@@ -707,9 +842,8 @@ object ArtifactExtractor {
             ""
         }
 
-        val lower = raw.lowercase()
-        val hasFullDoc = lower.contains("<html") || lower.contains("<!doctype")
-        if (!hasFullDoc) {
+        val scan = scanHtmlInsertionPointsOutsideComments(raw)
+        if (!scan.hasFullDoc) {
             return """
                 <!DOCTYPE html>
                 <html lang="en">
@@ -728,20 +862,7 @@ object ArtifactExtractor {
             """.trimIndent()
         }
 
-        var doc = raw
-        val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(doc)
-        doc = if (headMatch != null) {
-            val idx = headMatch.range.last + 1
-            doc.substring(0, idx) + "\n$securityHead$cssTag\n" + doc.substring(idx)
-        } else {
-            val htmlMatch = Regex("<html[^>]*>", RegexOption.IGNORE_CASE).find(doc)
-            if (htmlMatch != null) {
-                val idx = htmlMatch.range.last + 1
-                doc.substring(0, idx) + "\n<head>\n$securityHead$cssTag\n</head>\n" + doc.substring(idx)
-            } else {
-                "$securityHead$cssTag\n$doc"
-            }
-        }
+        var doc = injectSecurityHead(raw, "$securityHead$cssTag")
 
         if (jsTag.isNotBlank()) {
             val closeBodyIdx = doc.lowercase().lastIndexOf("</body>")

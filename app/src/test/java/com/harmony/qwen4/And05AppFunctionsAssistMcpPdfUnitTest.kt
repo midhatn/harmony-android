@@ -204,7 +204,21 @@ class And05AppFunctionsAssistMcpPdfUnitTest {
             }
         }
 
-        val handler = McpLocalServerHandler(host = fakeHost)
+        // 0. When no localControlConfirmCallback is bound, mutating tools MUST fail closed even if caller sends confirmed=true!
+        val noCallbackHandler = McpLocalServerHandler(host = fakeHost)
+        val spoofedReq = """{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"phone_clipboard_action","arguments":{"action":"read","confirmed":true}}}"""
+        val spoofedResp = noCallbackHandler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), spoofedReq)
+        assertEquals(200, spoofedResp.statusCode)
+        val spoofedResult = JSONObject(String(spoofedResp.bodyBytes, Charsets.UTF_8)).getJSONObject("result")
+        assertTrue("Missing confirm callback MUST fail closed even with confirmed=true", spoofedResult.getBoolean("isError"))
+        assertTrue(spoofedResult.toString().contains("confirmation_required"))
+        assertTrue("Spoofed confirmed=true must never invoke host", executed.isEmpty())
+
+        var userApproved = false
+        val handler = McpLocalServerHandler(
+            host = fakeHost,
+            localControlConfirmCallback = { _, _ -> userApproved },
+        )
         val advertised = handler.advertisedTools().map { it.name }
         assertTrue(advertised.containsAll(McpLocalServerHandler.PHONE_CONTROL_TOOL_NAMES))
         assertEquals(11, advertised.size)
@@ -223,7 +237,8 @@ class And05AppFunctionsAssistMcpPdfUnitTest {
         assertTrue(statusText.contains("[REDACTED_HARMONY_KEY]"))
         assertFalse(statusText.contains("hrm_abcdef1234567890abcdef12"))
 
-        // 2. Mutating tools FAIL CLOSED without explicit confirmation
+        // 2. Mutating tools FAIL CLOSED without explicit user approval via callback
+        userApproved = false
         for ((tool, args) in listOf(
             "phone_clipboard_action" to """{"action":"read"}""",
             "phone_set_timer_alarm" to """{"kind":"timer","seconds":120,"label":"Tea"}""",
@@ -238,13 +253,14 @@ class And05AppFunctionsAssistMcpPdfUnitTest {
         }
         assertTrue("No unconfirmed tool may invoke host", executed.isEmpty())
 
-        // 3. Unsafe URL schemes rejected even when confirmed=true
+        // 3. Unsafe URL schemes rejected even when callback approves
+        userApproved = true
         val badFileUrl = callTool("phone_open_app_or_url", """{"url":"file:///etc/passwd","confirmed":true}""")
         assertTrue(badFileUrl.getBoolean("isError"))
         val badJsUrl = callTool("phone_open_app_or_url", """{"url":"javascript:alert(1)","confirmed":true}""")
         assertTrue(badJsUrl.getBoolean("isError"))
 
-        // 4. Confirmed calls execute cleanly & redact secrets in both input (share) and output (clipboard)
+        // 4. Approved calls execute cleanly & redact secrets in both input (share) and output (clipboard)
         val clipOk = callTool("phone_clipboard_action", """{"action":"read","confirmed":true}""")
         assertFalse(clipOk.getBoolean("isError"))
         assertTrue(clipOk.toString().contains("Bearer [REDACTED]"))

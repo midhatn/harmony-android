@@ -191,6 +191,31 @@ object ResumableHttpDownloader {
         return out
     }
 
+    /**
+     * Estimates actual downloaded bytes for a `.part` file without overcounting sparse
+     * pre-allocated logical lengths created by `RandomAccessFile.setLength(totalBytes)`:
+     * - When a valid `<partFile>.meta` ([ChunkMeta]) exists alongside [partFile], sums ONLY
+     *   the byte lengths of chunks recorded in [ChunkMeta.completedChunks].
+     * - Falls back to `partFile.length()` only when no valid `.part.meta` exists (single-stream partial).
+     */
+    fun estimateDownloadedBytes(partFile: File): Long {
+        if (!partFile.isFile) return 0L
+        val metaFile = File("${partFile.absolutePath}.meta")
+        val meta = ChunkMeta.load(metaFile)
+        if (meta != null) {
+            val ranges = computeChunkRanges(meta.totalBytes, meta.chunkSize)
+            if (ranges.isEmpty()) return 0L
+            var sum = 0L
+            for (r in ranges) {
+                if (r.index in meta.completedChunks) {
+                    sum += r.length
+                }
+            }
+            return sum.coerceAtMost(meta.totalBytes)
+        }
+        return partFile.length().coerceAtLeast(0L)
+    }
+
     fun parseContentRangeTotal(header: String?): Long {
         if (header.isNullOrBlank()) return -1L
         val slash = header.lastIndexOf('/')

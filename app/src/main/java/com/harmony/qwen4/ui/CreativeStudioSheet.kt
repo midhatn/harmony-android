@@ -6,9 +6,17 @@ package com.harmony.qwen4.ui
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -49,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,6 +79,7 @@ import com.harmony.qwen4.image.MingPromptEnhancer
 import com.harmony.qwen4.studio.PreviewViewportPreset
 import com.harmony.qwen4.studio.WebProjectZipExporter
 import com.harmony.qwen4.studio.WebUiProjectBundle
+import java.io.ByteArrayInputStream
 import java.io.File
 
 @Immutable
@@ -673,6 +683,37 @@ fun CreativeStudioSheetContent(
     }
 }
 
+/**
+ * Pure, JVM unit-testable security perimeter for Creative Studio's offline WebView preview.
+ * Mirrors [ArtifactExtractor]'s strict zero-network allowlist & comment-safe CSP injection.
+ */
+object StudioWebViewSandbox {
+    const val STUDIO_BASE_URL = "https://studio.harmony.local/"
+
+    fun isAllowedStudioRequestUrl(url: String): Boolean {
+        if (url.isEmpty()) return false
+        return url == STUDIO_BASE_URL ||
+            url.startsWith("data:") ||
+            url.startsWith("blob:$STUDIO_BASE_URL")
+    }
+
+    fun hardenPreviewHtml(rawHtml: String): String =
+        ArtifactExtractor.injectStrictOfflineCsp(rawHtml)
+}
+
+private fun destroyStudioWebViewSafely(view: WebView?) {
+    if (view == null) return
+    runCatching {
+        view.stopLoading()
+        view.loadUrl("about:blank")
+        view.clearHistory()
+        view.clearCache(true)
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.removeAllViews()
+        view.destroy()
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun SandboxedStudioWebView(
@@ -685,17 +726,66 @@ private fun SandboxedStudioWebView(
         PreviewViewportPreset.TABLET -> 65
         PreviewViewportPreset.DESKTOP -> 42
     }
+    val hardenedHtml = remember(htmlContent) {
+        StudioWebViewSandbox.hardenPreviewHtml(htmlContent)
+    }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            destroyStudioWebViewSafely(webViewRef)
+            webViewRef = null
+        }
+    }
+
     AndroidView(
         factory = { ctx ->
+            runCatching { CookieManager.getInstance().setAcceptCookie(false) }
             WebView(ctx).apply {
+                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
                 settings.javaScriptEnabled = true
+                settings.blockNetworkLoads = true
                 settings.domStorageEnabled = false
+                @Suppress("DEPRECATION")
+                settings.databaseEnabled = false
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
+                @Suppress("DEPRECATION")
+                settings.allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                settings.allowUniversalAccessFromFileURLs = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                settings.setSupportMultipleWindows(false)
+                settings.javaScriptCanOpenWindowsAutomatically = false
+                @Suppress("DEPRECATION")
+                settings.setGeolocationEnabled(false)
+                settings.safeBrowsingEnabled = true
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                    @Deprecated("Deprecated in Android API")
+                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val url = request?.url?.toString().orEmpty()
+                        if (StudioWebViewSandbox.isAllowedStudioRequestUrl(url)) {
+                            return super.shouldInterceptRequest(view, request)
+                        }
+                        return WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            403,
+                            "Forbidden",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0)),
+                        )
+                    }
                 }
                 webChromeClient = object : WebChromeClient() {
                     override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
@@ -704,14 +794,79 @@ private fun SandboxedStudioWebView(
                         }
                         return true
                     }
+
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        request?.deny()
+                    }
+
+                    override fun onGeolocationPermissionsShowPrompt(
+                        origin: String?,
+                        callback: GeolocationPermissions.Callback?,
+                    ) {
+                        callback?.invoke(origin, false, false)
+                    }
+
+                    override fun onJsAlert(
+                        view: WebView?,
+                        url: String?,
+                        message: String?,
+                        result: JsResult?,
+                    ): Boolean {
+                        result?.cancel()
+                        return true
+                    }
+
+                    override fun onJsConfirm(
+                        view: WebView?,
+                        url: String?,
+                        message: String?,
+                        result: JsResult?,
+                    ): Boolean {
+                        result?.cancel()
+                        return true
+                    }
+
+                    override fun onJsPrompt(
+                        view: WebView?,
+                        url: String?,
+                        message: String?,
+                        defaultValue: String?,
+                        result: JsPromptResult?,
+                    ): Boolean {
+                        result?.cancel()
+                        return true
+                    }
+
+                    override fun onJsBeforeUnload(
+                        view: WebView?,
+                        url: String?,
+                        message: String?,
+                        result: JsResult?,
+                    ): Boolean {
+                        result?.confirm()
+                        return true
+                    }
                 }
+                webViewRef = this
             }
         },
         update = { webView ->
             webView.setInitialScale(scalePct)
-            if (webView.tag != htmlContent) {
-                webView.tag = htmlContent
-                webView.loadDataWithBaseURL("https://studio.harmony.local/", htmlContent, "text/html", "UTF-8", null)
+            if (webView.tag != hardenedHtml) {
+                webView.tag = hardenedHtml
+                webView.loadDataWithBaseURL(
+                    StudioWebViewSandbox.STUDIO_BASE_URL,
+                    hardenedHtml,
+                    "text/html",
+                    "UTF-8",
+                    null,
+                )
+            }
+        },
+        onRelease = { webView ->
+            destroyStudioWebViewSafely(webView)
+            if (webViewRef === webView) {
+                webViewRef = null
             }
         },
         modifier = Modifier

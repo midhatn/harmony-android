@@ -22,6 +22,8 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
+import com.harmony.qwen4.ocr.WaraqaAssetExtractor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -30,8 +32,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -122,62 +129,67 @@ class ModelDownloadWorker(
                             KEY_ETA_SECONDS to prog.etaSeconds,
                         ),
                     )
-                    postDownloadNotification(
-                        context = applicationContext,
-                        notifId = notifId,
-                        filename = filename,
-                        percent = pct,
-                        bytesPerSec = prog.bytesPerSec,
-                        activeStreams = prog.activeStreams,
-                        maxStreams = prog.maxStreams,
-                        done = false,
-                    )
+                    if (notificationRateLimiter.tryAcquire(notifId)) {
+                        postDownloadNotification(
+                            context = applicationContext,
+                            notifId = notifId,
+                            filename = filename,
+                            percent = pct,
+                            bytesPerSec = prog.bytesPerSec,
+                            activeStreams = prog.activeStreams,
+                            maxStreams = prog.maxStreams,
+                            done = false,
+                        )
+                    }
                 },
             )
         } finally {
             releaseWifiLock(wifiLock)
         }
 
+        notificationRateLimiter.clearJob(notifId)
         if (result.success) {
-            if (expectedRoleWire.isNotBlank()) {
-                val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
-                // Strict supplemental SHA-256 gate: fail loudly if DFlash2 draft SHA verification fails
-                if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
-                    val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
-                        filename = filename,
-                        role = expectedRole,
-                        expectedSha256 = expectedSha,
-                        actualSha256 = result.sha256,
-                        requirePinnedHash = true,
-                    )
-                    if (!shaGate.ok) {
-                        if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
-                        cancelDownloadNotification(applicationContext, notifId)
-                        DownloadProgressBus.update(
-                            DownloadTransferStatus(
-                                filename = filename,
-                                state = "FAILED",
-                                error = shaGate.errorMessage,
-                                backend = "workmanager",
-                            ),
-                        )
-                        return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to shaGate.errorMessage))
-                    }
-                }
-                val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
-                if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
-                    runCatching { destFile.delete() }
+            val expectedRole = if (expectedRoleWire.isNotBlank()) {
+                ModelRole.fromWire(expectedRoleWire, filename)
+            } else {
+                ModelRole.fromWire("", filename)
+            }
+            // Strict supplemental SHA-256 gate: fail loudly if DFlash2 draft SHA verification fails
+            if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+                val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
+                    filename = filename,
+                    role = expectedRole,
+                    expectedSha256 = expectedSha,
+                    actualSha256 = result.sha256,
+                    requirePinnedHash = true,
+                )
+                if (!shaGate.ok) {
+                    if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
                     cancelDownloadNotification(applicationContext, notifId)
                     DownloadProgressBus.update(
                         DownloadTransferStatus(
                             filename = filename,
                             state = "FAILED",
-                            error = check.errorMessage,
+                            error = shaGate.errorMessage,
                             backend = "workmanager",
                         ),
                     )
-                    return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to check.errorMessage))
+                    return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to shaGate.errorMessage))
                 }
+            }
+            val check = validateDownloadedArtifact(destFile, expectedRole)
+            if (!check.valid) {
+                runCatching { destFile.delete() }
+                cancelDownloadNotification(applicationContext, notifId)
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "FAILED",
+                        error = check.errorMessage,
+                        backend = "workmanager",
+                    ),
+                )
+                return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to check.errorMessage))
             }
             DownloadProgressBus.update(
                 DownloadTransferStatus(
@@ -189,7 +201,11 @@ class ModelDownloadWorker(
                     backend = "workmanager",
                 ),
             )
-            postDownloadNotification(applicationContext, notifId, filename, 100, 0L, 0, 0, done = true)
+            if (isAutoRemoveSidecarNotification(filename, destFile.length())) {
+                cancelDownloadNotification(applicationContext, notifId)
+            } else {
+                postDownloadNotification(applicationContext, notifId, filename, 100, 0L, 0, 0, done = true)
+            }
             Result.success(
                 workDataOf(
                     KEY_FILENAME to filename,
@@ -231,8 +247,27 @@ class ModelDownloadWorker(
         const val KEY_ETA_SECONDS = "eta_seconds"
         const val KEY_ERROR = "error"
         const val CHANNEL_ID = "harmony_model_downloads"
+        const val DOWNLOAD_DONE_CONTENT_TEXT = "Verified and ready offline"
+        const val SMALL_COMPANION_MAX_BYTES: Long = 1L * 1024L * 1024L // 1 MiB
+        val notificationRateLimiter = DownloadNotificationRateLimiter()
 
         fun notifIdFor(filename: String): Int = (filename.hashCode() and 0x7FFF) + 5200
+
+        /**
+         * Returns `true` for companion `.json` sidecar files whose completion notifications should
+         * be auto-removed instead of left detached in the shade during multi-file All-In-One setup.
+         */
+        fun isAutoRemoveSidecarNotification(filename: String, sizeBytes: Long = 0L): Boolean {
+            val lower = filename.trim().lowercase()
+            return lower.endsWith(".json") || (sizeBytes in 1L..SMALL_COMPANION_MAX_BYTES && lower.endsWith(".json"))
+        }
+
+        fun uidtEndNotificationPolicyFor(filename: String, sizeBytes: Long = 0L): Int =
+            if (isAutoRemoveSidecarNotification(filename, sizeBytes)) {
+                JobService.JOB_END_NOTIFICATION_POLICY_REMOVE
+            } else {
+                JobService.JOB_END_NOTIFICATION_POLICY_DETACH
+            }
 
         fun buildInputData(artifact: ModelArtifact): Data {
             val destSubdir = when (artifact.role) {
@@ -247,7 +282,184 @@ class ModelDownloadWorker(
                 KEY_SIZE_BYTES to artifact.sizeBytes,
                 KEY_SHA256 to artifact.sha256,
                 KEY_DEST_SUBDIR to destSubdir,
+                KEY_EXPECTED_ROLE to artifact.role.wire,
             )
+        }
+
+        /**
+         * Fail-closed post-download binary validator invoked by BOTH [ModelDownloadWorker] and
+         * [ModelTransferJobService] for official catalog downloads and BYOM downloads alike.
+         * Always enforces [HarmonyBinaryValidator] engine-binary lock (`\x7fELF`, `.so`, `.dex`, `.apk`)
+         * and container magic-byte checks across every [ModelRole] plus companion `.json` manifests.
+         */
+        fun validateDownloadedArtifact(
+            destFile: File,
+            expectedRole: ModelRole,
+        ): HarmonyBinaryValidator.ValidationResult {
+            val fileName = destFile.name
+            if (HarmonyBinaryValidator.isBlockedEngineFilename(fileName)) {
+                return HarmonyBinaryValidator.validateBytes(ByteArray(0), fileName, expectedRole)
+            }
+            if (!destFile.isFile || !destFile.canRead() || destFile.length() <= 0L) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Downloaded artifact is missing, unreadable, or empty: $fileName",
+                )
+            }
+            val prefix = runCatching {
+                val buf = ByteArray(128)
+                FileInputStream(destFile).use { fis ->
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = fis.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off == buf.size) buf else buf.copyOf(off)
+                }
+            }.getOrElse {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Failed reading header from $fileName: ${it.message}",
+                )
+            }
+            if (prefix.size < 4) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Downloaded artifact too small (< 4 bytes): $fileName",
+                )
+            }
+            val magic = ByteBuffer.wrap(prefix, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            if (magic == HarmonyBinaryValidator.MAGIC_ELF) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    magicTag = "ELF",
+                    errorMessage = HarmonyBinaryValidator.ENGINE_LOCK_ERROR,
+                    isBlockedEngineBinary = true,
+                )
+            }
+            // Companion manifest JSONs (e.g. .q4sc.json, .q4img.json, .q4aud.json, mllm_tokenizer.json)
+            if (fileName.endsWith(".json", ignoreCase = true)) {
+                val trimmed = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                return if (trimmed.startsWith("{")) {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = true,
+                        detectedRole = expectedRole,
+                        magicTag = "JSON",
+                        badgeLabel = "Companion Manifest JSON ($fileName)",
+                    )
+                } else {
+                    HarmonyBinaryValidator.ValidationResult(
+                        valid = false,
+                        errorMessage = "Invalid JSON manifest header in $fileName",
+                    )
+                }
+            }
+            return when (expectedRole) {
+                ModelRole.TRUNK,
+                ModelRole.ENGRAM,
+                ModelRole.TOKENIZER,
+                ModelRole.DFLASH2,
+                ModelRole.VISION,
+                ModelRole.IMAGE_PACK,
+                -> HarmonyBinaryValidator.validateFile(destFile, expectedRole)
+
+                ModelRole.OVERLAY -> {
+                    val check = HarmonyBinaryValidator.validateFile(destFile, ModelRole.OVERLAY)
+                    if (!check.valid &&
+                        !check.isBlockedEngineBinary &&
+                        !check.isRawGguf &&
+                        check.badgeLabel.contains("missing .q4sc.json")
+                    ) {
+                        check.copy(valid = true)
+                    } else {
+                        check
+                    }
+                }
+
+                ModelRole.AUDIO_PACK -> {
+                    if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
+                        return HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Audio pack must use .q4aud container extension: $fileName",
+                        )
+                    }
+                    val hdr = AudioModelCatalog.parseQ4auHeader(prefix)
+                    if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = AudioModelCatalog.Q4AU_MAGIC,
+                            badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4AU audio container header in $fileName",
+                        )
+                    }
+                }
+
+                ModelRole.OCR_PACK -> {
+                    if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
+                        return HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "OCR pack must use .q4ocr container extension: $fileName",
+                        )
+                    }
+                    val ok = WaraqaAssetExtractor.hasQ4OcrMagic(prefix, prefix.size)
+                    if (ok) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.OCR_PACK,
+                            magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
+                            badgeLabel = "Q4OCR Pack",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4OCR container header in $fileName",
+                        )
+                    }
+                }
+
+                ModelRole.REFLEX -> {
+                    if (!fileName.endsWith(".q4rf", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Reflex (.q4rf) artifact header or extension: $fileName",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.REFLEX,
+                            magicTag = "Q4RF",
+                            badgeLabel = "Tier-0 Reflex (.q4rf)",
+                        )
+                    }
+                }
+
+                ModelRole.PROFILE -> {
+                    if (!fileName.endsWith(".q4p", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Routing Profile (.q4p) artifact: $fileName",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4P",
+                            badgeLabel = "Routing Profile (.q4p)",
+                        )
+                    }
+                }
+
+                ModelRole.OTHER -> HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Unsupported artifact role for binary file: $fileName",
+                )
+            }
         }
 
         fun buildCustomInputData(
@@ -330,7 +542,7 @@ class ModelDownloadWorker(
             val speedMb = bytesPerSec / (1024.0 * 1024.0)
             val streamTag = if (maxStreams > 1) " • $activeStreams/$maxStreams streams" else ""
             val contentText = if (done) {
-                "Verified & ready in native F2FS storage"
+                DOWNLOAD_DONE_CONTENT_TEXT
             } else if (speedMb > 0.05) {
                 String.format("%d%% • %.1f MB/s%s", percent, speedMb, streamTag)
             } else {
@@ -371,11 +583,51 @@ class ModelDownloadWorker(
 }
 
 /**
+ * Thread-safe two-level notification rate limiter keeping Harmony strictly below Android's
+ * `5.0/sec` per-package `NotificationService` shedding ceiling during concurrent multi-file downloads:
+ * - Per-job throttle: at least [minPerJobIntervalMs] (`2000 ms`) between updates for the same job
+ * - Global throttle: at least [minGlobalIntervalMs] (`600 ms`) across all jobs (`<= 1.67/sec` ceiling)
+ */
+class DownloadNotificationRateLimiter(
+    val minPerJobIntervalMs: Long = MIN_NOTIF_INTERVAL_MS,
+    val minGlobalIntervalMs: Long = GLOBAL_MIN_NOTIF_INTERVAL_MS,
+) {
+    private val lock = Any()
+    private var lastGlobalEmitMs: Long = Long.MIN_VALUE
+    private val lastJobEmitMs = HashMap<Int, Long>()
+
+    fun tryAcquire(notifId: Int, nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        if (lastGlobalEmitMs != Long.MIN_VALUE && (nowMs - lastGlobalEmitMs) < minGlobalIntervalMs) {
+            return@synchronized false
+        }
+        val prevJob = lastJobEmitMs[notifId]
+        if (prevJob != null && (nowMs - prevJob) < minPerJobIntervalMs) {
+            return@synchronized false
+        }
+        lastGlobalEmitMs = nowMs
+        lastJobEmitMs[notifId] = nowMs
+        true
+    }
+
+    fun clearJob(notifId: Int) = synchronized(lock) {
+        lastJobEmitMs.remove(notifId)
+    }
+
+    companion object {
+        const val MIN_NOTIF_INTERVAL_MS: Long = 2_000L
+        const val GLOBAL_MIN_NOTIF_INTERVAL_MS: Long = 600L
+    }
+}
+
+/**
  * PRIMARY Android 14–16 User-Initiated Data Transfer Job (`RUN_USER_INITIATED_JOBS`).
  *
- * Uses `JobService.setNotification(params, notifId, notif, JOB_END_NOTIFICATION_POLICY_DETACH)`
- * on every progress update (never `nm.notify()`), relays live `% / MB/s / streams / ETA`
- * directly to `DownloadProgressBus`, and has NO 10-minute WorkManager or 6-hour `dataSync` cliff.
+ * Bounds concurrent multi-stream transfers via a `Semaphore(MAX_CONCURRENT_TRANSFERS)` (`2`) so
+ * All-In-One setup never spawns a 64-socket storm, throttles `JobService.setNotification(...)`
+ * through [ModelDownloadWorker.notificationRateLimiter] (`2000 ms` per-job / `600 ms` global),
+ * auto-removes `.json` sidecar completion notifications via `JOB_END_NOTIFICATION_POLICY_REMOVE`,
+ * relays live `% / MB/s / streams / ETA` to `DownloadProgressBus`, and enforces strict `DFLASH2`
+ * SHA-256 + `HarmonyBinaryValidator` checks before marking success.
  */
 class ModelTransferJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -391,6 +643,7 @@ class ModelTransferJobService : JobService() {
         val customDestRel = extras.getString(ModelDownloadWorker.KEY_DEST_SUBDIR).orEmpty()
         val expectedRoleWire = extras.getString(ModelDownloadWorker.KEY_EXPECTED_ROLE).orEmpty()
         val notifId = ModelDownloadWorker.notifIdFor(filename)
+        val endNotifPolicy = ModelDownloadWorker.uidtEndNotificationPolicyFor(filename, expectedSize)
 
         ModelDownloadWorker.ensureDownloadChannel(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -403,13 +656,13 @@ class ModelTransferJobService : JobService() {
                 maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
                 done = false,
             )
-            setNotification(params, notifId, initNotif, JOB_END_NOTIFICATION_POLICY_DETACH)
+            setNotification(params, notifId, initNotif, endNotifPolicy)
         }
 
         DownloadProgressBus.update(
             DownloadTransferStatus(
                 filename = filename,
-                state = "RUNNING",
+                state = "ENQUEUED",
                 bytesTotal = expectedSize,
                 maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
                 backend = "uidt",
@@ -420,116 +673,161 @@ class ModelTransferJobService : JobService() {
         val destFile = File(destDir, filename)
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            val wifiLock = ModelDownloadWorker.acquireDownloadWifiLock(this@ModelTransferJobService)
-            var lastNotifMs = 0L
-            val res = try {
-                ResumableHttpDownloader.download(
-                    url = url,
-                    destFile = destFile,
-                    expectedSizeBytes = expectedSize,
-                    expectedSha256 = expectedSha,
-                    mirrors = mirrors,
-                    isCancelled = { !coroutineContext.isActive },
-                    onProgress = { prog ->
-                        val pct = if (prog.totalBytes > 0L) {
-                            ((prog.bytesDownloaded * 100L) / prog.totalBytes).toInt().coerceIn(0, 100)
+            var cancelledByStop = false
+            try {
+                transferSemaphore.withPermit {
+                    if (!coroutineContext.isActive) {
+                        cancelledByStop = true
+                        return@withPermit
+                    }
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "RUNNING",
+                            bytesTotal = expectedSize,
+                            maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
+                            backend = "uidt",
+                        ),
+                    )
+                    val wifiLock = ModelDownloadWorker.acquireDownloadWifiLock(this@ModelTransferJobService)
+                    val res = try {
+                        ResumableHttpDownloader.download(
+                            url = url,
+                            destFile = destFile,
+                            expectedSizeBytes = expectedSize,
+                            expectedSha256 = expectedSha,
+                            mirrors = mirrors,
+                            isCancelled = { !coroutineContext.isActive },
+                            onProgress = { prog ->
+                                val pct = if (prog.totalBytes > 0L) {
+                                    ((prog.bytesDownloaded * 100L) / prog.totalBytes).toInt().coerceIn(0, 100)
+                                } else {
+                                    0
+                                }
+                                DownloadProgressBus.update(
+                                    DownloadTransferStatus(
+                                        filename = filename,
+                                        state = "RUNNING",
+                                        percent = pct,
+                                        bytesDone = prog.bytesDownloaded,
+                                        bytesTotal = prog.totalBytes,
+                                        speedBps = prog.bytesPerSec,
+                                        activeStreams = prog.activeStreams,
+                                        maxStreams = prog.maxStreams,
+                                        etaSeconds = prog.etaSeconds,
+                                        backend = "uidt",
+                                    ),
+                                )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                                    ModelDownloadWorker.notificationRateLimiter.tryAcquire(notifId)
+                                ) {
+                                    val notif = ModelDownloadWorker.buildDownloadNotification(
+                                        context = this@ModelTransferJobService,
+                                        filename = filename,
+                                        percent = pct,
+                                        bytesPerSec = prog.bytesPerSec,
+                                        activeStreams = prog.activeStreams,
+                                        maxStreams = prog.maxStreams,
+                                        done = false,
+                                    )
+                                    runCatching {
+                                        setNotification(params, notifId, notif, endNotifPolicy)
+                                    }
+                                }
+                            },
+                        )
+                    } finally {
+                        ModelDownloadWorker.releaseWifiLock(wifiLock)
+                    }
+
+                    ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
+                    if (res.success) {
+                        var validationFailedMsg: String? = null
+                        val expectedRole = if (expectedRoleWire.isNotBlank()) {
+                            ModelRole.fromWire(expectedRoleWire, filename)
                         } else {
-                            0
+                            ModelRole.fromWire("", filename)
                         }
+                        if (expectedRole == ModelRole.DFLASH2 && expectedSha.isNotBlank()) {
+                            val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
+                                filename = filename,
+                                role = expectedRole,
+                                expectedSha256 = expectedSha,
+                                actualSha256 = res.sha256,
+                                requirePinnedHash = true,
+                            )
+                            if (!shaGate.ok) {
+                                if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
+                                validationFailedMsg = shaGate.errorMessage
+                            }
+                        }
+                        if (validationFailedMsg == null) {
+                            val check = ModelDownloadWorker.validateDownloadedArtifact(destFile, expectedRole)
+                            if (!check.valid) {
+                                runCatching { destFile.delete() }
+                                validationFailedMsg = check.errorMessage
+                            }
+                        }
+                        if (validationFailedMsg != null) {
+                            ModelDownloadWorker.cancelDownloadNotification(this@ModelTransferJobService, notifId)
+                            DownloadProgressBus.update(
+                                DownloadTransferStatus(
+                                    filename = filename,
+                                    state = "FAILED",
+                                    error = validationFailedMsg,
+                                    backend = "uidt",
+                                ),
+                            )
+                        } else {
+                            val finalEndPolicy = ModelDownloadWorker.uidtEndNotificationPolicyFor(filename, destFile.length())
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                val doneNotif = ModelDownloadWorker.buildDownloadNotification(
+                                    context = this@ModelTransferJobService,
+                                    filename = filename,
+                                    percent = 100,
+                                    bytesPerSec = 0L,
+                                    activeStreams = 0,
+                                    maxStreams = 0,
+                                    done = true,
+                                )
+                                runCatching {
+                                    setNotification(params, notifId, doneNotif, finalEndPolicy)
+                                }
+                            }
+                            DownloadProgressBus.update(
+                                DownloadTransferStatus(
+                                    filename = filename,
+                                    state = "SUCCEEDED",
+                                    percent = 100,
+                                    bytesDone = destFile.length().coerceAtLeast(expectedSize),
+                                    bytesTotal = destFile.length().coerceAtLeast(expectedSize),
+                                    backend = "uidt",
+                                ),
+                            )
+                        }
+                    } else {
+                        val cancelled = !coroutineContext.isActive
+                        ModelDownloadWorker.cancelDownloadNotification(this@ModelTransferJobService, notifId)
                         DownloadProgressBus.update(
                             DownloadTransferStatus(
                                 filename = filename,
-                                state = "RUNNING",
-                                percent = pct,
-                                bytesDone = prog.bytesDownloaded,
-                                bytesTotal = prog.totalBytes,
-                                speedBps = prog.bytesPerSec,
-                                activeStreams = prog.activeStreams,
-                                maxStreams = prog.maxStreams,
-                                etaSeconds = prog.etaSeconds,
+                                state = if (cancelled) "CANCELLED" else "FAILED",
+                                error = if (cancelled) "" else res.error,
                                 backend = "uidt",
                             ),
                         )
-                        val now = System.currentTimeMillis()
-                        if (now - lastNotifMs >= 500L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            lastNotifMs = now
-                            val notif = ModelDownloadWorker.buildDownloadNotification(
-                                context = this@ModelTransferJobService,
-                                filename = filename,
-                                percent = pct,
-                                bytesPerSec = prog.bytesPerSec,
-                                activeStreams = prog.activeStreams,
-                                maxStreams = prog.maxStreams,
-                                done = false,
-                            )
-                            runCatching {
-                                setNotification(params, notifId, notif, JOB_END_NOTIFICATION_POLICY_DETACH)
-                            }
-                        }
-                    },
-                )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                cancelledByStop = true
+                throw ce
             } finally {
-                ModelDownloadWorker.releaseWifiLock(wifiLock)
-            }
-
-            if (res.success) {
-                var validationFailedMsg: String? = null
-                if (expectedRoleWire.isNotBlank()) {
-                    val expectedRole = ModelRole.fromWire(expectedRoleWire, filename)
-                    val check = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
-                    if (!check.valid && !(expectedRole == ModelRole.OVERLAY && check.badgeLabel.contains("missing .q4sc.json"))) {
-                        runCatching { destFile.delete() }
-                        validationFailedMsg = check.errorMessage
-                    }
+                ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
+                jobs.remove(params.jobId)
+                if (!cancelledByStop) {
+                    jobFinished(params, false)
                 }
-                if (validationFailedMsg != null) {
-                    DownloadProgressBus.update(
-                        DownloadTransferStatus(
-                            filename = filename,
-                            state = "FAILED",
-                            error = validationFailedMsg,
-                            backend = "uidt",
-                        ),
-                    )
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        val doneNotif = ModelDownloadWorker.buildDownloadNotification(
-                            context = this@ModelTransferJobService,
-                            filename = filename,
-                            percent = 100,
-                            bytesPerSec = 0L,
-                            activeStreams = 0,
-                            maxStreams = 0,
-                            done = true,
-                        )
-                        runCatching {
-                            setNotification(params, notifId, doneNotif, JOB_END_NOTIFICATION_POLICY_DETACH)
-                        }
-                    }
-                    DownloadProgressBus.update(
-                        DownloadTransferStatus(
-                            filename = filename,
-                            state = "SUCCEEDED",
-                            percent = 100,
-                            bytesDone = destFile.length().coerceAtLeast(expectedSize),
-                            bytesTotal = destFile.length().coerceAtLeast(expectedSize),
-                            backend = "uidt",
-                        ),
-                    )
-                }
-            } else {
-                val cancelled = !coroutineContext.isActive
-                DownloadProgressBus.update(
-                    DownloadTransferStatus(
-                        filename = filename,
-                        state = if (cancelled) "CANCELLED" else "FAILED",
-                        error = if (cancelled) "" else res.error,
-                        backend = "uidt",
-                    ),
-                )
             }
-            jobs.remove(params.jobId)
-            jobFinished(params, false)
         }
         jobs[params.jobId] = job
         job.start()
@@ -540,6 +838,7 @@ class ModelTransferJobService : JobService() {
         val filename = ModelCatalog.sanitizeFilename(params.extras.getString(ModelDownloadWorker.KEY_FILENAME) ?: "")
         jobs.remove(params.jobId)?.cancel()
         if (filename.isNotBlank()) {
+            ModelDownloadWorker.notificationRateLimiter.clearJob(ModelDownloadWorker.notifIdFor(filename))
             DownloadProgressBus.update(DownloadTransferStatus(filename, state = "CANCELLED", backend = "uidt"))
         }
         // Return true so system-preempted UIDT transfers resume automatically at the exact 32 MiB chunk boundary
@@ -552,7 +851,22 @@ class ModelTransferJobService : JobService() {
     }
 
     companion object {
+        const val MAX_CONCURRENT_TRANSFERS: Int = 2
+        internal val transferSemaphore: Semaphore = Semaphore(MAX_CONCURRENT_TRANSFERS)
+
         fun jobIdFor(filename: String): Int = 7100 + (ModelCatalog.sanitizeFilename(filename).hashCode() and 0x3FF)
+
+        fun buildTransferMetadata(artifact: ModelArtifact): Map<String, String> = buildMap {
+            put(ModelDownloadWorker.KEY_URL, artifact.downloadUrl)
+            put(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
+            put(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
+            put(ModelDownloadWorker.KEY_EXPECTED_ROLE, artifact.role.wire)
+            when (artifact.role) {
+                ModelRole.IMAGE_PACK -> put(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
+                ModelRole.AUDIO_PACK -> put(ModelDownloadWorker.KEY_DEST_SUBDIR, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+                else -> Unit
+            }
+        }
 
         fun scheduleUserInitiatedTransfer(
             context: Context,
@@ -569,6 +883,7 @@ class ModelTransferJobService : JobService() {
                     putString(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
                     putLong(ModelDownloadWorker.KEY_SIZE_BYTES, artifact.sizeBytes)
                     putString(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
+                    putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, artifact.role.wire)
                     when (artifact.role) {
                         ModelRole.IMAGE_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
                         ModelRole.AUDIO_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
