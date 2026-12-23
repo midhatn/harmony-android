@@ -731,7 +731,29 @@ class McpStreamableHttpClient(
     ),
     private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
     private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
+    private val tofuPinStore: McpTofuTlsPinStore? = null,
 ) {
+    private val publicHttpsClient: OkHttpClient by lazy {
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = httpClient.dns)
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(publicDns)
+            .addInterceptor(McpTransportSecurityInterceptor(tier = McpNetworkTier.PUBLIC_HTTPS, dns = publicDns))
+            .build()
+    }
+
+    private fun clientForEndpoint(endpointUrl: String): OkHttpClient {
+        val tier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(endpointUrl)
+        if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
+        val pinStore = tofuPinStore ?: return httpClient
+        val parsed = endpointUrl.trim().toHttpUrlOrNull() ?: return httpClient
+        return if (parsed.scheme == "https" && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
+            pinStore.buildTofuOkHttpClient(endpointUrl = endpointUrl, tier = tier)
+        } else {
+            httpClient
+        }
+    }
     private class LegacySseChannel(
         val postEndpointUrl: String,
         private val call: okhttp3.Call,
@@ -927,7 +949,8 @@ class McpStreamableHttpClient(
         val sseUrl = if (parsed.encodedPath.trimEnd('/').endsWith("/sse")) {
             endpointUrl
         } else {
-            "${parsed.scheme}://${parsed.host}:${parsed.port}/sse"
+            val hostFormatted = if (parsed.host.contains(':')) "[${parsed.host}]" else parsed.host
+            "${parsed.scheme}://$hostFormatted:${parsed.port}/sse"
         }
 
         val authHeader = auth.authorizationHeader(forceRefresh = false)
@@ -938,7 +961,7 @@ class McpStreamableHttpClient(
         applyCustomHeaders(reqBuilder, customHeaders)
         if (!authHeader.isNullOrBlank()) reqBuilder.header("Authorization", authHeader)
 
-        val sseClient = httpClient.newBuilder()
+        val sseClient = clientForEndpoint(sseUrl).newBuilder()
             .readTimeout(0, TimeUnit.SECONDS)
             .build()
         val call = sseClient.newCall(reqBuilder.build())
@@ -957,16 +980,19 @@ class McpStreamableHttpClient(
                     val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
                     var currentEvent = ""
                     val dataLines = mutableListOf<String>()
+                    var bufferedEventChars = 0
 
                     fun dispatchEvent() {
                         if (dataLines.isEmpty()) {
                             currentEvent = ""
+                            bufferedEventChars = 0
                             return
                         }
                         val payload = dataLines.joinToString("\n").trim()
                         val evName = currentEvent
                         dataLines.clear()
                         currentEvent = ""
+                        bufferedEventChars = 0
                         if (evName == "endpoint" && payload.isNotEmpty()) {
                             try {
                                 val resolved = resolveRelativeEndpoint(sseUrl, payload)
@@ -997,6 +1023,10 @@ class McpStreamableHttpClient(
                             line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
                             line.startsWith("data:") -> {
                                 val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
+                                bufferedEventChars += v.length + 1
+                                if (dataLines.size >= MAX_SSE_DATA_LINES || bufferedEventChars > MAX_SSE_EVENT_BYTES) {
+                                    throw McpProtocolException("Legacy SSE event exceeded $MAX_SSE_EVENT_BYTES byte safety cap")
+                                }
                                 dataLines += v
                             }
                         }
@@ -1033,44 +1063,59 @@ class McpStreamableHttpClient(
             legacySse = channel,
         )
 
-        val (respJson, _) = sendJsonRpcRequest(
-            endpointUrl = postUrl,
-            sessionKey = sessionKey,
-            method = "initialize",
-            params = buildInitializeParams(McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE),
-            auth = auth,
-            customHeaders = customHeaders,
-            includeSession = false,
-        )
-        val resultObj = respJson.optJSONObject("result")
-            ?: throw McpProtocolException("Legacy SSE initialize response missing 'result'")
-        val negotiatedVersion = resultObj.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE)
-            .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE }
-        val serverInfo = resultObj.optJSONObject("serverInfo")
-        val caps = resultObj.optJSONObject("capabilities") ?: JSONObject()
+        return try {
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = postUrl,
+                sessionKey = sessionKey,
+                method = "initialize",
+                params = buildInitializeParams(McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE),
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = false,
+            )
+            val resultObj = respJson.optJSONObject("result")
+                ?: throw McpProtocolException("Legacy SSE initialize response missing 'result'")
+            val negotiatedVersion = resultObj.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE)
+                .ifBlank { McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE }
+            val serverInfo = resultObj.optJSONObject("serverInfo")
+            val caps = resultObj.optJSONObject("capabilities") ?: JSONObject()
 
-        sessions[sessionKey] = sessions[sessionKey]!!.copy(
-            protocolVersion = negotiatedVersion,
-            initialized = true,
-        )
+            sessions.compute(sessionKey) { _, existing ->
+                (existing ?: SessionState(
+                    sessionId = null,
+                    protocolVersion = negotiatedVersion,
+                    initialized = true,
+                    transportEra = McpTransportEra.LEGACY_SSE_2024,
+                    resolvedPostUrl = postUrl,
+                    legacySse = channel,
+                )).copy(
+                    protocolVersion = negotiatedVersion,
+                    initialized = true,
+                )
+            }
 
-        sendNotification(
-            endpointUrl = postUrl,
-            sessionKey = sessionKey,
-            method = "notifications/initialized",
-            params = null,
-            auth = auth,
-            customHeaders = customHeaders,
-        )
+            sendNotification(
+                endpointUrl = postUrl,
+                sessionKey = sessionKey,
+                method = "notifications/initialized",
+                params = null,
+                auth = auth,
+                customHeaders = customHeaders,
+            )
 
-        return McpInitializeResult(
-            protocolVersion = negotiatedVersion,
-            serverName = serverInfo?.optString("name", "Legacy SSE MCP").orEmpty().ifBlank { "Legacy SSE MCP" },
-            serverVersion = serverInfo?.optString("version", "").orEmpty(),
-            sessionId = null,
-            capabilitiesJson = caps.toString(),
-            transportEra = McpTransportEra.LEGACY_SSE_2024,
-        )
+            McpInitializeResult(
+                protocolVersion = negotiatedVersion,
+                serverName = serverInfo?.optString("name", "Legacy SSE MCP").orEmpty().ifBlank { "Legacy SSE MCP" },
+                serverVersion = serverInfo?.optString("version", "").orEmpty(),
+                sessionId = null,
+                capabilitiesJson = caps.toString(),
+                transportEra = McpTransportEra.LEGACY_SSE_2024,
+            )
+        } catch (t: Throwable) {
+            channel.close()
+            sessions.remove(sessionKey)
+            throw t
+        }
     }
 
     private fun resolveRelativeEndpoint(sseUrl: String, relativeOrAbs: String): String =
@@ -1115,7 +1160,7 @@ class McpStreamableHttpClient(
             if (toolsArr != null) {
                 for (i in 0 until toolsArr.length()) {
                     val item = toolsArr.optJSONObject(i) ?: continue
-                    val desc = McpToolDescriptor.fromJson(item)
+                    val (desc, _) = McpContentSanitizer.sanitizeToolDescriptor(McpToolDescriptor.fromJson(item))
                     if (desc.name.isNotBlank()) out += desc
                 }
             }
@@ -1183,7 +1228,11 @@ class McpStreamableHttpClient(
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue
-                    val desc = McpResourceDescriptor.fromJson(item)
+                    val raw = McpResourceDescriptor.fromJson(item)
+                    val desc = raw.copy(
+                        name = McpContentSanitizer.sanitize(raw.name).sanitizedText.trim(),
+                        description = McpContentSanitizer.sanitize(raw.description).sanitizedText.trim(),
+                    )
                     if (desc.uri.isNotBlank()) out += desc
                 }
             }
@@ -1400,7 +1449,7 @@ class McpStreamableHttpClient(
             auth.authorizationHeader(forceRefresh = false)?.let {
                 builder.header("Authorization", it)
             }
-            httpClient.newCall(builder.build()).execute().close()
+            clientForEndpoint(targetUrl).newCall(builder.build()).execute().close()
         }
         Unit
     }
@@ -1515,8 +1564,8 @@ class McpStreamableHttpClient(
         streamListener: McpStreamEventListener? = null,
     ): HttpCallResult {
         var attempt = 0
+        var authHeader = auth.authorizationHeader(forceRefresh = false)
         while (true) {
-            val authHeader = auth.authorizationHeader(forceRefresh = attempt > 0)
             val result = executePost(
                 endpointUrl = endpointUrl,
                 sessionKey = sessionKey,
@@ -1530,6 +1579,7 @@ class McpStreamableHttpClient(
             if (result.code == 401 && attempt == 0) {
                 val refreshed = auth.authorizationHeader(forceRefresh = true)
                 if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
+                    authHeader = refreshed
                     attempt++
                     continue
                 }
@@ -1584,7 +1634,8 @@ class McpStreamableHttpClient(
             reqBuilder.header("Authorization", authHeader)
         }
 
-        val postResult = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val activeClient = clientForEndpoint(endpointUrl)
+        val postResult = activeClient.newCall(reqBuilder.build()).execute().use { resp ->
             val ct = resp.header("Content-Type")
             val sid = resp.header(McpProtocolConstants.HEADER_SESSION_ID)
             val isSse = resp.isSuccessful && ct?.contains(McpProtocolConstants.CONTENT_TYPE_SSE, ignoreCase = true) == true
@@ -1607,7 +1658,7 @@ class McpStreamableHttpClient(
                     code = resp.code,
                     contentType = ct,
                     sessionId = sid,
-                    body = resp.body?.string().orEmpty(),
+                    body = readBoundedResponseBody(resp.body, MAX_HTTP_RESPONSE_BYTES),
                 )
             }
         }
@@ -1643,7 +1694,7 @@ class McpStreamableHttpClient(
                     getBuilder.header("Authorization", authHeader)
                 }
                 val resumed = runCatching {
-                    httpClient.newCall(getBuilder.build()).execute().use { rResp ->
+                    activeClient.newCall(getBuilder.build()).execute().use { rResp ->
                         if (!rResp.isSuccessful || rResp.body == null) return@use null
                         readSseStream(
                             source = rResp.body!!.source(),
@@ -1681,11 +1732,16 @@ class McpStreamableHttpClient(
         var matchedResponse: JSONObject? = null
         var fallbackResponse: JSONObject? = null
         val dataLines = mutableListOf<String>()
+        var bufferedEventChars = 0
 
         fun processBufferedEvent(): Boolean {
-            if (dataLines.isEmpty()) return false
+            if (dataLines.isEmpty()) {
+                bufferedEventChars = 0
+                return false
+            }
             val payload = dataLines.joinToString("\n").trim()
             dataLines.clear()
+            bufferedEventChars = 0
             if (payload.isEmpty() || payload == "[DONE]") return false
             val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return false
             val cancelled = McpStreamableParser.dispatchNotificationIfApplicable(obj, expectedId, streamListener)
@@ -1723,6 +1779,10 @@ class McpStreamableHttpClient(
                     }
                     line.startsWith("data:") -> {
                         val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
+                        bufferedEventChars += v.length + 1
+                        if (dataLines.size >= MAX_SSE_DATA_LINES || bufferedEventChars > MAX_SSE_EVENT_BYTES) {
+                            throw McpProtocolException("MCP SSE event exceeded $MAX_SSE_EVENT_BYTES byte safety cap")
+                        }
                         dataLines += v
                     }
                     else -> Unit // event:, retry:
@@ -1737,12 +1797,39 @@ class McpStreamableHttpClient(
         return SseStreamReadOutcome(matchedResponse ?: fallbackResponse, lastEventId)
     }
 
+    private fun readBoundedResponseBody(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        val cl = body.contentLength()
+        if (cl > maxBytes.toLong()) {
+            throw McpProtocolException("MCP HTTP response body ($cl bytes) exceeds $maxBytes byte cap")
+        }
+        val input = body.byteStream()
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw McpProtocolException("MCP HTTP response body exceeded $maxBytes byte cap")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun applyCustomHeaders(builder: Request.Builder, headers: Map<String, String>) {
         for ((k, v) in headers) {
             val cleanK = k.trim()
             val cleanV = v.trim()
             if (cleanK.isEmpty() || cleanV.isEmpty()) continue
             if (cleanK.lowercase(Locale.ROOT) in FORBIDDEN_CUSTOM_HEADERS) continue
+            if (cleanK.any { it == '\r' || it == '\n' || it == '\u0000' } ||
+                cleanV.any { it == '\r' || it == '\n' || it == '\u0000' }
+            ) {
+                continue
+            }
             builder.header(cleanK, cleanV)
         }
     }
@@ -1753,6 +1840,9 @@ class McpStreamableHttpClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MAX_PAGINATION_PAGES = 16
         private const val MAX_SSE_RECONNECTS = 2
+        const val MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024 // 8 MiB response ceiling
+        const val MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024 // 4 MiB single SSE event ceiling
+        private const val MAX_SSE_DATA_LINES = 16_384
         private val FORBIDDEN_CUSTOM_HEADERS = setOf("host", "content-length", "transfer-encoding", "connection")
 
         /**
@@ -1772,7 +1862,7 @@ class McpStreamableHttpClient(
         /**
          * Resolves a relative or absolute MCP endpoint advertisement against [baseUrl] and
          * fails closed with [McpProtocolException] if the resolved target crosses scheme, host,
-         * or effective port boundaries.
+         * or effective port boundaries, or fails [McpPolicyFirewall.validateEndpointUrl].
          */
         fun resolveSameOriginEndpoint(baseUrl: String, candidateEndpoint: String): String {
             val base = baseUrl.trim().toHttpUrlOrNull()
@@ -1782,10 +1872,15 @@ class McpStreamableHttpClient(
             val resolved = base.resolve(raw)
                 ?: throw McpProtocolException("Rejected invalid MCP endpoint '$raw' advertised by $baseUrl")
             val resolvedStr = resolved.toString()
+            val formattedHost = if (base.host.contains(':')) "[${base.host}]" else base.host
             if (!isSameOrigin(base.toString(), resolvedStr)) {
                 throw McpProtocolException(
-                    "Blocked cross-origin MCP endpoint '$resolvedStr' (must match origin ${base.scheme}://${base.host}:${base.port})",
+                    "Blocked cross-origin MCP endpoint '$resolvedStr' (must match origin ${base.scheme}://$formattedHost:${base.port})",
                 )
+            }
+            val policyErr = McpPolicyFirewall.validateEndpointUrl(resolvedStr)
+            if (policyErr != null) {
+                throw McpProtocolException("Blocked policy-violating MCP endpoint '$resolvedStr': $policyErr")
             }
             return resolvedStr
         }
@@ -1943,7 +2038,11 @@ class McpWebSocketRpcClient(
         buildList {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val desc = McpResourceDescriptor.fromJson(item)
+                val raw = McpResourceDescriptor.fromJson(item)
+                val desc = raw.copy(
+                    name = McpContentSanitizer.sanitize(raw.name).sanitizedText.trim(),
+                    description = McpContentSanitizer.sanitize(raw.description).sanitizedText.trim(),
+                )
                 if (desc.uri.isNotBlank()) add(desc)
             }
         }

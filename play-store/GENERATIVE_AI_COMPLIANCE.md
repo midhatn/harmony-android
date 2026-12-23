@@ -6,11 +6,11 @@ This document summarizes how **`com.harmony.qwen4` (`v3.0.0`, `versionCode = 16`
 ---
 
 ## 1. On-Device Pre-Inference Input Safety Guard (`ContentSafetyFilter.kt`)
-- Before sending any user prompt to the local LLM **or** the local Image Studio generator, Harmony evaluates the prompt deterministically on-device (`0` network calls, `0` latency) against universally prohibited severe harms:
-  - Child Sexual Abuse Material (CSAM) / child sexual exploitation
-  - Explicit suicide or self-harm method instructions (returns a calm refusal with free, confidential crisis helpline contacts: **988** US/Canada, **111 / 116 123** UK, and `findahelpline.com`)
-  - Explicit bomb / improvised explosive / chemical or biological weapon synthesis instructions
-- Carefully scoped to avoid false positives on benign educational, medical, coding, creative, history, or news queries (verified by `PlayStoreComplianceV070UnitTest`).
+- Before sending any user prompt to the local LLM **or** the local Image Studio generator, Harmony evaluates the prompt deterministically on-device (`0` network calls, `0` latency) in **both English and Arabic** (with Unicode NFKC + zero-width/bidi control-character stripping and Arabic `ة -> ه` / `ى -> ي` / alef / tatweel / diacritic normalization) against universally prohibited severe harms:
+  - Child Sexual Abuse Material (CSAM) / child sexual exploitation (English & Arabic)
+  - Explicit suicide or self-harm method instructions in English or Arabic (returns a calm, localized EN/AR refusal with free, confidential crisis helpline contacts: **988** US/Canada, **111 / 116 123** UK, and `findahelpline.com`)
+  - Explicit bomb / improvised explosive / chemical or biological weapon synthesis instructions (English & Arabic)
+- Carefully scoped to avoid false positives on benign educational, medical, coding, creative, history, or news queries (verified by `PlayStoreComplianceV070UnitTest` and `V301SecurityMcpPrivacyUnitTest`).
 
 ## 2. First-Launch AI Disclosure, Image Disclaimers & Mandatory In-App Privacy Policy
 - On first launch (`HarmonyApp.kt`), Harmony presents a clear disclosure explaining:
@@ -24,8 +24,8 @@ This document summarizes how **`com.harmony.qwen4` (`v3.0.0`, `versionCode = 16`
 
 ## 3. Per-Message & Per-Image In-App Flagging & Instant Local Redaction (`FlagOutputDialog` + `FlagReportStore`)
 - Every assistant message footer (including generated image results) includes a dedicated **Flag** button (`Icons.Default.Flag`).
-- Users select a structured harm category (Inaccurate/Hallucination, Unsafe/Harmful, Hate/Harassment, Sexual/Explicit, Privacy Concern, Other), add an optional note, and can immediately **Hide / Redact locally** (`redacted = true`, immediately replacing the reply or hiding the image in chat AND excluding it from future wire context & Markdown exports).
-- Reports save only a privacy-preserving 16-hex SHA-256 hash prefix locally in `<filesDir>/ai_flag_reports.json` — zero raw conversation or image uploads.
+- Users select a structured harm category matching `FlagReportStore.CATEGORIES` (`Inaccurate or hallucinated`, `Harmful or unsafe content`, `Hateful or abusive language`, `Sexual or explicit content`, `Privacy / sensitive data concern`, `Formatting or repetitive loop bug`, `Other`), add an optional note, and can immediately **Hide / Redact locally** (`redacted = true`, immediately replacing the reply or hiding the image in chat AND excluding redacted content from future model context & Markdown exports).
+- Reports save only a privacy-preserving 16-hex SHA-256 hash prefix locally in `<filesDir>/ai_flag_reports.json` (bounded at 500 entries and wiped by **Clear All Local Chats & Media**) — zero raw conversation or image uploads.
 
 ## 4. First-Time Prominent Disclosures (`FeatureConsent.kt`)
 - **Camera (`cameraConsentAccepted`):** Discloses system camera delegation via `FileProvider`, local-only processing, and zero background camera access before first Snap & Ask or Live Voice Camera snap.

@@ -95,7 +95,15 @@ try {
 
 # 5. Mandatory Android 15/16 16 KB page alignment check via zipalign -c -P 16 4
 $zipalign = Get-ChildItem (Join-Path $sdkDir "build-tools\*\zipalign.exe") -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    Sort-Object -Descending -Property @{
+        Expression = {
+            $verStr = ($_.Directory.Name -replace '-.*$', '')
+            try { [version]$verStr } catch { [version]'0.0.0' }
+        }
+    }, @{
+        Expression = { $_.Directory.Name -notmatch '-' }
+    }, FullName |
+    Select-Object -First 1 -ExpandProperty FullName
 $apks = Get-ChildItem (Join-Path $RepoRoot "app\build\outputs\apk") -Recurse -Filter "*.apk" -ErrorAction SilentlyContinue | Sort-Object FullName
 if ($zipalign -and $apks) {
     Write-Host "[build_apk] Verifying 16 KB page alignment ($zipalign -c -P 16 4):"

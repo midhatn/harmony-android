@@ -336,9 +336,9 @@ class OnboardingEngramChoiceV072UnitTest {
             NetworkStatus.WIFI_UNMETERED,
             NetworkMonitor.classifyNetworkCapabilities(hasInternet = true, hasWifi = true, isNotMetered = true),
         )
-        // Metered Wi-Fi hotspot (hasWifi = true, isNotMetered = false) -> WIFI_UNMETERED per hasInternet && (hasWifi || isNotMetered)
+        // Metered Wi-Fi hotspot (hasWifi = true, isNotMetered = false) -> CELLULAR_OR_METERED (never bypass 21-39 GB warning!)
         assertEquals(
-            NetworkStatus.WIFI_UNMETERED,
+            NetworkStatus.CELLULAR_OR_METERED,
             NetworkMonitor.classifyNetworkCapabilities(hasInternet = true, hasWifi = true, isNotMetered = false),
         )
         // Unmetered non-Wi-Fi (e.g. Ethernet) -> WIFI_UNMETERED

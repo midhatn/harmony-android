@@ -44,12 +44,12 @@ if [[ "$SKIP_SHA" == "1" ]]; then SHA_FLAG+=(--skip-sha-check); fi
 if [[ "$CPU_UI_ONLY" == "1" ]]; then
   echo "[build_apk] --cpu-ui-only mode: pure JVM/Compose UI build with zero native blobs."
 elif [[ -n "$ENGINE_DIR" ]]; then
-  bash "$REPO_ROOT/scripts/fetch_engine.sh" --engine-dir "$ENGINE_DIR" "${SHA_FLAG[@]}"
+  bash "$REPO_ROOT/scripts/fetch_engine.sh" --engine-dir "$ENGINE_DIR" ${SHA_FLAG[@]+"${SHA_FLAG[@]}"}
 elif [[ "$FETCH_ENGINE" == "1" ]]; then
   if [[ -n "$ENGINE_TAG" ]]; then
-    bash "$REPO_ROOT/scripts/fetch_engine.sh" --tag "$ENGINE_TAG" "${SHA_FLAG[@]}"
+    bash "$REPO_ROOT/scripts/fetch_engine.sh" --tag "$ENGINE_TAG" ${SHA_FLAG[@]+"${SHA_FLAG[@]}"}
   else
-    bash "$REPO_ROOT/scripts/fetch_engine.sh" "${SHA_FLAG[@]}"
+    bash "$REPO_ROOT/scripts/fetch_engine.sh" ${SHA_FLAG[@]+"${SHA_FLAG[@]}"}
   fi
 elif [[ ! -f "$REPO_ROOT/app/src/main/jniLibs/arm64-v8a/libharmony_engine.so" ]]; then
   echo "[build_apk] ERROR: No engine binaries staged. Pass --engine-dir <path>, --fetch-engine, or --cpu-ui-only." >&2

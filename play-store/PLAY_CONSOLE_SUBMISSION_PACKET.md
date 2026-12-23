@@ -19,7 +19,7 @@ Single master index for uploading **`com.harmony.qwen4`** (`versionName = "3.0.0
 | **App content -> Target audience & IARC** | Age groups & Content rating | **13–15, 16–17, 18+** (never under 13) · Expected **IARC 12+ / Teen / PEGI 12** |
 | **App content -> AI-generated content** | On-device safety filter, Flag & Hide, Image disclaimers, DCL | [`GENERATIVE_AI_COMPLIANCE.md`](GENERATIVE_AI_COMPLIANCE.md) — `ContentSafetyFilter`, `FlagOutputDialog`, all `5` JNI + `5` DSP locked `.so`s, read-only open weights only |
 | **App content -> Foreground service (`specialUse`)** | Justification + 45–60s demo video script | [`FGS_SPECIAL_USE_DECLARATION.md`](FGS_SPECIAL_USE_DECLARATION.md) — `HarmonyEngineService` (`specialUse`) + `ModelTransferJobService` (`UIDT` for `~39.4 GiB` All-In-One suite, not `dataSync` FGS) |
-| **Reach and devices -> Device catalog** | Exclude `< 12 GB` RAM + Tier-1 SoC guidance | [`DEVICE_CATALOG_TARGETING.md`](DEVICE_CATALOG_TARGETING.md) — Exclude `< 12,288 MB` RAM; `SM8850 (v81)` Verified + Zero-Day Beta `SM8845`/`SM8835 (v81)`, `SM8750 (v79)`, `SM8950`/`SM8975 (v85)` |
+| **Reach and devices -> Device catalog** | Exclude `< 12 GB` tier (`< 10,000 MiB` kernel RAM) + Tier-1 SoC guidance | [`DEVICE_CATALOG_TARGETING.md`](DEVICE_CATALOG_TARGETING.md) — Exclude `<= 8 GB` / `<= 10 GB` trims (`< 10,000 MiB` / `~10,486 MB` kernel RAM so real `12 GB` phones reporting `~10.5–11.8 GiB` remain eligible); `SM8850 (v81)` Verified + Zero-Day Beta `SM8845`/`SM8835 (v81)`, `SM8750 (v79)`, `SM8950`/`SM8975 (v85)` |
 | **Closed Testing -> Production** | First-time personal account walkthrough (`12 testers x 14 days`) | [`LAUNCH_CHECKLIST.md`](LAUNCH_CHECKLIST.md) — Upload to **Closed Testing** (NOT Internal Testing!), invite **15–20 testers via Google Group** |
 
 ---
@@ -66,7 +66,7 @@ $env:HARMONY_KEY_PASSWORD = "<key-password>"
 
 1. **Create App** (`Harmony: Offline Private AI`) & verify **Play App Signing** is enabled.
 2. **Complete all App Content forms** using the table in Section 1 (confirm live Privacy Policy URL returns HTTP `200`).
-3. **Configure Device Catalog** -> exclude `< 12 GB` RAM devices (`< 12,288 MB`).
+3. **Configure Device Catalog** -> exclude `<= 8 GB` / `<= 10 GB` RAM devices (`< 10,000 MiB` / `~10,486 MB` kernel-reported RAM; do NOT exclude `< 12,288 MB` so real `12 GB` flagships stay eligible).
 4. **Upload Store Listing copy (EN + AR)** & graphics (`512x512`, `1024x500`, `>= 2` screenshots).
 5. **Upload `app-play-release.aab` to `Closed Testing`** *(NOT Internal Testing!)*.
 6. **Add a Google Group with `15–20` testers** so active opted-in count stays `>= 12` continuously for **14 full days**.

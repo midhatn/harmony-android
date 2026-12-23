@@ -36,8 +36,11 @@ function Verify-And-Stage {
         return
     }
     $actualSha = (Get-FileHash -Algorithm SHA256 $SrcFile).Hash.ToLower()
-    if (-not $SkipShaCheck -and -not [string]::IsNullOrWhiteSpace($ExpectedSha)) {
-        if ($actualSha -ne $ExpectedSha.ToLower()) {
+    if (-not $SkipShaCheck) {
+        if ([string]::IsNullOrWhiteSpace($ExpectedSha) -or -not ($ExpectedSha.Trim() -match '^[0-9a-fA-F]{64}$')) {
+            throw "Missing or malformed SHA-256 digest for $(Split-Path -Leaf $SrcFile)! (fail-closed; pass -SkipShaCheck to override locally)"
+        }
+        if ($actualSha -ne $ExpectedSha.Trim().ToLower()) {
             throw "SHA-256 mismatch for $(Split-Path -Leaf $SrcFile)! Expected $ExpectedSha, got $actualSha"
         }
     }
@@ -58,14 +61,14 @@ $waraqaFallbacks = @(
         local_relpath = "src_ocr/build/libharmony_ocr_engine.so"
         stage_relpath = "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so"
         sha256        = "bee0f3e74e0897a6e205f8db4480c672af568f3469ce336838e132dcd56b9865"
-        required      = $false
+        required      = $true
     },
     [PSCustomObject]@{
         filename      = "waraqa_v1_q8.q4ocr"
         local_relpath = "hw_quant/ocr/out/waraqa_v1_q8.q4ocr"
         stage_relpath = "app/src/main/assets/waraqa/waraqa_v1_q8.q4ocr"
         sha256        = "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a"
-        required      = $false
+        required      = $true
     }
 )
 foreach ($w in $waraqaFallbacks) {
@@ -74,6 +77,7 @@ foreach ($w in $waraqaFallbacks) {
     }
 }
 
+$MaxDownloadBytes = 128MB
 if (-not [string]::IsNullOrWhiteSpace($EngineDir)) {
     $resolvedEngine = (Resolve-Path $EngineDir).Path
     Write-Host "[fetch_engine] Staging from local engine repo: $resolvedEngine"
@@ -85,16 +89,27 @@ if (-not [string]::IsNullOrWhiteSpace($EngineDir)) {
         Verify-And-Stage -SrcFile $cand -DstRel $art.stage_relpath -ExpectedSha $art.sha256 -Required ([bool]$art.required)
     }
 } else {
-    $baseUrl = "$($Manifest.engine_repo)/releases/download/$Tag"
+    $engineRepo = ([string]$Manifest.engine_repo).TrimEnd("/")
+    if (-not $engineRepo.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing non-HTTPS engine_repo URL: $engineRepo"
+    }
+    $baseUrl = "$engineRepo/releases/download/$Tag"
     $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("harmony-engine-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
     Write-Host "[fetch_engine] Downloading engine release '$Tag' from $baseUrl"
     try {
         foreach ($art in $entries) {
             $url = "$baseUrl/$($art.filename)"
+            if (-not $url.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing non-HTTPS artifact URL: $url"
+            }
             $dlPath = Join-Path $tmpDir $art.filename
             try {
                 Invoke-WebRequest -Uri $url -OutFile $dlPath -TimeoutSec 60 -UseBasicParsing
+                $dlLen = (Get-Item $dlPath).Length
+                if ($dlLen -gt $MaxDownloadBytes) {
+                    throw "Downloaded artifact exceeded $MaxDownloadBytes B safety cap ($dlLen B)"
+                }
             } catch {
                 if ([bool]$art.required) {
                     throw "Failed downloading required artifact $url : $($_.Exception.Message)"

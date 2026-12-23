@@ -156,7 +156,11 @@ object ArabicTextNormalizer {
     fun jaccardSimilarity(a: String, b: String): Double {
         val tokA = tokenize(a).toSet()
         val tokB = tokenize(b).toSet()
-        if (tokA.isEmpty() && tokB.isEmpty()) return 1.0
+        if (tokA.isEmpty() && tokB.isEmpty()) {
+            val normA = normalize(a)
+            val normB = normalize(b)
+            return if (normA == normB) 1.0 else 0.0
+        }
         if (tokA.isEmpty() || tokB.isEmpty()) return 0.0
 
         val tokInter = tokA.count { it in tokB }.toDouble()

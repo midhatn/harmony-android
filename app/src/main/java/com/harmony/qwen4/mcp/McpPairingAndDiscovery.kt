@@ -4,9 +4,6 @@ package com.harmony.qwen4.mcp
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -24,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Parsed payload from a `harmony-mcp://pair?...` QR code or deep link.
@@ -63,11 +61,7 @@ object McpPairUriParser {
                 val path = params["path"]?.trim()?.ifBlank { "/mcp" } ?: "/mcp"
                 val cleanHost = rawHost.removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
                 if (cleanHost.isEmpty()) return null
-                val hostWithPort = if (cleanHost.contains(':') && !cleanHost.startsWith("[")) {
-                    cleanHost
-                } else {
-                    "$cleanHost:$port"
-                }
+                val hostWithPort = formatHostWithPort(cleanHost, port) ?: return null
                 val normPath = if (path.startsWith("/")) path else "/$path"
                 "$scheme://$hostWithPort$normPath"
             }
@@ -108,6 +102,41 @@ object McpPairUriParser {
         )
     }
 
+    internal fun formatHostWithPort(rawHost: String, defaultPort: Int): String? {
+        val clean = rawHost.trim()
+        if (clean.isEmpty()) return null
+        val safePort = defaultPort.coerceIn(1, 65535)
+        if (clean.startsWith("[")) {
+            val closeIdx = clean.indexOf(']')
+            if (closeIdx <= 1) return null
+            val ipv6Literal = clean.substring(1, closeIdx).trim()
+            if (ipv6Literal.isEmpty()) return null
+            val remainder = clean.substring(closeIdx + 1).trim()
+            return when {
+                remainder.isEmpty() -> "[$ipv6Literal]:$safePort"
+                remainder.startsWith(":") -> {
+                    val explicitPort = remainder.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                    "[$ipv6Literal]:$explicitPort"
+                }
+                else -> null
+            }
+        }
+        val colonCount = clean.count { it == ':' }
+        return when {
+            colonCount == 0 -> "$clean:$safePort"
+            colonCount == 1 -> {
+                val hostPart = clean.substringBefore(':').trim()
+                val portPart = clean.substringAfter(':').trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                if (hostPart.isEmpty()) return null
+                "$hostPart:$portPart"
+            }
+            else -> {
+                // Bare IPv6 literal without brackets (e.g., "::1" or "fd7a:115c:a1e0::1")
+                "[$clean]:$safePort"
+            }
+        }
+    }
+
     internal fun normalizeMcpEndpointUrl(rawUrl: String): String {
         val clean = rawUrl.trim().trimEnd('/')
         val parsed = clean.toHttpUrlOrNull() ?: return clean
@@ -132,9 +161,11 @@ object McpPairUriParser {
 }
 
 /**
- * Zero-`CAMERA`-permission QR scanner backed by Google Play Services (`play-services-code-scanner`).
- * Delegates camera capture strictly to Google Play Services over Binder IPC (`0` `CAMERA` permission
- * in Harmony's manifest!) and fails cleanly to [onFallbackRequired] on offline / non-GMS / sideload devices.
+ * Zero-`CAMERA`-permission QR scanner bridge.
+ * - `play` flavor delegates to Google Play Services Code Scanner (`play-services-code-scanner`, IPC-only,
+ *   zero `CAMERA` permission in Harmony's manifest).
+ * - `sideload` flavor omits Google Play Services / ML Kit / DataTransport completely (`0` GMS/Firebase
+ *   modules) and falls back cleanly to manual URI paste / LAN mDNS pairing.
  */
 object McpQrScannerBridge {
     fun scanPairingQrZeroCamera(
@@ -143,30 +174,12 @@ object McpQrScannerBridge {
         onCancelled: () -> Unit = {},
         onFallbackRequired: (String) -> Unit,
     ) {
-        try {
-            val options = GmsBarcodeScannerOptions.Builder()
-                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                .enableAutoZoom()
-                .build()
-            val scanner = GmsBarcodeScanning.getClient(context, options)
-            scanner.startScan()
-                .addOnSuccessListener { barcode ->
-                    val raw = barcode.rawValue?.trim().orEmpty()
-                    if (raw.isNotEmpty()) {
-                        onScanned(raw)
-                    } else {
-                        onFallbackRequired("Empty QR code payload")
-                    }
-                }
-                .addOnCanceledListener {
-                    onCancelled()
-                }
-                .addOnFailureListener { err ->
-                    onFallbackRequired(err.message ?: "Google Play code scanner unavailable on this device")
-                }
-        } catch (t: Throwable) {
-            onFallbackRequired(t.message ?: "Google Play code scanner unavailable")
-        }
+        McpQrScannerPlatform.scanPairingQrZeroCamera(
+            context = context,
+            onScanned = onScanned,
+            onCancelled = onCancelled,
+            onFallbackRequired = onFallbackRequired,
+        )
     }
 }
 
@@ -191,6 +204,7 @@ class McpLanMdnsDiscovery(context: Context) {
         runCatching { context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager }.getOrNull()
     private val discovering = AtomicBoolean(false)
     private val resolving = AtomicBoolean(false)
+    private val scanGeneration = AtomicLong(0L)
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
     private val foundServices = ConcurrentHashMap<String, DiscoveredMcpLanService>()
     private var activeListener: NsdManager.DiscoveryListener? = null
@@ -204,23 +218,27 @@ class McpLanMdnsDiscovery(context: Context) {
             return false
         }
         if (!discovering.compareAndSet(false, true)) return true
+        val gen = scanGeneration.incrementAndGet()
+        resolving.set(false)
         foundServices.clear()
         resolveQueue.clear()
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String?) {
+                if (scanGeneration.get() != gen) return
                 onStatusChanged(true, "Scanning local Wi-Fi for _mcp._tcp…")
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
-                if (serviceInfo == null) return
+                if (scanGeneration.get() != gen || serviceInfo == null) return
                 val type = serviceInfo.serviceType.orEmpty()
                 if (!type.contains("_mcp._tcp", ignoreCase = true)) return
                 resolveQueue.offer(serviceInfo)
-                drainResolveQueue(mgr, onServicesChanged)
+                drainResolveQueue(mgr, gen, onServicesChanged)
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo?) {
+                if (scanGeneration.get() != gen) return
                 val name = serviceInfo?.serviceName ?: return
                 if (foundServices.remove(name) != null) {
                     onServicesChanged(sortedSnapshot())
@@ -228,18 +246,24 @@ class McpLanMdnsDiscovery(context: Context) {
             }
 
             override fun onDiscoveryStopped(serviceType: String?) {
+                if (scanGeneration.get() != gen) return
                 discovering.set(false)
+                resolving.set(false)
                 onStatusChanged(false, "LAN scan stopped")
             }
 
             override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                if (scanGeneration.get() != gen) return
                 discovering.set(false)
+                resolving.set(false)
                 runCatching { mgr.stopServiceDiscovery(this) }
                 onStatusChanged(false, "LAN mDNS start failed (code $errorCode)")
             }
 
             override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                if (scanGeneration.get() != gen) return
                 discovering.set(false)
+                resolving.set(false)
             }
         }
         activeListener = listener
@@ -248,6 +272,7 @@ class McpLanMdnsDiscovery(context: Context) {
             true
         }.getOrElse { err ->
             discovering.set(false)
+            resolving.set(false)
             activeListener = null
             onStatusChanged(false, err.message ?: "Failed to start LAN discovery")
             false
@@ -257,9 +282,10 @@ class McpLanMdnsDiscovery(context: Context) {
     @Suppress("DEPRECATION")
     private fun drainResolveQueue(
         mgr: NsdManager,
+        gen: Long,
         onServicesChanged: (List<DiscoveredMcpLanService>) -> Unit,
     ) {
-        if (!discovering.get() || !resolving.compareAndSet(false, true)) return
+        if (scanGeneration.get() != gen || !discovering.get() || !resolving.compareAndSet(false, true)) return
         val next = resolveQueue.poll()
         if (next == null) {
             resolving.set(false)
@@ -270,11 +296,13 @@ class McpLanMdnsDiscovery(context: Context) {
                 next,
                 object : NsdManager.ResolveListener {
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
+                        if (scanGeneration.get() != gen) return
                         resolving.set(false)
-                        drainResolveQueue(mgr, onServicesChanged)
+                        drainResolveQueue(mgr, gen, onServicesChanged)
                     }
 
                     override fun onServiceResolved(serviceInfo: NsdServiceInfo?) {
+                        if (scanGeneration.get() != gen) return
                         try {
                             if (serviceInfo != null) {
                                 val hostAddr = serviceInfo.host?.hostAddress.orEmpty()
@@ -295,25 +323,37 @@ class McpLanMdnsDiscovery(context: Context) {
                                 }
                             }
                         } finally {
-                            resolving.set(false)
-                            drainResolveQueue(mgr, onServicesChanged)
+                            if (scanGeneration.get() == gen) {
+                                resolving.set(false)
+                                drainResolveQueue(mgr, gen, onServicesChanged)
+                            }
                         }
                     }
                 },
             )
         }.onFailure {
-            resolving.set(false)
-            drainResolveQueue(mgr, onServicesChanged)
+            if (scanGeneration.get() == gen) {
+                resolving.set(false)
+                drainResolveQueue(mgr, gen, onServicesChanged)
+            }
         }
     }
 
     fun stop() {
+        scanGeneration.incrementAndGet()
         val listener = activeListener
         activeListener = null
         resolveQueue.clear()
+        resolving.set(false)
         if (discovering.compareAndSet(true, false) && listener != null) {
             runCatching { nsdManager?.stopServiceDiscovery(listener) }
         }
+    }
+
+    internal fun isResolvingForTest(): Boolean = resolving.get()
+
+    internal fun forceResolvingForTest(value: Boolean) {
+        resolving.set(value)
     }
 
     private fun sortedSnapshot(): List<DiscoveredMcpLanService> =
@@ -425,7 +465,51 @@ class McpPcControlClient(
         readTimeoutSec = 15L,
         writeTimeoutSec = 10L,
     ),
+    private val tofuPinStore: McpTofuTlsPinStore? = null,
 ) {
+    private val publicHttpsClient: OkHttpClient by lazy {
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = httpClient.dns)
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(publicDns)
+            .addInterceptor(McpTransportSecurityInterceptor(tier = McpNetworkTier.PUBLIC_HTTPS, dns = publicDns))
+            .build()
+    }
+
+    internal fun resolveClientForEndpoint(
+        targetUrl: String,
+        tlsFingerprintSha256: String? = null,
+    ): OkHttpClient {
+        val tier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(targetUrl)
+        if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
+        val parsed = targetUrl.trim().toHttpUrlOrNull() ?: return httpClient
+        if (parsed.scheme != "https" || !McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
+            return httpClient
+        }
+        val cleanFp = tlsFingerprintSha256?.trim().orEmpty()
+        val activePinStore = when {
+            tofuPinStore != null -> {
+                if (cleanFp.isNotEmpty() && tofuPinStore.getPinnedSha256(targetUrl) == null) {
+                    tofuPinStore.prePinFromPairing(targetUrl, cleanFp)
+                }
+                tofuPinStore
+            }
+            cleanFp.isNotEmpty() -> {
+                val ephemeral = McpTofuTlsPinStore(InMemoryMcpSecretStorage())
+                if (ephemeral.prePinFromPairing(targetUrl, cleanFp)) ephemeral else null
+            }
+            else -> null
+        } ?: return httpClient
+        return activePinStore.buildTofuOkHttpClient(
+            endpointUrl = targetUrl,
+            tier = tier,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 15L,
+            writeTimeoutSec = 10L,
+        )
+    }
+
     /**
      * Opens a streaming OkHttp `BufferedSource` SSE subscription to `GET <base>/api/v1/events`.
      * Returns the live [Call] handle so the caller can cancel cleanly on screen exit or toggle off.
@@ -437,18 +521,17 @@ class McpPcControlClient(
         onEvent: (PcControlEvent) -> Unit,
         onConnected: () -> Unit = {},
         onClosed: (String?) -> Unit = {},
+        tlsFingerprintSha256: String? = null,
     ): Call {
         val eventsUrl = "${deriveControlBaseUrl(mcpEndpointUrl)}/api/v1/events"
-        val sseClient = httpClient.newBuilder()
+        val sseClient = resolveClientForEndpoint(eventsUrl, tlsFingerprintSha256).newBuilder()
             .readTimeout(0, TimeUnit.SECONDS)
             .build()
         val reqBuilder = Request.Builder()
             .url(eventsUrl)
             .header("Accept", McpProtocolConstants.CONTENT_TYPE_SSE)
             .get()
-        for ((k, v) in customHeaders) {
-            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k.trim(), v.trim())
-        }
+        applySafeCustomHeaders(reqBuilder, customHeaders)
         if (!authHeader.isNullOrBlank()) {
             reqBuilder.header("Authorization", authHeader)
         }
@@ -464,16 +547,19 @@ class McpPcControlClient(
                     val source = resp.body!!.source()
                     var currentEvent = ""
                     val dataLines = mutableListOf<String>()
+                    var bufferedChars = 0
 
                     fun flush() {
                         if (dataLines.isEmpty()) {
                             currentEvent = ""
+                            bufferedChars = 0
                             return
                         }
                         val payload = dataLines.joinToString("\n").trim()
                         val evType = currentEvent
                         dataLines.clear()
                         currentEvent = ""
+                        bufferedChars = 0
                         parseControlEventJson(evType, payload)?.let(onEvent)
                     }
 
@@ -485,6 +571,10 @@ class McpPcControlClient(
                             line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
                             line.startsWith("data:") -> {
                                 val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
+                                bufferedChars += v.length + 1
+                                if (bufferedChars > MAX_CONTROL_SSE_EVENT_BYTES) {
+                                    throw IOException("PC control SSE event exceeded $MAX_CONTROL_SSE_EVENT_BYTES byte cap")
+                                }
                                 dataLines += v
                             }
                         }
@@ -504,37 +594,38 @@ class McpPcControlClient(
 
     /**
      * Dispatches `POST <base>/api/v1/control` (`{"action": "cancel_all" | "pause" | "resume"}`)
-     * with reactive 401 OAuth token refresh.
+     * with single-shot reactive 401 OAuth token refresh and optional LAN TLS TOFU pinning.
      */
     suspend fun sendControlAction(
         mcpEndpointUrl: String,
         action: String,
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
+        tlsFingerprintSha256: String? = null,
     ): PcControlActionResult = withContext(Dispatchers.IO) {
         val cleanAction = action.trim().lowercase(Locale.ROOT)
         require(cleanAction in ALLOWED_ACTIONS) { "Unsupported control action: $action" }
         val controlUrl = "${deriveControlBaseUrl(mcpEndpointUrl)}/api/v1/control"
         val payload = JSONObject().put("action", cleanAction).toString()
+        val activeClient = resolveClientForEndpoint(controlUrl, tlsFingerprintSha256)
 
         var attempt = 0
+        var authHeader = auth.authorizationHeader(forceRefresh = false)
         while (true) {
-            val authHeader = auth.authorizationHeader(forceRefresh = attempt > 0)
             val reqBuilder = Request.Builder()
                 .url(controlUrl)
                 .header("Accept", "application/json")
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            for ((k, v) in customHeaders) {
-                if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k.trim(), v.trim())
-            }
+            applySafeCustomHeaders(reqBuilder, customHeaders)
             if (!authHeader.isNullOrBlank()) {
                 reqBuilder.header("Authorization", authHeader)
             }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
+            activeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = readBoundedBody(resp.body)
                 if (resp.code == 401 && attempt == 0) {
                     val refreshed = auth.authorizationHeader(forceRefresh = true)
                     if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
+                        authHeader = refreshed
                         attempt++
                         return@use
                     }
@@ -561,11 +652,47 @@ class McpPcControlClient(
         PcControlActionResult(ok = false, action = cleanAction, message = "Control action aborted")
     }
 
+    private fun applySafeCustomHeaders(builder: Request.Builder, customHeaders: Map<String, String>) {
+        for ((k, v) in customHeaders) {
+            val ck = k.trim()
+            val cv = v.trim()
+            if (ck.isEmpty() || cv.isEmpty()) continue
+            if (ck.lowercase(Locale.ROOT) in FORBIDDEN_CONTROL_HEADERS) continue
+            if (ck.any { it == '\r' || it == '\n' || it == '\u0000' } ||
+                cv.any { it == '\r' || it == '\n' || it == '\u0000' }
+            ) {
+                continue
+            }
+            builder.header(ck, cv)
+        }
+    }
+
+    private fun readBoundedBody(body: okhttp3.ResponseBody?): String {
+        if (body == null) return ""
+        val input = body.byteStream()
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > MAX_CONTROL_RESPONSE_BYTES) {
+                throw IOException("PC control response body exceeded $MAX_CONTROL_RESPONSE_BYTES byte cap")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     companion object {
         const val ACTION_CANCEL_ALL = "cancel_all"
         const val ACTION_PAUSE = "pause"
         const val ACTION_RESUME = "resume"
+        private const val MAX_CONTROL_RESPONSE_BYTES = 1_048_576 // 1 MiB
+        private const val MAX_CONTROL_SSE_EVENT_BYTES = 262_144 // 256 KiB
         private val ALLOWED_ACTIONS = setOf(ACTION_CANCEL_ALL, ACTION_PAUSE, ACTION_RESUME)
+        private val FORBIDDEN_CONTROL_HEADERS = setOf("host", "content-length", "transfer-encoding", "connection")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun deriveControlBaseUrl(mcpEndpointUrl: String): String {

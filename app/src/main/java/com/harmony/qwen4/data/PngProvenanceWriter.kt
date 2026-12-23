@@ -3,8 +3,10 @@ package com.harmony.qwen4.data
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import java.util.zip.CRC32
 
 /**
@@ -100,13 +102,28 @@ object PngProvenanceWriter {
         var inserted = false
         var sawIhdr = false
         var sawIend = false
+        var chunkIndex = 0
 
         while (pos + 12 <= pngBytes.size) {
             val length = readIntBe(pngBytes, pos)
-            if (length < 0 || pos + 12L + length.toLong() > pngBytes.size.toLong()) {
+            if (length < 0 || pos.toLong() + 12L + length.toLong() > pngBytes.size.toLong()) {
                 throw IllegalArgumentException("Truncated or malformed PNG chunk at offset $pos")
             }
+            if (!isValidChunkType(pngBytes, pos + 4)) {
+                throw IllegalArgumentException("Invalid non-ASCII PNG chunk type at offset $pos")
+            }
             val typeStr = String(pngBytes, pos + 4, 4, Charsets.US_ASCII)
+            if (chunkIndex == 0 && typeStr != "IHDR") {
+                throw IllegalArgumentException("PNG must start with IHDR chunk, found $typeStr")
+            }
+            if (typeStr == "IHDR") {
+                if (sawIhdr || length != IHDR_EXPECTED_LENGTH) {
+                    throw IllegalArgumentException("Duplicate or invalid-length IHDR chunk ($length bytes)")
+                }
+            }
+            if (typeStr == "IEND" && length != 0) {
+                throw IllegalArgumentException("Non-empty IEND chunk ($length bytes) rejected")
+            }
             val dataStart = pos + 8
             val crcStart = dataStart + length
             val storedCrc = readIntBe(pngBytes, crcStart)
@@ -133,9 +150,11 @@ object PngProvenanceWriter {
             }
 
             pos = crcStart + 4
+            chunkIndex++
         }
 
         require(sawIhdr && sawIend && inserted) { "PNG missing mandatory IHDR or IEND chunk" }
+        require(pos == pngBytes.size) { "Rejected trailing polyglot data (${pngBytes.size - pos} bytes) after PNG IEND" }
         return out.toByteArray()
     }
 
@@ -155,7 +174,7 @@ object PngProvenanceWriter {
     }
 
     /**
-     * Atomically injects IPTC XMP provenance into a PNG file on disk via sibling `.tmp` + rename.
+     * Atomically injects IPTC XMP provenance into a PNG file on disk via unique sibling `.tmp` + fsync + rename.
      */
     fun injectTrainedAlgorithmicMediaInPlace(
         pngFile: File,
@@ -163,25 +182,35 @@ object PngProvenanceWriter {
         modelLabel: String = "",
     ): Boolean {
         if (!pngFile.isFile || pngFile.length() <= 8L) return false
-        return runCatching {
+        val tmp = File(pngFile.parentFile ?: File("."), "${pngFile.name}.${UUID.randomUUID()}.xmp.tmp")
+        return try {
             val updated = injectTrainedAlgorithmicMedia(
                 pngBytes = pngFile.readBytes(),
                 creatorTool = creatorTool,
                 modelLabel = modelLabel,
             )
-            val tmp = File(pngFile.parentFile, "${pngFile.name}.xmp.tmp")
-            tmp.writeBytes(updated)
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(updated)
+                fos.fd.sync()
+            }
             if (!tmp.renameTo(pngFile)) {
-                pngFile.writeBytes(updated)
-                runCatching { tmp.delete() }
+                FileOutputStream(pngFile, false).use { fos ->
+                    fos.write(updated)
+                    fos.fd.sync()
+                }
             }
             true
-        }.getOrDefault(false)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { if (tmp.exists()) tmp.delete() }
+        }
     }
 
     /**
-     * Structurally verifies a PNG buffer, validating every chunk's CRC32 and checking for the
-     * IPTC `trainedAlgorithmicMedia` `iTXt` XMP provenance chunk.
+     * Structurally verifies a PNG buffer, validating every chunk's CRC32, strict `IHDR`/`IEND`
+     * framing, absence of trailing polyglot bytes after `IEND`, and exact uncompressed XMP `iTXt`
+     * `iptcExt:DigitalSourceType` provenance outside XML comments.
      */
     fun verifyPngProvenance(pngBytes: ByteArray): VerificationResult {
         if (!isPngBytes(pngBytes)) {
@@ -198,10 +227,11 @@ object PngProvenanceWriter {
         var sawIhdr = false
         var sawIend = false
         var pos = PNG_SIGNATURE.size
+        var chunkIndex = 0
 
         while (pos + 12 <= pngBytes.size) {
             val length = readIntBe(pngBytes, pos)
-            if (length < 0 || pos + 12L + length.toLong() > pngBytes.size.toLong()) {
+            if (length < 0 || pos.toLong() + 12L + length.toLong() > pngBytes.size.toLong()) {
                 return VerificationResult(
                     validPng = false,
                     allChunkCrcsValid = false,
@@ -210,7 +240,43 @@ object PngProvenanceWriter {
                     errorMessage = "Malformed chunk length at offset $pos",
                 )
             }
+            if (!isValidChunkType(pngBytes, pos + 4)) {
+                return VerificationResult(
+                    validPng = false,
+                    allChunkCrcsValid = false,
+                    hasTrainedAlgorithmicMediaXmp = hasXmpAi,
+                    chunkTypes = chunks,
+                    errorMessage = "Invalid non-ASCII chunk type at offset $pos",
+                )
+            }
             val typeStr = String(pngBytes, pos + 4, 4, Charsets.US_ASCII)
+            if (chunkIndex == 0 && typeStr != "IHDR") {
+                return VerificationResult(
+                    validPng = false,
+                    allChunkCrcsValid = allCrcsOk,
+                    hasTrainedAlgorithmicMediaXmp = hasXmpAi,
+                    chunkTypes = chunks,
+                    errorMessage = "First chunk must be IHDR, found $typeStr",
+                )
+            }
+            if (typeStr == "IHDR" && (sawIhdr || length != IHDR_EXPECTED_LENGTH)) {
+                return VerificationResult(
+                    validPng = false,
+                    allChunkCrcsValid = allCrcsOk,
+                    hasTrainedAlgorithmicMediaXmp = hasXmpAi,
+                    chunkTypes = chunks,
+                    errorMessage = "Duplicate or malformed IHDR chunk",
+                )
+            }
+            if (typeStr == "IEND" && length != 0) {
+                return VerificationResult(
+                    validPng = false,
+                    allChunkCrcsValid = allCrcsOk,
+                    hasTrainedAlgorithmicMediaXmp = hasXmpAi,
+                    chunkTypes = chunks,
+                    errorMessage = "Non-empty IEND chunk rejected (polyglot guard)",
+                )
+            }
             chunks += typeStr
             val dataStart = pos + 8
             val crcStart = dataStart + length
@@ -220,12 +286,15 @@ object PngProvenanceWriter {
                 allCrcsOk = false
             }
             if (typeStr == "IHDR") sawIhdr = true
-            if (typeStr == "iTXt" && isXmpItxtPayload(pngBytes, dataStart, length)) {
-                val payload = String(pngBytes, dataStart, length, Charsets.UTF_8)
-                if (payload.contains("iptcExt:DigitalSourceType") &&
-                    payload.contains(IPTC_DIGITAL_SOURCE_TYPE_AI)
-                ) {
-                    hasXmpAi = true
+            if (typeStr == "iTXt" && storedCrc == computedCrc) {
+                val xmpText = extractUncompressedXmpItxtText(pngBytes, dataStart, length)
+                if (xmpText != null) {
+                    val uncommented = XML_COMMENT_RE.replace(xmpText, "")
+                    if (XMP_DIGITAL_SOURCE_ATTR_RE.containsMatchIn(uncommented) ||
+                        XMP_DIGITAL_SOURCE_ELEM_RE.containsMatchIn(uncommented)
+                    ) {
+                        hasXmpAi = true
+                    }
                 }
             }
             if (typeStr == "IEND") {
@@ -234,16 +303,62 @@ object PngProvenanceWriter {
                 break
             }
             pos = crcStart + 4
+            chunkIndex++
         }
 
-        val valid = sawIhdr && sawIend && allCrcsOk
+        val hasTrailingPolyglot = sawIend && pos != pngBytes.size
+        val valid = sawIhdr && sawIend && allCrcsOk && !hasTrailingPolyglot
         return VerificationResult(
             validPng = valid,
             allChunkCrcsValid = allCrcsOk,
-            hasTrainedAlgorithmicMediaXmp = hasXmpAi,
+            hasTrainedAlgorithmicMediaXmp = hasXmpAi && valid,
             chunkTypes = chunks,
-            errorMessage = if (valid) "" else "Invalid PNG structure or CRC mismatch",
+            errorMessage = when {
+                hasTrailingPolyglot -> "Trailing data (${pngBytes.size - pos} bytes) after PNG IEND rejected (polyglot guard)"
+                valid -> ""
+                else -> "Invalid PNG structure or CRC mismatch"
+            },
         )
+    }
+
+    private const val IHDR_EXPECTED_LENGTH = 13
+    private val XML_COMMENT_RE = Regex("<!--[\\s\\S]*?-->")
+    private val XMP_DIGITAL_SOURCE_ATTR_RE = Regex(
+        """iptcExt:DigitalSourceType\s*=\s*["']http://cv\.iptc\.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia["']""",
+    )
+    private val XMP_DIGITAL_SOURCE_ELEM_RE = Regex(
+        """<iptcExt:DigitalSourceType>\s*http://cv\.iptc\.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia\s*</iptcExt:DigitalSourceType>""",
+    )
+
+    private fun isValidChunkType(buf: ByteArray, offset: Int): Boolean {
+        for (i in 0 until 4) {
+            val b = buf[offset + i].toInt() and 0xFF
+            val isUpper = b in 'A'.code..'Z'.code
+            val isLower = b in 'a'.code..'z'.code
+            if (!isUpper && !isLower) return false
+        }
+        return true
+    }
+
+    private fun extractUncompressedXmpItxtText(buf: ByteArray, offset: Int, length: Int): String? {
+        if (!isXmpItxtPayload(buf, offset, length)) return null
+        val kwLen = XMP_ITXT_KEYWORD.length
+        val end = offset + length
+        val flagPos = offset + kwLen + 1 // right after keyword + NUL
+        if (flagPos + 3 >= end) return null
+        val compressionFlag = buf[flagPos].toInt() and 0xFF
+        val compressionMethod = buf[flagPos + 1].toInt() and 0xFF
+        if (compressionFlag != 0 || compressionMethod != 0) return null
+        // Advance past language tag NUL and translated keyword NUL
+        var p = flagPos + 2
+        while (p < end && buf[p] != 0.toByte()) p++
+        if (p >= end) return null
+        p++ // skip language tag NUL
+        while (p < end && buf[p] != 0.toByte()) p++
+        if (p >= end) return null
+        p++ // skip translated keyword NUL
+        if (p >= end) return null
+        return String(buf, p, end - p, Charsets.UTF_8)
     }
 
     private fun buildItxtChunk(keyword: String, utf8Text: String): ByteArray {
@@ -289,9 +404,25 @@ object PngProvenanceWriter {
         return crc.value.toInt()
     }
 
-    private fun escapeXml(input: String): String = input
-        .replace("&", "&amp;")
-        .replace("\"", "&quot;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
+    private fun escapeXml(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            val code = ch.code
+            // Strip illegal XML 1.0 control characters
+            if ((code in 0x00..0x08) || code == 0x0B || code == 0x0C || (code in 0x0E..0x1F) || code == 0x7F) {
+                continue
+            }
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '"' -> sb.append("&quot;")
+                '\'' -> sb.append("&apos;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+            .replace("?>", "?&gt;")
+            .replace("--", "&#45;&#45;")
+    }
 }

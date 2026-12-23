@@ -34,10 +34,10 @@ class ClauseStreamSplitter(
     fun pushDelta(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
         buf.append(delta)
-        stripClosedReasoningAndCodeBlocks()
-        if (insideThinkBlock || insideCodeFence) return emptyList()
-
         val clauses = mutableListOf<String>()
+        stripClosedReasoningAndCodeBlocks(clauses)
+        if (insideThinkBlock || insideCodeFence) return clauses
+
         while (true) {
             val splitAt = findNextBoundary(buf)
             if (splitAt <= 0) break
@@ -49,13 +49,18 @@ class ClauseStreamSplitter(
     }
 
     fun flush(): List<String> {
-        stripClosedReasoningAndCodeBlocks()
-        if (buf.isEmpty()) return emptyList()
+        val clauses = mutableListOf<String>()
+        stripClosedReasoningAndCodeBlocks(clauses)
+        // Never leak unclosed <think> reasoning or unclosed fenced code tails into TTS!
+        if (insideThinkBlock || insideCodeFence) {
+            buf.clear()
+            insideThinkBlock = false
+            insideCodeFence = false
+            return clauses
+        }
+        if (buf.isEmpty()) return clauses
         val remaining = buf.toString()
         buf.clear()
-        insideThinkBlock = false
-        insideCodeFence = false
-        val clauses = mutableListOf<String>()
         emitCleanedChunks(remaining, clauses)
         return clauses
     }
@@ -85,7 +90,7 @@ class ClauseStreamSplitter(
         }
     }
 
-    private fun stripClosedReasoningAndCodeBlocks() {
+    private fun stripClosedReasoningAndCodeBlocks(outClauses: MutableList<String>) {
         while (true) {
             val cur = buf.toString()
             if (insideThinkBlock) {
@@ -121,10 +126,15 @@ class ClauseStreamSplitter(
                     buf.delete(openThink, closeThink + "</think>".length)
                     continue
                 } else {
-                    // Keep any text strictly before <think>, enter think suppression
+                    // Emit any spoken prefix strictly before <think>, then retain only the tail
+                    // after <think> so split "</think>" tags still match on the next delta.
                     val before = cur.substring(0, openThink)
+                    if (before.isNotBlank()) {
+                        emitCleanedChunks(before, outClauses)
+                    }
+                    val afterOpen = cur.substring(openThink + "<think>".length)
                     buf.clear()
-                    buf.append(before)
+                    buf.append(if (afterOpen.length > 16) afterOpen.takeLast(16) else afterOpen)
                     insideThinkBlock = true
                     return
                 }
@@ -135,9 +145,14 @@ class ClauseStreamSplitter(
                     buf.delete(openFence, closeFence + 3)
                     continue
                 } else {
+                    // Emit any spoken prefix strictly before ```, then retain only the post-fence tail.
                     val before = cur.substring(0, openFence)
+                    if (before.isNotBlank()) {
+                        emitCleanedChunks(before, outClauses)
+                    }
+                    val afterOpen = cur.substring(openFence + 3)
                     buf.clear()
-                    buf.append(before)
+                    buf.append(if (afterOpen.length > 8) afterOpen.takeLast(8) else afterOpen)
                     insideCodeFence = true
                     return
                 }

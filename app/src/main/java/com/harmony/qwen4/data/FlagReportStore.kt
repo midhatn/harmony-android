@@ -4,7 +4,9 @@ package com.harmony.qwen4.data
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * Privacy-preserving local storage for Google Play's mandatory Generative AI
@@ -15,10 +17,14 @@ import java.security.MessageDigest
  * be copied or exported only on explicit user action.
  */
 object FlagReportStore {
+    private val lock = Any()
+    const val MAX_STORED_REPORTS: Int = 500
+
     val CATEGORIES: List<String> = listOf(
         "Inaccurate or hallucinated",
         "Harmful or unsafe content",
         "Hateful or abusive language",
+        "Sexual or explicit content",
         "Privacy / sensitive data concern",
         "Formatting or repetitive loop bug",
         "Other",
@@ -63,21 +69,39 @@ object FlagReportStore {
             redactedLocally = redactLocally,
         )
 
-        val arr = readArray(storeFile)
-        arr.put(
-            JSONObject().apply {
-                put("id", report.id)
-                put("timestamp_ms", report.timestampMs)
-                put("category", report.category)
-                put("note", report.note)
-                put("output_sha256_prefix", report.outputSha256Prefix)
-                put("model_profile", report.modelProfile)
-                put("redacted_locally", report.redactedLocally)
-            },
-        )
-        storeFile.parentFile?.mkdirs()
-        storeFile.writeText(arr.toString(2))
+        synchronized(lock) {
+            val arr = readArrayLocked(storeFile)
+            arr.put(
+                JSONObject().apply {
+                    put("id", report.id)
+                    put("timestamp_ms", report.timestampMs)
+                    put("category", report.category)
+                    put("note", report.note)
+                    put("output_sha256_prefix", report.outputSha256Prefix)
+                    put("model_profile", report.modelProfile)
+                    put("redacted_locally", report.redactedLocally)
+                },
+            )
+            // Bound total persisted reports so disk usage never grows unboundedly
+            val bounded = if (arr.length() > MAX_STORED_REPORTS) {
+                JSONArray().apply {
+                    val start = arr.length() - MAX_STORED_REPORTS
+                    for (i in start until arr.length()) {
+                        put(arr.get(i))
+                    }
+                }
+            } else {
+                arr
+            }
+            writeArrayAtomicallyLocked(storeFile, bounded)
+        }
         return report
+    }
+
+    fun clearAll(storeFile: File) {
+        synchronized(lock) {
+            runCatching { if (storeFile.exists()) storeFile.delete() }
+        }
     }
 
     fun saveImageReport(
@@ -98,8 +122,8 @@ object FlagReportStore {
         nowMs = nowMs,
     )
 
-    fun listReports(storeFile: File): List<FlagReport> {
-        val arr = readArray(storeFile)
+    fun listReports(storeFile: File): List<FlagReport> = synchronized(lock) {
+        val arr = readArrayLocked(storeFile)
         val out = mutableListOf<FlagReport>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -113,15 +137,35 @@ object FlagReportStore {
                 redactedLocally = o.optBoolean("redacted_locally", true),
             )
         }
-        return out
+        out
     }
 
-    private fun readArray(file: File): JSONArray {
+    private fun readArrayLocked(file: File): JSONArray {
         if (!file.isFile) return JSONArray()
         return try {
-            JSONArray(file.readText())
+            JSONArray(file.readText(Charsets.UTF_8))
         } catch (_: Throwable) {
             JSONArray()
+        }
+    }
+
+    private fun writeArrayAtomicallyLocked(storeFile: File, arr: JSONArray) {
+        val bytes = arr.toString(2).toByteArray(Charsets.UTF_8)
+        storeFile.parentFile?.mkdirs()
+        val tmp = File(storeFile.parentFile ?: File("."), "${storeFile.name}.${UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(bytes)
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(storeFile)) {
+                FileOutputStream(storeFile, false).use { fos ->
+                    fos.write(bytes)
+                    fos.fd.sync()
+                }
+            }
+        } finally {
+            runCatching { if (tmp.exists()) tmp.delete() }
         }
     }
 

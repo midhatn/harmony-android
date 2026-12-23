@@ -22,8 +22,8 @@ Configure Device Catalog rules **before** promoting your first release to Closed
 1. Open **Google Play Console** -> select **Harmony: Offline Private AI** (`com.harmony.qwen4`).
 2. In the left navigation bar, go to **Test and release -> Reach and devices -> Device catalog**.
 3. Open **Manage devices -> Device exclusions** (or **All devices -> Filter -> RAM / System on Chip**).
-4. **Mandatory RAM Exclusion Rule (`< 12 GB`):**
-   - Exclude all devices whose Play Console catalog RAM tier is **`< 12 GB`** (`< 12,288 MB`, i.e., `<= 8 GB` and `<= 10 GB` trims).
+4. **Mandatory RAM Exclusion Rule (`< 12 GB` marketing tier / `< 10,000 MiB` kernel-reported RAM):**
+   - Exclude all devices whose Play Console Device Catalog kernel-reported RAM falls in the `<= 8 GB` / `<= 10 GB` tiers (strictly **`< 10,000 MiB` / `< ~10,486 MB`**, matching Harmony's `MIN_REQUIRED_RAM_BYTES = 10_485_760_000L` threshold). **Do NOT exclude `< 12,288 MB`**, because real `12 GB` Android flagships report `~10.5–11.8 GiB` (`~10,750–12,080 MB`) usable kernel RAM after modem, DSP, and TrustZone carve-outs!
    - **ABI, OS & Page Size (automatically enforced by `app-play-release.aab`):** `arm64-v8a` only, `minSdk = 31` (Android 12+), `targetSdk = 36` (Android 16), `16 KB` page-aligned native libraries (`zipalign -P 16`).
 5. **Recommended SoC Policy for `>= 12 GB` Flagships:**
    - **Tier-1 Zero-Day NPU Flagships (Strictly `>= 12 GB` RAM ONLY):**

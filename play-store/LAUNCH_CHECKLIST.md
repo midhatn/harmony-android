@@ -48,7 +48,7 @@ Complete every section **before** sending your Closed Testing release for review
 - [ ] **Advertising ID:** Select **No** (zero ad or tracking SDKs).
 - [ ] **Foreground Service Permissions (`specialUse`):** Paste the exact justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and attach the 45–60s continuous screen recording showing **API Hub -> Start Local Engine -> Ongoing Notification -> 1-tap Stop**.
 - [ ] **AI-Generated Content Declaration:** Confirm on-device `ContentSafetyFilter`, first-launch disclosure, per-message & per-image Flag & Hide (`FlagOutputDialog`), local-only open-weight downloads, and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
-- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `< 12 GB` RAM devices (`< 12,288 MB`) per `play-store/DEVICE_CATALOG_TARGETING.md`.
+- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `<= 8 GB` / `<= 10 GB` RAM devices (`< 10,000 MiB` / `~10,486 MB` kernel-reported RAM — not `< 12,288 MB`, so real `12 GB` flagships reporting `~10.5–11.8 GiB` stay eligible) per `play-store/DEVICE_CATALOG_TARGETING.md`.
 
 ### Step D — Complete Main Store Listing (EN + AR) & Visual Assets
 - [ ] **English (`en-US`) & Arabic (`ar`) Copy:** Paste Title, Short Description, Full Description, and What's New (`v3.0.0`) verbatim from `play-store/STORE_LISTING.md`.

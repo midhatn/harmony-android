@@ -165,8 +165,9 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
-    // Zero-CAMERA Google Play Services QR code scanner (IPC only; 0 CAMERA permission in merged Play manifest!)
-    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // Zero-CAMERA Google Play Services QR code scanner (Play flavor ONLY; 0 CAMERA permission in Play manifest,
+    // and ZERO GMS / ML Kit / Firebase / DataTransport modules in the sideload APK!).
+    "playImplementation"("com.google.android.gms:play-services-code-scanner:16.1.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20261213")

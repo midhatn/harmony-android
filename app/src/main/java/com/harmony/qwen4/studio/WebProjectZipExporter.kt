@@ -3,6 +3,7 @@
 // https://github.com/inclusionAI/ling-cookbook — ling-ui-design) standalone static web exports.
 package com.harmony.qwen4.studio
 
+import com.harmony.qwen4.ui.ArtifactExtractor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Base64
@@ -61,21 +62,30 @@ object WebProjectZipExporter {
      * cleanly with zero disk file-access permissions!
      */
     fun buildSandboxedWebViewPreviewHtml(bundle: WebUiProjectBundle): String {
-        var html = bundle.indexHtml
-            .replace(
-                Regex("""<link[^>]+href=["']styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE),
-                "<style>\n${bundle.stylesCss}\n</style>",
-            )
-            .replace(
-                Regex("""<script[^>]+src=["']app\.js["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE),
-                "<script>\n${bundle.appJs}\n</script>",
-            )
+        // Use lambda replacement overloads everywhere so `\` and `$` (e.g., `<\/script`, `${x}`, `$1`)
+        // are emitted verbatim instead of being stripped/interpreted by Matcher.appendReplacement().
+        val safeCss = CLOSE_STYLE_TAG_RE.replace(bundle.stylesCss) { "<\\/style" }
+        val safeJs = CLOSE_SCRIPT_TAG_RE.replace(bundle.appJs) { "<\\/script" }
+        var html = STYLES_LINK_RE.replace(bundle.indexHtml) {
+            "<style>\n$safeCss\n</style>"
+        }
+        html = APP_SCRIPT_RE.replace(html) {
+            "<script>\n$safeJs\n</script>"
+        }
 
         for ((relPath, bytes) in bundle.assets) {
             val b64 = Base64.getEncoder().encodeToString(bytes)
             val dataUri = "data:image/png;base64,$b64"
             html = html.replace(relPath, dataUri)
         }
+        if (!html.contains(ArtifactExtractor.STRICT_OFFLINE_CSP)) {
+            html = ArtifactExtractor.injectStrictOfflineCsp(html)
+        }
         return html
     }
+
+    private val STYLES_LINK_RE = Regex("""<link[^>]+href=["']styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE)
+    private val APP_SCRIPT_RE = Regex("""<script[^>]+src=["']app\.js["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE)
+    private val CLOSE_STYLE_TAG_RE = Regex("""</style""", RegexOption.IGNORE_CASE)
+    private val CLOSE_SCRIPT_TAG_RE = Regex("""</script""", RegexOption.IGNORE_CASE)
 }

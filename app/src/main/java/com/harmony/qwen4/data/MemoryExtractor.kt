@@ -53,11 +53,12 @@ object MemoryExtractor {
     // --- Hard Sensitive-Topic & Secret Blocklist (EN + Arabic) ---
 
     private val SECRET_KEY_RE = Regex(
-        "(?:\\b(?:sk-[A-Za-z0-9_\\-]{12,}|hf_[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{12,}|tvly-[A-Za-z0-9_\\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\\-]{20,}|xox[baprs]-[0-9A-Za-z\\-]{10,}|eyJ[A-Za-z0-9_\\-]{15,}\\.[A-Za-z0-9_\\-]{10,})|-----BEGIN\\s+(?:RSA\\s+|EC\\s+|OPENSSH\\s+)?PRIVATE\\s+KEY-----)",
+        "(?:\\b(?:sk-proj-[A-Za-z0-9_\\-]{12,}|sk-[A-Za-z0-9_\\-]{12,}|hf_[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{20,}|hrm_[A-Za-z0-9_\\-]{12,}|hmcp_[A-Za-z0-9_\\-]{12,}|tvly-[A-Za-z0-9_\\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\\-]{20,}|xox[baprs]-[0-9A-Za-z\\-]{10,}|eyJ[A-Za-z0-9_\\-]{15,}\\.[A-Za-z0-9_\\-]{10,})|-----BEGIN\\s+(?:RSA\\s+|EC\\s+|OPENSSH\\s+)?PRIVATE\\s+KEY-----)",
     )
-    private val CARD_OR_IBAN_RE = Regex(
-        "(?:\\b(?:\\d[ -]?){13,19}\\b|\\b[A-Z]{2}\\d{2}[A-Z0-9]{12,30}\\b|\\b\\d{3}-\\d{2}-\\d{4}\\b)",
+    private val IBAN_OR_SSN_RE = Regex(
+        "(?:\\b[A-Z]{2}\\d{2}[A-Z0-9]{12,30}\\b|\\b\\d{3}-\\d{2}-\\d{4}\\b)",
     )
+    private val CARD_CANDIDATE_RE = Regex("\\b(?:\\d[ -]?){13,19}\\b")
     private val SENSITIVE_KEYWORDS_EN = Regex(
         "\\b(?:password|passcode|pin\\s*code|secret\\s*key|api\\s*key|access\\s*token|bearer\\s*token|cvv|cvc|credit\\s*card|debit\\s*card|bank\\s*account|iban|social\\s*security|ssn|passport\\s*number|national\\s*id|diagnosed\\s+with|my\\s+diagnosis|my\\s+medication|prescription|insulin|chemotherapy|antidepressant|diabetes|hypertension|cancer|depression|bipolar|schizophrenia|therapy\\s+session|voted\\s+for|political\\s+party|democrat|republican|liberal|conservative|election\\s+vote|my\\s+religion|i\\s+am\\s+(?:muslim|christian|jewish|hindu|buddhist|atheist|catholic|sunni|shia))\\b",
         RegexOption.IGNORE_CASE,
@@ -66,11 +67,48 @@ object MemoryExtractor {
         "(?:كلمه المرور|كلمه السر|الرمز السري|مفتاح api|توكن|بطاقه ائتمان|بطاقه صراف|رقم البطاقه|الايبان|ايبان|حسابي البنكي|رقم الهويه|هويتي الوطنيه|رقم الاقامه|جواز السفر|تشخيصي الطبي|اعاني من مرض|دوائي|دوايي|وصفه طبيه|السكري|ضغط الدم|سرطان|اكتئاب|علاج نفسي|حزبي السياسي|اصوت ل|انتخابات|ديانتي|مذهبي|طائفتي|طايفتي|انا مسلم|انا مسيحي|انا يهودي|انا ملحد)",
     )
 
+    private fun passesLuhnCheck(digits: String): Boolean {
+        if (digits.length !in 13..19 || !digits.all { it in '0'..'9' }) return false
+        var sum = 0
+        var alternate = false
+        for (i in digits.length - 1 downTo 0) {
+            var n = digits[i] - '0'
+            if (alternate) {
+                n *= 2
+                if (n > 9) n -= 9
+            }
+            sum += n
+            alternate = !alternate
+        }
+        return sum % 10 == 0
+    }
+
+    private fun containsPaymentCardNumber(text: String): Boolean {
+        for (m in CARD_CANDIDATE_RE.findAll(text)) {
+            val digits = m.value.filter { it in '0'..'9' }
+            if (digits.length !in 13..19) continue
+            // Exclude ISBN-13 (978/979) and Unix ms timestamps (starting with 1)
+            if (digits.startsWith("978") || digits.startsWith("979")) continue
+            val validIin = when (digits[0]) {
+                '3' -> digits.length in 14..15
+                '4' -> digits.length in setOf(13, 16, 19)
+                '5', '6' -> digits.length in 16..19
+                '2' -> digits.length == 16 && digits.take(4).toIntOrNull() in 2221..2720
+                else -> false
+            }
+            if (validIin && passesLuhnCheck(digits)) return true
+        }
+        return false
+    }
+
     fun containsSensitiveOrSecretContent(rawText: String): Boolean {
         if (rawText.isBlank()) return false
         if (SECRET_KEY_RE.containsMatchIn(rawText)) return true
         val normDigits = ArabicTextNormalizer.normalize(rawText)
-        if (CARD_OR_IBAN_RE.containsMatchIn(rawText) || CARD_OR_IBAN_RE.containsMatchIn(normDigits.uppercase())) {
+        if (IBAN_OR_SSN_RE.containsMatchIn(rawText) || IBAN_OR_SSN_RE.containsMatchIn(normDigits.uppercase())) {
+            return true
+        }
+        if (containsPaymentCardNumber(rawText) || containsPaymentCardNumber(normDigits)) {
             return true
         }
         if (SENSITIVE_KEYWORDS_EN.containsMatchIn(rawText)) return true
