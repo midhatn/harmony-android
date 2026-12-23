@@ -40,16 +40,21 @@ val LocalHarmonyDarkTheme = staticCompositionLocalOf { true }
  *  - Crisp cyan for Tier 1 Zero-Day Beta (`SM8975`/`SM8950`/`SM8845`/`SM8835`/`SM8750`/future `SM89xx`/`SM9xxx`)
  *  - Warm amber for Unsupported / Roadmap NPU SoCs running ARM64 CPU fallback
  */
-fun socTierColor(tier: DspSkelExtractor.SupportTier): Color = when (tier) {
-    DspSkelExtractor.SupportTier.VERIFIED_SM8850 -> Color(0xFF10B981)
+fun socTierColor(
+    tier: DspSkelExtractor.SupportTier,
+    isDark: Boolean = true,
+): Color = when (tier) {
+    DspSkelExtractor.SupportTier.VERIFIED_SM8850 ->
+        if (isDark) Color(0xFF10B981) else Color(0xFF047857)
     DspSkelExtractor.SupportTier.BETA_SM8975,
     DspSkelExtractor.SupportTier.BETA_SM8950,
     DspSkelExtractor.SupportTier.BETA_SM8845,
     DspSkelExtractor.SupportTier.BETA_SM8835,
     DspSkelExtractor.SupportTier.BETA_FUTURE_FLAGSHIP,
     DspSkelExtractor.SupportTier.BETA_SM8750,
-    -> Color(0xFF0284C7)
-    DspSkelExtractor.SupportTier.UNSUPPORTED -> Color(0xFFD97706)
+    -> if (isDark) Color(0xFF0284C7) else Color(0xFF0369A1)
+    DspSkelExtractor.SupportTier.UNSUPPORTED ->
+        if (isDark) Color(0xFFD97706) else Color(0xFFB45309)
 }
 
 /**
@@ -179,7 +184,7 @@ private val DefaultTypography = Typography()
  * Flagship M3 Expressive #000000 AMOLED-black palette with refined tonal surface container
  * elevation (#0E1015 / #13161D / #171A22), hairline #242834 borders, and calm editorial contrast.
  */
-private val AmoledDarkPalette = darkColorScheme(
+internal val AmoledDarkPalette = darkColorScheme(
     primary = Color(0xFF38BDF8),
     onPrimary = Color(0xFF00141F),
     primaryContainer = Color(0xFF14283A),
@@ -201,18 +206,18 @@ private val AmoledDarkPalette = darkColorScheme(
     surfaceContainer = Color(0xFF13161D),
     surfaceContainerHigh = Color(0xFF171A22),
     surfaceContainerHighest = Color(0xFF1E222D),
-    outline = Color(0xFF242834),
+    outline = Color(0xFF525B70),
     outlineVariant = Color(0xFF1B1F2A),
     error = Color(0xFFF87171),
     onError = Color(0xFF3B0909),
 )
 
-private val LightPalette = lightColorScheme(
-    primary = Color(0xFF0284C7),
+internal val LightPalette = lightColorScheme(
+    primary = Color(0xFF0369A1),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFE0F2FE),
     onPrimaryContainer = Color(0xFF0C4A6E),
-    secondary = Color(0xFF059669),
+    secondary = Color(0xFF047857),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFD1FAE5),
     onSecondaryContainer = Color(0xFF043B29),
@@ -228,7 +233,7 @@ private val LightPalette = lightColorScheme(
     surfaceContainer = Color(0xFFF1F5F9),
     surfaceContainerHigh = Color(0xFFE9EEF5),
     surfaceContainerHighest = Color(0xFFE2E8F0),
-    outline = Color(0xFFCBD5E1),
+    outline = Color(0xFF64748B),
     outlineVariant = Color(0xFFE2E8F0),
     error = Color(0xFFDC2626),
     onError = Color.White,

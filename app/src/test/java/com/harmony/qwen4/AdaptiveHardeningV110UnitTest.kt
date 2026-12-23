@@ -468,11 +468,20 @@ class AdaptiveHardeningV110UnitTest {
         assertFalse(futDec.allowHeavyStage)
         assertEquals("conflicting_or_non_monotonic_clock", futDec.blockedReason)
 
-        // NaN or headroom >= 1.0f -> immediately blocks!
+        // Float.NaN headroom means sensor unavailable (cold boot / unsupported HAL):
+        // falls back to thermalStatus (< MODERATE allowed on cold device; >= MODERATE blocks!).
         val gate4 = EarnedRecoveryThermalGate(clockMs = clock.clockMs)
-        val nanDec = gate4.evaluate(ThermalGateSample(PowerManager.THERMAL_STATUS_NONE, Float.NaN, 12_000L))
-        assertFalse(nanDec.allowHeavyStage)
-        assertEquals("thermal_pressure", nanDec.blockedReason)
+        val nanCold = gate4.evaluate(ThermalGateSample(PowerManager.THERMAL_STATUS_NONE, Float.NaN, 12_000L))
+        assertTrue("NaN headroom on cold THERMAL_STATUS_NONE must fall back instead of locking out", nanCold.allowHeavyStage)
+        val nanWarm = gate4.evaluate(ThermalGateSample(PowerManager.THERMAL_STATUS_MODERATE, Float.NaN, 12_000L))
+        assertFalse("NaN headroom with THERMAL_STATUS_MODERATE must block", nanWarm.allowHeavyStage)
+        assertEquals("thermal_pressure", nanWarm.blockedReason)
+
+        // Negative or infinite headroom is malformed telemetry -> immediately blocks!
+        val gate5 = EarnedRecoveryThermalGate(clockMs = clock.clockMs)
+        val negDec = gate5.evaluate(ThermalGateSample(PowerManager.THERMAL_STATUS_NONE, -0.5f, 12_000L))
+        assertFalse(negDec.allowHeavyStage)
+        assertEquals("thermal_pressure", negDec.blockedReason)
     }
 
     @Test

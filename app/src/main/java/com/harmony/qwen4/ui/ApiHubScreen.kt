@@ -71,8 +71,10 @@ import com.harmony.qwen4.data.ApiHubBindMode
 import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.ApiHubEndpoint
 import com.harmony.qwen4.data.ApiHubEngineStatus
+import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.QrCodeEncoder
 import com.harmony.qwen4.data.QrMatrix
+import com.harmony.qwen4.engine.EngineTelemetry
 
 /**
  * Play-compliant Dedicated API Hub Screen for Harmony's embedded OpenAI-compatible HTTP server.
@@ -113,8 +115,12 @@ fun ApiHubScreen(
             modelProfile = state.telemetry.modelProfile,
         )
     }
-    val engineStatus = remember(state.telemetry, state.isImageHandoffActive) {
-        ApiHubConfig.resolveEngineStatus(
+    val isPreviewDemo = remember(state.endpointMode, state.telemetry) {
+        isApiHubPreviewDemo(state.endpointMode, state.telemetry)
+    }
+    val engineStatus = remember(state.endpointMode, state.telemetry, state.isImageHandoffActive) {
+        resolveEffectiveApiHubStatus(
+            endpointMode = state.endpointMode,
             telemetry = state.telemetry,
             imageHandoffActive = state.isImageHandoffActive,
         )
@@ -188,6 +194,7 @@ fun ApiHubScreen(
             // 1. Live Server Status Card
             ApiHubStatusCard(
                 engineStatus = engineStatus,
+                isPreviewDemo = isPreviewDemo,
                 endpoint = endpoint,
                 activeBindHost = state.telemetry.bindHost,
                 onStart = {
@@ -355,26 +362,51 @@ fun ApiHubScreen(
     }
 }
 
+internal fun isApiHubPreviewDemo(endpointMode: EndpointMode, telemetry: EngineTelemetry): Boolean =
+    endpointMode == EndpointMode.DEMO_REPLAY ||
+        telemetry.backend.contains("demo", ignoreCase = true) ||
+        telemetry.modelProfile.contains("preview-demo", ignoreCase = true)
+
+internal fun resolveEffectiveApiHubStatus(
+    endpointMode: EndpointMode,
+    telemetry: EngineTelemetry,
+    imageHandoffActive: Boolean,
+): ApiHubEngineStatus = if (isApiHubPreviewDemo(endpointMode, telemetry)) {
+    ApiHubEngineStatus.STOPPED
+} else {
+    ApiHubConfig.resolveEngineStatus(
+        telemetry = telemetry,
+        imageHandoffActive = imageHandoffActive,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApiHubStatusCard(
     engineStatus: ApiHubEngineStatus,
+    isPreviewDemo: Boolean,
     endpoint: ApiHubEndpoint,
     activeBindHost: String,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onCopyBaseUrl: () -> Unit,
 ) {
-    val statusText = when (engineStatus) {
-        ApiHubEngineStatus.RUNNING -> stringResource(R.string.api_hub_status_running)
-        ApiHubEngineStatus.SUSPENDED_IMAGE_HANDOFF -> stringResource(R.string.api_hub_status_suspended)
-        ApiHubEngineStatus.STOPPED -> stringResource(R.string.api_hub_status_stopped)
+    val isDark = LocalHarmonyDarkTheme.current
+    val isArabic = LocalIsArabic.current
+    val statusText = when {
+        isPreviewDemo -> if (isArabic) "معاينة تجريبية (الخادم متوقف)" else "Preview Demo (Server Stopped)"
+        engineStatus == ApiHubEngineStatus.RUNNING -> stringResource(R.string.api_hub_status_running)
+        engineStatus == ApiHubEngineStatus.SUSPENDED_IMAGE_HANDOFF -> stringResource(R.string.api_hub_status_suspended)
+        else -> stringResource(R.string.api_hub_status_stopped)
     }
-    val statusColor = when (engineStatus) {
-        ApiHubEngineStatus.RUNNING -> Color(0xFF10B981)
-        ApiHubEngineStatus.SUSPENDED_IMAGE_HANDOFF -> Color(0xFFF59E0B)
-        ApiHubEngineStatus.STOPPED -> MaterialTheme.colorScheme.outline
+    val statusColor = when {
+        isPreviewDemo -> if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
+        engineStatus == ApiHubEngineStatus.RUNNING -> if (isDark) Color(0xFF34D399) else Color(0xFF047857)
+        engineStatus == ApiHubEngineStatus.SUSPENDED_IMAGE_HANDOFF -> if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
+        else -> MaterialTheme.colorScheme.outline
     }
-    val needsRestartNotice = engineStatus == ApiHubEngineStatus.RUNNING &&
+    val needsRestartNotice = !isPreviewDemo &&
+        engineStatus == ApiHubEngineStatus.RUNNING &&
         activeBindHost.isNotBlank() &&
         activeBindHost != endpoint.bindHost
 
@@ -388,17 +420,17 @@ private fun ApiHubStatusCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Surface(
-                    color = statusColor.copy(alpha = 0.16f),
+                    color = statusColor.copy(alpha = if (isDark) 0.16f else 0.10f),
                     shape = RoundedCornerShape(999.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -412,10 +444,12 @@ private fun ApiHubStatusCard(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
                 if (engineStatus == ApiHubEngineStatus.STOPPED) {
                     Button(
                         onClick = onStart,
@@ -423,7 +457,12 @@ private fun ApiHubStatusCard(
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.api_hub_start_engine), style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            stringResource(R.string.api_hub_start_engine),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 } else {
                     OutlinedButton(
@@ -432,7 +471,12 @@ private fun ApiHubStatusCard(
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.api_hub_stop_engine), style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            stringResource(R.string.api_hub_stop_engine),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -980,15 +1024,23 @@ private fun ApiHubLocalMcpCard(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
+                val isDark = LocalHarmonyDarkTheme.current
+                val mcpRunningAccent = if (isDark) Color(0xFF34D399) else Color(0xFF047857)
                 Surface(
-                    color = if (running) Color(0xFF10B981).copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                    color = if (running) {
+                        mcpRunningAccent.copy(alpha = if (isDark) 0.16f else 0.10f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
                     shape = RoundedCornerShape(999.dp),
                 ) {
                     Text(
                         text = stringResource(if (running) R.string.api_hub_mcp_running else R.string.api_hub_mcp_stopped),
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (running) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (running) mcpRunningAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
@@ -1012,8 +1064,12 @@ private fun ApiHubLocalMcpCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    IconButton(onClick = { onCopyEndpoint(mcpUrl) }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    IconButton(onClick = { onCopyEndpoint(mcpUrl) }, modifier = Modifier.size(40.dp)) {
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = stringResource(R.string.api_hub_copy),
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 }
             }
@@ -1024,14 +1080,14 @@ private fun ApiHubLocalMcpCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Button(
                     onClick = { onToggleRunning(!running) },
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(
                         imageVector = if (running) Icons.Default.Stop else Icons.Default.PlayArrow,
@@ -1039,15 +1095,26 @@ private fun ApiHubLocalMcpCard(
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(stringResource(if (running) R.string.api_hub_mcp_stop else R.string.api_hub_mcp_start))
+                    Text(
+                        text = stringResource(if (running) R.string.api_hub_mcp_stop else R.string.api_hub_mcp_start),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 OutlinedButton(
                     onClick = { onCopyConfig(mcpSnippet) },
                     shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.api_hub_mcp_copy_config), maxLines = 1)
+                    Text(
+                        text = stringResource(R.string.api_hub_mcp_copy_config),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.app.cua
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -38,6 +39,7 @@ class SideloadPearlCursorOverlay(
     fun canDrawOverlays(): Boolean =
         runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
 
+    @SuppressLint("RtlHardcoded")
     fun showOrUpdate(
         state: PearlCursorOverlayState,
         screenWidthPx: Int = appContext.resources.displayMetrics.widthPixels,
@@ -73,7 +75,10 @@ class SideloadPearlCursorOverlay(
                 }
                 setOnTouchListener { _, ev ->
                     // Instant hardware user-touch kill switch (`MotionEvent.deviceId > 0`)!
-                    if (handleOverlayTouchSignal(ev.deviceId, ev.actionMasked)) {
+                    // Also dismiss cleanly on physical tap even when phase == IDLE_READY.
+                    if (handleOverlayTouchSignal(ev.deviceId, ev.actionMasked) ||
+                        (ev.deviceId > 0 && ev.actionMasked == MotionEvent.ACTION_DOWN)
+                    ) {
                         hide()
                         true
                     } else {
@@ -95,7 +100,9 @@ class SideloadPearlCursorOverlay(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.START
+                // Use physical Gravity.LEFT (not START) so display pixel coordinates
+                // from computeOverlayPixelPosition are never horizontally mirrored in Arabic RTL.
+                gravity = Gravity.TOP or Gravity.LEFT
                 x = px
                 y = py
             }
@@ -159,9 +166,22 @@ class SideloadPearlCursorOverlay(
 
         /**
          * Pure JVM-testable overlay touch kill-switch bridge: physical user touches (`deviceId > 0`)
-         * trip [SideloadCuaController.onHardwareTouchSignal] immediately!
+         * trip [SideloadCuaController.onHardwareTouchSignal] immediately when `ACTING`, and dismiss
+         * cleanly via [SideloadCuaController.abortActiveSession] on `ACTION_DOWN` even when `IDLE_READY`.
          */
-        fun handleOverlayTouchSignal(deviceId: Int, actionMasked: Int): Boolean =
-            SideloadCuaController.onHardwareTouchSignal(deviceId = deviceId, actionMasked = actionMasked)
+        fun handleOverlayTouchSignal(deviceId: Int, actionMasked: Int): Boolean {
+            if (deviceId <= 0) return false
+            if (SideloadCuaController.onHardwareTouchSignal(deviceId = deviceId, actionMasked = actionMasked)) {
+                return true
+            }
+            if (actionMasked == MotionEvent.ACTION_DOWN) {
+                val cursor = SideloadCuaController.uiState.value.pearlCursor
+                if (cursor.visible && cursor.phase != PearlCursorPhase.HIDDEN) {
+                    SideloadCuaController.abortActiveSession("overlay_tap_stop")
+                    return true
+                }
+            }
+            return false
+        }
     }
 }

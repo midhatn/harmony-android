@@ -827,10 +827,98 @@ class McpToolBridge(
 
         private val SCREEN_CAPTURE_TOOLS = setOf("screen_capture", "capture_screen", "screenshot")
 
-        private val QWEN_TOOL_CALL_RE = Regex(
-            "<tool_call>\\s*(\\{.*?\\})\\s*</tool_call>",
-            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        private const val OPEN_TOOL_CALL_TAG = "<tool_call>"
+        private const val CLOSE_TOOL_CALL_TAG = "</tool_call>"
+
+        private data class InlineToolCallSpan(
+            val tagStart: Int,
+            val tagEndExclusive: Int,
+            val jsonPayload: String,
         )
+
+        /**
+         * JSON-string-aware balanced-brace scanner for `<tool_call>{...}</tool_call>` blocks.
+         * Safely ignores braces and `}</tool_call>` sequences nested inside JSON string literals
+         * (including escaped quotes and backslashes) so complex tool arguments are never truncated.
+         */
+        private fun findInlineToolCallSpans(text: String): List<InlineToolCallSpan> {
+            if (text.isEmpty()) return emptyList()
+            val spans = mutableListOf<InlineToolCallSpan>()
+            var searchFrom = 0
+            val len = text.length
+
+            while (searchFrom < len) {
+                val openIdx = text.indexOf(OPEN_TOOL_CALL_TAG, startIndex = searchFrom, ignoreCase = true)
+                if (openIdx < 0) break
+
+                var pos = openIdx + OPEN_TOOL_CALL_TAG.length
+                while (pos < len && text[pos].isWhitespace()) pos++
+                if (pos >= len || text[pos] != '{') {
+                    searchFrom = openIdx + OPEN_TOOL_CALL_TAG.length
+                    continue
+                }
+
+                val jsonStart = pos
+                var depth = 0
+                var inString = false
+                var escaped = false
+                var jsonEnd = -1
+
+                while (pos < len) {
+                    val ch = text[pos]
+                    if (inString) {
+                        if (escaped) {
+                            escaped = false
+                        } else if (ch == '\\') {
+                            escaped = true
+                        } else if (ch == '"') {
+                            inString = false
+                        }
+                    } else {
+                        when (ch) {
+                            '"' -> inString = true
+                            '{' -> depth++
+                            '}' -> {
+                                depth--
+                                if (depth == 0) {
+                                    jsonEnd = pos
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    pos++
+                }
+
+                if (jsonEnd < 0) {
+                    searchFrom = openIdx + OPEN_TOOL_CALL_TAG.length
+                    continue
+                }
+
+                var afterJson = jsonEnd + 1
+                while (afterJson < len && text[afterJson].isWhitespace()) afterJson++
+
+                if (text.regionMatches(
+                        thisOffset = afterJson,
+                        other = CLOSE_TOOL_CALL_TAG,
+                        otherOffset = 0,
+                        length = CLOSE_TOOL_CALL_TAG.length,
+                        ignoreCase = true,
+                    )
+                ) {
+                    val tagEnd = afterJson + CLOSE_TOOL_CALL_TAG.length
+                    spans += InlineToolCallSpan(
+                        tagStart = openIdx,
+                        tagEndExclusive = tagEnd,
+                        jsonPayload = text.substring(jsonStart, jsonEnd + 1),
+                    )
+                    searchFrom = tagEnd
+                } else {
+                    searchFrom = openIdx + OPEN_TOOL_CALL_TAG.length
+                }
+            }
+            return spans
+        }
 
         /**
          * Injects token-efficient defaults on outbound tool calls — specifically defaulting
@@ -935,8 +1023,8 @@ class McpToolBridge(
             }
 
             var seq = 1
-            for (match in QWEN_TOOL_CALL_RE.findAll(assistantContent)) {
-                val jsonText = match.groupValues[1].trim()
+            for (span in findInlineToolCallSpans(assistantContent)) {
+                val jsonText = span.jsonPayload.trim()
                 val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: continue
                 val name = obj.optString("name", "").trim()
                 if (name.isEmpty()) continue
@@ -954,7 +1042,21 @@ class McpToolBridge(
             return out
         }
 
-        fun stripInlineToolCallTags(assistantContent: String): String =
-            QWEN_TOOL_CALL_RE.replace(assistantContent, "").trim()
+        fun stripInlineToolCallTags(assistantContent: String): String {
+            val spans = findInlineToolCallSpans(assistantContent)
+            if (spans.isEmpty()) return assistantContent.trim()
+            val sb = StringBuilder(assistantContent.length)
+            var cursor = 0
+            for (span in spans) {
+                if (span.tagStart > cursor) {
+                    sb.append(assistantContent, cursor, span.tagStart)
+                }
+                cursor = span.tagEndExclusive
+            }
+            if (cursor < assistantContent.length) {
+                sb.append(assistantContent, cursor, assistantContent.length)
+            }
+            return sb.toString().trim()
+        }
     }
 }

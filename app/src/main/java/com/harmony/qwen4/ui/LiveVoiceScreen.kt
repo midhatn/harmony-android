@@ -18,6 +18,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -66,6 +68,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,6 +126,7 @@ fun LiveVoiceDialog(
 
     var isListening by remember { mutableStateOf(false) }
     var autoListen by rememberSaveable { mutableStateOf(true) }
+    var fullDuplexPaused by rememberSaveable { mutableStateOf(false) }
     var showCaptions by rememberSaveable { mutableStateOf(true) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var showCameraConsentDialog by rememberSaveable { mutableStateOf(false) }
@@ -364,8 +371,9 @@ fun LiveVoiceDialog(
         label = "liveOrbScale",
     )
 
+    val isActiveSession = if (fdSnap.usingFullDuplex || fullDuplexPaused) !fullDuplexPaused else autoListen
     val statusText = when (orbState) {
-        LiveOrbState.IDLE_PAUSED -> if (autoListen) strings.liveStatusTapToTalk else strings.liveStatusPaused
+        LiveOrbState.IDLE_PAUSED -> if (isActiveSession) strings.liveStatusTapToTalk else strings.liveStatusPaused
         LiveOrbState.LISTENING -> strings.liveStatusListening
         LiveOrbState.THINKING -> strings.liveStatusThinking
         LiveOrbState.SPEAKING -> strings.liveStatusSpeaking
@@ -395,152 +403,179 @@ fun LiveVoiceDialog(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // Top Bar: Harmony Live + Offline pill | Speed | Captions
-                Row(
+                // Top Bar: Row 1 = Harmony Live + Offline badge + CC button; Row 2 = horizontally scrollable secondary pills
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = orbColor,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Text(
-                            text = strings.liveVoiceTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFF8FAFC),
-                        )
-                        if (!liveVoiceGate.usingSystemFallback || state.isIncognito) {
-                            Surface(
-                                color = Color(0xFF14171F),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, Color(0xFF242834)),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = orbColor,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = strings.liveVoiceTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFF8FAFC),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (!liveVoiceGate.usingSystemFallback || state.isIncognito) {
+                                Surface(
+                                    color = Color(0xFF14171F),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, Color(0xFF242834)),
+                                ) {
+                                    Text(
+                                        text = strings.offlineBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF94A3B8),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Live Captions toggle (CC)
+                        Surface(
+                            color = if (showCaptions) Color(0xFF1E293B) else Color(0xFF14171F),
+                            shape = CircleShape,
+                            border = BorderStroke(
+                                1.dp,
+                                if (showCaptions) Color(0xFF38BDF8).copy(alpha = 0.55f) else Color(0xFF242834),
+                            ),
+                            onClick = { showCaptions = !showCaptions },
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.size(40.dp),
                             ) {
-                                Text(
-                                    text = strings.offlineBadge,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFF94A3B8),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                Icon(
+                                    imageVector = Icons.Default.ClosedCaption,
+                                    contentDescription = if (showCaptions) "Hide captions" else "Show captions",
+                                    tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF64748B),
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
                     }
 
-                    // Import Audio / Voice Note (SAF audio/* — zero RECORD_AUDIO permission!)
-                    Surface(
-                        color = Color(0xFF14171F),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, Color(0xFF242834)),
-                        onClick = {
-                            runCatching {
-                                liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
-                            }.onFailure {
-                                onToast("Audio picker unavailable on this device")
-                            }
-                        },
+                    // Row 2: Secondary controls in a clean horizontally scrollable pill strip (never squeezes title!)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = if (isArabic) "ملف صوتي" else "Audio Note",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = Color(0xFF38BDF8),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-
-                    // Built-in synthetic voice persona cycler (6 consent-safe Audar-TTS voices: M1..M3, F1..F3)
-                    Surface(
-                        color = Color(0xFF14171F),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, Color(0xFF242834)),
-                        onClick = {
-                            val next = vm.cycleNeuralVoicePreset()
-                            onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
-                        },
-                    ) {
-                        Text(
-                            text = state.neuralVoicePreset.shortPill,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF6EE7B7),
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                        )
-                    }
-
-                    // Conversational 10-step Sway vs Studio 16-step quality pill
-                    val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
-                    Surface(
-                        color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF242834),
-                        ),
-                        onClick = {
-                            val next = if (isStudioMode) {
-                                TtsVoiceQualityMode.CONVERSATIONAL_10
-                            } else {
-                                TtsVoiceQualityMode.STUDIO_16
-                            }
-                            vm.setTtsVoiceQualityMode(next)
-                            onToast(
-                                if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
-                                else aw.voiceQualityConversational,
-                            )
-                        },
-                    ) {
-                        Text(
-                            text = if (isStudioMode) "16-step" else "10-step",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                        )
-                    }
-
-                    // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x)
-                    Surface(
-                        color = Color(0xFF14171F),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, Color(0xFF242834)),
-                        onClick = { vm.cycleTtsSpeechRate() },
-                    ) {
-                        Text(
-                            text = HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = Color(0xFFE2E8F0),
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        )
-                    }
-
-                    // Live Captions toggle (CC)
-                    Surface(
-                        color = if (showCaptions) Color(0xFF1E293B) else Color(0xFF14171F),
-                        shape = CircleShape,
-                        border = BorderStroke(
-                            1.dp,
-                            if (showCaptions) Color(0xFF38BDF8).copy(alpha = 0.55f) else Color(0xFF242834),
-                        ),
-                        onClick = { showCaptions = !showCaptions },
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.size(36.dp),
+                        // Import Audio / Voice Note (SAF audio/* — zero RECORD_AUDIO permission!)
+                        Surface(
+                            color = Color(0xFF14171F),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            onClick = {
+                                runCatching {
+                                    liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
+                                }.onFailure {
+                                    onToast("Audio picker unavailable on this device")
+                                }
+                            },
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.ClosedCaption,
-                                contentDescription = if (showCaptions) "Hide captions" else "Show captions",
-                                tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF64748B),
-                                modifier = Modifier.size(18.dp),
+                            Text(
+                                text = if (isArabic) "ملف صوتي" else "Audio Note",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF38BDF8),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+
+                        // Built-in synthetic voice persona cycler (6 consent-safe Audar-TTS voices: M1..M3, F1..F3)
+                        Surface(
+                            color = Color(0xFF14171F),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            onClick = {
+                                val next = vm.cycleNeuralVoicePreset()
+                                onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
+                            },
+                        ) {
+                            Text(
+                                text = state.neuralVoicePreset.shortPill,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF6EE7B7),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            )
+                        }
+
+                        // Conversational 10-step Sway vs Studio 16-step quality pill
+                        val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
+                        Surface(
+                            color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF242834),
+                            ),
+                            onClick = {
+                                val next = if (isStudioMode) {
+                                    TtsVoiceQualityMode.CONVERSATIONAL_10
+                                } else {
+                                    TtsVoiceQualityMode.STUDIO_16
+                                }
+                                vm.setTtsVoiceQualityMode(next)
+                                onToast(
+                                    if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
+                                    else aw.voiceQualityConversational,
+                                )
+                            },
+                        ) {
+                            Text(
+                                text = if (isStudioMode) "16-step" else "10-step",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            )
+                        }
+
+                        // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x)
+                        Surface(
+                            color = Color(0xFF14171F),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color(0xFF242834)),
+                            onClick = { vm.cycleTtsSpeechRate() },
+                        ) {
+                            Text(
+                                text = HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFFE2E8F0),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                             )
                         }
                     }
@@ -627,17 +662,34 @@ fun LiveVoiceDialog(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
+                            val orbLabel = if (fdSnap.usingFullDuplex && orbState == LiveOrbState.IDLE_PAUSED) {
+                                aw.liveTapToInterruptOrSend
+                            } else {
+                                statusText
+                            }
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .size(orbDiameter)
                                     .clip(CircleShape)
-                                    .clickable {
-                                        if (fdSnap.usingFullDuplex) {
-                                            vm.triggerFullDuplexManualOverride()
-                                        } else {
-                                            autoListen = true
-                                            launchListening()
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription = orbLabel
+                                    }
+                                    .clickable(role = Role.Button) {
+                                        when {
+                                            fdSnap.usingFullDuplex -> {
+                                                vm.triggerFullDuplexManualOverride()
+                                            }
+                                            fullDuplexPaused -> {
+                                                fullDuplexPaused = false
+                                                autoListen = true
+                                                requestOrStartFullDuplex()
+                                            }
+                                            else -> {
+                                                autoListen = true
+                                                launchListening()
+                                            }
                                         }
                                     },
                             ) {
@@ -741,7 +793,9 @@ fun LiveVoiceDialog(
                     @Composable
                     fun ControlThumbBar(buttonSizeDp: Int, modifier: Modifier = Modifier) {
                         Row(
-                            modifier = modifier.fillMaxWidth(),
+                            modifier = modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding(),
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -766,7 +820,18 @@ fun LiveVoiceDialog(
                                 shape = CircleShape,
                                 border = BorderStroke(1.dp, Color(0xFF262B38)),
                                 onClick = {
-                                    if (autoListen) {
+                                    if (fdSnap.usingFullDuplex) {
+                                        // Cleanly pause active Full-Duplex session without firing half-duplex RecognizerIntent
+                                        fullDuplexPaused = true
+                                        autoListen = false
+                                        vm.stopFullDuplexLiveVoice()
+                                        vm.stopSpeaking()
+                                    } else if (fullDuplexPaused) {
+                                        // Cleanly resume paused Full-Duplex session
+                                        fullDuplexPaused = false
+                                        autoListen = true
+                                        requestOrStartFullDuplex()
+                                    } else if (autoListen) {
                                         autoListen = false
                                         vm.stopSpeaking()
                                     } else {
@@ -778,8 +843,8 @@ fun LiveVoiceDialog(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = if (autoListen) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = if (autoListen) "Pause auto-listen" else "Resume listening",
+                                        imageVector = if (isActiveSession) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = if (isActiveSession) "Pause listening" else "Resume listening",
                                         tint = Color(0xFFF1F5F9),
                                         modifier = Modifier.size(26.dp),
                                     )
@@ -870,13 +935,18 @@ fun LiveVoiceDialog(
 
     if (showFullDuplexMicConsentDialog) {
         val (title, body, confirm, cancel) = strings.consentCopy(FeatureConsentType.FULL_DUPLEX_MIC)
+        val resolvedBody = remember(body, cancel) { reconcileFullDuplexConsentBody(body, cancel) }
         AlertDialog(
             onDismissRequest = {
                 showFullDuplexMicConsentDialog = false
                 vm.markFullDuplexPermissionDeclined()
             },
             title = { Text(title) },
-            text = { Text(body) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(resolvedBody)
+                }
+            },
             dismissButton = {
                 TextButton(
                     onClick = {
@@ -906,7 +976,11 @@ fun LiveVoiceDialog(
         AlertDialog(
             onDismissRequest = { showCameraConsentDialog = false },
             title = { Text(title) },
-            text = { Text(body) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(body)
+                }
+            },
             dismissButton = {
                 TextButton(onClick = { showCameraConsentDialog = false }) {
                     Text(cancel)
@@ -926,3 +1000,6 @@ fun LiveVoiceDialog(
         )
     }
 }
+
+internal fun reconcileFullDuplexConsentBody(body: String, cancelLabel: String): String =
+    body.replace("If you choose Not now", "If you choose $cancelLabel")

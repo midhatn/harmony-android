@@ -108,7 +108,10 @@ class ParallelMultiAgentUnitTest {
 
         val dbSrc = resolveAppFile("src/main/java/com/harmony/qwen4/agent/AgentDatabase.kt").readText()
         assertTrue(dbSrc.contains("enableWriteAheadLogging()"))
-        assertTrue(dbSrc.contains("PRAGMA journal_mode=WAL"))
+        assertFalse(
+            "WAL must be enabled via enableWriteAheadLogging() rather than execSQL(PRAGMA journal_mode=WAL)",
+            dbSrc.contains("execSQL(\"PRAGMA journal_mode=WAL\")"),
+        )
 
         // 2. Compact bounded ledger caps: BRIEF=240, EVIDENCE=2000, TAIL=3
         val store = InMemoryAgentStateStore()

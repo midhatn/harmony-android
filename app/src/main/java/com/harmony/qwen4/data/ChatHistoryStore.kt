@@ -66,6 +66,9 @@ class ChatHistoryStore(context: Context) :
     DocumentChunkStoreBackend {
 
     @Volatile
+    private var fts5SupportedCached: Boolean? = null
+
+    @Volatile
     private var ftsReady: Boolean = true
 
     @Volatile
@@ -140,6 +143,29 @@ class ChatHistoryStore(context: Context) :
         ftsReady = ensureFtsTable(db)
         ensureMemoriesSchema(db)
         ensureDocChunksSchema(db)
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        val tableSqlByName = HashMap<String, String>()
+        val inspected = runCatching {
+            db.rawQuery(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('messages_fts', 'memories_fts', 'doc_chunks_fts')",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0) ?: continue
+                    val sql = c.getString(1) ?: ""
+                    tableSqlByName[name] = sql
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (inspected) {
+            ftsReady = detectFtsModeFromTableSql(tableSqlByName["messages_fts"]) != MEM_FTS_NONE
+            memoryFtsMode = detectFtsModeFromTableSql(tableSqlByName["memories_fts"])
+            docChunksFtsMode = detectFtsModeFromTableSql(tableSqlByName["doc_chunks_fts"])
+        }
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -680,23 +706,50 @@ class ChatHistoryStore(context: Context) :
         memoryFtsMode = ensureMemoriesFtsTable(db)
     }
 
-    private fun ensureMemoriesFtsTable(db: SQLiteDatabase): Int {
-        val fts5Diag = runCatching {
-            db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(" +
-                    "mem_id UNINDEXED, category UNINDEXED, normalized_text, tokenize='unicode61 remove_diacritics 2')",
-            )
-            true
+    private fun isFts5Supported(db: SQLiteDatabase): Boolean {
+        fts5SupportedCached?.let { return it }
+        val supported = runCatching {
+            val opts = ArrayList<String>()
+            db.rawQuery("PRAGMA compile_options", null).use { c ->
+                while (c.moveToNext()) {
+                    val opt = c.getString(0)
+                    if (!opt.isNullOrBlank()) opts += opt
+                }
+            }
+            hasFts5CompileOption(opts)
         }.getOrDefault(false)
-        if (fts5Diag) return MEM_FTS_5
+        fts5SupportedCached = supported
+        return supported
+    }
 
-        val fts5Plain = runCatching {
+    private fun ensureMemoriesFtsTable(db: SQLiteDatabase): Int {
+        if (isFts5Supported(db)) {
+            val fts5Diag = runCatching {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(" +
+                        "mem_id UNINDEXED, category UNINDEXED, normalized_text, tokenize='unicode61 remove_diacritics 2')",
+                )
+                true
+            }.getOrDefault(false)
+            if (fts5Diag) return MEM_FTS_5
+
+            val fts5Plain = runCatching {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category UNINDEXED, normalized_text)",
+                )
+                true
+            }.getOrDefault(false)
+            if (fts5Plain) return MEM_FTS_5
+        }
+
+        val fts4Uni = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category UNINDEXED, normalized_text)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts4(" +
+                    "mem_id, category, normalized_text, notindexed=mem_id, notindexed=category, tokenize=unicode61)",
             )
             true
         }.getOrDefault(false)
-        if (fts5Plain) return MEM_FTS_5
+        if (fts4Uni) return MEM_FTS_4
 
         val fts4Ok = runCatching {
             db.execSQL(
@@ -770,6 +823,7 @@ class ChatHistoryStore(context: Context) :
         val db = readableDatabase
         val bounded = limit.coerceIn(1, 50)
         if (memoryFtsMode == MEM_FTS_5 && ftsQuery.isNotBlank()) {
+            var shouldDowngradeToFts4 = false
             val ftsHits = runCatching {
                 val out = ArrayList<FtsMemoryHit>(bounded)
                 db.rawQuery(
@@ -788,8 +842,15 @@ class ChatHistoryStore(context: Context) :
                     }
                 }
                 out
+            }.onFailure { err ->
+                if (isBm25UnsupportedError(err)) {
+                    shouldDowngradeToFts4 = true
+                }
             }.getOrNull()
             if (ftsHits != null) return ftsHits
+            if (shouldDowngradeToFts4) {
+                memoryFtsMode = MEM_FTS_4
+            }
         }
 
         if (memoryFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
@@ -997,23 +1058,34 @@ class ChatHistoryStore(context: Context) :
     }
 
     private fun ensureDocChunksFtsTable(db: SQLiteDatabase): Int {
-        val fts5Diag = runCatching {
-            db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(" +
-                    "chunk_id UNINDEXED, conv_id UNINDEXED, normalized_text, tokenize='unicode61 remove_diacritics 2')",
-            )
-            true
-        }.getOrDefault(false)
-        if (fts5Diag) return MEM_FTS_5
+        if (isFts5Supported(db)) {
+            val fts5Diag = runCatching {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(" +
+                        "chunk_id UNINDEXED, conv_id UNINDEXED, normalized_text, tokenize='unicode61 remove_diacritics 2')",
+                )
+                true
+            }.getOrDefault(false)
+            if (fts5Diag) return MEM_FTS_5
 
-        val fts5Plain = runCatching {
+            val fts5Plain = runCatching {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(" +
+                        "chunk_id UNINDEXED, conv_id UNINDEXED, normalized_text)",
+                )
+                true
+            }.getOrDefault(false)
+            if (fts5Plain) return MEM_FTS_5
+        }
+
+        val fts4Uni = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(" +
-                    "chunk_id UNINDEXED, conv_id UNINDEXED, normalized_text)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts4(" +
+                    "chunk_id, conv_id, normalized_text, notindexed=chunk_id, notindexed=conv_id, tokenize=unicode61)",
             )
             true
         }.getOrDefault(false)
-        if (fts5Plain) return MEM_FTS_5
+        if (fts4Uni) return MEM_FTS_4
 
         val fts4Ok = runCatching {
             db.execSQL(
@@ -1097,6 +1169,7 @@ class ChatHistoryStore(context: Context) :
         val bounded = limit.coerceIn(1, 50)
 
         if (docChunksFtsMode == MEM_FTS_5 && ftsQuery.isNotBlank()) {
+            var shouldDowngradeToFts4 = false
             val hits = runCatching {
                 val out = ArrayList<ScoredDocumentChunk>(bounded)
                 db.rawQuery(
@@ -1115,8 +1188,15 @@ class ChatHistoryStore(context: Context) :
                     }
                 }
                 out
+            }.onFailure { err ->
+                if (isBm25UnsupportedError(err)) {
+                    shouldDowngradeToFts4 = true
+                }
             }.getOrNull()
             if (hits != null && hits.isNotEmpty()) return hits
+            if (shouldDowngradeToFts4) {
+                docChunksFtsMode = MEM_FTS_4
+            }
         }
 
         if (docChunksFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
@@ -1196,13 +1276,30 @@ class ChatHistoryStore(context: Context) :
     )
 
     private fun ensureFtsTable(db: SQLiteDatabase): Boolean {
-        val fts5Ok = runCatching {
+        if (isFts5Supported(db)) {
+            val fts5Diag = runCatching {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(msg_id UNINDEXED, conv_id UNINDEXED, content, tokenize='unicode61 remove_diacritics 2')",
+                )
+                true
+            }.getOrDefault(false)
+            if (fts5Diag) return true
+
+            val fts5Ok = runCatching {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(msg_id UNINDEXED, conv_id UNINDEXED, content)",
+                )
+                true
+            }.getOrDefault(false)
+            if (fts5Ok) return true
+        }
+        val fts4Uni = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(msg_id UNINDEXED, conv_id UNINDEXED, content)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts4(msg_id, conv_id, content, notindexed=msg_id, notindexed=conv_id, tokenize=unicode61)",
             )
             true
         }.getOrDefault(false)
-        if (fts5Ok) return true
+        if (fts4Uni) return true
         return runCatching {
             db.execSQL(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts4(msg_id, conv_id, content, notindexed=msg_id, notindexed=conv_id)",
@@ -1235,9 +1332,46 @@ class ChatHistoryStore(context: Context) :
         const val DB_VERSION = 5
         const val DEFAULT_PAGE_SIZE = 60
 
-        private const val MEM_FTS_5 = 5
-        private const val MEM_FTS_4 = 4
-        private const val MEM_FTS_NONE = 0
+        internal const val MEM_FTS_5 = 5
+        internal const val MEM_FTS_4 = 4
+        internal const val MEM_FTS_NONE = 0
+
+        private val USING_FTS5_RE = Regex("\\busing\\s+fts5\\b", RegexOption.IGNORE_CASE)
+        private val USING_FTS4_RE = Regex("\\busing\\s+fts4\\b", RegexOption.IGNORE_CASE)
+        private val USING_FTS3_RE = Regex("\\busing\\s+fts3\\b", RegexOption.IGNORE_CASE)
+
+        /**
+         * Pure JVM-testable `PRAGMA compile_options` parser checking whether the active SQLite
+         * library compiled in FTS5 (`ENABLE_FTS5`), avoiding repetitive `no such module: fts5` logs
+         * on stock Android framework SQLite.
+         */
+        internal fun hasFts5CompileOption(compileOptions: Collection<String>): Boolean =
+            compileOptions.any { opt ->
+                val norm = opt.trim().uppercase()
+                norm == "ENABLE_FTS5" || norm == "SQLITE_ENABLE_FTS5"
+            }
+
+        /**
+         * Pure JVM-testable `sqlite_master.sql` inspector identifying whether an existing virtual
+         * FTS table uses FTS5, FTS4 (or FTS3), or is absent.
+         */
+        internal fun detectFtsModeFromTableSql(tableSql: String?): Int {
+            if (tableSql.isNullOrBlank()) return MEM_FTS_NONE
+            return when {
+                USING_FTS5_RE.containsMatchIn(tableSql) -> MEM_FTS_5
+                USING_FTS4_RE.containsMatchIn(tableSql) -> MEM_FTS_4
+                USING_FTS3_RE.containsMatchIn(tableSql) -> MEM_FTS_4
+                else -> MEM_FTS_NONE
+            }
+        }
+
+        internal fun isBm25UnsupportedError(err: Throwable): Boolean {
+            val msg = err.message.orEmpty().lowercase()
+            return msg.contains("bm25") ||
+                msg.contains("no such function") ||
+                msg.contains("unable to use function") ||
+                msg.contains("fts5")
+        }
 
         private const val CONV_COLUMNS =
             "id, title, created_at, updated_at, model_profile, prompt_tokens, completion_tokens, " +
