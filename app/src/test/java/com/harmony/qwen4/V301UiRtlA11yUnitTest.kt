@@ -130,12 +130,12 @@ class V301UiRtlA11yUnitTest {
 
     @Test
     fun arabicLocalizationWerCopyBidiIsolatesAndNoTofuOrOldBranding() {
-        // #75: Arabic FLEURS WER must NEVER be mistranslated as "accuracy 4.35%"
+        // #75 & #134: Arabic FLEURS WER must report verified 6.69% WER (never mistranslated as accuracy or stale 4.35%)
         val arEars = ArabicStrings.audioWorkflow.voiceEarsDetail
         assertFalse("Arabic ASR detail must not mislabel WER as accuracy", arEars.contains("دقة FLEURS العربية 4.35%"))
         assertTrue("Arabic ASR detail must mention WER", arEars.contains("WER"))
-        assertTrue("Arabic ASR detail must include 4.35%", arEars.contains("4.35%"))
-        assertTrue("Arabic ASR detail must include 0.61%", arEars.contains("0.61%"))
+        assertTrue("Arabic ASR detail must include verified 6.69% AR WER", arEars.contains("6.69%"))
+        assertTrue("Arabic ASR detail must include verified 4.64% EN WER", arEars.contains("4.64%"))
 
         // #113: Zero U+20C1 tofu glyph in memory placeholder strings
         assertFalse(EnglishStrings.memory.contentPlaceholder.contains('\u20C1'))

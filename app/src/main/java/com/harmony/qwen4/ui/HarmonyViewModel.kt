@@ -565,9 +565,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val mcpServerStore = McpServerStore(appContext, keyVault)
     private val mcpTofuPinStore = McpTofuTlsPinStore(KeyVaultMcpSecretStorage(keyVault))
     private val mcpAuditLogger = McpAuditLogger(File(appContext.filesDir, McpAuditLogger.AUDIT_FILENAME))
-    private val mcpHttpClient = McpStreamableHttpClient()
-    private val mcpOAuthClient = McpOAuthPkceClient()
-    private val mcpPcControlClient = McpPcControlClient()
+    private val mcpHttpClient = McpStreamableHttpClient(tofuPinStore = mcpTofuPinStore)
+    private val mcpOAuthClient = McpOAuthPkceClient(tofuPinStore = mcpTofuPinStore)
+    private val mcpPcControlClient = McpPcControlClient(tofuPinStore = mcpTofuPinStore)
     private val mcpLanDiscovery = McpLanMdnsDiscovery(appContext)
     private val pcControlCalls = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
     private val mcpToolBridge = McpToolBridge(
@@ -664,6 +664,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val historyStore = ChatHistoryStore(appContext).apply {
         onConversationDeleted = { deletedConvId ->
             runCatching { Q4pcCacheManager.deleteConversationSnapshots(repo.stateCacheDir, deletedConvId) }
+            runCatching { localLscSearch.deleteByConversationId(deletedConvId) }
         }
         onAllConversationsCleared = {
             runCatching { Q4pcCacheManager.clearAllSnapshots(repo.stateCacheDir) }
@@ -2976,6 +2977,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { localLscSearch.wipeAll() }
             runCatching { parallelOrchestrator.clearAllPersistedRuns() }
             runCatching { agentDb.purgeAllPersistedState() }
+            runCatching { FlagReportStore.clearAll(flagStoreFile) }
             runCatching { if (flagStoreFile.exists()) flagStoreFile.delete() }
             runCatching { if (mcpAuditLogger.auditFile.exists()) mcpAuditLogger.auditFile.delete() }
             runCatching { AgentRecoverySettings.deleteRecoverySnapshot(recoveryCheckpointFile) }
@@ -4083,6 +4085,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 lastDeletedSnapshot = Triple(existingConv, existingMsgs, existingChunks)
             }
             runCatching { historyStore.deleteConversation(convId) }
+            runCatching { localLscSearch.deleteByConversationId(convId) }
             runCatching { Q4pcCacheManager.deleteConversationSnapshots(repo.stateCacheDir, convId) }
             val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
             val deletingActive = _ui.value.activeConversationId == convId

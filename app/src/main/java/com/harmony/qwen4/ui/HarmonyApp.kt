@@ -449,6 +449,58 @@ fun HarmonyApp(
                     },
                 )
             }
+            val pendingPair = state.pendingMcpPairDeepLink
+            if (pendingPair != null) {
+                val p = pendingPair.parsed
+                val fpPreview = if (p.tlsFingerprintSha256.isNotBlank()) {
+                    "\nTLS SHA-256: ${p.tlsFingerprintSha256.take(24)}…"
+                } else {
+                    ""
+                }
+                val overwriteWarn = if (pendingPair.willOverwriteExisting) {
+                    if (effectiveArabic) "\nسيؤدي هذا إلى استبدال الخادم المقترن حالياً بهذا الاسم."
+                    else "\nWarning: This will overwrite your existing paired server with the same handle."
+                } else {
+                    ""
+                }
+                AlertDialog(
+                    onDismissRequest = { vm.dismissMcpPairDeepLink() },
+                    title = {
+                        Text(
+                            if (effectiveArabic) "تأكيد اقتران خادم MCP؟" else "Confirm MCP Server Pairing?",
+                        )
+                    },
+                    text = {
+                        Text(
+                            if (effectiveArabic) {
+                                "طلب رابط خارجي إضافة أو تحديث خادم MCP:\n" +
+                                    "الاسم: \u2066${p.handle}\u2069\n" +
+                                    "الرابط: \u2066${p.endpointUrl}\u2069$fpPreview$overwriteWarn\n\n" +
+                                    "لا تقبل إلا إذا كنت أنت من أنشأ هذا الرابط على جهازك."
+                            } else {
+                                "An external link requested adding or updating an MCP server:\n" +
+                                    "Handle: ${p.handle}\n" +
+                                    "Endpoint: ${p.endpointUrl}$fpPreview$overwriteWarn\n\n" +
+                                    "Only confirm if you initiated this pairing from your own computer."
+                            },
+                        )
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { vm.dismissMcpPairDeepLink() }) {
+                            Text(if (effectiveArabic) "إلغاء" else "Cancel")
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                vm.confirmMcpPairDeepLink { _, msg -> showToast(msg) }
+                            },
+                        ) {
+                            Text(if (effectiveArabic) "تأكيد الاقتران" else "Confirm Pair")
+                        }
+                    },
+                )
+            }
 
             renamingConversation?.let { target ->
                 RenameConversationDialog(
