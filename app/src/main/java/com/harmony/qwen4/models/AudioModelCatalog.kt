@@ -17,13 +17,21 @@ enum class AudioModelKind(val headerCode: Int, val wire: String) {
     QWEN3_ASR_06B(1, "qwen3_asr_06b"),
     SILMA_TTS_V1_VOCOS(2, "silma_tts_v1_vocos"),
     COHERE_ASR2(3, "cohere_asr2"),
-    AUDAR_TTS_NEUCODEC(4, "audar_tts_neucodec");
+    AUDAR_TTS_NEUCODEC(4, "audar_tts_neucodec"),
+    SUPERTONIC3_TTS(5, "supertonic3_tts");
 
     val isAsr: Boolean
         get() = this == COHERE_ASR2 || this == QWEN3_ASR_06B
 
     val isTts: Boolean
-        get() = this == AUDAR_TTS_NEUCODEC || this == SILMA_TTS_V1_VOCOS
+        get() = this == AUDAR_TTS_NEUCODEC || this == SILMA_TTS_V1_VOCOS || this == SUPERTONIC3_TTS
+
+    val nativeSampleRateHz: Int
+        get() = when (this) {
+            SUPERTONIC3_TTS -> 44_100
+            AUDAR_TTS_NEUCODEC, SILMA_TTS_V1_VOCOS -> 24_000
+            COHERE_ASR2, QWEN3_ASR_06B -> 16_000
+        }
 
     companion object {
         fun fromHeaderCode(code: Int): AudioModelKind? =
@@ -87,7 +95,13 @@ data class InstalledAudioPacksStatus(
     val ttsValid: Boolean = false,
     val asrModelKind: AudioModelKind? = null,
     val ttsModelKind: AudioModelKind? = null,
-)
+    val ttsSampleRateHz: Int = 24_000,
+    val smartTurnModelFile: File? = null,
+    val smartTurnValid: Boolean = false,
+) {
+    val isSupertonic3Tts: Boolean
+        get() = ttsValid && ttsModelKind == AudioModelKind.SUPERTONIC3_TTS
+}
 
 /**
  * Single clean, 12 GB-RAM-safe flagship bilingual EN/AR offline Voice Bundle:
@@ -105,8 +119,13 @@ data class InstalledAudioPacksStatus(
 object AudioModelCatalog {
     const val AUDIO_MODELS_SUBDIR: String = "models/audio"
     const val Q4AU_MAGIC: String = "Q4AU"
+    const val Q4ST_MAGIC: String = "Q4ST"
     const val Q4AU_VERSION_1: Int = 1
     const val MIN_Q4AU_HEADER_BYTES: Int = 40
+    const val SUPERTONIC3_SAMPLE_RATE_HZ: Int = 44_100
+    const val BYOM_SUPERTONIC3_FILENAME: String = "supertonic3_q8.q4aud"
+    const val BYOM_SUPERTONIC3_Q4_FILENAME: String = "supertonic3_q4.q4aud"
+    const val SMART_TURN_V3_FILENAME: String = "smart_turn_v3.q4st"
 
     const val AUDARAI_OPEN_LICENSE_V1_URL: String = "https://www.audarai.com/license/audarai-open-license-v1.0/"
     const val COHERE_NANO_VERIFIED_SIZE_BYTES: Long = 294_189_952L
@@ -135,6 +154,7 @@ object AudioModelCatalog {
     )
 
     val ACCEPTED_TTS_KINDS: Set<AudioModelKind> = setOf(
+        AudioModelKind.SUPERTONIC3_TTS,
         AudioModelKind.AUDAR_TTS_NEUCODEC,
         AudioModelKind.SILMA_TTS_V1_VOCOS,
     )
@@ -454,6 +474,8 @@ object AudioModelCatalog {
         }.apply { addAll(extraQ4audFiles) }
 
         val ttsCandidates = linkedSetOf(
+            File(audioDir, BYOM_SUPERTONIC3_FILENAME),
+            File(audioDir, BYOM_SUPERTONIC3_Q4_FILENAME),
             File(audioDir, AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename),
             File(audioDir, BYOM_AUDAR_CUSTOM_FILENAME),
             File(audioDir, LEGACY_SILMA_TTS_Q8_FILENAME),
@@ -474,15 +496,21 @@ object AudioModelCatalog {
 
         var chosenTts: File? = null
         var chosenTtsKind: AudioModelKind? = null
+        var chosenTtsSampleRate = 24_000
         for (candidate in ttsCandidates) {
             if (!candidate.isFile) continue
             val res = validateTtsPackFile(candidate)
             if (res.valid) {
                 chosenTts = candidate
                 chosenTtsKind = res.header?.modelKind
+                chosenTtsSampleRate = res.header?.sampleRate?.takeIf { it > 0 }
+                    ?: chosenTtsKind?.nativeSampleRateHz
+                    ?: 24_000
                 break
             }
         }
+
+        val smartTurnFile = findValidSmartTurnModel(audioDir)
 
         return InstalledAudioPacksStatus(
             asrPackFile = chosenAsr,
@@ -491,7 +519,32 @@ object AudioModelCatalog {
             ttsValid = chosenTts != null,
             asrModelKind = chosenAsrKind,
             ttsModelKind = chosenTtsKind,
+            ttsSampleRateHz = chosenTtsSampleRate,
+            smartTurnModelFile = smartTurnFile,
+            smartTurnValid = smartTurnFile != null,
         )
+    }
+
+    /**
+     * Detects a valid V8 `Smart Turn v3` (`Q4ST`) model file in [audioDir].
+     */
+    fun findValidSmartTurnModel(audioDir: File): File? {
+        if (!audioDir.isDirectory) return null
+        val candidates = linkedSetOf(File(audioDir, SMART_TURN_V3_FILENAME)).apply {
+            audioDir.listFiles { f ->
+                f.isFile && f.name.endsWith(".q4st", ignoreCase = true)
+            }?.sortedBy { it.name.lowercase(Locale.ROOT) }?.let { addAll(it) }
+        }
+        return candidates.firstOrNull { isValidQ4stFile(it) }
+    }
+
+    fun isValidQ4stFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 16L) return false
+        return runCatching {
+            val head = ByteArray(4)
+            val n = FileInputStream(file).use { it.read(head) }
+            n == 4 && String(head, Charsets.US_ASCII) == Q4ST_MAGIC
+        }.getOrDefault(false)
     }
 
     private data class ShaCacheEntry(

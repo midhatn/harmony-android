@@ -26,10 +26,10 @@ class ReleaseV080EngineV110UnitTest {
     }
 
     @Test
-    fun appBuildGradlePinsVersionCode17AndVersionName301() {
+    fun appBuildGradlePinsVersionCode18AndVersionName400() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 17"))
-        assertTrue(gradle.contains("versionName = \"3.0.1\""))
+        assertTrue(gradle.contains("versionCode = 18"))
+        assertTrue(gradle.contains("versionName = \"4.0.0\""))
         assertTrue(gradle.contains("enableSplit = false"))
     }
 

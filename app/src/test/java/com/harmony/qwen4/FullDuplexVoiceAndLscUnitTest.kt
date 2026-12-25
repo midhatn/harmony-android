@@ -296,7 +296,7 @@ class FullDuplexVoiceAndLscUnitTest {
             Modifier.isNative(it.modifiers)
         }
         assertEquals(
-            "HarmonyAudioNative must expose 9 frozen + 2 additive streaming/abort JNI methods (11 total)",
+            "HarmonyAudioNative must expose 11 legacy + 3 additive V8 Smart Turn v3 JNI methods (14 total)",
             HarmonyAudioNative.TOTAL_JNI_EXPORT_COUNT,
             nativeMethods.size,
         )
@@ -311,13 +311,18 @@ class FullDuplexVoiceAndLscUnitTest {
             "nativeTranscribePcm16",
             "nativeSynthesizePcm16",
         )
+        val expectedV8SmartTurnNames = setOf(
+            "nativeSmartTurnLoad",
+            "nativeSmartTurnPredict",
+            "nativeSmartTurnUnload",
+        )
         val actualNames = nativeMethods.map { it.name }.toSet()
         assertTrue(
             "All 9 frozen Play JNI methods must remain intact",
             actualNames.containsAll(expectedFrozenNames),
         )
         assertEquals(
-            expectedFrozenNames + "nativeSynthesizePcm16Streaming" + "nativeTtsAbort",
+            expectedFrozenNames + "nativeSynthesizePcm16Streaming" + "nativeTtsAbort" + expectedV8SmartTurnNames,
             actualNames,
         )
 

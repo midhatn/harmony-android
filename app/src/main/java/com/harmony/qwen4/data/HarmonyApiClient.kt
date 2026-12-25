@@ -427,6 +427,10 @@ class HarmonyApiClient {
         priorityHeader: String? = null,
         toolsJson: JSONArray? = null,
         stopSequences: List<String> = emptyList(),
+        v8ReflexFastpath: Boolean? = null,
+        v8AutoEffort: Boolean? = null,
+        v8NoiseGate: Boolean? = null,
+        v8UseNotes: Boolean? = null,
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -461,6 +465,12 @@ class HarmonyApiClient {
                 .applyAuth(endpoint.apiKey)
             if (!priorityHeader.isNullOrBlank()) {
                 reqBuilder.header(HEADER_HARMONY_PRIORITY, priorityHeader.trim())
+            }
+            if (endpoint.mode == EndpointMode.LOCAL_NPU) {
+                v8ReflexFastpath?.let { reqBuilder.header(HEADER_HARMONY_V8_REFLEX, if (it) "1" else "0") }
+                v8AutoEffort?.let { reqBuilder.header(HEADER_HARMONY_AUTO_EFFORT, if (it) "1" else "0") }
+                v8NoiseGate?.let { reqBuilder.header(HEADER_HARMONY_NOISE_GATE, if (it) "1" else "0") }
+                v8UseNotes?.let { reqBuilder.header(HEADER_HARMONY_USE_NOTES, if (it) "1" else "0") }
             }
             val req = reqBuilder
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
@@ -815,6 +825,10 @@ class HarmonyApiClient {
         const val HEADER_HARMONY_DISPATCH = "X-Harmony-Dispatch"
         const val HEADER_HARMONY_ENGINE_EPOCH = "X-Harmony-Engine-Epoch"
         const val HEADER_HARMONY_PRIORITY = "X-Harmony-Priority"
+        const val HEADER_HARMONY_V8_REFLEX = "X-Harmony-V8-Reflex"
+        const val HEADER_HARMONY_AUTO_EFFORT = "X-Harmony-Auto-Effort"
+        const val HEADER_HARMONY_NOISE_GATE = "X-Harmony-Noise-Gate"
+        const val HEADER_HARMONY_USE_NOTES = "X-Harmony-Use-Notes"
         const val DISPATCH_NOT_DISPATCHED = "not-dispatched"
 
         /**

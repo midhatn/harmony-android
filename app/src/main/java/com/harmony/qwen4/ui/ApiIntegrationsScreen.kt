@@ -1094,6 +1094,45 @@ fun DeveloperOptionsScreen(
                             }
                         }
 
+                        // V8 Supertonic-3 Flow-Matching Steps (5 Fast default vs 8 HQ studio)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.devSupertonic3StepsTitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = strings.devSupertonic3StepsSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(
+                                    HarmonyPreferences.DEFAULT_SUPERTONIC3_STEPS to strings.devSupertonic3Fast5Label,
+                                    HarmonyPreferences.HQ_SUPERTONIC3_STEPS to strings.devSupertonic3Hq8Label,
+                                ).forEach { (stepsVal, label) ->
+                                    FilterChip(
+                                        selected = state.supertonic3Steps == stepsVal,
+                                        onClick = {
+                                            vm.setSupertonic3Steps(stepsVal)
+                                            onToast(label)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = label,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
                         // 6 Built-In Synthetic Voices (Audar-TTS-V1-Flash: demo_male_1..3, demo_female_1..3)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
@@ -1489,6 +1528,14 @@ fun DeveloperOptionsScreen(
                                 Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(strings.memoryAddBtn)
+                            }
+                            OutlinedButton(
+                                onClick = { vm.openUserNotesSheet() },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.userNotesOpenBtn)
                             }
                             OutlinedButton(
                                 onClick = {
@@ -2800,6 +2847,146 @@ fun DeveloperOptionsScreen(
                                 }
                                 Switch(
                                     checked = state.draftTreeEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            // Harmony v4.0.0 (V8) Engine Intelligence & Fastpath Controls
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = strings.devV8SectionTitle,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = strings.devV8SectionSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.v8ReflexFastpathEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setV8ReflexFastpathEnabled(enabled)
+                                            onToast("${strings.devV8ReflexFastpathTitle}: ${if (enabled) "ON" else "OFF"}")
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = strings.devV8ReflexFastpathTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.devV8ReflexFastpathSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.v8ReflexFastpathEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.v8AutoEffortEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setV8AutoEffortEnabled(enabled)
+                                            onToast("${strings.devV8AutoEffortTitle}: ${if (enabled) "ON" else "OFF"}")
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = strings.devV8AutoEffortTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.devV8AutoEffortSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.v8AutoEffortEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.v8NoiseGateEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setV8NoiseGateEnabled(enabled)
+                                            onToast("${strings.devV8NoiseGateTitle}: ${if (enabled) "ON" else "OFF"}")
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = strings.devV8NoiseGateTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.devV8NoiseGateSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.v8NoiseGateEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.v8NotesDbEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setV8NotesDbEnabled(enabled)
+                                            onToast("${strings.devV8NotesDbTitle}: ${if (enabled) "ON" else "OFF"}")
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = strings.devV8NotesDbTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.devV8NotesDbSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.v8NotesDbEnabled,
                                     onCheckedChange = null,
                                 )
                             }

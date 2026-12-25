@@ -153,3 +153,51 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
                rhythmic Arabic poetry TTS phrasing, and the local offline
                `verify_arabic_meter` tool. Zero external poem corpus or noncommercial
                dataset content is bundled or referenced.
+
+11. V8 Vision-Language Arabic & Mushaf OCR (`Q4VLOCR` / `Q4VO` Container Support)
+   - Nuqta-Arabic-OCR-0.8B (`ieasybooks-org` / Nuqta Contributors)
+     * License:  Apache License, Version 2.0
+     * Role:     Optional on-device `Q4VO` vision-language Arabic & Uthmani Mushaf
+                 OCR pack supporting 15-line vertical strip-tiling (`height > 1.35 * width`),
+                 preserving full Uthmani Harakat, Dagger Alif (`U+0670`), Alif Wasla
+                 (`U+0671`), and Hafs Waqf marks (`U+06D6..U+06DC`) via `libharmony_ocr_engine.so`.
+   - OvisOCR3 (AIDC-AI — Apache License, Version 2.0)
+     * Role:     Optional on-device `Q4VO` document OCR compatibility via `libharmony_ocr_engine.so`.
+
+12. V8 Full-Duplex Semantic Turn Detection (`pipecat-ai/smart-turn-v3`)
+   - Smart Turn v3 (`pipecat-ai/smart-turn-v3`)
+   - Copyright (c) Daily / Pipecat Contributors
+   - License:  BSD 2-Clause License
+   - Source:   https://github.com/pipecat-ai/smart-turn
+   - Role:     Optional on-device semantic end-of-turn detector (`Q4ST` pure-C11 container
+               exposed via `nativeSmartTurnLoad` / `nativeSmartTurnPredict` / `nativeSmartTurnUnload`
+               in `libharmony_audio_engine.so`) preventing premature mid-thought cut-offs during
+               Full-Duplex Voice conversations.
+   - BSD 2-Clause Notice: Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the copyright notice, list of conditions, and
+     disclaimer of the BSD 2-Clause License are retained.
+
+13. V8 Optional 44.1 kHz Flow-Matching TTS (`Supertone/supertonic-3`)
+   - Supertonic-3 (`Supertone/supertonic-3`)
+   - Copyright (c) Supertone Inc.
+   - License:  BigScience Open RAIL-M 1.0 License (including Attachment A Use-Based Restrictions)
+   - Source:   https://huggingface.co/Supertone/supertonic-3
+   - Role:     Optional on-device `Q4AU` (`model_kind = 5`, `44.1 kHz`, 5-step Fast / 8-step HQ)
+               flow-matching speech synthesis supported via `libharmony_audio_engine.so`.
+   - BigScience Open RAIL-M 1.0 Attachment A Notice:
+     Harmony is an independent open-source project and is NOT affiliated with, sponsored by, or
+     endorsed by Supertone Inc. Any optional use, execution, or redistribution of `Supertone/supertonic-3`
+     weights or quantized `.q4aud` derivatives remains subject to the BigScience Open RAIL-M 1.0
+     License and its Attachment A Use-Based Restrictions, which strictly prohibit using the model
+     or its outputs: (a) in violation of applicable national, federal, state, local, or international
+     laws or regulations; (b) for the purpose of exploiting, harming, or attempting to exploit or
+     harm minors; (c) to generate or disseminate verifiably false information or content with the
+     purpose of harming others; (d) to generate or disseminate personally identifiable information
+     that can be used to harm an individual; (e) to defame, disparage, or otherwise harass others;
+     (f) for fully automated decision making that adversely impacts an individual's legal rights or
+     creates or modifies a binding enforceable obligation; (g) for any use intended to or having
+     the effect of discriminating against or harming individuals or groups based on protected
+     characteristics; (h) to exploit vulnerabilities of specific groups based on age, social,
+     physical, or mental characteristics; (i) for any use intended to discriminate based on legally
+     protected categories; or (j) to provide medical advice or interpret medical results. Downstream
+     redistribution of Supertonic-3 weights or derivatives MUST retain these Attachment A restrictions.

@@ -375,6 +375,93 @@ class WaraqaOcrSessionManager(
         }
     }
 
+    /**
+     * Recognizes a page via V8 `Q4VLOCR` (`Nuqta-Arabic-OCR-0.8B` / `OvisOCR3`) when the file
+     * header starts with `Q4VO`, automatically enabling 15-line Mushaf vertical strip-tiling
+     * (`height > 1.35 * width` or [forceTile] = `true`) and falling back cleanly to legacy
+     * `.q4ocr` when a legacy container is passed.
+     */
+    fun recognizeAutoFormatRgba(
+        modelPath: String,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        autoOrient: Boolean = true,
+        dspLibDir: String? = null,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+        forceTile: Boolean = false,
+        verifyCrc32: Boolean = false,
+    ): WaraqaPageResult {
+        if (!isValidRgbaBuffer(width, height, rgbaBytes.size)) {
+            return WaraqaPageResult(
+                text = "",
+                available = backend.isAvailable,
+                error = "Invalid RGBA image buffer (${width}x$height, bytes=${rgbaBytes.size})",
+            )
+        }
+        val format = WaraqaNativeBridge.detectContainerFormat(File(modelPath))
+        if (format == OcrContainerFormat.LEGACY_Q4OCR) {
+            return recognizePageRgba(
+                modelPath = modelPath,
+                rgbaBytes = rgbaBytes,
+                width = width,
+                height = height,
+                autoOrient = autoOrient,
+                dspLibDir = dspLibDir,
+            )
+        }
+        if (format != OcrContainerFormat.Q4VLOCR) {
+            return WaraqaPageResult(
+                text = "",
+                available = backend.isAvailable,
+                error = "Unsupported OCR container magic for $modelPath",
+            )
+        }
+        if (!backend.isAvailable) {
+            return WaraqaPageResult(
+                text = "",
+                available = false,
+                error = formatUnavailableMessage(backend.unavailableReason),
+            )
+        }
+        return synchronized(lock) {
+            val handle = try {
+                backend.vlocrOpen(modelPath, numThreads.coerceIn(1, 8), verifyCrc32)
+            } catch (t: Throwable) {
+                return@synchronized WaraqaPageResult(
+                    text = "",
+                    available = false,
+                    error = "Q4VLOCR open failed: ${t.message ?: t.javaClass.simpleName}",
+                )
+            }
+            if (handle <= 0L) {
+                return@synchronized WaraqaPageResult(
+                    text = "",
+                    available = false,
+                    error = "nativeVlocrOpen returned null handle for $modelPath",
+                )
+            }
+            try {
+                val useTiled = forceTile || WaraqaNativeBridge.shouldAutoTileMushaf(width, height)
+                val rawJson = if (useTiled) {
+                    backend.vlocrRecognizeTiledRgba(handle, rgbaBytes, width, height, maxTokens, maxStrips)
+                } else {
+                    backend.vlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
+                }
+                WaraqaNativeBridge.parseRecognitionJson(rawJson)
+            } catch (t: Throwable) {
+                WaraqaPageResult(
+                    text = "",
+                    available = true,
+                    error = "Q4VLOCR recognition error: ${t.message ?: t.javaClass.simpleName}",
+                )
+            } finally {
+                runCatching { backend.vlocrClose(handle) }
+            }
+        }
+    }
+
     fun close() {
         synchronized(lock) {
             if (nativeHandle != 0L) {
@@ -679,6 +766,89 @@ object WaraqaOcrService {
     fun isAvailable(context: Context): Boolean {
         if (!WaraqaNativeBridge.isNativeAvailable) return false
         return resolveActiveModelFile(context).first != null
+    }
+
+    /**
+     * Locates an installed V8 `Q4VO` (`Nuqta-Arabic-OCR-0.8B` / `OvisOCR3`) `.q4vlocr` pack under
+     * `noBackupFilesDir/models/` or `noBackupFilesDir/models/ocr/` (strictly verified via `Q4VO`
+     * magic header; returns `null` if no valid VLOCR model is installed).
+     */
+    fun findInstalledVlocrModel(context: Context): File? =
+        findInstalledVlocrModelInDir(File(context.noBackupFilesDir, "models"))
+
+    fun findInstalledVlocrModelInDir(modelsRootDir: File): File? {
+        val searchDirs = listOf(File(modelsRootDir, "ocr"), modelsRootDir)
+        val priorityNames = listOf(
+            "nuqta_arabic_ocr_08b_q4.q4vlocr",
+            "nuqta_arabic_ocr_08b_q8.q4vlocr",
+            "nuqta_08b.q4vlocr",
+            "ovis_ocr3_q4.q4vlocr",
+            "ovis_ocr3.q4vlocr",
+        )
+        for (dir in searchDirs) {
+            if (!dir.isDirectory) continue
+            for (name in priorityNames) {
+                val candidate = File(dir, name)
+                if (candidate.isFile && WaraqaNativeBridge.detectContainerFormat(candidate) == OcrContainerFormat.Q4VLOCR) {
+                    return candidate
+                }
+            }
+            val anyVlocr = dir.listFiles { f ->
+                f.isFile && (f.name.endsWith(".q4vlocr", ignoreCase = true) || f.name.endsWith(".q4vo", ignoreCase = true))
+            }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
+            for (candidate in anyVlocr) {
+                if (WaraqaNativeBridge.detectContainerFormat(candidate) == OcrContainerFormat.Q4VLOCR) {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Runs V8 `Q4VLOCR` (`Nuqta-0.8B` / `OvisOCR3`) on a [Bitmap], automatically applying 15-line
+     * Mushaf vertical strip-tiling when [forceTile] is true or `height > 1.35 * width`.
+     */
+    suspend fun recognizeVlocrBitmap(
+        context: Context,
+        bitmap: Bitmap,
+        vlocrModelFile: File? = findInstalledVlocrModel(context),
+        forceTile: Boolean = false,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+    ): WaraqaPageResult = withContext(Dispatchers.Default) {
+        if (!WaraqaNativeBridge.isNativeAvailable) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = false,
+                error = WaraqaNativeBridge.loadError.ifBlank { WaraqaNativeBridge.UNSUPPORTED_ISA_MESSAGE },
+            )
+        }
+        if (vlocrModelFile == null || !vlocrModelFile.isFile) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = false,
+                error = "Q4VLOCR model not installed",
+            )
+        }
+        val rgba = try {
+            bitmapToRgbaBytes(bitmap)
+        } catch (t: Throwable) {
+            return@withContext WaraqaPageResult(
+                text = "",
+                available = true,
+                error = "Could not extract RGBA pixels: ${t.message ?: t.javaClass.simpleName}",
+            )
+        }
+        session.recognizeAutoFormatRgba(
+            modelPath = vlocrModelFile.absolutePath,
+            rgbaBytes = rgba,
+            width = bitmap.width,
+            height = bitmap.height,
+            maxTokens = maxTokens,
+            maxStrips = maxStrips,
+            forceTile = forceTile,
+        )
     }
 
     /**

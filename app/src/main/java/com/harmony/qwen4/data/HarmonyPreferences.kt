@@ -253,6 +253,28 @@ class HarmonyPreferences(context: Context) {
             ?: TtsVoiceQualityMode.CONVERSATIONAL_10.wire
         set(value) = prefs.edit().putString(KEY_TTS_VOICE_QUALITY_MODE, value).apply()
 
+    // V8 Supertonic-3 (model_kind=5, 44.1 kHz) steps: 5 (Fast default) vs 8 (High Quality in DevOps)
+    var supertonic3Steps: Int
+        get() = clampSupertonic3Steps(prefs.getInt(KEY_SUPERTONIC3_STEPS, DEFAULT_SUPERTONIC3_STEPS))
+        set(value) = prefs.edit().putInt(KEY_SUPERTONIC3_STEPS, clampSupertonic3Steps(value)).apply()
+
+    // V8 Engine Intelligence & Fastpath knobs (all toggleable cleanly inside Developer Options)
+    var v8ReflexFastpathEnabled: Boolean
+        get() = prefs.getBoolean(KEY_V8_REFLEX_FASTPATH, DEFAULT_V8_REFLEX_FASTPATH)
+        set(value) = prefs.edit().putBoolean(KEY_V8_REFLEX_FASTPATH, value).apply()
+
+    var v8AutoEffortEnabled: Boolean
+        get() = prefs.getBoolean(KEY_V8_AUTO_EFFORT, DEFAULT_V8_AUTO_EFFORT)
+        set(value) = prefs.edit().putBoolean(KEY_V8_AUTO_EFFORT, value).apply()
+
+    var v8NoiseGateEnabled: Boolean
+        get() = prefs.getBoolean(KEY_V8_NOISE_GATE, DEFAULT_V8_NOISE_GATE)
+        set(value) = prefs.edit().putBoolean(KEY_V8_NOISE_GATE, value).apply()
+
+    var v8NotesDbEnabled: Boolean
+        get() = prefs.getBoolean(KEY_V8_NOTES_DB, DEFAULT_V8_NOTES_DB)
+        set(value) = prefs.edit().putBoolean(KEY_V8_NOTES_DB, value).apply()
+
     var fullDuplexMicConsentAccepted: Boolean
         get() = prefs.getBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
         set(value) = prefs.edit().putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, value).apply()
@@ -494,6 +516,29 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER = true
         const val DEFAULT_MING_PROMPT_ENHANCE = true
         const val DEFAULT_IMAGE_TRANSPARENT_RGBA = false
+        const val DEFAULT_SUPERTONIC3_STEPS = 5
+        const val HQ_SUPERTONIC3_STEPS = 8
+        const val DEFAULT_V8_REFLEX_FASTPATH = true
+        const val DEFAULT_V8_AUTO_EFFORT = true
+        const val DEFAULT_V8_NOISE_GATE = true
+        const val DEFAULT_V8_NOTES_DB = true
+
+        fun clampSupertonic3Steps(steps: Int): Int =
+            if (steps >= HQ_SUPERTONIC3_STEPS) HQ_SUPERTONIC3_STEPS else DEFAULT_SUPERTONIC3_STEPS
+
+        /**
+         * Resolves effective V8 Auto-Effort enablement: ON when user selected `"auto"` effort OR
+         * explicitly enabled Auto-Effort in Developer Options (unless reasoning is explicitly `"off"`).
+         */
+        fun resolveEffectiveV8AutoEffort(
+            reasoningEffort: String,
+            prefAutoEffortEnabled: Boolean,
+        ): Boolean {
+            val norm = reasoningEffort.trim().lowercase(java.util.Locale.ROOT)
+            if (norm == "auto") return true
+            if (norm == "off" || norm == "none") return false
+            return prefAutoEffortEnabled
+        }
 
         fun clampTavilySearchDepth(raw: String): String =
             if (raw.trim().equals("advanced", ignoreCase = true)) "advanced" else DEFAULT_TAVILY_SEARCH_DEPTH
@@ -625,6 +670,11 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_NEURAL_VOICE_TTS_ENABLED = "neural_voice_tts_enabled"
         private const val KEY_TTS_VOICE_QUALITY_MODE = "tts_voice_quality_mode"
+        private const val KEY_SUPERTONIC3_STEPS = "v8_supertonic3_steps"
+        private const val KEY_V8_REFLEX_FASTPATH = "v8_reflex_fastpath_enabled"
+        private const val KEY_V8_AUTO_EFFORT = "v8_auto_effort_enabled"
+        private const val KEY_V8_NOISE_GATE = "v8_noise_gate_enabled"
+        private const val KEY_V8_NOTES_DB = "v8_notes_db_enabled"
         private const val KEY_FULL_DUPLEX_MIC_CONSENT = "full_duplex_mic_consent_accepted"
         private const val KEY_AUDIO_NOTE_VERBATIM_MODE = "audio_note_verbatim_mode"
         private const val KEY_NEURAL_VOICE_PRESET = "neural_voice_preset"

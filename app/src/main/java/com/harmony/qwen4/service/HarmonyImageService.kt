@@ -471,12 +471,11 @@ class HarmonyImageService : Service() {
         const val KEY_STEP = "step"
 
         /**
-         * Forward-compatible `:image` runtime environment variables (zero JNI ABI breaks).
-         *
-         * Scope note: `ENGINE_VERSION.json` in `harmony-android` is currently pinned to `v3.0.1`
-         * (`9c089387`), whose `src_img/q4_img_jni.c` does not yet read these env vars directly.
-         * Exporting them in `:image` before JNI invocation establishes the Android contract ready
-         * for the `v3.0.2` native `.so` sync (`q4_img_jni.c` `getenv` wiring).
+         * Live `:image` runtime environment variables consumed directly by merged engine `12e92ed`
+         * (`#198`, `src_img/q4_img_jni.c:q4_img_gen_req_apply_env_overrides`, zero JNI ABI breaks).
+         * On `8 GB` RAM tier phones (`6,144 .. < 10,000 MiB`), automatically passes
+         * `HARMONY_IMG_DIT_CACHE_MB=-1` so Image Studio stays at `~138 MiB` VmHWM / `~1.37 GiB`
+         * total system drop with Adreno OpenCL `WanVAE` enabled.
          */
         const val ENV_IMG_DIT_CACHE_MB = "HARMONY_IMG_DIT_CACHE_MB"
         const val ENV_IMG_DISABLE_GPU_VAE = "HARMONY_IMG_DISABLE_GPU_VAE"

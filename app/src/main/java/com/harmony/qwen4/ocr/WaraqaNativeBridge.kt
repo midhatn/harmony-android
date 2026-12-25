@@ -36,6 +36,9 @@ data class WaraqaPageResult(
     val rotationDegrees: Int = 0,
     val available: Boolean = true,
     val error: String = "",
+    val tileCount: Int = 0,
+    val family: String = "",
+    val isVlocr: Boolean = false,
 ) {
     val isSuccess: Boolean
         get() = available && error.isBlank()
@@ -43,6 +46,36 @@ data class WaraqaPageResult(
     val meanConfidence: Float
         get() = if (lines.isEmpty()) 0f else lines.map { it.confidence }.average().toFloat()
 }
+
+/**
+ * Detected on-device OCR weight container format (`Q4VO` = V8 `Q4VLOCR` such as
+ * `Nuqta-Arabic-OCR-0.8B` / `OvisOCR3`, `Q4OCR` = legacy `Waraqa v1` / `Turath H=96`).
+ */
+enum class OcrContainerFormat(val magic: String) {
+    Q4VLOCR("Q4VO"),
+    LEGACY_Q4OCR("Q4OCR"),
+    UNKNOWN(""),
+}
+
+/**
+ * Structured capabilities parsed from `WaraqaNativeBridge.nativeVlocrCapabilities(handle)`.
+ */
+@Immutable
+data class VlocrCapabilities(
+    val engine: String = "q4vlocr",
+    val version: Int = 1,
+    val containerMagic: String = "Q4VO",
+    val legacyMagic: String = "Q4OCR001",
+    val autoDispatch: Boolean = false,
+    val mushafStripTiling: Boolean = false,
+    val autoTileAspectRatio: Float = WaraqaNativeBridge.MUSHAF_AUTO_TILE_ASPECT_RATIO,
+    val uthmaniNfcPreserve: Boolean = false,
+    val loaded: Boolean = false,
+    val family: String = "",
+    val arch: String = "",
+    val cpuBackend: String = "",
+    val error: String = "",
+)
 
 @Immutable
 data class WaraqaDocumentPage(
@@ -128,6 +161,31 @@ interface WaraqaOcrBackend {
     ): Int = WaraqaNativeBridge.RC_UNSUPPORTED_SYMBOL
 
     fun destroy(handle: Long)
+
+    // Additive V8 Q4VLOCR (Nuqta-Arabic-OCR-0.8B / OvisOCR3 / 15-line Mushaf strip-tiling) hooks
+    fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean = false): Long = 0L
+
+    fun vlocrRecognizeRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+    ): String = """{"text":"","lines":[],"blocks":[],"elapsed_ms":0.0,"backend":"q4vlocr","error":"vlocr unavailable"}"""
+
+    fun vlocrRecognizeTiledRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+    ): String = vlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
+
+    fun vlocrClose(handle: Long) {}
+
+    fun vlocrCapabilities(handle: Long = 0L): String =
+        """{"engine":"q4vlocr","loaded":false,"mushaf_strip_tiling":false}"""
 }
 
 /**
@@ -142,6 +200,17 @@ interface WaraqaOcrBackend {
 object WaraqaNativeBridge {
 
     const val NATIVE_LIB_NAME = "harmony_ocr_engine"
+    const val LEGACY_OCR_JNI_EXPORT_COUNT: Int = 7
+    const val ADDITIVE_VLOCR_JNI_EXPORT_COUNT: Int = 5
+    const val TOTAL_OCR_JNI_EXPORT_COUNT: Int =
+        LEGACY_OCR_JNI_EXPORT_COUNT + ADDITIVE_VLOCR_JNI_EXPORT_COUNT
+    const val Q4VLOCR_MAGIC: String = "Q4VO"
+    const val Q4OCR_LEGACY_MAGIC_PREFIX: String = "Q4OCR"
+    const val MUSHAF_AUTO_TILE_ASPECT_RATIO: Float = 1.35f
+    const val DEFAULT_VLOCR_MAX_TOKENS: Int = 2048
+    const val DEFAULT_VLOCR_MAX_STRIPS: Int = 8
+    const val MAX_VLOCR_TOKENS: Int = 32_768
+    const val MAX_VLOCR_STRIPS: Int = 32
     const val RC_OK: Int = 0
     const val RC_NOT_LOADED: Int = -1001
     const val RC_UNSUPPORTED_SYMBOL: Int = -1002
@@ -303,6 +372,243 @@ object WaraqaNativeBridge {
     external fun nativeDestroy(handle: Long)
 
     /**
+     * Additive V8 `Q4VLOCR` JNI export #1 (`src_ocr/harmony_ocr_jni.c`): opens a `Q4VO` container
+     * (`Nuqta-Arabic-OCR-0.8B` / `OvisOCR3`) with optional per-tensor CRC32 verification.
+     */
+    @JvmStatic
+    external fun nativeVlocrOpen(
+        q4vlocrPath: String,
+        numThreads: Int,
+        verifyCrc32: Boolean,
+    ): Long
+
+    /**
+     * Additive V8 `Q4VLOCR` JNI export #2 (`src_ocr/harmony_ocr_jni.c`): single-pass RGBA
+     * vision-language OCR preserving full Uthmani Harakat, Dagger Alif, Alif Wasla, and Waqf marks.
+     */
+    @JvmStatic
+    external fun nativeVlocrRecognizeRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int,
+    ): String
+
+    /**
+     * Additive V8 `Q4VLOCR` JNI export #3 (`src_ocr/harmony_ocr_jni.c`): 15-line Mushaf vertical
+     * strip-tiled RGBA recognition preserving tiny stacked diacritics & Waqf marks at full DPI.
+     */
+    @JvmStatic
+    external fun nativeVlocrRecognizeTiledRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int,
+        maxStrips: Int,
+    ): String
+
+    /**
+     * Additive V8 `Q4VLOCR` JNI export #4 (`src_ocr/harmony_ocr_jni.c`): releases a `Q4VLOCR` handle.
+     */
+    @JvmStatic
+    external fun nativeVlocrClose(handle: Long)
+
+    /**
+     * Additive V8 `Q4VLOCR` JNI export #5 (`src_ocr/harmony_ocr_jni.c`): returns UTF-8 JSON
+     * describing `Q4VLOCR` engine/model capabilities (accepts `handle = 0L` for static probe).
+     */
+    @JvmStatic
+    external fun nativeVlocrCapabilities(handle: Long): String
+
+    /**
+     * Exact integer-arithmetic parity with `src_ocr/q4_vlocr.c:q4_vlocr_should_auto_tile`:
+     * returns `true` for tall 15-line Mushaf / portrait manuscript pages (`height > 1.35 * width`).
+     */
+    fun shouldAutoTileMushaf(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        return height.toLong() * 100L > width.toLong() * 135L
+    }
+
+    /**
+     * Detects `Q4VO` (`Nuqta-Arabic-OCR-0.8B` / `OvisOCR3`) vs legacy `Q4OCR001` (`.q4ocr`)
+     * container magic directly from leading file bytes, rejecting ELF executables fail-closed.
+     */
+    fun detectContainerFormat(headBytes: ByteArray, length: Int = headBytes.size): OcrContainerFormat {
+        val len = minOf(length, headBytes.size)
+        if (len < 4) return OcrContainerFormat.UNKNOWN
+        if (WaraqaAssetExtractor.isElfHeader(headBytes, len)) return OcrContainerFormat.UNKNOWN
+        if (headBytes[0] == 'Q'.code.toByte() &&
+            headBytes[1] == '4'.code.toByte() &&
+            headBytes[2] == 'V'.code.toByte() &&
+            headBytes[3] == 'O'.code.toByte()
+        ) {
+            return OcrContainerFormat.Q4VLOCR
+        }
+        if (WaraqaAssetExtractor.hasQ4OcrMagic(headBytes, len)) {
+            return OcrContainerFormat.LEGACY_Q4OCR
+        }
+        return OcrContainerFormat.UNKNOWN
+    }
+
+    fun detectContainerFormat(file: File): OcrContainerFormat {
+        if (!file.isFile || file.length() < 4L) return OcrContainerFormat.UNKNOWN
+        return runCatching {
+            val head = ByteArray(8)
+            val read = file.inputStream().use { it.read(head) }
+            detectContainerFormat(head, read)
+        }.getOrDefault(OcrContainerFormat.UNKNOWN)
+    }
+
+    fun safeVlocrOpen(
+        q4vlocrPath: String,
+        numThreads: Int = 4,
+        verifyCrc32: Boolean = false,
+    ): Long {
+        if (!isNativeAvailable || q4vlocrPath.isBlank()) return 0L
+        return try {
+            nativeVlocrOpen(q4vlocrPath, numThreads.coerceIn(1, 8), verifyCrc32)
+        } catch (_: UnsatisfiedLinkError) {
+            0L
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    fun safeVlocrRecognizeRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int = DEFAULT_VLOCR_MAX_TOKENS,
+    ): String {
+        if (!isNativeAvailable) {
+            return """{"text":"","lines":[],"blocks":[],"elapsed_ms":0.0,"backend":"q4vlocr","error":"native ocr library unavailable"}"""
+        }
+        if (handle <= 0L || !WaraqaOcrSessionManager.isValidRgbaBuffer(width, height, rgbaBytes.size)) {
+            return """{"text":"","lines":[],"blocks":[],"elapsed_ms":0.0,"backend":"q4vlocr","error":"invalid vlocr arguments"}"""
+        }
+        val clampedTokens = maxTokens.coerceIn(0, MAX_VLOCR_TOKENS)
+        return try {
+            nativeVlocrRecognizeRgba(handle, rgbaBytes, width, height, clampedTokens)
+        } catch (_: UnsatisfiedLinkError) {
+            """{"text":"","lines":[],"blocks":[],"elapsed_ms":0.0,"backend":"q4vlocr","error":"nativeVlocrRecognizeRgba unsupported"}"""
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("text", "")
+                put("lines", JSONArray())
+                put("blocks", JSONArray())
+                put("elapsed_ms", 0.0)
+                put("backend", "q4vlocr")
+                put("error", t.message ?: t.javaClass.simpleName)
+            }.toString()
+        }
+    }
+
+    fun safeVlocrRecognizeTiledRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int = DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = DEFAULT_VLOCR_MAX_STRIPS,
+    ): String {
+        if (!isNativeAvailable) {
+            return """{"text":"","lines":[],"blocks":[],"elapsed_ms":0.0,"backend":"q4vlocr","error":"native ocr library unavailable"}"""
+        }
+        if (handle <= 0L || !WaraqaOcrSessionManager.isValidRgbaBuffer(width, height, rgbaBytes.size)) {
+            return """{"text":"","lines":[],"blocks":[],"elapsed_ms":0.0,"backend":"q4vlocr","error":"invalid vlocr tiled arguments"}"""
+        }
+        val clampedTokens = maxTokens.coerceIn(0, MAX_VLOCR_TOKENS)
+        val clampedStrips = maxStrips.coerceIn(0, MAX_VLOCR_STRIPS)
+        return try {
+            nativeVlocrRecognizeTiledRgba(handle, rgbaBytes, width, height, clampedTokens, clampedStrips)
+        } catch (_: UnsatisfiedLinkError) {
+            safeVlocrRecognizeRgba(handle, rgbaBytes, width, height, clampedTokens)
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("text", "")
+                put("lines", JSONArray())
+                put("blocks", JSONArray())
+                put("elapsed_ms", 0.0)
+                put("backend", "q4vlocr")
+                put("error", t.message ?: t.javaClass.simpleName)
+            }.toString()
+        }
+    }
+
+    /**
+     * Automatically selects tiled 15-line Mushaf strip recognition when [forceTile] is `true`
+     * or `height > 1.35 * width`, otherwise runs single-pass `nativeVlocrRecognizeRgba`.
+     */
+    fun safeVlocrRecognizeAutoRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int = DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = DEFAULT_VLOCR_MAX_STRIPS,
+        forceTile: Boolean = false,
+    ): String = if (forceTile || shouldAutoTileMushaf(width, height)) {
+        safeVlocrRecognizeTiledRgba(handle, rgbaBytes, width, height, maxTokens, maxStrips)
+    } else {
+        safeVlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
+    }
+
+    fun safeVlocrClose(handle: Long) {
+        if (!isNativeAvailable || handle <= 0L) return
+        try {
+            nativeVlocrClose(handle)
+        } catch (_: Throwable) {
+            // Safe teardown
+        }
+    }
+
+    fun safeVlocrCapabilities(handle: Long = 0L): String {
+        if (!isNativeAvailable) {
+            return """{"engine":"q4vlocr","loaded":false,"mushaf_strip_tiling":false,"error":"native ocr library unavailable"}"""
+        }
+        return try {
+            nativeVlocrCapabilities(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            """{"engine":"q4vlocr","loaded":false,"mushaf_strip_tiling":false,"error":"nativeVlocrCapabilities unsupported"}"""
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("engine", "q4vlocr")
+                put("loaded", false)
+                put("error", t.message ?: t.javaClass.simpleName)
+            }.toString()
+        }
+    }
+
+    fun parseVlocrCapabilitiesJson(rawJson: String): VlocrCapabilities {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return VlocrCapabilities(error = "Empty VLOCR capabilities JSON")
+        return try {
+            val obj = JSONObject(trimmed)
+            val ratio = obj.optDouble("auto_tile_aspect_ratio", MUSHAF_AUTO_TILE_ASPECT_RATIO.toDouble())
+            VlocrCapabilities(
+                engine = obj.optString("engine", "q4vlocr"),
+                version = obj.optInt("version", 1),
+                containerMagic = obj.optString("container_magic", Q4VLOCR_MAGIC),
+                legacyMagic = obj.optString("legacy_magic", "Q4OCR001"),
+                autoDispatch = obj.optBoolean("auto_dispatch", false),
+                mushafStripTiling = obj.optBoolean("mushaf_strip_tiling", false),
+                autoTileAspectRatio = if (ratio.isFinite() && ratio > 0.0) ratio.toFloat() else MUSHAF_AUTO_TILE_ASPECT_RATIO,
+                uthmaniNfcPreserve = obj.optBoolean("uthmani_nfc_preserve", false),
+                loaded = obj.optBoolean("loaded", false),
+                family = obj.optString("family", "").trim(),
+                arch = obj.optString("arch", "").trim(),
+                cpuBackend = obj.optString("cpu_backend", "").trim(),
+                error = obj.optString("error", "").trim(),
+            )
+        } catch (t: Throwable) {
+            VlocrCapabilities(error = "Invalid VLOCR capabilities JSON: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /**
      * `UnsatisfiedLinkError`-safe wrapper for [nativeExportSearchablePdf] (`waraqa#26`) so builds
      * running prior to final `.so` staging fail closed with [RC_UNSUPPORTED_SYMBOL] and zero crashes.
      */
@@ -396,6 +702,11 @@ object WaraqaNativeBridge {
             val elapsed = sanitizeNonNegativeDouble(root.optDouble("elapsed_ms", 0.0))
             val backend = root.optString("backend", "").trim()
             val rotation = root.optInt("rotation", 0)
+            val tileCount = root.optInt("tile_count", root.optInt("n_strips", 0)).coerceAtLeast(0)
+            val family = root.optString("family", "").trim()
+            val isVlocr = backend.contains("vlocr", ignoreCase = true) ||
+                family.isNotBlank() ||
+                root.optString("container", "").equals(Q4VLOCR_MAGIC, ignoreCase = true)
             WaraqaPageResult(
                 text = rawText.trim(),
                 lines = parsedLines,
@@ -404,6 +715,9 @@ object WaraqaNativeBridge {
                 rotationDegrees = rotation,
                 available = true,
                 error = "",
+                tileCount = tileCount,
+                family = family,
+                isVlocr = isVlocr,
             )
         } catch (t: Throwable) {
             WaraqaPageResult(
@@ -485,4 +799,35 @@ object NativeWaraqaOcrBackend : WaraqaOcrBackend {
         if (!isAvailable || handle == 0L) return
         WaraqaNativeBridge.nativeDestroy(handle)
     }
+
+    override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long =
+        WaraqaNativeBridge.safeVlocrOpen(q4vlocrPath, numThreads, verifyCrc32)
+
+    override fun vlocrRecognizeRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int,
+    ): String = WaraqaNativeBridge.safeVlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
+
+    override fun vlocrRecognizeTiledRgba(
+        handle: Long,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxTokens: Int,
+        maxStrips: Int,
+    ): String = WaraqaNativeBridge.safeVlocrRecognizeTiledRgba(
+        handle = handle,
+        rgbaBytes = rgbaBytes,
+        width = width,
+        height = height,
+        maxTokens = maxTokens,
+        maxStrips = maxStrips,
+    )
+
+    override fun vlocrClose(handle: Long) = WaraqaNativeBridge.safeVlocrClose(handle)
+
+    override fun vlocrCapabilities(handle: Long): String = WaraqaNativeBridge.safeVlocrCapabilities(handle)
 }
