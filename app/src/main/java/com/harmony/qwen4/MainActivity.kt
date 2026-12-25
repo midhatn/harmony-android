@@ -95,6 +95,10 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    // TRIM_MEMORY_RUNNING_* levels are deprecated since API 34 (only UI_HIDDEN/BACKGROUND are
+    // delivered there), but minSdk 31-33 devices still send them, so keep the >= RUNNING_MODERATE
+    // threshold for those devices; on API 34+ it is equivalent to reacting to every delivered level.
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {

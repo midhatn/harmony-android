@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -58,10 +59,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -112,7 +112,7 @@ fun McpServersSettingsSection(
     val context = LocalContext.current
     val mcp = strings.mcp
     val aw = strings.audioWorkflow
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     var selectedPresetKind by remember { mutableStateOf(McpDevicePresetKind.PC) }
     var pcHostInput by rememberSaveable { mutableStateOf("127.0.0.1") }
     var pcUseHttps by rememberSaveable { mutableStateOf(false) }
@@ -524,7 +524,7 @@ fun McpServersSettingsSection(
                                 }
                                 IconButton(
                                     onClick = {
-                                        clipboard.setText(AnnotatedString(cmd.oneLineCommand))
+                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("mcp_command", cmd.oneLineCommand))
                                         onToast("${aw.mcpCopyCmdToastPrefix} ${cmd.osLabel}")
                                     },
                                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
