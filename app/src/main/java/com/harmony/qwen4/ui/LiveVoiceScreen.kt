@@ -73,8 +73,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -473,7 +476,9 @@ fun LiveVoiceDialog(
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .semantics { heading() },
                             )
                             if (fontScale < 1.45f && (!liveVoiceGate.usingSystemFallback || state.isIncognito)) {
                                 Surface(
@@ -542,103 +547,153 @@ fun LiveVoiceDialog(
                             }
                         }
                         // Import Audio / Voice Note (SAF audio/* — zero RECORD_AUDIO permission!)
-                        Surface(
-                            color = Color(0xFF14171F),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
-                            onClick = {
-                                runCatching {
-                                    liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
-                                }.onFailure {
-                                    onToast(
-                                        if (isArabic) "منتقي الملفات الصوتية غير متاح على هذا الجهاز" else "Audio picker unavailable on this device",
-                                    )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(RoundedCornerShape(50))
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = strings.importAudioNoteDesc
                                 }
-                            },
+                                .clickable(role = Role.Button) {
+                                    runCatching {
+                                        liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
+                                    }.onFailure {
+                                        onToast(
+                                            if (isArabic) "منتقي الملفات الصوتية غير متاح على هذا الجهاز" else "Audio picker unavailable on this device",
+                                        )
+                                    }
+                                },
                         ) {
-                            Text(
-                                text = if (isArabic) "ملف صوتي" else "Audio Note",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = Color(0xFF38BDF8),
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                            ) {
+                                Text(
+                                    text = if (isArabic) "ملف صوتي" else "Audio Note",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color(0xFF38BDF8),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
                         }
 
                         // Built-in synthetic voice persona cycler (6 consent-safe Audar-TTS voices: M1..M3, F1..F3)
-                        Surface(
-                            color = Color(0xFF14171F),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
-                            onClick = {
-                                val next = vm.cycleNeuralVoicePreset()
-                                onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
-                            },
+                        val personaDesc = strings.voicePersonaDesc(state.neuralVoicePreset.displayLabel(isArabic))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(RoundedCornerShape(50))
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = personaDesc
+                                }
+                                .clickable(role = Role.Button) {
+                                    val next = vm.cycleNeuralVoicePreset()
+                                    onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
+                                },
                         ) {
-                            Text(
-                                text = isolateLtr(state.neuralVoicePreset.shortPill),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF6EE7B7),
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            )
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                            ) {
+                                Text(
+                                    text = isolateLtr(state.neuralVoicePreset.shortPill),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF6EE7B7),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
                         }
 
                         // Legacy SILMA ODE step pill shown ONLY when a legacy SILMA pack is installed without Audar-TTS
                         if (showLegacyOdePill) {
                             val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
-                            Surface(
-                                color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF3B4254),
-                                ),
-                                onClick = {
-                                    val next = if (isStudioMode) {
-                                        TtsVoiceQualityMode.CONVERSATIONAL_10
-                                    } else {
-                                        TtsVoiceQualityMode.STUDIO_16
+                            val stepDesc = strings.voiceQualityStepDesc(
+                                if (isStudioMode) aw.voiceQualityStudio else aw.voiceQualityConversational,
+                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription = stepDesc
                                     }
-                                    vm.setTtsVoiceQualityMode(next)
-                                    onToast(
-                                        if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
-                                        else aw.voiceQualityConversational,
-                                    )
-                                },
+                                    .clickable(role = Role.Button) {
+                                        val next = if (isStudioMode) {
+                                            TtsVoiceQualityMode.CONVERSATIONAL_10
+                                        } else {
+                                            TtsVoiceQualityMode.STUDIO_16
+                                        }
+                                        vm.setTtsVoiceQualityMode(next)
+                                        onToast(
+                                            if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
+                                            else aw.voiceQualityConversational,
+                                        )
+                                    },
                             ) {
-                                Text(
-                                    text = isolateLtr(if (isStudioMode) "16-step" else "10-step"),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                )
+                                Surface(
+                                    color = if (isStudioMode) Color(0xFF1E293B) else Color(0xFF14171F),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isStudioMode) Color(0xFF818CF8).copy(alpha = 0.65f) else Color(0xFF3B4254),
+                                    ),
+                                ) {
+                                    Text(
+                                        text = isolateLtr(if (isStudioMode) "16-step" else "10-step"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (isStudioMode) Color(0xFFA5B4FC) else Color(0xFFCBD5E1),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
 
                         // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x) — isolated strictly LTR so 1.25x never wraps or reverses!
-                        Surface(
-                            color = Color(0xFF14171F),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
-                            onClick = { vm.cycleTtsSpeechRate() },
+                        val formattedRate = HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate)
+                        val speedDesc = strings.speechSpeedDesc(formattedRate)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(RoundedCornerShape(50))
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = speedDesc
+                                }
+                                .clickable(role = Role.Button) { vm.cycleTtsSpeechRate() },
                         ) {
-                            Text(
-                                text = isolateLtr(HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate)),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = Color(0xFFE2E8F0),
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                            )
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                            ) {
+                                Text(
+                                    text = isolateLtr(formattedRate),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color(0xFFE2E8F0),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -656,6 +711,7 @@ fun LiveVoiceDialog(
                             color = Color(0xFF0F2922),
                             shape = RoundedCornerShape(50),
                             border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.55f)),
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         ) {
                             val rateStr = isolateLtr("${fdSnap.playbackSampleRateHz / 1000}kHz")
                             val aecLabel = if (fdSnap.aecActive) {
@@ -671,18 +727,29 @@ fun LiveVoiceDialog(
                             )
                         }
                     } else if (fdSnap.permissionDeclinedFallback) {
-                        Surface(
-                            color = Color(0xFF14171F),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0xFF242834)),
-                            onClick = { requestOrStartFullDuplex() },
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .sizeIn(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(50))
+                                .semantics {
+                                    role = Role.Button
+                                    liveRegion = LiveRegionMode.Polite
+                                }
+                                .clickable(role = Role.Button) { requestOrStartFullDuplex() },
                         ) {
-                            Text(
-                                text = aw.fullDuplexFallbackNotice,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                            )
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Color(0xFF242834)),
+                            ) {
+                                Text(
+                                    text = aw.fullDuplexFallbackNotice,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF94A3B8),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -692,13 +759,15 @@ fun LiveVoiceDialog(
                         color = Color(0xFF14171F),
                         shape = RoundedCornerShape(50),
                         border = BorderStroke(1.dp, Color(0xFF242834)),
-                        modifier = Modifier.padding(top = 8.dp),
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                     ) {
                         Text(
                             text = strings.voicePrivacy.systemSpeechBanner,
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF94A3B8),
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                         )
@@ -807,6 +876,7 @@ fun LiveVoiceDialog(
                                 textAlign = TextAlign.Center,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                         }
                     }
@@ -827,7 +897,7 @@ fun LiveVoiceDialog(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = Color(0xFF94A3B8),
                                         textAlign = TextAlign.Center,
-                                        maxLines = 2,
+                                        maxLines = 3,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
@@ -837,7 +907,7 @@ fun LiveVoiceDialog(
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = Color(0xFFF8FAFC),
                                         textAlign = TextAlign.Center,
-                                        lineHeight = 23.sp,
+                                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                     )
                                 } else if (state.liveVoiceCaptionUser.isBlank()) {
                                     Text(
@@ -1001,7 +1071,7 @@ fun LiveVoiceDialog(
                                                 style = MaterialTheme.typography.bodyLarge,
                                                 color = Color(0xFFF8FAFC),
                                                 textAlign = TextAlign.Center,
-                                                lineHeight = 23.sp,
+                                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                             )
                                         } else if (state.liveVoiceCaptionUser.isBlank()) {
                                             Text(

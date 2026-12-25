@@ -58,6 +58,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -67,8 +68,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -190,7 +194,10 @@ fun ApiHubScreen(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+            ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = stringResource(R.string.api_hub_back_cd),
@@ -205,14 +212,15 @@ fun ApiHubScreen(
                     text = stringResource(R.string.api_hub_title),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
                     text = stringResource(R.string.api_hub_subtitle),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -466,6 +474,7 @@ private fun ApiHubStatusCard(
                 Surface(
                     color = statusColor.copy(alpha = if (isDark) 0.16f else 0.10f),
                     shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -482,8 +491,7 @@ private fun ApiHubStatusCard(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -499,8 +507,8 @@ private fun ApiHubStatusCard(
                         Text(
                             stringResource(R.string.api_hub_start_engine),
                             style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            softWrap = false,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 } else {
@@ -514,8 +522,8 @@ private fun ApiHubStatusCard(
                         Text(
                             stringResource(R.string.api_hub_stop_engine),
                             style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            softWrap = false,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -553,7 +561,7 @@ private fun ApiHubStatusCard(
                     ) {
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
-                            contentDescription = stringResource(R.string.api_hub_copy),
+                            contentDescription = stringResource(R.string.api_hub_copy_base_url_cd),
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -576,6 +584,7 @@ private fun ApiHubStatusCard(
                     text = stringResource(R.string.api_hub_restart_to_apply),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
@@ -620,6 +629,7 @@ private fun ApiHubConnectionModeCard(
                     text = stringResource(R.string.api_hub_mode_title),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
                 )
             }
 
@@ -668,7 +678,7 @@ private fun ApiHubConnectionModeCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCopy,
-                                contentDescription = stringResource(R.string.api_hub_copy),
+                                contentDescription = stringResource(R.string.api_hub_copy_adb_cd),
                                 modifier = Modifier.size(16.dp),
                             )
                         }
@@ -680,12 +690,12 @@ private fun ApiHubConnectionModeCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f, fill = false)) {
                         Text(
                             text = stringResource(R.string.api_hub_lan_ip_label),
                             style = MaterialTheme.typography.labelSmall,
@@ -750,7 +760,7 @@ private fun ApiHubConnectionModeCard(
                                 text = shownToken,
                                 style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                                 fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
@@ -761,15 +771,15 @@ private fun ApiHubConnectionModeCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCopy,
-                                contentDescription = stringResource(R.string.api_hub_copy),
+                                contentDescription = stringResource(R.string.api_hub_copy_token_cd),
                                 modifier = Modifier.size(16.dp),
                             )
                         }
                     }
                 }
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     TextButton(onClick = onToggleRevealToken) {
                         Text(
@@ -871,6 +881,7 @@ private fun ApiHubQrPairingCard(
                     text = stringResource(R.string.api_hub_qr_title),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
                 )
             }
             Text(
@@ -1002,6 +1013,7 @@ private fun ApiHubPresetsCard(
                     text = stringResource(R.string.api_hub_presets_title),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
                 )
             }
             Text(
@@ -1051,16 +1063,23 @@ private fun ApiHubPresetsCard(
                             )
                         }
                         if (snippetScroll.canScrollForward) {
+                            val fadeBg = MaterialTheme.colorScheme.surfaceVariant
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .width(24.dp)
-                                    .height(48.dp)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(Color.Transparent, MaterialTheme.colorScheme.surfaceVariant),
-                                        ),
-                                    ),
+                                    .matchParentSize()
+                                    .drawBehind {
+                                        val fadeW = 24.dp.toPx().coerceAtMost(size.width)
+                                        val startX = size.width - fadeW
+                                        drawRect(
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(Color.Transparent, fadeBg),
+                                                startX = startX,
+                                                endX = size.width,
+                                            ),
+                                            topLeft = Offset(startX, 0f),
+                                            size = Size(fadeW, size.height),
+                                        )
+                                    },
                             )
                         }
                     }
@@ -1084,6 +1103,7 @@ private fun ApiHubPresetsCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApiHubLocalMcpCard(
     running: Boolean,
@@ -1108,44 +1128,48 @@ private fun ApiHubLocalMcpCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
+            val isDark = LocalHarmonyDarkTheme.current
+            val mcpRunningAccent = if (isDark) Color(0xFF34D399) else Color(0xFF047857)
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
                         text = stringResource(R.string.api_hub_mcp_title),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
-                    Text(
-                        text = stringResource(R.string.api_hub_mcp_subtitle),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Surface(
+                        color = if (running) {
+                            mcpRunningAccent.copy(alpha = if (isDark) 0.16f else 0.10f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    ) {
+                        Text(
+                            text = stringResource(if (running) R.string.api_hub_mcp_running else R.string.api_hub_mcp_stopped),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (running) mcpRunningAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
-                Spacer(Modifier.width(8.dp))
-                val isDark = LocalHarmonyDarkTheme.current
-                val mcpRunningAccent = if (isDark) Color(0xFF34D399) else Color(0xFF047857)
-                Surface(
-                    color = if (running) {
-                        mcpRunningAccent.copy(alpha = if (isDark) 0.16f else 0.10f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                ) {
-                    Text(
-                        text = stringResource(if (running) R.string.api_hub_mcp_running else R.string.api_hub_mcp_stopped),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (running) mcpRunningAccent else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
+                Text(
+                    text = stringResource(R.string.api_hub_mcp_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             Surface(
@@ -1177,7 +1201,7 @@ private fun ApiHubLocalMcpCard(
                     ) {
                         Icon(
                             Icons.Default.ContentCopy,
-                            contentDescription = stringResource(R.string.api_hub_copy),
+                            contentDescription = stringResource(R.string.api_hub_copy_mcp_url_cd),
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -1209,8 +1233,7 @@ private fun ApiHubLocalMcpCard(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = stringResource(if (running) R.string.api_hub_mcp_stop else R.string.api_hub_mcp_start),
-                        maxLines = 1,
-                        softWrap = false,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -1225,8 +1248,7 @@ private fun ApiHubLocalMcpCard(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = stringResource(R.string.api_hub_mcp_copy_config),
-                        maxLines = 1,
-                        softWrap = false,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

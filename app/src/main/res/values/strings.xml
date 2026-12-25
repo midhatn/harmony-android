@@ -68,6 +68,10 @@
     <string name="api_hub_preset_hermes">Hermes</string>
     <string name="api_hub_preset_curl">curl</string>
     <string name="api_hub_copy">Copy</string>
+    <string name="api_hub_copy_base_url_cd">Copy OpenAI Base URL</string>
+    <string name="api_hub_copy_adb_cd">Copy USB-C port forward command</string>
+    <string name="api_hub_copy_token_cd">Copy Bearer token</string>
+    <string name="api_hub_copy_mcp_url_cd">Copy Streamable HTTP MCP URL</string>
     <string name="api_hub_copied_toast">Copied %1$s</string>
     <string name="api_hub_settings_card_cta">Open Dedicated API Hub</string>
     <string name="waraqa_ocr_chip_label">Extract Arabic Text (Waraqa)</string>

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,7 +71,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -270,9 +274,11 @@ fun ImageGeneratingShimmerCard(
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 )
                 TextButton(
                     onClick = onCancel,
@@ -356,7 +362,7 @@ fun GeneratedImageResultCard(
                             Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
                         },
                     )
-                    .clickable(onClick = onOpenLightbox),
+                    .clickable(onClickLabel = strings.openFullPhotoLabel, onClick = onOpenLightbox),
             ) {
                 val bmp = imageBitmap
                 if (bmp != null) {
@@ -417,7 +423,7 @@ fun GeneratedImageResultCard(
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(ig.saveToGalleryLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    Text(ig.saveToGalleryLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 TextButton(
                     onClick = onShareImage,
@@ -425,7 +431,7 @@ fun GeneratedImageResultCard(
                 ) {
                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(strings.artifactShareLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    Text(strings.artifactShareLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 TextButton(
                     onClick = onEditFix,
@@ -433,7 +439,7 @@ fun GeneratedImageResultCard(
                 ) {
                     Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(ig.editFixLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    Text(ig.editFixLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 TextButton(
                     onClick = onReportImage,
@@ -441,7 +447,7 @@ fun GeneratedImageResultCard(
                 ) {
                     Icon(Icons.Default.Flag, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(ig.reportImageLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    Text(ig.reportImageLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
 
@@ -555,26 +561,34 @@ fun ArabicTypographyAdjustDialog(
                     ) {
                         OutlinedButton(
                             onClick = { dyNorm = (dyNorm - 0.05f).coerceIn(-0.4f, 0.4f) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .semantics { contentDescription = upDesc },
                         ) { Text("↑") }
                         OutlinedButton(
                             onClick = { dyNorm = (dyNorm + 0.05f).coerceIn(-0.4f, 0.4f) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .semantics { contentDescription = downDesc },
                         ) { Text("↓") }
                         OutlinedButton(
                             onClick = { dxNorm = (dxNorm - 0.05f).coerceIn(-0.4f, 0.4f) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .semantics { contentDescription = leftDesc },
                         ) { Text("←") }
                         OutlinedButton(
                             onClick = { dxNorm = (dxNorm + 0.05f).coerceIn(-0.4f, 0.4f) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .semantics { contentDescription = rightDesc },
                         ) { Text("→") }
                     }
@@ -636,6 +650,7 @@ fun ImagePackInstallPromptCard(
                     text = "${ig.onboardingImagePackTitle} (+$sizeGb)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.semantics { heading() },
                 )
             }
             Text(

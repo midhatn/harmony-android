@@ -87,7 +87,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
@@ -471,19 +475,21 @@ fun HarmonyApp(
                         )
                     },
                     text = {
-                        Text(
-                            if (effectiveArabic) {
-                                "طلب رابط خارجي إضافة أو تحديث خادم MCP:\n" +
-                                    "الاسم: \u2066${p.handle}\u2069\n" +
-                                    "الرابط: \u2066${p.endpointUrl}\u2069$fpPreview$overwriteWarn\n\n" +
-                                    "لا تقبل إلا إذا كنت أنت من أنشأ هذا الرابط على جهازك."
-                            } else {
-                                "An external link requested adding or updating an MCP server:\n" +
-                                    "Handle: ${p.handle}\n" +
-                                    "Endpoint: ${p.endpointUrl}$fpPreview$overwriteWarn\n\n" +
-                                    "Only confirm if you initiated this pairing from your own computer."
-                            },
-                        )
+                        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                            Text(
+                                if (effectiveArabic) {
+                                    "طلب رابط خارجي إضافة أو تحديث خادم MCP:\n" +
+                                        "الاسم: \u2066${p.handle}\u2069\n" +
+                                        "الرابط: \u2066${p.endpointUrl}\u2069$fpPreview$overwriteWarn\n\n" +
+                                        "لا تقبل إلا إذا كنت أنت من أنشأ هذا الرابط على جهازك."
+                                } else {
+                                    "An external link requested adding or updating an MCP server:\n" +
+                                        "Handle: ${p.handle}\n" +
+                                        "Endpoint: ${p.endpointUrl}$fpPreview$overwriteWarn\n\n" +
+                                        "Only confirm if you initiated this pairing from your own computer."
+                                },
+                            )
+                        }
                     },
                     dismissButton = {
                         TextButton(onClick = { vm.dismissMcpPairDeepLink() }) {
@@ -661,7 +667,9 @@ fun FirstTimeModelSetupContent(
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onBackground,
             textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { heading() },
         )
         Text(
             text = strings.onboardingSubtitle,
@@ -714,19 +722,20 @@ fun FirstTimeModelSetupContent(
                     val speedMb = aggSpeedBps / (1024.0 * 1024.0)
                     Text(
                         text = if (strings.isArabic) {
-                            "جارٍ التنزيل… \u2066${(aggFraction * 100f).toInt()}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)} · ${formatOnboardingEta(aggEtaSec)}\u2069"
+                            "جارٍ التنزيل… \u2066${(aggFraction * 100f).toInt()}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)} · ${formatOnboardingEta(aggEtaSec, isArabic = true)}\u2069"
                         } else {
                             String.format(
                                 Locale.US,
                                 "Downloading… %.0f%% · %.1f MB/s · %s left",
                                 aggFraction * 100f,
                                 speedMb,
-                                formatOnboardingEta(aggEtaSec),
+                                formatOnboardingEta(aggEtaSec, isArabic = false),
                             )
                         },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -929,7 +938,9 @@ fun FirstTimeModelSetupContent(
                 color = netBg,
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, netBorder),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1034,6 +1045,7 @@ fun FirstTimeModelSetupContent(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.semantics { heading() },
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1140,7 +1152,9 @@ private fun HardwareCompatibilityNoticeCard(
         color = containerColor,
         shape = RoundedCornerShape(20.dp),
         border = BorderStroke(1.dp, borderColor),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {},
     ) {
         Row(
             verticalAlignment = Alignment.Top,
@@ -1198,10 +1212,12 @@ private fun CpuSlowDownloadConfirmDialog(
             )
         },
         text = {
-            Text(
-                text = strings.hwCpuSlowDialogBody,
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = strings.hwCpuSlowDialogBody,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
         },
         confirmButton = {
             Button(
@@ -1245,10 +1261,12 @@ fun MobileDataDownloadDialog(
             )
         },
         text = {
-            Text(
-                text = strings.mobileDataDialogBody,
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = strings.mobileDataDialogBody,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
         },
         confirmButton = {
             Button(onClick = onWaitForWifi) {
@@ -1272,6 +1290,7 @@ private fun IncludedFeatureBadge(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.semantics(mergeDescendants = true) {},
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1343,15 +1362,16 @@ internal fun formatOnboardingStorageLine(
     }
 }
 
-private fun formatOnboardingEta(seconds: Long): String {
-    if (seconds < 0L) return "calculating…"
+internal fun formatOnboardingEta(seconds: Long, isArabic: Boolean = false): String {
+    if (seconds < 0L) return if (isArabic) "جارٍ الحساب…" else "calculating…"
     val mins = seconds / 60L
     val remSec = seconds % 60L
-    return if (mins >= 60L) {
-        String.format("%dh %02dm", mins / 60L, mins % 60L)
+    val raw = if (mins >= 60L) {
+        String.format(Locale.US, "%dh %02dm", mins / 60L, mins % 60L)
     } else if (mins > 0L) {
-        String.format("%dm %02ds", mins, remSec)
+        String.format(Locale.US, "%dm %02ds", mins, remSec)
     } else {
         "${remSec}s"
     }
+    return if (isArabic) isolateLtr(raw) else raw
 }

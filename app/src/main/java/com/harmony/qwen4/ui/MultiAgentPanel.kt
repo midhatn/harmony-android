@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -57,6 +59,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
@@ -81,6 +88,7 @@ import java.util.Locale
  * The prominent red **Stop All** kill switch is strictly pinned to physical `LayoutDirection.Ltr`
  * gravity for safe muscle-memory tapping even in Arabic RTL mode!
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MultiAgentActiveStrip(
     snapshot: MultiAgentUiSnapshot,
@@ -120,7 +128,9 @@ fun MultiAgentActiveStrip(
                 color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.78f),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             ) {
                 Row(
                     modifier = Modifier
@@ -150,32 +160,43 @@ fun MultiAgentActiveStrip(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = "${strings.resumeBannerPrefix} (${snapshot.pausedResumableCount} ${strings.resumeSavedAgentsSuffix})",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .align(Alignment.CenterVertically),
                     )
                     Button(
                         onClick = onResumePausedAgents,
                         shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(strings.resumeContinueBtn, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(
+                            strings.resumeContinueBtn,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -195,6 +216,10 @@ fun MultiAgentActiveStrip(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .semantics {
+                            stateDescription = if (expanded) appStrings.expandedStateDesc else appStrings.collapsedStateDesc
+                        }
                         .clickable { expanded = !expanded }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -214,9 +239,11 @@ fun MultiAgentActiveStrip(
                         ),
                         style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.Content),
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     Icon(
                         imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -231,10 +258,17 @@ fun MultiAgentActiveStrip(
                         ),
                         shape = RoundedCornerShape(999.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Default.StopCircle, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(strings.stopAllBtn, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(
+                            strings.stopAllBtn,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -266,7 +300,9 @@ private fun CuaTeachGuideBanner(
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -352,6 +388,7 @@ fun MultiAgentPanel(
                         text = strings.panelTitle,
                         style = MaterialTheme.typography.titleSmall.copy(textDirection = TextDirection.Content),
                         fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     if (showHeaderStopAll) {
                         Button(
@@ -400,7 +437,8 @@ fun MultiAgentPanel(
                                 if (guideOnly) "Teach / Guide Mode ON" else "Teach / Guide Mode"
                             },
                             fontSize = 11.5.sp,
-                            maxLines = 1,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                 )
@@ -418,6 +456,7 @@ fun MultiAgentPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MultiAgentTaskCardItem(
     card: AgentTaskUiCard,
@@ -425,6 +464,7 @@ private fun MultiAgentTaskCardItem(
     onCancel: () -> Unit,
     onResolveUncertain: (Boolean) -> Unit,
 ) {
+    val appStrings = LocalAppStrings.current
     var traceExpanded by remember(card.task.id) { mutableStateOf(false) }
     val laneMeta = laneLabelAndIcon(card.task.lane, strings)
     val statusLabel = statusLabel(card.task.status, strings)
@@ -453,42 +493,53 @@ private fun MultiAgentTaskCardItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(999.dp),
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(
-                            imageVector = laneMeta.second,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(12.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = laneMeta.second,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = laneMeta.first,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         Text(
-                            text = laneMeta.first,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 1,
+                            text = elapsedText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.CenterVertically),
                         )
                     }
+                    Text(
+                        text = card.task.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                Text(
-                    text = card.task.title,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = elapsedText,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 // Hide the per-card Stop icon on RECONCILE_REQUIRED tasks (user resolves via explicit Mark Done / Stop buttons below)
                 if (card.task.status.isActiveOrPaused && card.task.status != AgentTaskStatus.RECONCILE_REQUIRED) {
                     IconButton(
@@ -509,6 +560,9 @@ private fun MultiAgentTaskCardItem(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
+                    .semantics {
+                        stateDescription = if (traceExpanded) appStrings.expandedStateDesc else appStrings.collapsedStateDesc
+                    }
                     .clickable { traceExpanded = !traceExpanded },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -517,7 +571,7 @@ private fun MultiAgentTaskCardItem(
                     text = "$statusLabel · ${card.currentStepLabel}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -543,7 +597,10 @@ private fun MultiAgentTaskCardItem(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             OutlinedButton(
                                 onClick = { onResolveUncertain(true) },
                                 colors = ButtonDefaults.outlinedButtonColors(

@@ -29,14 +29,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,6 +85,13 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -1233,6 +1244,7 @@ private fun destroyWebViewSafely(view: WebView?, isIncognito: Boolean = false) {
  * Reusable hardened offline HTML/SVG/CSV/Markdown/JSON sandbox pane used both full-screen in
  * [LiveArtifactDialog] (phones) and side-by-side 50/50 split-pane alongside Chat on tablets.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun LiveArtifactPaneContent(
@@ -1349,199 +1361,247 @@ fun LiveArtifactPaneContent(
                     .background(barBg),
             ) {
                 val compactBar = maxWidth < 460.dp || density.fontScale > 1.3f
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = strings.closeLabel,
-                            tint = titleFg,
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = artifact.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = titleFg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${artifact.resolvedFileName} · ${if (desktopMode) strings.sandboxDesktopLabel else strings.sandboxMobileLabel}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = subFg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
 
-                    // Preview <-> Code toggle
+                @Composable
+                fun PreviewCodeSegmentedControl(modifier: Modifier = Modifier) {
                     Surface(
                         color = pillBg,
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(18.dp),
                         border = BorderStroke(1.dp, pillBorder),
+                        modifier = modifier,
                     ) {
                         Row(modifier = Modifier.padding(2.dp)) {
                             Surface(
                                 color = if (!showCode) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(16.dp),
                                 onClick = { showCode = false },
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics {
+                                        role = Role.Tab
+                                        selected = !showCode
+                                    },
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Icon(
                                         Icons.Default.PlayArrow,
-                                        contentDescription = strings.previewTabLabel,
+                                        contentDescription = null,
                                         tint = if (!showCode) MaterialTheme.colorScheme.onPrimary else subFg,
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(15.dp),
                                     )
                                     Text(
                                         strings.previewTabLabel,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = if (!showCode) MaterialTheme.colorScheme.onPrimary else subFg,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
                             Surface(
                                 color = if (showCode) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(16.dp),
                                 onClick = { showCode = true },
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics {
+                                        role = Role.Tab
+                                        selected = showCode
+                                    },
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Icon(
                                         Icons.Default.Code,
-                                        contentDescription = strings.codeTabLabel,
+                                        contentDescription = null,
                                         tint = if (showCode) MaterialTheme.colorScheme.onPrimary else subFg,
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(15.dp),
                                     )
                                     Text(
                                         strings.codeTabLabel,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = if (showCode) MaterialTheme.colorScheme.onPrimary else subFg,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
                         }
                     }
+                }
 
-                    if (compactBar) {
-                        IconButton(onClick = shareArtifact) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
                             Icon(
-                                Icons.Default.Share,
-                                contentDescription = strings.artifactShareLabel,
-                                tint = iconFg,
-                                modifier = Modifier.size(20.dp),
+                                Icons.Default.Close,
+                                contentDescription = strings.closeLabel,
+                                tint = titleFg,
                             )
                         }
-                        Box {
-                            IconButton(onClick = { showOverflowMenu = true }) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = artifact.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = titleFg,
+                                maxLines = if (compactBar) 2 else 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            Text(
+                                text = "${artifact.resolvedFileName} · ${if (desktopMode) strings.sandboxDesktopLabel else strings.sandboxMobileLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = subFg,
+                                maxLines = if (compactBar) 2 else 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (!compactBar) {
+                            PreviewCodeSegmentedControl()
+                        }
+
+                        if (compactBar) {
+                            IconButton(
+                                onClick = shareArtifact,
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                            ) {
                                 Icon(
-                                    Icons.Default.MoreVert,
-                                    contentDescription = previewOptionsDesc,
+                                    Icons.Default.Share,
+                                    contentDescription = strings.artifactShareLabel,
                                     tint = iconFg,
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
-                            DropdownMenu(
-                                expanded = showOverflowMenu,
-                                onDismissRequest = { showOverflowMenu = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("${strings.artifactSaveLabel} ${artifact.resolvedFileName}") },
-                                    leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        saveArtifact()
-                                    },
+                            Box {
+                                IconButton(
+                                    onClick = { showOverflowMenu = true },
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.MoreVert,
+                                        contentDescription = previewOptionsDesc,
+                                        tint = iconFg,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showOverflowMenu,
+                                    onDismissRequest = { showOverflowMenu = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("${strings.artifactSaveLabel} ${artifact.resolvedFileName}") },
+                                        leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            saveArtifact()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(strings.copyLabel) },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            copyArtifact()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(if (desktopMode) mobileViewportLabel else desktopViewportLabel) },
+                                        leadingIcon = {
+                                            Icon(
+                                                if (desktopMode) Icons.Default.Smartphone else Icons.Default.DesktopWindows,
+                                                contentDescription = null,
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            desktopMode = !desktopMode
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(reloadPreviewLabel) },
+                                        leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            reloadPreview()
+                                        },
+                                    )
+                                }
+                            }
+                        } else {
+                            IconButton(onClick = saveArtifact) {
+                                Icon(
+                                    Icons.Default.Download,
+                                    contentDescription = strings.artifactSaveLabel,
+                                    tint = iconFg,
+                                    modifier = Modifier.size(20.dp),
                                 )
-                                DropdownMenuItem(
-                                    text = { Text(strings.copyLabel) },
-                                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        copyArtifact()
-                                    },
+                            }
+                            IconButton(onClick = shareArtifact) {
+                                Icon(
+                                    Icons.Default.Share,
+                                    contentDescription = strings.artifactShareLabel,
+                                    tint = iconFg,
+                                    modifier = Modifier.size(20.dp),
                                 )
-                                DropdownMenuItem(
-                                    text = { Text(if (desktopMode) mobileViewportLabel else desktopViewportLabel) },
-                                    leadingIcon = {
-                                        Icon(
-                                            if (desktopMode) Icons.Default.Smartphone else Icons.Default.DesktopWindows,
-                                            contentDescription = null,
-                                        )
-                                    },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        desktopMode = !desktopMode
-                                    },
+                            }
+                            IconButton(onClick = copyArtifact) {
+                                Icon(
+                                    Icons.Default.ContentCopy,
+                                    contentDescription = strings.copyLabel,
+                                    tint = iconFg,
+                                    modifier = Modifier.size(19.dp),
                                 )
-                                DropdownMenuItem(
-                                    text = { Text(reloadPreviewLabel) },
-                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        reloadPreview()
-                                    },
+                            }
+                            IconButton(onClick = { desktopMode = !desktopMode }) {
+                                Icon(
+                                    imageVector = if (desktopMode) Icons.Default.DesktopWindows else Icons.Default.Smartphone,
+                                    contentDescription = if (desktopMode) switchToMobileDesc else switchToDesktopDesc,
+                                    tint = iconFg,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            IconButton(onClick = reloadPreview) {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = reloadPreviewLabel,
+                                    tint = iconFg,
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
-                    } else {
-                        IconButton(onClick = saveArtifact) {
-                            Icon(
-                                Icons.Default.Download,
-                                contentDescription = strings.artifactSaveLabel,
-                                tint = iconFg,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        IconButton(onClick = shareArtifact) {
-                            Icon(
-                                Icons.Default.Share,
-                                contentDescription = strings.artifactShareLabel,
-                                tint = iconFg,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        IconButton(onClick = copyArtifact) {
-                            Icon(
-                                Icons.Default.ContentCopy,
-                                contentDescription = strings.copyLabel,
-                                tint = iconFg,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-                        IconButton(onClick = { desktopMode = !desktopMode }) {
-                            Icon(
-                                imageVector = if (desktopMode) Icons.Default.DesktopWindows else Icons.Default.Smartphone,
-                                contentDescription = if (desktopMode) switchToMobileDesc else switchToDesktopDesc,
-                                tint = iconFg,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        IconButton(onClick = reloadPreview) {
-                            Icon(
-                                Icons.Default.Refresh,
-                                contentDescription = reloadPreviewLabel,
-                                tint = iconFg,
-                                modifier = Modifier.size(20.dp),
-                            )
+                    }
+
+                    if (compactBar) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.Start,
+                        ) {
+                            PreviewCodeSegmentedControl()
                         }
                     }
                 }
@@ -1756,32 +1816,36 @@ fun LiveArtifactPaneContent(
                     border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(10.dp),
+                        .padding(10.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                     shape = RoundedCornerShape(16.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "JS Error: $errText",
+                            text = "${strings.jsErrorPrefix} $errText",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFFCA5A5),
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         FilledTonalButton(
                             onClick = {
                                 onDismiss()
                                 onAskQwenToFix(artifact, errText)
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = Color(0xFF7F1D1D),
                                 contentColor = Color.White,
                             ),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Icon(
                                 Icons.Outlined.AutoFixHigh,
@@ -1789,7 +1853,7 @@ fun LiveArtifactPaneContent(
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text(strings.askQwenToFixLabel, fontSize = 11.sp)
+                            Text(strings.askQwenToFixLabel, fontSize = 11.5.sp)
                         }
                     }
                 }
