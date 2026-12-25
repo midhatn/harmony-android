@@ -2,6 +2,7 @@
 package com.harmony.qwen4
 
 import com.harmony.qwen4.data.OfflineTtsController
+import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.HardwareCompatibility
 import com.harmony.qwen4.engine.HardwareCompatibilityTier
@@ -35,20 +36,36 @@ class HardwareCompatibilityTest {
     }
 
     @Test
-    fun galaxyS23Plus8GbSm8550ClassifiesAsInsufficientRam() {
+    fun galaxyS23Plus8GbSm8550RunsElasticCoreWithCpuNoticeWhile6GbBlocksAsInsufficientRam() {
         val soc = DspSkelExtractor.resolveSocProfile("SM8550")
         assertEquals(DspSkelExtractor.SupportTier.UNSUPPORTED, soc.tier)
 
-        val report = HardwareCompatibility.classify(
+        // 8 GB phone: first-class Core AI elastic support (not hard-blocked!), with < 10 GB Image Gen guard
+        val report8Gb = HardwareCompatibility.classify(
             totalRamBytes = gib(7.4),
             socProfile = soc,
         )
-        assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, report.tier)
-        assertEquals("~8 GB", report.detectedRamGbLabel)
-        assertTrue(report.blocksOfficial35bDownload)
-        assertFalse(report.allowsDirectDownload)
-        assertFalse(report.requiresSlowCpuConfirmation)
-        assertFalse(report.ramUnknownFallback)
+        assertEquals(HardwareCompatibilityTier.CPU_ONLY_SLOW, report8Gb.tier)
+        assertEquals(DeviceRamTier.TIER_8GB, report8Gb.ramTier)
+        assertEquals("~8 GB", report8Gb.detectedRamGbLabel)
+        assertTrue(report8Gb.requiresSlowCpuConfirmation)
+        assertTrue(report8Gb.usesAutomatic8GbElasticProfile)
+        assertFalse(report8Gb.blocksOfficial35bDownload)
+        assertFalse("8 GB phone must cleanly gate Image Generation (< 10 GB)", report8Gb.supportsImageGeneration)
+        assertFalse(report8Gb.ramUnknownFallback)
+
+        // 6 GB phone (< 6,144 MiB kernel totalMem): still blocked as INSUFFICIENT_RAM
+        val report6Gb = HardwareCompatibility.classify(
+            totalRamBytes = gib(5.5),
+            socProfile = soc,
+        )
+        assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, report6Gb.tier)
+        assertEquals(DeviceRamTier.SUB_8GB, report6Gb.ramTier)
+        assertEquals("~6 GB", report6Gb.detectedRamGbLabel)
+        assertTrue(report6Gb.blocksOfficial35bDownload)
+        assertFalse(report6Gb.allowsDirectDownload)
+        assertFalse(report6Gb.requiresSlowCpuConfirmation)
+        assertFalse(report6Gb.supportsImageGeneration)
     }
 
     @Test
@@ -102,31 +119,59 @@ class HardwareCompatibilityTest {
     }
 
     @Test
-    fun eightGbBaseTrimOnTier1SocStillBlocksUnderInsufficientRam() {
-        // 8 GB trims of Tier-1 phones/tablets must STILL be protected from 35B OOM
+    fun eightGbBaseTrimOnTier1SocRunsElasticCoreAutomaticallyAndGatesImageGeneration() {
+        // 8 GB trims of Tier-1 phones/tablets are first-class Core AI elastic devices (NOT hard-blocked!),
+        // while cleanly gating local Image Generation (< 10 GB) and still blocking 6 GB phones!
         val sm8850 = DspSkelExtractor.resolveSocProfile("SM8850")
-        val report = HardwareCompatibility.classify(gib(7.5), sm8850)
-        assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, report.tier)
-        assertEquals("~8 GB", report.detectedRamGbLabel)
-        assertTrue(report.blocksOfficial35bDownload)
+        val report8Gb = HardwareCompatibility.classify(gib(7.5), sm8850)
+        assertEquals(HardwareCompatibilityTier.TIER1_READY, report8Gb.tier)
+        assertEquals(DeviceRamTier.TIER_8GB, report8Gb.ramTier)
+        assertEquals("~8 GB", report8Gb.detectedRamGbLabel)
+        assertTrue(report8Gb.allowsDirectDownload)
+        assertTrue(report8Gb.usesAutomatic8GbElasticProfile)
+        assertFalse(report8Gb.blocksOfficial35bDownload)
+        assertFalse(report8Gb.supportsImageGeneration)
+
+        val report6Gb = HardwareCompatibility.classify(gib(5.5), sm8850)
+        assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, report6Gb.tier)
+        assertTrue(report6Gb.blocksOfficial35bDownload)
     }
 
     @Test
-    fun exactTenThousandMibBoundarySeparates8GbFrom12GbCleanly() {
-        assertEquals(10_485_760_000L, HardwareCompatibility.MIN_REQUIRED_RAM_BYTES)
+    fun exactRamBoundariesSeparateSub8Gb8GbAnd12GbImageGenCleanly() {
+        assertEquals(6_442_450_944L, HardwareCompatibility.MIN_REQUIRED_RAM_BYTES) // 6,144 MiB (8 GB Core floor)
+        assertEquals(10_485_760_000L, HardwareCompatibility.IMAGE_GEN_MIN_RAM_BYTES) // 10,000 MiB (Image Gen floor)
         val sm8850 = DspSkelExtractor.resolveSocProfile("SM8850")
 
-        val justBelow = HardwareCompatibility.classify(
+        val belowCore = HardwareCompatibility.classify(
             totalRamBytes = HardwareCompatibility.MIN_REQUIRED_RAM_BYTES - 1L,
             socProfile = sm8850,
         )
-        assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, justBelow.tier)
+        assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, belowCore.tier)
+        assertFalse(belowCore.supportsImageGeneration)
 
-        val exactThreshold = HardwareCompatibility.classify(
+        val at8GbFloor = HardwareCompatibility.classify(
             totalRamBytes = HardwareCompatibility.MIN_REQUIRED_RAM_BYTES,
             socProfile = sm8850,
         )
-        assertEquals(HardwareCompatibilityTier.TIER1_READY, exactThreshold.tier)
+        assertEquals(HardwareCompatibilityTier.TIER1_READY, at8GbFloor.tier)
+        assertEquals(DeviceRamTier.TIER_8GB, at8GbFloor.ramTier)
+        assertFalse(at8GbFloor.supportsImageGeneration)
+
+        val justBelowImageGen = HardwareCompatibility.classify(
+            totalRamBytes = HardwareCompatibility.IMAGE_GEN_MIN_RAM_BYTES - 1L,
+            socProfile = sm8850,
+        )
+        assertEquals(HardwareCompatibilityTier.TIER1_READY, justBelowImageGen.tier)
+        assertFalse(justBelowImageGen.supportsImageGeneration)
+
+        val atImageGenFloor = HardwareCompatibility.classify(
+            totalRamBytes = HardwareCompatibility.IMAGE_GEN_MIN_RAM_BYTES,
+            socProfile = sm8850,
+        )
+        assertEquals(HardwareCompatibilityTier.TIER1_READY, atImageGenFloor.tier)
+        assertEquals(DeviceRamTier.TIER_12GB, atImageGenFloor.ramTier)
+        assertTrue(atImageGenFloor.supportsImageGeneration)
     }
 
     @Test

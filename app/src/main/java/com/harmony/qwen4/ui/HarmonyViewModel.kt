@@ -88,6 +88,7 @@ import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.FullDuplexSnapshot
+import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexTurnCallbacks
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.HarmonyApiClient
@@ -137,7 +138,9 @@ import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DeviceProbe
+import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
@@ -154,11 +157,14 @@ import com.harmony.qwen4.engine.ImageHandoffPhase
 import com.harmony.qwen4.engine.ImageRenderJob
 import com.harmony.qwen4.engine.ImageRenderSlotResult
 import com.harmony.qwen4.engine.ElasticTrimLevel
+import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.MemoryPressureController
 import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.engine.ThermalTelemetryCache
+import com.harmony.qwen4.engine.VoiceLeaseDecision
+import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.image.ArabicPromptTypographyParser
 import com.harmony.qwen4.image.ArabicTypographyHarmonizer
 import com.harmony.qwen4.image.ArabicTypographyOptions
@@ -257,6 +263,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class ChatMessage(
@@ -705,11 +712,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val fullDuplexDriver = AndroidFullDuplexAudioDriver(appContext)
     @Volatile
     private var activeFullDuplexTurnEpoch: Long = 0L
+    private val activeFullDuplexTtsLease = AtomicReference<Pair<Long, VoiceLeaseDecision>?>(null)
+    private var fullDuplexWarmupJob: Job? = null
+
+    private fun completeActiveFullDuplexTtsLease(expectedEpoch: Long? = null) {
+        val current = activeFullDuplexTtsLease.get() ?: return
+        if (expectedEpoch != null && current.first != expectedEpoch) return
+        if (activeFullDuplexTtsLease.compareAndSet(current, null)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { leaseScheduler.completeVoicePhase(current.second) }
+            }
+        }
+    }
+
     private val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
         playbackSink = fullDuplexDriver,
-        audioEngineHandleProvider = { offlineAudioOrchestrator.getOrOpenSessionHandle() },
+        audioHandleLease = offlineAudioOrchestrator,
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
+                completeActiveFullDuplexTtsLease()
                 viewModelScope.launch(Dispatchers.Main) {
                     ttsController.stop()
                     if (_ui.value.isGenerating) {
@@ -757,6 +778,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (epoch == fullDuplexSession.currentEpoch && _ui.value.isLiveVoiceActive) {
                     ttsController.enqueueSentence(clauseText)
                 }
+            }
+
+            override fun onAssistantPlaybackDrained(epoch: Long) {
+                completeActiveFullDuplexTtsLease(expectedEpoch = epoch)
             }
         },
     ).apply {
@@ -921,7 +946,50 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
         override fun readThermalAndBattery() = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
 
-        override fun readMemAvailableMb(): Long = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
+        override fun readMemAvailableMb(): Long = MemoryGuard.readLiveMemorySnapshot(appContext).effectiveAvailMb
+
+        override fun readTotalPhysicalRamMb(): Long {
+            val cachedMb = _ui.value.memTotalMb
+            if (cachedMb > 0L) return cachedMb
+            return MemoryGuard.readLiveMemorySnapshot(appContext).memTotalMb
+        }
+
+        override fun readSwapInfoMb(): Pair<Long, Long> {
+            val snap = MemoryGuard.readLiveMemorySnapshot(appContext)
+            return snap.swapTotalMb to snap.swapFreeMb
+        }
+
+        override fun readLowMemoryFlag(): Boolean =
+            MemoryGuard.readLiveMemorySnapshot(appContext).lowMemoryFlag
+
+        override fun readLiveMemorySnapshot(): LiveMemorySnapshot =
+            MemoryGuard.readLiveMemorySnapshot(appContext)
+
+        override suspend fun shrinkEngineForLease(reason: String, targetReclaimMb: Long): Boolean {
+            val st = _ui.value
+            if (st.endpointMode != EndpointMode.LOCAL_NPU || !st.telemetry.running) return false
+            val shrinkRes = api.shrinkEngineElastic(port = st.port, apiKey = st.apiKey)
+            val trimRes = api.trimEngineMemory(port = st.port, apiKey = st.apiKey, level = "moderate")
+            return shrinkRes.ok || trimRes.ok
+        }
+
+        override suspend fun reclaimEngineAfterLease(reason: String): Boolean {
+            val st = _ui.value
+            if (st.endpointMode != EndpointMode.LOCAL_NPU || !st.telemetry.running) return false
+            val live = MemoryGuard.readLiveMemorySnapshot(appContext)
+            val canRegrow = memoryPressureController.canRegrowElasticCache(
+                memTotalMb = live.memTotalMb,
+                memAvailMb = live.effectiveAvailMb,
+                swapTotalMb = live.swapTotalMb,
+                swapFreeMb = live.swapFreeMb,
+            )
+            if (!canRegrow.allowed) return false
+            return api.reclaimEngineElastic(port = st.port, apiKey = st.apiKey).ok
+        }
+
+        override suspend fun releaseVoiceWeightsForTurnTaking(reason: String) {
+            runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
+        }
 
         // Actual native suspend/resume & PID-death verification are owned by HarmonyEngineService (`:engine` FGS).
         override suspend fun suspendEngine(isIncognito: Boolean): Boolean = true
@@ -1151,7 +1219,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    val leaseScheduler: HardwareLeaseScheduler = HardwareLeaseScheduler(androidLeaseExecutor)
+    val leaseScheduler: HardwareLeaseScheduler = HardwareLeaseScheduler(
+        executor = androidLeaseExecutor,
+        regrowChurnGuard = memoryPressureController.regrowChurnGuard,
+    )
 
     private suspend fun materializeSlotResult(
         slotId: String,
@@ -1478,10 +1549,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun checkLmkdSelfHeal() {
         viewModelScope.launch(Dispatchers.IO) {
             val exits = MemoryGuard.inspectHistoricalEngineExits(appContext)
+            val memInfo = MemoryGuard.readPhysicalMemInfo(appContext)
             val decision = MemoryGuard.evaluateEngineExitHistory(
                 exits = exits,
                 lastHandledTs = prefs.lastHandledCrashTimestampMs,
                 currentBudgetMb = prefs.ramBudgetMb,
+                memTotalMb = memInfo.memTotalMb,
             )
             if (decision.latestTimestampMs > prefs.lastHandledCrashTimestampMs) {
                 prefs.lastHandledCrashTimestampMs = decision.latestTimestampMs
@@ -1601,7 +1674,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     @Suppress("DEPRECATION")
     private fun executeElasticTrim(level: ElasticTrimLevel) {
-        // Reclaim UI bitmap, parsed Markdown AST caches & lazy CPU Waraqa OCR handle (never unloads Qwen4 NPU)
+        // Reclaim UI bitmap, parsed Markdown AST caches & lazy CPU Waraqa OCR handle
         MediaCache.clearMemoryCache()
         MarkdownParser.clearParsedCache()
         val androidLevel = when (level) {
@@ -1612,6 +1685,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         WaraqaOcrService.onTrimMemory(androidLevel)
         if (!_ui.value.isLiveVoiceActive) {
             offlineAudioOrchestrator.releaseNativeSession()
+        }
+        // Propagate Android onTrimMemory / MemAvailable / SwapFree pressure directly into `:engine`
+        // elastic shrink (`POST /v1/harmony/shrink` + `POST /api/trim`) off the Main thread.
+        val st = _ui.value
+        if (st.endpointMode == EndpointMode.LOCAL_NPU && st.telemetry.running) {
+            val port = st.port
+            val apiKey = st.apiKey
+            val tier = DeviceMemoryTierPolicy.classifyRamTier(st.memTotalMb)
+            val shouldElasticShrink = level == ElasticTrimLevel.CRITICAL_RELEASE ||
+                (level == ElasticTrimLevel.MODERATE_KV && tier != DeviceRamTier.TIER_16GB_PLUS)
+            val trimWire = when (level) {
+                ElasticTrimLevel.CRITICAL_RELEASE -> "critical"
+                ElasticTrimLevel.MODERATE_KV -> "moderate"
+                else -> "moderate"
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                if (shouldElasticShrink) {
+                    api.shrinkEngineElastic(port = port, apiKey = apiKey)
+                }
+                api.trimEngineMemory(port = port, apiKey = apiKey, level = trimWire)
+            }
         }
         _ui.update { it.copy(verifyBanner = null, importBanner = null) }
     }
@@ -1712,11 +1806,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         pollJob = viewModelScope.launch {
             while (isActive && uiForeground.value) {
                 val cur = _ui.value
-                val mem = withContext(Dispatchers.IO) { MemoryGuard.readPhysicalMemInfo(appContext) }
-                if (mem.memAvailMb > 0L) {
-                    memoryPressureController.evaluateMemAvailable(
-                        memTotalMb = mem.memTotalMb,
-                        memAvailMb = mem.memAvailMb,
+                val liveMem = withContext(Dispatchers.IO) { MemoryGuard.readLiveMemorySnapshot(appContext) }
+                if (liveMem.effectiveAvailMb > 0L || liveMem.isSwapExhausted || liveMem.lowMemoryFlag) {
+                    memoryPressureController.evaluateLiveSnapshot(
+                        snapshot = liveMem,
                         streamingKvActive = false,
                     )
                 }
@@ -1730,12 +1823,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     running = true,
                                     port = s.port,
                                     bindHost = if (s.lanEnabled) "0.0.0.0" else "127.0.0.1",
-                                    memTotalMb = if (health.memTotalMb > 0.0) health.memTotalMb else mem.memTotalMb.toDouble(),
-                                    memAvailMb = if (health.memAvailMb > 0.0) health.memAvailMb else mem.memAvailMb.toDouble(),
+                                    memTotalMb = if (health.memTotalMb > 0.0) health.memTotalMb else liveMem.memTotalMb.toDouble(),
+                                    memAvailMb = if (health.memAvailMb > 0.0) health.memAvailMb else liveMem.effectiveAvailMb.toDouble(),
                                 ),
-                                memTotalMb = mem.memTotalMb,
-                                memAvailMb = mem.memAvailMb,
-                                swapTotalMb = mem.swapTotalMb,
+                                memTotalMb = liveMem.memTotalMb,
+                                memAvailMb = liveMem.effectiveAvailMb,
+                                swapTotalMb = liveMem.swapTotalMb,
                             )
                         }
                     } else {
@@ -1744,20 +1837,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 telemetry = s.telemetry.copy(
                                     running = false,
                                     busy = false,
-                                    memAvailMb = mem.memAvailMb.toDouble(),
+                                    memAvailMb = liveMem.effectiveAvailMb.toDouble(),
                                 ),
-                                memTotalMb = mem.memTotalMb,
-                                memAvailMb = mem.memAvailMb,
-                                swapTotalMb = mem.swapTotalMb,
+                                memTotalMb = liveMem.memTotalMb,
+                                memAvailMb = liveMem.effectiveAvailMb,
+                                swapTotalMb = liveMem.swapTotalMb,
                             )
                         }
                     }
                 } else {
                     _ui.update { s ->
                         s.copy(
-                            memTotalMb = mem.memTotalMb,
-                            memAvailMb = mem.memAvailMb,
-                            swapTotalMb = mem.swapTotalMb,
+                            memTotalMb = liveMem.memTotalMb,
+                            memAvailMb = liveMem.effectiveAvailMb,
+                            swapTotalMb = liveMem.swapTotalMb,
                         )
                     }
                 }
@@ -2326,10 +2419,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexSession.setVoicePreset(_ui.value.neuralVoicePreset)
         val mediaFriendly = _ui.value.mediaFriendlyMicMode
         fullDuplexSession.setMediaFriendlyMicMode(mediaFriendly)
-        // Warm native audio engine strictly off the Main UI thread (zero ANR on 300+ MB .q4aud open!).
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { offlineAudioOrchestrator.getOrOpenSessionHandle() }
-        }
         val started = fullDuplexDriver.startForegroundCapture(mediaFriendlyMode = mediaFriendly) { frame ->
             fullDuplexSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
         }
@@ -2340,6 +2429,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 playbackSampleRateHz = fullDuplexDriver.activeSampleRateHz,
                 isHeadsetRoute = fullDuplexDriver.isHeadsetRoute,
             )
+            // Warm native audio engine strictly off the Main UI thread (zero ANR on 300+ MB .q4aud open!),
+            // applying P0-3 RAM-tier voice leasing (8 GB turn-taking ASR-only / 12 GB elastic shrink / 16 GB+ NONE).
+            fullDuplexWarmupJob?.cancel()
+            fullDuplexWarmupJob = viewModelScope.launch(Dispatchers.IO) {
+                val decision = runCatching {
+                    leaseScheduler.prepareForVoicePhase(
+                        phase = VoiceTurnPhase.ASR_LISTENING,
+                        threads = offlineAudioOrchestrator.configuredThreads,
+                    )
+                }.getOrNull()
+                val stateNow = fullDuplexSession.snapshot.value.state
+                if (stateNow == FullDuplexState.LISTENING || stateNow == FullDuplexState.USER_SPEAKING) {
+                    runCatching {
+                        if (decision?.singleComponentOnly == true) {
+                            offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle()
+                        } else {
+                            offlineAudioOrchestrator.getOrOpenSessionHandle()
+                        }
+                    }
+                }
+            }
         } else {
             fullDuplexSession.markPermissionDeclined()
         }
@@ -2347,9 +2457,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopFullDuplexLiveVoice() {
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
         fullDuplexSession.stop()
         fullDuplexDriver.stopAndRelease()
-        // 12 GB RAM coexistence: munmap audio .q4aud files strictly off the Main UI thread -> 0 MB RAM overhead!
+        completeActiveFullDuplexTtsLease()
+        // 8/12 GB RAM coexistence: munmap audio .q4aud files strictly off the Main UI thread -> 0 MB RAM overhead!
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { offlineAudioOrchestrator.releaseNativeSession() }
         }
@@ -2391,21 +2504,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             verbatim = false,
         )
         viewModelScope.launch(Dispatchers.IO) {
+            val voiceLease = runCatching {
+                leaseScheduler.prepareForVoicePhase(
+                    phase = VoiceTurnPhase.ASR_LISTENING,
+                    threads = offlineAudioOrchestrator.configuredThreads,
+                )
+            }.getOrNull()
             val transcript = try {
-                val handle = offlineAudioOrchestrator.getOrOpenSessionHandle()
-                if (handle == 0L) {
-                    null
-                } else {
-                    val rawJson = com.harmony.qwen4.service.NativeHarmonyAudioBackend
-                        .transcribePcm16(handle, pcm16, sampleRate, hint)
-                    val parsed = com.harmony.qwen4.service.HarmonyAudioNative.parseTranscriptionJson(rawJson)
-                    if (parsed.ok && parsed.text.isNotBlank()) parsed.text.trim() else null
+                offlineAudioOrchestrator.withAsrHandle { handle ->
+                    if (handle == 0L) {
+                        null
+                    } else {
+                        val rawJson = com.harmony.qwen4.service.NativeHarmonyAudioBackend
+                            .transcribePcm16(handle, pcm16, sampleRate, hint)
+                        val parsed = com.harmony.qwen4.service.HarmonyAudioNative.parseTranscriptionJson(rawJson)
+                        if (parsed.ok && parsed.text.isNotBlank()) parsed.text.trim() else null
+                    }
                 }
             } catch (_: Throwable) {
                 null
             } finally {
-                if (!_ui.value.isLiveVoiceActive) {
-                    runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+                if (!_ui.value.isLiveVoiceActive || voiceLease?.releaseVoiceAfterPhase == true) {
+                    runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
+                }
+                if (voiceLease != null) {
+                    runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
                 }
             }
             withContext(Dispatchers.Main) {
@@ -2438,8 +2561,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun markFullDuplexPermissionDeclined() {
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
         fullDuplexDriver.stopAndRelease()
         fullDuplexSession.markPermissionDeclined()
+        completeActiveFullDuplexTtsLease()
     }
 
     fun triggerFullDuplexManualOverride() {
@@ -3314,6 +3440,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun sendVoiceMessage(spokenText: String) {
         val trimmed = spokenText.trim()
         if (trimmed.isEmpty()) return
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
+        completeActiveFullDuplexTtsLease()
         if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
             activeFullDuplexTurnEpoch = fullDuplexSession.beginAssistantTurn()
         }
@@ -4356,17 +4485,29 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val voicePreset = _ui.value.neuralVoicePreset
         neuralTtsJob = viewModelScope.launch(Dispatchers.IO) {
             var fellBack = false
-            offlineAudioOrchestrator.speakOrFallback(
-                text = markdownText,
-                neuralVoiceEnabled = true,
-                speed = speed,
-                isArabicUi = isAr,
-                voicePreset = voicePreset,
-                onFallbackToSystemTts = {
-                    fellBack = true
-                    ttsController.speak(messageId, markdownText)
-                },
-            )
+            val voiceLease = runCatching {
+                leaseScheduler.prepareForVoicePhase(
+                    phase = VoiceTurnPhase.TTS_SPEAKING,
+                    threads = offlineAudioOrchestrator.configuredThreads,
+                )
+            }.getOrNull()
+            try {
+                offlineAudioOrchestrator.speakOrFallback(
+                    text = markdownText,
+                    neuralVoiceEnabled = true,
+                    speed = speed,
+                    isArabicUi = isAr,
+                    voicePreset = voicePreset,
+                    onFallbackToSystemTts = {
+                        fellBack = true
+                        ttsController.speak(messageId, markdownText)
+                    },
+                )
+            } finally {
+                if (voiceLease != null) {
+                    runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
+                }
+            }
             if (!fellBack) {
                 _ui.update { cur ->
                     if (cur.speakingMessageId == messageId) cur.copy(speakingMessageId = null) else cur
@@ -5172,6 +5313,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         streamJob = viewModelScope.launch {
             var completedPreparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
             var streamEncounteredError = false
+            var voiceTtsTurnLeasePrepared = false
             try {
                 // Serialize any preceding SQLite truncation (editAndResend / regenerateFrom) strictly
                 // BEFORE streaming begins so DB deletes can never race with new assistant writes.
@@ -5500,6 +5642,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
+                // P0-3 RAM-tier Voice turn-taking & Vision shrink-LLM-before-load handoff (0 extra UI buttons!)
+                if (voiceMode && endpoint.mode == EndpointMode.LOCAL_NPU) {
+                    leaseScheduler.prepareForVoicePhase(VoiceTurnPhase.LLM_THINKING)
+                }
+                val hasVisionAttachments = finalWireMsgs.any { it.attachments.isNotEmpty() }
+                val chatVisionLease = if (hasVisionAttachments && endpoint.mode == EndpointMode.LOCAL_NPU) {
+                    leaseScheduler.prepareForVisionTurn("chat_vision_turn")
+                } else {
+                    null
+                }
+                try {
                 api.streamChatCompletion(
                     endpoint = endpoint,
                     model = modelId,
@@ -5555,6 +5708,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 dirty = true
                                 if (_ui.value.isLiveVoiceActive) {
                                     if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                                        if (!voiceTtsTurnLeasePrepared &&
+                                            endpoint.mode == EndpointMode.LOCAL_NPU &&
+                                            activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                                        ) {
+                                            voiceTtsTurnLeasePrepared = true
+                                            val ttsLease = leaseScheduler.prepareForVoicePhase(
+                                                phase = VoiceTurnPhase.TTS_SPEAKING,
+                                                threads = offlineAudioOrchestrator.configuredThreads,
+                                            )
+                                            activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
+                                        }
                                         fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, split.contentDelta)
                                     } else if (speechQueue != null) {
                                         for (sentence in speechQueue.pushDelta(split.contentDelta)) {
@@ -5660,6 +5824,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             dirty = true
                             flushUiNow(force = true)
                             _ui.update { it.copy(isGenerating = false) }
+                        }
+                    }
+                }
+                } finally {
+                    if (chatVisionLease != null) {
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            leaseScheduler.completeVisionTurn(chatVisionLease)
                         }
                     }
                 }
@@ -5825,6 +5996,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     contentBuf.append(tail.contentDelta)
                     if (_ui.value.isLiveVoiceActive) {
                         if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                            if (isActive &&
+                                !voiceTtsTurnLeasePrepared &&
+                                endpoint.mode == EndpointMode.LOCAL_NPU &&
+                                activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                            ) {
+                                voiceTtsTurnLeasePrepared = true
+                                runCatching {
+                                    leaseScheduler.prepareForVoicePhase(
+                                        phase = VoiceTurnPhase.TTS_SPEAKING,
+                                        threads = offlineAudioOrchestrator.configuredThreads,
+                                    )
+                                }.getOrNull()?.let { ttsLease ->
+                                    activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
+                                }
+                            }
                             fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, tail.contentDelta)
                         } else if (speechQueue != null) {
                             for (sentence in speechQueue.pushDelta(tail.contentDelta)) {
@@ -5833,8 +6019,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 }
-                if (_ui.value.isLiveVoiceActive && _ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                if (_ui.value.isLiveVoiceActive &&
+                    _ui.value.fullDuplexSnapshot.usingFullDuplex &&
+                    activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                ) {
                     fullDuplexSession.onAssistantStreamDone(activeFullDuplexTurnEpoch)
+                } else {
+                    completeActiveFullDuplexTtsLease(expectedEpoch = activeFullDuplexTurnEpoch)
                 }
                 if (speechQueue != null) {
                     if (_ui.value.isLiveVoiceActive && !_ui.value.fullDuplexSnapshot.usingFullDuplex) {
@@ -6341,6 +6532,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val runId = leaseScheduler.nextRunId()
         val jobId = "lease_$runId"
         val assistantMsgId = UUID.randomUUID().toString()
+
+        // P0-3 < 10 GB Image Generation capability guard: clean typed refusal with zero extra UI buttons!
+        val imgCapability = leaseScheduler.checkImageGenerationCapability()
+        if (!imgCapability.supported) {
+            val blockedMsg = ChatMessage(
+                id = assistantMsgId,
+                seq = userMsg.seq + 1,
+                role = "assistant",
+                content = imgCapability.localizedMessage(isArUi),
+                hasAnswerStarted = true,
+            )
+            val updated = priorMessages + userMsg + blockedMsg
+            _ui.update {
+                it.copy(
+                    activeConversationId = convId,
+                    activeConversationTitle = convTitle,
+                    activeMemorySnapshot = sessionMemorySnapshot,
+                    messages = updated,
+                    totalMessagesCount = maxOf(it.totalMessagesCount + 2, updated.size),
+                    composerText = if (clearComposer) "" else it.composerText,
+                    composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
+                    pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
+                    isGenerating = false,
+                )
+            }
+            persistIncrementalTurn(convId, convTitle, listOf(userMsg, blockedMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
+            return
+        }
 
         val installedPacks = ImageModelCatalog.findAllInstalledOfficialPacks(ImageModelCatalog.imageModelsDir(appContext))
         val thermalSnap = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
@@ -8025,6 +8244,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             qualityMode: String?,
         ): McpToolCallResult {
             val s = _ui.value
+            val imgCap = leaseScheduler.checkImageGenerationCapability()
+            if (!imgCap.supported) {
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text(imgCap.localizedMessage(resolveIsArabic(s.appLanguage)))),
+                    isError = true,
+                )
+            }
             if (s.installedImagePackIds.isEmpty()) {
                 return McpToolCallResult(
                     content = listOf(
@@ -8884,6 +9110,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         draftDebounceJob?.cancel()
         ttsController.shutdown()
         neuralTtsJob?.cancel()
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
+        activeFullDuplexTtsLease.set(null)
         fullDuplexSession.stop()
         fullDuplexDriver.stopAndRelease()
         offlineAudioOrchestrator.releaseNativeSession()
