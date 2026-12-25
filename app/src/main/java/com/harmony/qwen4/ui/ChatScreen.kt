@@ -1404,6 +1404,12 @@ fun ChatScreen(
                 LiveCanvasSheet(
                     block = canvasBlock,
                     onDismiss = { vm.closeArtifact() },
+                    sourceArtifact = artifact,
+                    onAskQwenToFix = { art, err ->
+                        stickToBottom = true
+                        vm.askQwenToFixArtifact(art, err)
+                    },
+                    isIncognito = state.isIncognito,
                     onToast = onToast,
                 )
             } else {

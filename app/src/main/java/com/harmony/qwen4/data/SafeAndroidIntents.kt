@@ -95,7 +95,7 @@ object SafeAndroidIntents {
     const val MAX_LABEL_LENGTH: Int = 120
 
     private val PACKAGE_NAME_RE = Regex("""^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$""")
-    private val PHONE_ALLOWED_RE = Regex("""^[+0-9*#][0-9*#()\-.\s]{1,30}$""")
+    private val PHONE_ALLOWED_RE = Regex("""^\+?[0-9][0-9()\-.\s]{0,30}$""")
     private val PHONE_DIGIT_RE = Regex("""[0-9]""")
 
     val SUPPORTED_TOOLS: Set<String> = setOf(
@@ -308,17 +308,19 @@ object SafeAndroidIntents {
             return SafeIntentResult(
                 ok = false,
                 toolName = TOOL_DRAFT_SMS,
-                message = "Recipient must be a valid phone number (digits and optional + prefix).",
+                message = "Recipient must be a valid phone number (digits and optional leading +).",
             )
         }
-        val normalizedRecipient = rawRecipient.filter { it in '0'..'9' || it == '+' || it == '*' || it == '#' }
-        if (normalizedRecipient.isEmpty() || !PHONE_DIGIT_RE.containsMatchIn(normalizedRecipient)) {
+        val hasLeadingPlus = rawRecipient.startsWith('+')
+        val digitsOnly = rawRecipient.filter { it in '0'..'9' }
+        if (digitsOnly.isEmpty()) {
             return SafeIntentResult(
                 ok = false,
                 toolName = TOOL_DRAFT_SMS,
                 message = "Recipient must contain at least one phone digit.",
             )
         }
+        val normalizedRecipient = if (hasLeadingPlus) "+$digitsOnly" else digitsOnly
         val cleanBody = sanitizeMultilineText(body, MAX_TEXT_LENGTH)
         val extras = linkedMapOf<String, Any>(
             EXTRA_SMS_BODY to cleanBody,
@@ -474,7 +476,9 @@ object SafeAndroidIntents {
             }
             TOOL_DRAFT_SMS -> {
                 val uriStr = spec.dataUri?.takeIf { it.startsWith("smsto:") } ?: return null
-                Intent(Intent.ACTION_SENDTO, Uri.parse(uriStr)).apply {
+                val rawNum = uriStr.removePrefix("smsto:")
+                val encodedNum = Uri.encode(rawNum, "+")
+                Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$encodedNum")).apply {
                     (spec.extras[EXTRA_SMS_BODY] as? String)?.let { putExtra(EXTRA_SMS_BODY, it) }
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -493,7 +497,7 @@ object SafeAndroidIntents {
         pm.queryIntentActivities(mainIntent, 0).mapNotNull { info ->
             val pkg = info.activityInfo?.packageName?.trim().orEmpty()
             if (!isValidPackageName(pkg)) return@mapNotNull null
-            val label = runCatching { info.loadLabel(pm)?.toString()?.trim().orEmpty() }.getOrDefault("")
+            val label = runCatching { info.loadLabel(pm).toString().trim() }.getOrDefault("")
             LaunchableAppEntry(packageName = pkg, label = label.ifEmpty { pkg })
         }.distinctBy { it.packageName }
     }.getOrDefault(emptyList())

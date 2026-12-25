@@ -65,8 +65,21 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_LAN_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_LAN_ENABLED, value).apply()
 
+    var localApiLanAccess: Boolean
+        get() = lanEnabled
+        set(value) {
+            lanEnabled = value
+        }
+
     val bindHost: String
-        get() = if (lanEnabled) "0.0.0.0" else "127.0.0.1"
+        get() = if (localApiServerEnabled && lanEnabled) {
+            LocalApiServerConfig.LAN_BIND_HOST
+        } else {
+            LocalApiServerConfig.LOOPBACK_HOST
+        }
+
+    val effectiveServiceApiKey: String
+        get() = if (localApiServerEnabled) apiKey.trim() else ""
 
     var apiKey: String
         get() = readProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = KEY_API_KEY)

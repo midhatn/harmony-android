@@ -686,8 +686,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             handler = McpLocalServerHandler(
                 host = buildLocalMcpToolHost(),
                 bearerTokenProvider = { _ui.value.apiKey.ifEmpty { prefs.apiKey } },
-                requireAuthProvider = { _ui.value.lanEnabled },
-                lanExposureProvider = { _ui.value.lanEnabled },
+                requireAuthProvider = { _ui.value.lanEnabled || _ui.value.localApiServerEnabled },
+                lanExposureProvider = { _ui.value.lanEnabled && _ui.value.localApiServerEnabled },
                 serverVersion = BuildConfig.VERSION_NAME,
                 localControlConfirmCallback = { toolName, summary ->
                     val choice = requestMcpToolApproval(
@@ -944,6 +944,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val engineBuildId: String by lazy { SiliconSanityCheck.readEngineBuildId(appContext) }
     @Volatile
     private var autoSanityTriggeredThisSession: Boolean = false
+    @Volatile
+    private var autoSanityInFlight: Boolean = false
     private val attachmentPrewarmer = SpeculativeAttachmentPrewarmer(
         scope = viewModelScope,
         ioDispatcher = Dispatchers.IO,
@@ -2028,10 +2030,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 currentThermalStatus = liveThermal,
                             )
                         }
-                        if (health.running && health.modelLoaded && !health.busy && !autoSanityTriggeredThisSession) {
+                        val deferAuto = SiliconSanityCheck.shouldDeferAutoRun(
+                            engineRunning = health.running,
+                            modelLoaded = health.modelLoaded,
+                            engineBusy = health.busy,
+                            userGenerating = _ui.value.isGenerating || (streamJob?.isActive == true),
+                            sanityRunning = _ui.value.siliconSanityRunning || autoSanityInFlight,
+                        )
+                        if (!deferAuto && !autoSanityTriggeredThisSession) {
                             val key = currentSiliconFingerprintKey()
                             if (SiliconSanityCheck.shouldAutoRun(siliconSanityStore.lastConclusiveKey, key)) {
-                                autoSanityTriggeredThisSession = true
+                                autoSanityInFlight = true
                                 runSiliconSanityCheck(manual = false)
                             } else {
                                 autoSanityTriggeredThisSession = true
@@ -5063,6 +5072,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ) {
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
+        if (autoSanityInFlight) {
+            siliconSanityJob?.cancel()
+            autoSanityInFlight = false
+            _ui.update { it.copy(siliconSanityRunning = false) }
+        }
         val state = _ui.value
         val atts = explicitAttachments ?: state.pendingAttachments
         val docs = if (explicitAttachments == null) state.pendingDocuments else emptyList()
@@ -7454,11 +7468,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startEngine() {
-        if (prefs.lanEnabled) {
-            val key = prefs.ensureApiKeyForLan()
+        var key = prefs.apiKey
+        if ((prefs.localApiServerEnabled || prefs.lanEnabled) && !LocalApiServerConfig.isValidBearerToken(key)) {
+            key = LocalApiServerConfig.generateBearerToken256()
+            prefs.apiKey = key
             _ui.update { it.copy(apiKey = key) }
         }
-        val err = HarmonyPreferences.validateBindConfig(prefs.bindHost, prefs.apiKey)
+        val localApiCfg = LocalApiServerConfig(
+            enabled = prefs.localApiServerEnabled,
+            lanAccessEnabled = prefs.localApiLanAccess,
+            port = prefs.port,
+            bearerToken = key,
+        )
+        val err = LocalApiServerConfig.validateForStart(localApiCfg)
+            ?: HarmonyPreferences.validateBindConfig(localApiCfg.effectiveBindHost, localApiCfg.effectiveServiceApiKey)
         if (err != null) {
             _ui.update { it.copy(engineStatusBanner = err) }
             return
@@ -8292,6 +8315,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (parsed in 1024..65535) {
             prefs.port = parsed
             _ui.update { it.copy(port = parsed) }
+            reconfigureRunningEngineLocalApi()
         }
     }
 
@@ -8307,9 +8331,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             refreshLanIpAddress()
         } else {
             prefs.localApiServerEnabled = false
-            prefs.lanEnabled = false
+            prefs.localApiLanAccess = false
             _ui.update { it.copy(localApiServerEnabled = false, lanEnabled = false) }
         }
+        reconfigureRunningEngineLocalApi()
     }
 
     fun setLanEnabled(enabled: Boolean) {
@@ -8321,7 +8346,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (enabled && !prefs.localApiServerEnabled) {
             prefs.localApiServerEnabled = true
         }
-        prefs.lanEnabled = enabled
+        prefs.localApiLanAccess = enabled
         _ui.update {
             it.copy(
                 localApiServerEnabled = if (enabled) true else it.localApiServerEnabled,
@@ -8332,12 +8357,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (enabled) {
             refreshLanIpAddress()
         }
+        reconfigureRunningEngineLocalApi()
     }
 
     fun buildLocalApiServerConfig(): LocalApiServerConfig {
         val s = _ui.value
         return LocalApiServerConfig(
-            enabled = s.localApiServerEnabled || s.telemetry.running,
+            enabled = s.localApiServerEnabled,
             lanAccessEnabled = s.lanEnabled,
             port = s.port,
             bearerToken = s.apiKey,
@@ -8346,16 +8372,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    private fun reconfigureRunningEngineLocalApi() {
+        val s = _ui.value
+        if (!s.telemetry.running || s.telemetry.attachedExternal) return
+        val cfg = buildLocalApiServerConfig()
+        runCatching {
+            appContext.startService(HarmonyEngineService.buildReconfigureLocalApiIntent(appContext, cfg))
+        }
+    }
+
     fun regenerateApiKey() {
         val fresh = LocalApiServerConfig.generateBearerToken256()
         prefs.apiKey = fresh
         _ui.update { it.copy(apiKey = fresh) }
+        reconfigureRunningEngineLocalApi()
     }
 
     fun regenerateEphemeralLanToken() {
         val fresh = LocalApiServerConfig.generateBearerToken256()
         prefs.apiKey = fresh
         _ui.update { it.copy(apiKey = fresh) }
+        reconfigureRunningEngineLocalApi()
     }
 
     fun refreshLanIpAddress() {
@@ -9266,6 +9303,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         prefs.apiKey = ""
         _ui.update { it.copy(apiKey = "") }
+        reconfigureRunningEngineLocalApi()
     }
 
     fun setCustomExternalDir(path: String) {
@@ -9343,57 +9381,73 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun runSiliconSanityCheck(manual: Boolean = true) {
+        if (!manual && (_ui.value.isGenerating || streamJob?.isActive == true)) {
+            autoSanityInFlight = false
+            return
+        }
         siliconSanityJob?.cancel()
+        if (!manual) autoSanityInFlight = true
         siliconSanityJob = viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(siliconSanityRunning = true) }
-            val key = currentSiliconFingerprintKey()
-            val s = _ui.value
-            val result = SiliconSanityCheck.run(
-                fingerprintKey = key,
-                manual = manual,
-                generate = {
-                    if (!s.telemetry.running) {
-                        throw IllegalStateException("Local engine is not running.")
-                    }
-                    val ep = EndpointConfig(
-                        mode = EndpointMode.LOCAL_NPU,
-                        localPort = s.port,
-                        apiKey = s.apiKey.ifEmpty { prefs.apiKey },
-                    )
-                    val out = StringBuilder()
-                    var streamErr: String? = null
-                    api.streamChatCompletion(
-                        endpoint = ep,
-                        model = s.telemetry.modelProfile.ifBlank { ApiHubConfig.DEFAULT_MODEL_ID },
-                        messages = listOf(
-                            WireChatMessage("system", SiliconSanityCheck.KAT_SYSTEM_PROMPT),
-                            WireChatMessage("user", SiliconSanityCheck.KAT_USER_PROMPT),
-                        ),
-                        reasoningEffort = "off",
-                        maxTokens = SiliconSanityCheck.KAT_MAX_TOKENS,
-                        temperature = 0.0,
-                        thinkingBudget = 0,
-                    ).collect { ev ->
-                        when (ev) {
-                            is ChatStreamEvent.ContentDelta -> out.append(ev.text)
-                            is ChatStreamEvent.Error -> streamErr = ev.message
-                            else -> Unit
+            try {
+                val key = currentSiliconFingerprintKey()
+                val s = _ui.value
+                val result = SiliconSanityCheck.run(
+                    fingerprintKey = key,
+                    manual = manual,
+                    generate = {
+                        if (!s.telemetry.running) {
+                            throw IllegalStateException("Local engine is not running.")
                         }
-                    }
-                    streamErr?.let { throw IllegalStateException(it) }
-                    out.toString()
-                },
-            )
-            runCatching { siliconSanityStore.save(result) }
-            val thermal = readCurrentThermalStatus()
-            _ui.update { cur ->
-                val banner = SiliconSanityCheck.failureBanner(result, resolveIsArabic(cur.appLanguage)).orEmpty()
-                cur.copy(
-                    siliconSanityResult = result,
-                    siliconSanityRunning = false,
-                    siliconSanityBanner = banner,
-                    currentThermalStatus = thermal,
+                        if (!manual && (_ui.value.isGenerating || streamJob?.isActive == true)) {
+                            throw IllegalStateException("Deferred while user generation is active.")
+                        }
+                        val ep = EndpointConfig(
+                            mode = EndpointMode.LOCAL_NPU,
+                            localPort = s.port,
+                            apiKey = if (s.localApiServerEnabled) s.apiKey.ifEmpty { prefs.apiKey } else "",
+                        )
+                        val out = StringBuilder()
+                        var streamErr: String? = null
+                        api.streamChatCompletion(
+                            endpoint = ep,
+                            model = s.telemetry.modelProfile.ifBlank { ApiHubConfig.DEFAULT_MODEL_ID },
+                            messages = listOf(
+                                WireChatMessage("system", SiliconSanityCheck.KAT_SYSTEM_PROMPT),
+                                WireChatMessage("user", SiliconSanityCheck.KAT_USER_PROMPT),
+                            ),
+                            reasoningEffort = "off",
+                            maxTokens = SiliconSanityCheck.KAT_MAX_TOKENS,
+                            temperature = 0.0,
+                            thinkingBudget = 0,
+                        ).collect { ev ->
+                            when (ev) {
+                                is ChatStreamEvent.ContentDelta -> out.append(ev.text)
+                                is ChatStreamEvent.Error -> streamErr = ev.message
+                                else -> Unit
+                            }
+                        }
+                        streamErr?.let { throw IllegalStateException(it) }
+                        out.toString()
+                    },
                 )
+                runCatching { siliconSanityStore.save(result) }
+                if (SiliconSanityCheck.shouldLatchSessionAutoRun(result)) {
+                    autoSanityTriggeredThisSession = true
+                }
+                val thermal = readCurrentThermalStatus()
+                _ui.update { cur ->
+                    val banner = SiliconSanityCheck.failureBanner(result, resolveIsArabic(cur.appLanguage)).orEmpty()
+                    cur.copy(
+                        siliconSanityResult = result,
+                        siliconSanityRunning = false,
+                        siliconSanityBanner = banner,
+                        currentThermalStatus = thermal,
+                    )
+                }
+            } finally {
+                if (!manual) autoSanityInFlight = false
+                _ui.update { it.copy(siliconSanityRunning = false) }
             }
         }
     }
@@ -9944,6 +9998,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         offlineAudioOrchestrator.releaseNativeSession()
         pollJob?.cancel()
         streamJob?.cancel()
+        siliconSanityJob?.cancel()
+        siliconSanityJob = null
+        autoSanityInFlight = false
         mcpApprovalDeferred?.complete(McpApprovalChoice.DENY)
         mcpApprovalDeferred = null
         mcpElicitationDeferred?.complete(McpElicitationResponse(McpElicitationAction.CANCEL))

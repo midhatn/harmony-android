@@ -97,6 +97,9 @@ class HarmonyEngineService : Service() {
     private var activePort: Int = HarmonyPreferences.DEFAULT_PORT
 
     @Volatile
+    private var activeLocalApiEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED
+
+    @Volatile
     private var activeBindHost: String = "127.0.0.1"
 
     @Volatile
@@ -214,10 +217,15 @@ class HarmonyEngineService : Service() {
                 )
                 return START_NOT_STICKY
             }
+            ACTION_RECONFIGURE_LOCAL_API -> {
+                handleReconfigureLocalApi(intent)
+                return START_NOT_STICKY
+            }
             ACTION_START, null -> {
                 val cfg = StartConfig.fromIntent(intent, this)
                 lastStartConfig = cfg
                 activePort = cfg.port
+                activeLocalApiEnabled = cfg.localApiServerEnabled
                 activeBindHost = cfg.bindHost
                 activeApiKey = cfg.apiKey
                 activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
@@ -234,6 +242,90 @@ class HarmonyEngineService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun handleReconfigureLocalApi(intent: Intent) {
+        val enabled = intent.getBooleanExtra(
+            EXTRA_LOCAL_API_ENABLED,
+            HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
+        )
+        val lanAccess = intent.getBooleanExtra(
+            EXTRA_LOCAL_API_LAN_ACCESS,
+            LocalApiServerConfig.DEFAULT_LAN_ACCESS,
+        )
+        val port = intent.getIntExtra(EXTRA_PORT, activePort)
+            .coerceIn(LocalApiServerConfig.MIN_PORT, LocalApiServerConfig.MAX_PORT)
+        val rawKey = intent.getStringExtra(EXTRA_API_KEY) ?: ""
+        val cfg = LocalApiServerConfig(
+            enabled = enabled,
+            lanAccessEnabled = lanAccess,
+            port = port,
+            bearerToken = rawKey,
+        )
+        val err = LocalApiServerConfig.validateForStart(cfg)
+        if (err != null) {
+            broadcastState(
+                running = HarmonyNative.safeIsRunning() || attachedExternal,
+                attached = attachedExternal,
+                error = err,
+            )
+            return
+        }
+        val newBindHost = cfg.effectiveBindHost
+        val newPort = cfg.safePort
+        val newApiKey = cfg.effectiveServiceApiKey
+        val changed = enabled != activeLocalApiEnabled ||
+            newBindHost != activeBindHost ||
+            newPort != activePort ||
+            newApiKey != activeApiKey
+
+        activeLocalApiEnabled = enabled
+        activeBindHost = newBindHost
+        activePort = newPort
+        activeApiKey = newApiKey
+        val updatedStart = lastStartConfig?.copy(
+            bindHost = newBindHost,
+            port = newPort,
+            apiKey = newApiKey,
+            localApiServerEnabled = enabled,
+        )
+        if (updatedStart != null) {
+            lastStartConfig = updatedStart
+        }
+
+        val running = HarmonyNative.safeIsRunning() || attachedExternal
+        syncPowerLocks(
+            busy = if (running) HarmonyNative.safeIsBusy() else false,
+            lanMode = newBindHost != "127.0.0.1",
+            engineRunning = running,
+        )
+        if (!changed || !HarmonyNative.safeIsRunning() || attachedExternal || imageHandoffInProgress || updatedStart == null) {
+            val lanWarn = LocalApiServerConfig.formatLanNotificationWarning(
+                bindHost = newBindHost,
+                lanIpv4 = ApiHubConfig.discoverLocalLanIpv4(),
+                port = newPort,
+            )
+            if (running) {
+                updateNotificationIfChanged(
+                    title = "$activeModelLabel • Reconfigured",
+                    text = if (lanWarn != null) "⚠ $lanWarn" else "$newBindHost:$newPort/v1",
+                )
+            }
+            return
+        }
+
+        startJob?.cancel()
+        monitorJob?.cancel()
+        startJob = scope.launch {
+            recordProcessBreadcrumb("phase=RECONFIG_API;host=$newBindHost;port=$newPort")
+            updateNotificationIfChanged(
+                title = "$activeModelLabel • Reconfiguring API…",
+                text = "Rebinding $newBindHost:$newPort/v1…",
+            )
+            broadcastState(running = false, loadStage = "Rebinding local API ($newBindHost:$newPort)…")
+            HarmonyNative.safeStopServer()
+            launchEngine(updatedStart)
+        }
     }
 
     private fun runIsolatedFastRpcProbe() {
@@ -1259,6 +1351,7 @@ class HarmonyEngineService : Service() {
         val stateCacheMaxMb: Int = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
         val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
         val twoPassKSuper: Int = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
+        val localApiServerEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -1328,6 +1421,10 @@ class HarmonyEngineService : Service() {
                         intent?.getIntExtra(EXTRA_TWO_PASS_K_SUPER, HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
                             ?: HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
                     ),
+                    localApiServerEnabled = intent?.getBooleanExtra(
+                        EXTRA_LOCAL_API_ENABLED,
+                        HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
+                    ) ?: HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
                 )
             }
         }
@@ -1351,12 +1448,25 @@ class HarmonyEngineService : Service() {
         const val ACTION_CANCEL_EPHEMERAL_STAGE = "com.harmony.qwen4.action.CANCEL_EPHEMERAL_STAGE"
         const val ACTION_SET_API_HUB_KEEP_AWAKE = "com.harmony.qwen4.action.SET_API_HUB_KEEP_AWAKE"
         const val EXTRA_API_HUB_KEEP_AWAKE = "extra_api_hub_keep_awake"
+        const val ACTION_RECONFIGURE_LOCAL_API = "com.harmony.qwen4.action.RECONFIGURE_LOCAL_API"
+        const val EXTRA_LOCAL_API_ENABLED = "extra_local_api_enabled"
+        const val EXTRA_LOCAL_API_LAN_ACCESS = "extra_local_api_lan_access"
         const val ACTION_ENGINE_STATE_BROADCAST = "com.harmony.qwen4.action.ENGINE_STATE"
 
         fun buildSetApiHubKeepAwakeIntent(context: Context, enabled: Boolean): Intent =
             Intent(context, HarmonyEngineService::class.java).apply {
                 action = ACTION_SET_API_HUB_KEEP_AWAKE
                 putExtra(EXTRA_API_HUB_KEEP_AWAKE, enabled)
+            }
+
+        fun buildReconfigureLocalApiIntent(context: Context, cfg: LocalApiServerConfig): Intent =
+            Intent(context, HarmonyEngineService::class.java).apply {
+                action = ACTION_RECONFIGURE_LOCAL_API
+                putExtra(EXTRA_LOCAL_API_ENABLED, cfg.enabled)
+                putExtra(EXTRA_LOCAL_API_LAN_ACCESS, cfg.lanAccessEnabled)
+                putExtra(EXTRA_BIND_HOST, cfg.effectiveBindHost)
+                putExtra(EXTRA_PORT, cfg.safePort)
+                putExtra(EXTRA_API_KEY, cfg.effectiveServiceApiKey)
             }
         const val ACTION_PROBE_RESULT_BROADCAST = "com.harmony.qwen4.action.PROBE_RESULT"
         const val ACTION_IMAGE_GEN_PROGRESS_BROADCAST = "com.harmony.qwen4.action.IMAGE_GEN_PROGRESS"
@@ -1592,6 +1702,7 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_STATE_CACHE_MAX_MB, cfg.stateCacheMaxMb)
                 putExtra(EXTRA_TWO_PASS_PREFILL_ENABLED, cfg.twoPassPrefillEnabled)
                 putExtra(EXTRA_TWO_PASS_K_SUPER, cfg.twoPassKSuper)
+                putExtra(EXTRA_LOCAL_API_ENABLED, cfg.localApiServerEnabled)
             }
         }
 

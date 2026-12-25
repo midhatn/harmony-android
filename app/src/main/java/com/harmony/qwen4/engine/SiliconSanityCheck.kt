@@ -66,8 +66,9 @@ object SiliconSanityCheck {
 
     private val ANSWER_RE = Regex("""(?<![0-9])391(?![0-9])""")
     private val NON_FINITE_RE = Regex("""(?i)(?<![a-z])(-?nan|-?inf(inity)?)(?![a-z])""")
-    private val REPEATED_PUNCT_RE = Regex("""!{3,}|([^\p{L}\p{N}\s])\1{5,}""")
+    private val REPEATED_PUNCT_RE = Regex("""([^\p{L}\p{N}\s])\1{5,}""")
     private val THINK_BLOCK_RE = Regex("""(?is)<think>.*?</think>""")
+    private val UNCLOSED_THINK_RE = Regex("""(?is)<think>.*$""")
 
     /** Classifies the raw model reply; never throws. */
     fun evaluate(rawOutput: String?): SanityFailure {
@@ -75,7 +76,10 @@ object SiliconSanityCheck {
         if (rawTrimmed.isEmpty()) return SanityFailure.EMPTY_OUTPUT
         if (NON_FINITE_RE.containsMatchIn(rawTrimmed)) return SanityFailure.NON_FINITE
         if (isRepeatedGarbage(rawTrimmed)) return SanityFailure.REPEATED_GARBAGE
-        val text = rawTrimmed.replace(THINK_BLOCK_RE, "").trim()
+        val text = rawTrimmed
+            .replace(THINK_BLOCK_RE, "")
+            .replace(UNCLOSED_THINK_RE, "")
+            .trim()
         if (text.isEmpty()) return SanityFailure.EMPTY_OUTPUT
         if (NON_FINITE_RE.containsMatchIn(text)) return SanityFailure.NON_FINITE
         if (isRepeatedGarbage(text)) return SanityFailure.REPEATED_GARBAGE
@@ -122,6 +126,24 @@ object SiliconSanityCheck {
     /** `true` when no conclusive verdict has been recorded for [currentKey] yet. */
     fun shouldAutoRun(lastConclusiveKey: String?, currentKey: String): Boolean =
         currentKey.isNotBlank() && lastConclusiveKey != currentKey
+
+    /**
+     * `true` when an automatic background KAT must defer so it never contends with an active user
+     * chat turn or an already busy/unloaded engine.
+     */
+    fun shouldDeferAutoRun(
+        engineRunning: Boolean,
+        modelLoaded: Boolean,
+        engineBusy: Boolean,
+        userGenerating: Boolean,
+        sanityRunning: Boolean,
+    ): Boolean = !engineRunning || !modelLoaded || engineBusy || userGenerating || sanityRunning
+
+    /**
+     * Only conclusive PASS/FAIL verdicts latch the per-session auto-run guard; transient transport
+     * errors (`TIMEOUT`, `ENGINE_ERROR`) leave the guard unlatched so the check retries cleanly.
+     */
+    fun shouldLatchSessionAutoRun(result: SiliconSanityResult): Boolean = result.failure.isConclusive
 
     /**
      * Extracts a compact engine build ID (`<release_tag>@<commit[0:12]>`) from the bundled

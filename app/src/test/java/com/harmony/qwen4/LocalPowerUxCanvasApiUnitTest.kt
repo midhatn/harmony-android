@@ -49,6 +49,7 @@ class LocalPowerUxCanvasApiUnitTest {
     @Test
     fun siliconSanityCheckDetectsPassNanRepeatedGarbageEmptyAndWrongAnswer() {
         assertEquals(SanityFailure.NONE, SiliconSanityCheck.evaluate("391"))
+        assertEquals(SanityFailure.NONE, SiliconSanityCheck.evaluate("391!!!"))
         assertEquals(SanityFailure.NONE, SiliconSanityCheck.evaluate("17 * 23 = 391."))
         assertEquals(SanityFailure.NONE, SiliconSanityCheck.evaluate("<think>17 * 23 = 391</think>\n391"))
 
@@ -57,12 +58,13 @@ class LocalPowerUxCanvasApiUnitTest {
         assertEquals(SanityFailure.NON_FINITE, SiliconSanityCheck.evaluate("391 NaN"))
         assertEquals(SanityFailure.NON_FINITE, SiliconSanityCheck.evaluate("-Infinity"))
         assertEquals(SanityFailure.NON_FINITE, SiliconSanityCheck.evaluate("<think>NaN</think>391"))
+        assertEquals(SanityFailure.NON_FINITE, SiliconSanityCheck.evaluate("<think>NaN"))
 
         assertEquals(SanityFailure.REPEATED_GARBAGE, SiliconSanityCheck.evaluate("!!!!!!!!"))
-        assertEquals(SanityFailure.REPEATED_GARBAGE, SiliconSanityCheck.evaluate("!!!"))
         assertEquals(SanityFailure.REPEATED_GARBAGE, SiliconSanityCheck.evaluate("391 !!!!!!!!"))
         assertEquals(SanityFailure.REPEATED_GARBAGE, SiliconSanityCheck.evaluate("????????"))
         assertEquals(SanityFailure.REPEATED_GARBAGE, SiliconSanityCheck.evaluate("\uFFFD\uFFFD\uFFFD"))
+        assertEquals(SanityFailure.REPEATED_GARBAGE, SiliconSanityCheck.evaluate("<think>!!!!!!!!"))
 
         assertEquals(SanityFailure.WRONG_ANSWER, SiliconSanityCheck.evaluate("390"))
         assertEquals(SanityFailure.WRONG_ANSWER, SiliconSanityCheck.evaluate("3910"))
@@ -71,6 +73,11 @@ class LocalPowerUxCanvasApiUnitTest {
         assertEquals(SanityFailure.EMPTY_OUTPUT, SiliconSanityCheck.evaluate(""))
         assertEquals(SanityFailure.EMPTY_OUTPUT, SiliconSanityCheck.evaluate("   \n\t  "))
         assertEquals(SanityFailure.EMPTY_OUTPUT, SiliconSanityCheck.evaluate("<think>reasoning only</think>"))
+        assertEquals(
+            "Unclosed <think> containing 391 must NOT falsely pass as final answer",
+            SanityFailure.EMPTY_OUTPUT,
+            SiliconSanityCheck.evaluate("<think>17 * 23 = 391..."),
+        )
     }
 
     @Test
@@ -130,7 +137,19 @@ class LocalPowerUxCanvasApiUnitTest {
         )
         assertEquals(SanityFailure.TIMEOUT, timeoutRes.failure)
         assertFalse(timeoutRes.failure.isConclusive)
+        assertFalse(
+            "Transient timeout must NOT latch session auto-run guard",
+            SiliconSanityCheck.shouldLatchSessionAutoRun(timeoutRes),
+        )
+        assertTrue(SiliconSanityCheck.shouldLatchSessionAutoRun(passRes))
+        assertTrue(SiliconSanityCheck.shouldLatchSessionAutoRun(failRes))
         assertNull("Transient timeout must not raise a permanent silicon failure banner", SiliconSanityCheck.failureBanner(timeoutRes, isArabic = false))
+
+        // Auto-KAT deferral when user chat turn is active or engine is busy/unloaded
+        assertTrue(SiliconSanityCheck.shouldDeferAutoRun(engineRunning = true, modelLoaded = true, engineBusy = false, userGenerating = true, sanityRunning = false))
+        assertTrue(SiliconSanityCheck.shouldDeferAutoRun(engineRunning = true, modelLoaded = true, engineBusy = true, userGenerating = false, sanityRunning = false))
+        assertTrue(SiliconSanityCheck.shouldDeferAutoRun(engineRunning = true, modelLoaded = true, engineBusy = false, userGenerating = false, sanityRunning = true))
+        assertFalse(SiliconSanityCheck.shouldDeferAutoRun(engineRunning = true, modelLoaded = true, engineBusy = false, userGenerating = false, sanityRunning = false))
     }
 
     // -------------------------------------------------------------------------
@@ -195,7 +214,7 @@ class LocalPowerUxCanvasApiUnitTest {
         assertTrue(report.contains("Harmony Tier: 16GB+"))
         assertTrue(report.contains("LIGHT (1)"))
         assertTrue(report.contains("PASS · 318 ms"))
-        assertTrue(report.contains("v3.0.1@9c089387e99f"))
+        assertTrue("Engine build tag@commit must NOT be redacted as an email", report.contains("v3.0.1@9c089387e99f"))
 
         // RAM tier label formatting covers 8GB / 12GB / 16GB+
         assertEquals("<8GB", DiagnosticsReportBuilder.formatRamTierLabel(DeviceRamTier.SUB_8GB))
@@ -239,8 +258,17 @@ class LocalPowerUxCanvasApiUnitTest {
         assertEquals("127.0.0.1", defaultCfg.effectiveBindHost)
         assertEquals("127.0.0.1", defaultCfg.advertiseHost)
         assertEquals("http://127.0.0.1:8080/v1", defaultCfg.baseUrl)
+        assertEquals("", defaultCfg.effectiveServiceApiKey)
         assertNull(defaultCfg.persistentNotificationWarning)
         assertFalse("Disabled server must reject requests", LocalApiServerConfig.authorizeRequest(null, defaultCfg))
+
+        val disabledWithStoredKey = LocalApiServerConfig(
+            enabled = false,
+            lanAccessEnabled = true,
+            bearerToken = LocalApiServerConfig.generateBearerToken256(),
+        )
+        assertEquals("127.0.0.1", disabledWithStoredKey.effectiveBindHost)
+        assertEquals("", disabledWithStoredKey.effectiveServiceApiKey)
     }
 
     @Test
@@ -381,6 +409,37 @@ class LocalPowerUxCanvasApiUnitTest {
         assertTrue(lightSvgDoc.contains("#FFFFFF"))
         assertTrue(lightSvgDoc.contains(LiveCanvasSandboxPolicy.STRICT_OFFLINE_CSP))
 
+        // Unicode 14.0 Arabic Extended-B detection
+        assertTrue(LiveCanvasSandboxPolicy.containsArabicScript("\u0870"))
+
+        // fromWebArtifact preserves Arabic fragments unwrapped -> <html lang="ar" dir="rtl"> + stitched CSS/JS
+        val arArt = com.harmony.qwen4.ui.WebArtifact(
+            kind = com.harmony.qwen4.ui.WebArtifact.Kind.HTML,
+            title = "بطاقة عربية",
+            htmlBody = "<h1>مرحباً</h1>",
+            stitchedCss = "h1 { color: teal; }",
+            stitchedJs = "console.log('ok');",
+        )
+        val arCanvas = LiveCanvasSandboxPolicy.fromWebArtifact(arArt)
+        assertNotNull(arCanvas)
+        val arDoc = LiveCanvasSandboxPolicy.buildSandboxedDocument(arCanvas!!, isDarkTheme = true)
+        assertTrue(arDoc.contains("""<html lang="ar" dir="rtl">"""))
+        assertFalse("Arabic fragment must NOT retain boilerplate lang=\"en\"", arDoc.contains("""lang="en""""))
+        assertTrue(arDoc.contains("h1 { color: teal; }"))
+        assertTrue(arDoc.contains("console.log('ok');"))
+
+        // Comment-guarded full document: ignores <!-- <html> --> and updates real <html lang="en"> -> lang="ar" dir="rtl"
+        val commentedFull = LiveCanvasBlock(
+            kind = LiveCanvasBlock.Kind.HTML,
+            title = "Commented",
+            source = """<!-- <html lang="fr"> --><!DOCTYPE html><html lang="en"><body><p>السلام عليكم</p></body></html>""",
+            isRtl = true,
+        )
+        val commentedDoc = LiveCanvasSandboxPolicy.buildSandboxedDocument(commentedFull, isDarkTheme = true)
+        assertTrue(commentedDoc.contains("""<!-- <html lang="fr"> -->"""))
+        assertTrue(commentedDoc.contains("""<html dir="rtl" lang="ar">"""))
+        assertTrue(commentedDoc.contains(LiveCanvasSandboxPolicy.ERROR_CONSOLE_PREFIX))
+
         // Hard URL blocker rules (0 bytes egress)
         assertTrue(LiveCanvasSandboxPolicy.isAllowedUrl(LiveCanvasSandboxPolicy.BASE_URL))
         assertTrue(LiveCanvasSandboxPolicy.isAllowedUrl("data:image/svg+xml;base64,PHN2Zz4="))
@@ -403,7 +462,7 @@ class LocalPowerUxCanvasApiUnitTest {
             assertFalse("URL MUST be hard-blocked: '$u'", LiveCanvasSandboxPolicy.isAllowedUrl(u))
         }
 
-        // Static security lock verification on LiveCanvasSheet.kt
+        // Static security & lifecycle lock verification on LiveCanvasSheet.kt
         val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/LiveCanvasSheet.kt").readText()
         val requiredLocks = listOf(
             "javaScriptEnabled = true",
@@ -418,6 +477,14 @@ class LocalPowerUxCanvasApiUnitTest {
             "override fun shouldInterceptRequest(",
             "BLOCKED_HTTP_STATUS: Int = 403",
             "ByteArrayInputStream(ByteArray(0))",
+            "Handler(Looper.getMainLooper())",
+            "onRelease = {",
+            "DisposableEffect(block, renderGeneration, showCode, isDark)",
+            "CookieManager.getInstance().removeAllCookies(null)",
+            "WebStorage.getInstance().deleteAllData()",
+            "shareArtifactExternally(",
+            "ActivityResultContracts.CreateDocument(",
+            "onAskQwenToFix(",
         )
         for (lock in requiredLocks) {
             assertTrue("LiveCanvasSheet.kt must enforce '$lock'", sheetSrc.contains(lock))
@@ -450,15 +517,16 @@ class LocalPowerUxCanvasApiUnitTest {
             executor = exec,
         )
         assertTrue(openByLabel.ok)
-        assertEquals("com.google.android.calculator", openByLabel.spec!!.targetPackage)
-        assertEquals(SafeAndroidIntents.ACTION_LAUNCH_PACKAGE_SAFE, openByLabel.spec!!.action)
+        val openLabelSpec = requireNotNull(openByLabel.spec)
+        assertEquals("com.google.android.calculator", openLabelSpec.targetPackage)
+        assertEquals(SafeAndroidIntents.ACTION_LAUNCH_PACKAGE_SAFE, openLabelSpec.action)
 
         val openByPkg = SafeAndroidIntents.buildOpenAppSpec(
             packageName = "com.google.android.deskclock",
             installedApps = installed,
         )
         assertTrue(openByPkg.ok)
-        assertEquals("com.google.android.deskclock", openByPkg.spec!!.targetPackage)
+        assertEquals("com.google.android.deskclock", requireNotNull(openByPkg.spec).targetPackage)
 
         val openInjected = SafeAndroidIntents.buildOpenAppSpec(
             packageName = "com.evil; rm -rf /",
@@ -473,10 +541,11 @@ class LocalPowerUxCanvasApiUnitTest {
             executor = exec,
         )
         assertTrue(timer.ok)
-        assertEquals(SafeAndroidIntents.ACTION_SET_TIMER_SAFE, timer.spec!!.action)
-        assertEquals(300, timer.spec!!.extras[SafeAndroidIntents.EXTRA_LENGTH_SAFE])
-        assertEquals(false, timer.spec!!.extras[SafeAndroidIntents.EXTRA_SKIP_UI_SAFE])
-        assertEquals("Steep tea", timer.spec!!.extras[SafeAndroidIntents.EXTRA_MESSAGE_SAFE])
+        val timerSpec = requireNotNull(timer.spec)
+        assertEquals(SafeAndroidIntents.ACTION_SET_TIMER_SAFE, timerSpec.action)
+        assertEquals(300, timerSpec.extras[SafeAndroidIntents.EXTRA_LENGTH_SAFE])
+        assertEquals(false, timerSpec.extras[SafeAndroidIntents.EXTRA_SKIP_UI_SAFE])
+        assertEquals("Steep tea", timerSpec.extras[SafeAndroidIntents.EXTRA_MESSAGE_SAFE])
         assertFalse(SafeAndroidIntents.buildSetTimerSpec(0).ok)
 
         // 3. set_alarm (EXTRA_SKIP_UI = false)
@@ -486,11 +555,12 @@ class LocalPowerUxCanvasApiUnitTest {
             executor = exec,
         )
         assertTrue(alarm.ok)
-        assertEquals(SafeAndroidIntents.ACTION_SET_ALARM_SAFE, alarm.spec!!.action)
-        assertEquals(6, alarm.spec!!.extras[SafeAndroidIntents.EXTRA_HOUR_SAFE])
-        assertEquals(30, alarm.spec!!.extras[SafeAndroidIntents.EXTRA_MINUTES_SAFE])
-        assertEquals(false, alarm.spec!!.extras[SafeAndroidIntents.EXTRA_SKIP_UI_SAFE])
-        assertEquals("Fajr", alarm.spec!!.extras[SafeAndroidIntents.EXTRA_MESSAGE_SAFE])
+        val alarmSpec = requireNotNull(alarm.spec)
+        assertEquals(SafeAndroidIntents.ACTION_SET_ALARM_SAFE, alarmSpec.action)
+        assertEquals(6, alarmSpec.extras[SafeAndroidIntents.EXTRA_HOUR_SAFE])
+        assertEquals(30, alarmSpec.extras[SafeAndroidIntents.EXTRA_MINUTES_SAFE])
+        assertEquals(false, alarmSpec.extras[SafeAndroidIntents.EXTRA_SKIP_UI_SAFE])
+        assertEquals("Fajr", alarmSpec.extras[SafeAndroidIntents.EXTRA_MESSAGE_SAFE])
         assertFalse(SafeAndroidIntents.buildSetAlarmSpec(25, 0).ok)
         assertFalse(SafeAndroidIntents.buildSetAlarmSpec(8, 60).ok)
 
@@ -501,25 +571,30 @@ class LocalPowerUxCanvasApiUnitTest {
             executor = exec,
         )
         assertTrue(cal.ok)
-        assertEquals(SafeAndroidIntents.ACTION_INSERT_SAFE, cal.spec!!.action)
-        assertEquals(SafeAndroidIntents.CALENDAR_EVENTS_URI_SAFE, cal.spec!!.dataUri)
-        assertEquals("Design Review", cal.spec!!.extras[SafeAndroidIntents.EXTRA_CALENDAR_TITLE_SAFE])
-        assertEquals("Room 2", cal.spec!!.extras[SafeAndroidIntents.EXTRA_CALENDAR_LOCATION_SAFE])
+        val calSpec = requireNotNull(cal.spec)
+        assertEquals(SafeAndroidIntents.ACTION_INSERT_SAFE, calSpec.action)
+        assertEquals(SafeAndroidIntents.CALENDAR_EVENTS_URI_SAFE, calSpec.dataUri)
+        assertEquals("Design Review", calSpec.extras[SafeAndroidIntents.EXTRA_CALENDAR_TITLE_SAFE])
+        assertEquals("Room 2", calSpec.extras[SafeAndroidIntents.EXTRA_CALENDAR_LOCATION_SAFE])
         assertFalse(SafeAndroidIntents.buildAddCalendarEventSpec(title = "   ").ok)
         assertFalse(SafeAndroidIntents.buildAddCalendarEventSpec(title = "Bad", beginTimeMs = 200L, endTimeMs = 100L).ok)
 
-        // 5. draft_sms (STRICT ACTION_SENDTO smsto: — NEVER silent send!)
+        // 5. draft_sms (STRICT ACTION_SENDTO smsto: — NEVER silent send! Rejects mid-+ and # fragment injection!)
         val sms = SafeAndroidIntents.dispatchToolCall(
             "draft_sms",
             """{"recipient":"+1 (555) 010-0199","body":"Running 5 minutes late"}""",
             executor = exec,
         )
         assertTrue(sms.ok)
-        assertEquals(SafeAndroidIntents.ACTION_SENDTO_SAFE, sms.spec!!.action)
-        assertEquals("smsto:+15550100199", sms.spec!!.dataUri)
-        assertEquals("Running 5 minutes late", sms.spec!!.extras[SafeAndroidIntents.EXTRA_SMS_BODY])
-        assertTrue(sms.spec!!.requiresUserConfirmation)
+        val smsSpec = requireNotNull(sms.spec)
+        assertEquals(SafeAndroidIntents.ACTION_SENDTO_SAFE, smsSpec.action)
+        assertEquals("smsto:+15550100199", smsSpec.dataUri)
+        assertEquals("Running 5 minutes late", smsSpec.extras[SafeAndroidIntents.EXTRA_SMS_BODY])
+        assertTrue(smsSpec.requiresUserConfirmation)
         assertFalse(SafeAndroidIntents.buildDraftSmsSpec("javascript:alert(1)", "hi").ok)
+        assertFalse(SafeAndroidIntents.buildDraftSmsSpec("12+34+56", "hi").ok)
+        assertFalse(SafeAndroidIntents.buildDraftSmsSpec("+1555#123", "hi").ok)
+        assertFalse(SafeAndroidIntents.buildDraftSmsSpec("*99#", "hi").ok)
         assertFalse(SafeAndroidIntents.buildDraftSmsSpec("", "hi").ok)
 
         assertEquals(5, executedSpecs.size)
@@ -529,6 +604,7 @@ class LocalPowerUxCanvasApiUnitTest {
         val src = resolveAppFile("src/main/java/com/harmony/qwen4/data/SafeAndroidIntents.kt").readText()
         assertTrue(src.contains("getLaunchIntentForPackage("))
         assertTrue(src.contains("Intent.ACTION_SENDTO"))
+        assertTrue(src.contains("Uri.encode("))
         assertTrue(src.contains("AlarmClock.EXTRA_SKIP_UI, false"))
         assertFalse(src.contains("SmsManager"))
         assertFalse(src.contains("Runtime.getRuntime"))
@@ -569,5 +645,22 @@ class LocalPowerUxCanvasApiUnitTest {
         val uiTestSrc = resolveAppFile("src/androidTest/java/com/harmony/qwen4/HarmonyUiInstrumentedTest.kt").readText()
         assertTrue(uiTestSrc.contains("""${'$'}{EnglishStrings.previewTag}, ${'$'}{EnglishStrings.answerStyleTitle}"""))
         assertTrue(uiTestSrc.contains("""isolateLtr("+16.1 GB")"""))
+
+        // Live wiring verification for Local API reconfigure, buildStartConfig, and ViewModel cleanup
+        val repoSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelRepository.kt").readText()
+        assertTrue(repoSrc.contains("localApiCfg.effectiveBindHost"))
+        assertTrue(repoSrc.contains("localApiCfg.effectiveServiceApiKey"))
+        assertTrue(repoSrc.contains("localApiServerEnabled = localApiCfg.enabled"))
+
+        val svcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
+        assertTrue(svcSrc.contains("ACTION_RECONFIGURE_LOCAL_API"))
+        assertTrue(svcSrc.contains("handleReconfigureLocalApi("))
+        assertTrue(svcSrc.contains("buildReconfigureLocalApiIntent("))
+
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("reconfigureRunningEngineLocalApi()"))
+        assertTrue(vmSrc.contains("siliconSanityJob?.cancel()"))
+        assertTrue(vmSrc.contains("SiliconSanityCheck.shouldDeferAutoRun("))
+        assertTrue(vmSrc.contains("SiliconSanityCheck.shouldLatchSessionAutoRun("))
     }
 }

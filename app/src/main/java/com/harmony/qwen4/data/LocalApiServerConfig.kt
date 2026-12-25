@@ -47,6 +47,14 @@ data class LocalApiServerConfig(
     val effectiveBindHost: String
         get() = if (isLanActive) LAN_BIND_HOST else LOOPBACK_HOST
 
+    /**
+     * Effective Bearer token passed to `:engine` / `q4-npu --serve`: enforced whenever the opt-in
+     * Local OpenAI API server is enabled (both loopback and LAN), and cleared when OFF so in-app
+     * loopback chat operates without exposing external API credentials.
+     */
+    val effectiveServiceApiKey: String
+        get() = if (enabled) bearerToken.trim() else ""
+
     val advertiseHost: String
         get() = if (lanAccessEnabled && ApiHubConfig.isUsableLanIpv4(lanIpv4)) {
             lanIpv4.trim()
