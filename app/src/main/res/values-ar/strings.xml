@@ -68,6 +68,10 @@
     <string name="api_hub_preset_hermes">Hermes</string>
     <string name="api_hub_preset_curl">curl</string>
     <string name="api_hub_copy">نسخ</string>
+    <string name="api_hub_copy_base_url_cd">نسخ رابط OpenAI الأساسي</string>
+    <string name="api_hub_copy_adb_cd">نسخ أمر توجيه منفذ USB-C</string>
+    <string name="api_hub_copy_token_cd">نسخ رمز الوصول Bearer</string>
+    <string name="api_hub_copy_mcp_url_cd">نسخ رابط MCP Streamable HTTP</string>
     <string name="api_hub_copied_toast">تم نسخ %1$s</string>
     <string name="api_hub_settings_card_cta">فتح مركز الواجهة البرمجية</string>
     <string name="waraqa_ocr_chip_label">استخراج النص العربي (ورقة)</string>
