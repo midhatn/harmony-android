@@ -37,7 +37,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -118,8 +117,6 @@ import com.harmony.qwen4.data.LocalApiSnippetBuilder
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MemoryCategory
 import com.harmony.qwen4.data.MemoryItem
-import com.harmony.qwen4.data.NetworkMonitor
-import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.OfflineSpeechController
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
@@ -127,7 +124,6 @@ import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.ThinkingMode
 import com.harmony.qwen4.data.NeuralVoicePreset
 import com.harmony.qwen4.data.TtsVoiceQualityMode
-import com.harmony.qwen4.data.rememberLiveNetworkStatus
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WebResearchEngine
@@ -157,7 +153,6 @@ fun ApiIntegrationsScreen(
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val scope = rememberCoroutineScope()
-    val networkStatus = rememberLiveNetworkStatus()
     var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
     var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
@@ -180,26 +175,12 @@ fun ApiIntegrationsScreen(
     var editingMemoryId by rememberSaveable { mutableStateOf<String?>(null) }
     var showConfirmClearMemoriesDialog by rememberSaveable { mutableStateOf(false) }
     var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
-    var pendingSettingsMobileDownloadKind by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingSettingsMobileDownloadSizeLabel by rememberSaveable { mutableStateOf("~1.0 GB") }
 
     val editingMemory = remember(editingMemoryId, state.memories) {
         editingMemoryId?.let { id -> state.memories.firstOrNull { it.id == id } }
     }
     val showLegacyOdeSettings = remember(state.localFiles) {
         shouldShowLegacyOdeStepChip(state.localFiles)
-    }
-
-    val requestSettingsPackDownload: (kind: String, approxBytes: Long, action: () -> Unit) -> Unit = { kind, approxBytes, action ->
-        if (networkStatus == NetworkStatus.OFFLINE) {
-            onToast(strings.offlineDownloadBlockedToast)
-        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, approxBytes)) {
-            pendingSettingsMobileDownloadKind = kind
-            pendingSettingsMobileDownloadSizeLabel = NetworkMonitor.formatApproximateDownloadSize(approxBytes)
-        } else {
-            onRequestNotifications()
-            action()
-        }
     }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
@@ -223,13 +204,6 @@ fun ApiIntegrationsScreen(
     val overlayReady = remember(installedOverlay) {
         installedOverlay?.file?.let { ModelRepository.isOverlayReady(it) } == true
     }
-    val matchingOverlayArtifact = remember(state.catalog, pairedLocal, state.selectedModelFile) {
-        ModelCatalog.resolveOverlayForTrunk(
-            trunkFilename = pairedLocal.trunk?.file?.name ?: state.selectedModelFile,
-            catalog = state.catalog,
-        )
-    }
-    val overlayDownload = matchingOverlayArtifact?.let { state.downloads[it.filename] }
     val top16Allowed = HarmonyPreferences.isTop16Allowed(state.memTotalMb)
     val pcBytesMb = state.prefixCacheSummary.totalBytes / (1024.0 * 1024.0)
     val stBytesMb = state.stateCacheSummary.totalBytes / (1024.0 * 1024.0)
@@ -380,89 +354,54 @@ fun ApiIntegrationsScreen(
                             }
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        // Swift Mode toggle or 1-tap download
-                        val onToggleSwiftMode: (Boolean) -> Unit = { enabled ->
-                            vm.setSwiftOverlayEnabled(enabled)
-                            onToast(
-                                if (state.telemetry.running) {
-                                    if (strings.isArabic) {
-                                        "تم تحديث الوضع السريع — أعد تشغيل المحرك للتطبيق"
-                                    } else {
-                                        "Swift Mode updated — restart engine to apply"
-                                    }
-                                } else {
-                                    if (strings.isArabic) {
-                                        if (enabled) "تم تفعيل الوضع السريع" else "تم إيقاف الوضع السريع"
-                                    } else {
-                                        "Swift Mode ${if (enabled) "enabled" else "disabled"}"
-                                    }
-                                },
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .then(
-                                    if (overlayReady) {
-                                        Modifier.toggleable(
-                                            value = state.swiftOverlayEnabled,
-                                            role = Role.Switch,
-                                            onValueChange = onToggleSwiftMode,
-                                        )
-                                    } else {
-                                        Modifier
-                                    },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = strings.swiftModeTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = when {
-                                        overlayReady -> strings.swiftModeSubtitle
-                                        overlayDownload != null && (overlayDownload.state == "RUNNING" || overlayDownload.state == "ENQUEUED") ->
-                                            if (strings.isArabic) {
-                                                "جارٍ تنزيل الوضع السريع… ${isolateLtr("${overlayDownload.percent}%")}"
-                                            } else {
-                                                "Downloading Swift Mode… ${overlayDownload.percent}%"
-                                            }
-                                        else -> if (strings.isArabic) {
-                                            "إضافة اختيارية (\u2066~1 GB\u2069) لإجابات أسرع"
+                        // Swift Mode toggle shown ONLY when an overlay is already installed on disk (zero extra download buttons!)
+                        if (overlayReady) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val onToggleSwiftMode: (Boolean) -> Unit = { enabled ->
+                                vm.setSwiftOverlayEnabled(enabled)
+                                onToast(
+                                    if (state.telemetry.running) {
+                                        if (strings.isArabic) {
+                                            "تم تحديث الوضع السريع — أعد تشغيل المحرك للتطبيق"
                                         } else {
-                                            "Optional 1 GB add-on for quicker answers"
+                                            "Swift Mode updated — restart engine to apply"
+                                        }
+                                    } else {
+                                        if (strings.isArabic) {
+                                            if (enabled) "تم تفعيل الوضع السريع" else "تم إيقاف الوضع السريع"
+                                        } else {
+                                            "Swift Mode ${if (enabled) "enabled" else "disabled"}"
                                         }
                                     },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (overlayReady) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.swiftOverlayEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = onToggleSwiftMode,
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = strings.swiftModeTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = strings.swiftModeSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 Switch(
                                     checked = state.swiftOverlayEnabled,
                                     onCheckedChange = null,
                                 )
-                            } else {
-                                val overlayBytes = matchingOverlayArtifact?.sizeBytes ?: (1_050_000_000L)
-                                OutlinedButton(
-                                    onClick = {
-                                        requestSettingsPackDownload("swift", overlayBytes) {
-                                            onToast(vm.downloadMatchingSwiftOverlay())
-                                        }
-                                    },
-                                    enabled = overlayDownload == null ||
-                                        (overlayDownload.state != "RUNNING" && overlayDownload.state != "ENQUEUED"),
-                                ) {
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(strings.swiftModeAdd, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
                             }
                         }
 
@@ -2227,66 +2166,43 @@ fun ApiIntegrationsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                Text(
-                                    text = if (strings.isArabic) {
-                                        "اختر بين حزمة ورقة v1 المدمجة (13.5 MB) أو حزمة Turath H=96 للنصوص التراثية والتشكيل الكامل (~35 MB)."
-                                    } else {
-                                        "Switch between bundled Day-1 Waraqa v1 (13.5 MB) and optional Classical/Tashkeel Turath H=96 Pro (~35 MB, Apache-2.0)."
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    WaraqaOcrPackChoice.entries.forEach { pack ->
-                                        val isInstalled = pack == WaraqaOcrPackChoice.DAY_ONE_V1 || state.turathOcrPackInstalled
-                                        FilterChip(
-                                            selected = state.selectedWaraqaOcrPack == pack,
-                                            onClick = {
-                                                vm.setSelectedWaraqaOcrPack(pack)
-                                                val lbl = if (strings.isArabic) pack.labelAr else pack.labelEn
-                                                if (!isInstalled) {
-                                                    onToast("$lbl (using Day-1 v1 until downloaded)")
-                                                } else {
-                                                    onToast(lbl)
-                                                }
-                                            },
-                                            label = {
-                                                Text(
-                                                    text = if (strings.isArabic) pack.labelAr else pack.labelEn,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                )
-                                            },
-                                        )
-                                    }
-                                }
-                                if (!state.turathOcrPackInstalled) {
-                                    val turathBytes = state.catalog
-                                        .firstOrNull { it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME }
-                                        ?.sizeBytes ?: (36_000_000L)
-                                    OutlinedButton(
-                                        onClick = {
-                                            requestSettingsPackDownload("turath", turathBytes) {
-                                                val ok = vm.downloadOptionalCatalogPack(ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
-                                                onToast(
-                                                    if (ok) "Downloading Waraqa Turath H=96 Pro…" else "Turath H=96 manifest pending",
-                                                )
-                                            }
+                                    Text(
+                                        text = if (strings.isArabic) {
+                                            "اختر بين حزمة ورقة v1 المدمجة أو حزمة Turath H=96 (مشمولة تلقائياً ضمن حزمة الذكاء الأساسي)."
+                                        } else {
+                                            "Switch between bundled Waraqa v1 and Turath H=96 Pro (automatically included in the Core AI pack)."
                                         },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            if (strings.isArabic) "تنزيل Turath H=96 (~35 MB)" else "Download Turath H=96 Pro (~35 MB)",
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        WaraqaOcrPackChoice.entries.forEach { pack ->
+                                            val isInstalled = pack == WaraqaOcrPackChoice.DAY_ONE_V1 || state.turathOcrPackInstalled
+                                            FilterChip(
+                                                selected = state.selectedWaraqaOcrPack == pack,
+                                                onClick = {
+                                                    vm.setSelectedWaraqaOcrPack(pack)
+                                                    val lbl = if (strings.isArabic) pack.labelAr else pack.labelEn
+                                                    if (!isInstalled) {
+                                                        onToast("$lbl (uses bundled v1 until Core AI pack is installed)")
+                                                    } else {
+                                                        onToast(lbl)
+                                                    }
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = if (strings.isArabic) pack.labelAr else pack.labelEn,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                },
+                                            )
+                                        }
                                     }
-                                }
                                 // GAP-A09 (nuqta-ocr#6): Uthmani -> Modern Arabic Imla'i normalization toggle
                                 Row(
                                     modifier = Modifier
@@ -2339,57 +2255,116 @@ fun ApiIntegrationsScreen(
                                 }
                             }
 
-                            // FIX-09: Tier-0 Reflex 0.8B CPU Companion Status & Download
-                            FlowRow(
+                            // Tier-0 Reflex 0.8B CPU Companion Status (included automatically in Core AI pack — zero extra download button!)
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .widthIn(min = 180.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
+                                Text(
+                                    text = if (strings.isArabic) "مساعد Reflex الفوري (0.8B CPU)" else "Tier-0 Reflex 0.8B (Instant CPU Triage)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = when {
+                                        state.reflexEngineReady ->
+                                            if (strings.isArabic) "نشط على المعالج (EG-A6) أثناء تبديل NPU" else "Active on CPU (EG-A6) during NPU lease handoffs"
+                                        state.reflexModelInstalled ->
+                                            if (strings.isArabic) "مثبّت ضمن الذكاء الأساسي (${state.reflexModelFilename})" else "Installed with Core AI (${state.reflexModelFilename})"
+                                        else ->
+                                            if (strings.isArabic) "مشمول تلقائياً عند تنزيل حزمة الذكاء الأساسي" else "Included automatically when you download the Core AI pack"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            // Image Generation Preferences (relocated from Downloads so ModelsScreen stays strictly 3 clean packs!)
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val ig = strings.imageGen
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.mingPromptEnhanceEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setMingPromptEnhanceEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
-                                        text = if (strings.isArabic) "مساعد Reflex الفوري (0.8B CPU)" else "Tier-0 Reflex 0.8B (Instant CPU Triage)",
+                                        text = ig.mingPromptEnhanceTitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = when {
-                                            state.reflexEngineReady ->
-                                                if (strings.isArabic) "نشط على المعالج (EG-A6) أثناء تبديل NPU" else "Active on CPU (EG-A6) during NPU lease handoffs"
-                                            state.reflexModelInstalled ->
-                                                if (strings.isArabic) "مثبّت (${state.reflexModelFilename})" else "Installed (${state.reflexModelFilename})"
-                                            else ->
-                                                if (strings.isArabic) "حزمة Qwen3.5-0.8B اختيارية (Apache-2.0) لإبقاء الواجهة فورية" else "Optional Qwen3.5-0.8B (Apache-2.0) pack keeping UI instant during NPU handoffs"
-                                        },
+                                        text = ig.mingPromptEnhanceSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                if (!state.reflexModelInstalled) {
-                                    val reflexBytes = state.catalog
-                                        .firstOrNull { it.filename == ModelCatalog.REFLEX_QWEN35_FILENAME }
-                                        ?.sizeBytes ?: (350_500_000L)
-                                    OutlinedButton(
-                                        onClick = {
-                                            requestSettingsPackDownload("reflex", reflexBytes) {
-                                                val ok = vm.downloadOptionalCatalogPack(ModelCatalog.REFLEX_QWEN35_FILENAME)
-                                                onToast(
-                                                    if (ok) "Downloading Tier-0 Reflex 0.8B…" else "Reflex pack manifest pending",
-                                                )
-                                            }
-                                        },
-                                    ) {
-                                        Text(
-                                            if (strings.isArabic) "تنزيل" else "Download",
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                                Switch(
+                                    checked = state.mingPromptEnhanceEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.imageTransparentRgbaEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setImageTransparentRgbaEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.transparentRgbaTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.transparentRgbaSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
+                                Switch(
+                                    checked = state.imageTransparentRgbaEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.arabicTypographyHarmonizerEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.arabicTypographyToggleTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.arabicTypographyToggleSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.arabicTypographyHarmonizerEnabled,
+                                    onCheckedChange = null,
+                                )
                             }
 
                             // Context Memory Length (8K / 32K / 128K / 256K / 1M Native Lazy UFS Spill)
@@ -3355,29 +3330,6 @@ fun ApiIntegrationsScreen(
                     },
                 ) {
                     Text(strings.deleteAllConfirm, color = MaterialTheme.colorScheme.error)
-                }
-            },
-        )
-    }
-
-    pendingSettingsMobileDownloadKind?.let { kind ->
-        MobileDataDownloadDialog(
-            sizeLabel = pendingSettingsMobileDownloadSizeLabel,
-            onWaitForWifi = { pendingSettingsMobileDownloadKind = null },
-            onDownloadOnMobileData = {
-                pendingSettingsMobileDownloadKind = null
-                vm.setWifiOnlyDownloads(false)
-                onRequestNotifications()
-                when (kind) {
-                    "swift" -> onToast(vm.downloadMatchingSwiftOverlay())
-                    "turath" -> {
-                        val ok = vm.downloadOptionalCatalogPack(ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
-                        onToast(if (ok) "Downloading Waraqa Turath H=96 Pro…" else "Turath H=96 manifest pending")
-                    }
-                    "reflex" -> {
-                        val ok = vm.downloadOptionalCatalogPack(ModelCatalog.REFLEX_QWEN35_FILENAME)
-                        onToast(if (ok) "Downloading Tier-0 Reflex 0.8B…" else "Reflex pack manifest pending")
-                    }
                 }
             },
         )

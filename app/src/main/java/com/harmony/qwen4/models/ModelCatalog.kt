@@ -42,6 +42,7 @@ enum class ModelRole(val wire: String, val label: String) {
 }
 
 enum class ModelGeneration(val label: String) {
+    V7("Harmony V7"),
     V6B("Harmony V6-B"),
     V5A("Harmony V5-A"),
     V4("Harmony V4"),
@@ -85,15 +86,23 @@ data class ModelArtifact(
     val companionSizeBytes: Long = 0L,
     val companionSha256: String = "",
     val generation: ModelGeneration = ModelCatalog.detectGeneration(filename),
+    val remoteRelativePath: String = "",
 ) {
     val downloadUrl: String
-        get() = "${ModelCatalog.HF_BASE_URL}$filename"
+        get() {
+            val cleanRel = remoteRelativePath.trim().trimStart('/')
+            return "${ModelCatalog.HF_BASE_URL}${cleanRel.ifBlank { filename }}"
+        }
 
     val candidateUrls: List<String>
         get() = (listOf(downloadUrl) + mirrors.filter { ModelCatalog.isAllowedDownloadUrl(it) }).distinct()
 
     val companionArtifact: ModelArtifact?
         get() = companionFilename.takeIf { it.isNotBlank() }?.let { cf ->
+            val parentRel = remoteRelativePath.trim().trimStart('/').let { rel ->
+                if ('/' in rel) rel.substringBeforeLast('/') else ""
+            }
+            val compRel = if (parentRel.isNotBlank()) "$parentRel/$cf" else ""
             ModelArtifact(
                 id = "${id}_manifest",
                 name = "$name (Manifest)",
@@ -109,6 +118,7 @@ data class ModelArtifact(
                     val cand = "$base/$cf"
                     cand.takeIf { ModelCatalog.isAllowedDownloadUrl(it) }
                 },
+                remoteRelativePath = compRel,
             )
         }
 }
@@ -214,6 +224,9 @@ object ModelCatalog {
     fun detectGeneration(filename: String): ModelGeneration {
         val f = filename.lowercase()
         return when {
+            f.contains("_v7") || f.contains("-v7") || f.startsWith("v7_") || f.startsWith("v7-") ||
+                f.contains(".v7") || f.contains("v7.") || f.contains("harmony_v7") || f.contains("harmony-v7") ->
+                ModelGeneration.V7
             f.contains("v6b") || f.contains("harmony_v6") || f.contains("harmony-v6") -> ModelGeneration.V6B
             f.contains("v5a") || f.contains("harmony_v5") || f.contains("harmony-v5") -> ModelGeneration.V5A
             f.contains("_v4") || f.contains("-v4") || f.startsWith("v4_") || f.contains("oceanz") -> ModelGeneration.V4
@@ -373,26 +386,26 @@ object ModelCatalog {
         ),
         ModelArtifact(
             id = "audio_cohere_nano",
-            name = "Full-Duplex Voice Ears: Cohere Transcribe 2.0 Nano (Built-In Day 1 · Apache-2.0)",
+            name = "Full-Duplex Voice Ears: Cohere Transcribe 2.0 Nano (Optional Voice Pack · Apache-2.0)",
             filename = AUDIO_COHERE_NANO_FILENAME,
             role = ModelRole.AUDIO_PACK,
             sizeBytes = AudioModelCatalog.COHERE_NANO_VERIFIED_SIZE_BYTES,
             sha256 = AudioModelCatalog.COHERE_NANO_VERIFIED_SHA256,
-            description = "Built-in 100% offline 14-language Arabic + English speech-to-text (280.6 MiB verified, Apache-2.0) powering Full-Duplex Voice and voice notes from Day 1.",
+            description = "Optional 100% offline 14-language Arabic + English speech-to-text (280.6 MiB verified, Apache-2.0) bundled inside Harmony's 1-click Voice Pack.",
             required = false,
-            recommended = true,
+            recommended = false,
             generation = ModelGeneration.SHARED,
         ),
         ModelArtifact(
             id = "audio_audar_tts_q8",
-            name = "Full-Duplex Voice Mouth: Audar-TTS-V1-Flash + NeuCodec Q8 (Built-In Day 1)",
+            name = "Full-Duplex Voice Mouth: Audar-TTS-V1-Flash + NeuCodec Q8 (Optional Voice Pack)",
             filename = AUDIO_AUDAR_TTS_Q8_FILENAME,
             role = ModelRole.AUDIO_PACK,
             sizeBytes = AudioModelCatalog.AUDAR_Q8_VERIFIED_SIZE_BYTES,
             sha256 = AudioModelCatalog.AUDAR_Q8_VERIFIED_SHA256,
-            description = "Built-in 100% offline flagship Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects), English & code-switching neural speech synthesis with 6 synthetic voices (752.4 MiB verified, AudarAI Open License v1.0 / Apache-2.0).",
+            description = "Optional 100% offline flagship Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects), English & code-switching neural speech synthesis with 6 synthetic voices (752.4 MiB verified, AudarAI Open License v1.0 / Apache-2.0) bundled inside Harmony's 1-click Voice Pack.",
             required = false,
-            recommended = true,
+            recommended = false,
             generation = ModelGeneration.SHARED,
         ),
         ModelArtifact(
@@ -526,8 +539,11 @@ object ModelCatalog {
         if (dismissed) return V4MigrationState(showBanner = false)
         val installedTrunks = localFiles.filter { !it.isPartial && it.role == ModelRole.TRUNK }
         if (installedTrunks.isEmpty()) return V4MigrationState(showBanner = false)
-        val hasV6b = installedTrunks.any { detectGeneration(it.file.name) == ModelGeneration.V6B }
-        if (hasV6b) return V4MigrationState(showBanner = false)
+        val hasModernTrunk = installedTrunks.any {
+            val g = detectGeneration(it.file.name)
+            g == ModelGeneration.V7 || g == ModelGeneration.V6B
+        }
+        if (hasModernTrunk) return V4MigrationState(showBanner = false)
         val legacyTrunk = installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V5A }
             ?: installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V4 }
             ?: return V4MigrationState(showBanner = false)
@@ -565,6 +581,9 @@ object ModelCatalog {
             it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true)
         }
         return when (gen) {
+            ModelGeneration.V7 -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
+                ?: overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B }
+                ?: overlays.firstOrNull()
             ModelGeneration.V6B -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B }
                 ?: overlays.firstOrNull()
             ModelGeneration.V5A -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V5A }
@@ -575,16 +594,23 @@ object ModelCatalog {
     }
 
     /**
-     * Resolves the paired 2-bit FWHT-128 `W2_LMHEAD` overlay (`lm_head_2bit_fwht128_v6b.q4sc`) for
-     * Harmony V6-B trunks (`GAP-A03`), returning `null` for non-V6-B legacy trunks.
+     * Resolves the paired 2-bit FWHT-128 `W2_LMHEAD` overlay for Harmony V7 / V6-B trunks,
+     * returning `null` for non-matching legacy trunks so mismatched generation overlays never load.
      */
     fun resolveLmHeadW2OverlayForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
         val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V6B
-        if (gen != ModelGeneration.V6B) return null
-        return catalog.firstOrNull {
-            it.role == ModelRole.OVERLAY &&
-                it.filename.contains("lm_head", ignoreCase = true) &&
-                (detectGeneration(it.filename) == ModelGeneration.V6B || detectGeneration(it.filename) == ModelGeneration.SHARED)
+        return when (gen) {
+            ModelGeneration.V7 -> catalog.firstOrNull {
+                it.role == ModelRole.OVERLAY &&
+                    it.filename.contains("lm_head", ignoreCase = true) &&
+                    (detectGeneration(it.filename) == ModelGeneration.V7 || detectGeneration(it.filename) == ModelGeneration.SHARED)
+            }
+            ModelGeneration.V6B -> catalog.firstOrNull {
+                it.role == ModelRole.OVERLAY &&
+                    it.filename.contains("lm_head", ignoreCase = true) &&
+                    (detectGeneration(it.filename) == ModelGeneration.V6B || detectGeneration(it.filename) == ModelGeneration.SHARED)
+            }
+            else -> null
         }
     }
 
@@ -597,6 +623,11 @@ object ModelCatalog {
         val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V6B
         val drafters = catalog.filter { it.role == ModelRole.DFLASH2 }
         return when (gen) {
+            ModelGeneration.V7 -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 && it.recommended }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B && it.recommended }
+                ?: drafters.firstOrNull { it.recommended }
+                ?: drafters.firstOrNull()
             ModelGeneration.V6B -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B && it.recommended }
                 ?: drafters.firstOrNull { it.filename.equals(V6B_DFLASH2_FILENAME, ignoreCase = true) }
                 ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B }
@@ -627,11 +658,12 @@ object ModelCatalog {
     }
 
     /**
-     * Ensures all built-in Day-1 core modality weights (Brain + W2 LM-Head + DFlash2 + 10 GB Q4
-     * Engram + Vision + Reflex 0.8B + Full-Duplex Bilingual Voice + Waraqa Turath H=96 Pro OCR,
-     * `~23.4 GiB` / `25.1 GB`) remain present and marked `recommended = true` even when a remote
-     * `manifest.json` snapshot predates the catalog, while keeping the `16.05 GiB` Image Studio
-     * strictly lazy on-demand and hiding the deprecated `21.14 GB` INT8 Engram option.
+     * Ensures all mandatory Core AI weights (LLM trunk + Tokenizer + W2 LM-Head + DFlash2 +
+     * 10 GB Q4 Engram + Vision/ViT + Reflex 0.8B + Waraqa Turath H=96 Arabic OCR,
+     * `~22.4 GiB` / `24.0 GB`) remain present and marked `recommended = true` even when a remote
+     * `manifest.json` snapshot predates the catalog, while keeping optional Pack #2
+     * (`IMAGE_PACK`, `16.05 GiB`) and optional Pack #3 (`AUDIO_PACK`, `1.01 GiB`) strictly opt-in
+     * and hiding the deprecated `21.14 GB` INT8 Engram option.
      */
     fun mergeBuiltInDayOneDefaults(catalog: List<ModelArtifact>): List<ModelArtifact> {
         val builtInRecommended = defaultArtifacts.filter { it.recommended }.associateBy { it.filename.lowercase() }
@@ -651,8 +683,8 @@ object ModelCatalog {
                     companionSizeBytes = if (art.companionSizeBytes > 0L) art.companionSizeBytes else builtIn.companionSizeBytes,
                     companionSha256 = art.companionSha256.ifBlank { builtIn.companionSha256 },
                 )
-            } else if (art.role == ModelRole.IMAGE_PACK) {
-                // v3.0.1: Image Studio (16.05 GiB) is strictly lazy on-demand, not Day-1 onboarding
+            } else if (art.role == ModelRole.IMAGE_PACK || art.role == ModelRole.AUDIO_PACK) {
+                // Simplified 3-Pack UX: Image Generation (Pack #2) and Voice (Pack #3) are optional 1-click packs
                 merged += art.copy(recommended = false)
             } else {
                 merged += art
@@ -667,16 +699,19 @@ object ModelCatalog {
     }
 
     /**
-     * Canonical v3.0.1 Day-1 Core Suite (`~23.4 GiB` / `25.1 GB`): Core 35B Trunk + Tokenizer +
-     * W2 LM-Head Overlay + DFlash2 + 10.57 GB Q4 Engram (`99.81%` retention) + Vision +
-     * Tier-0 Reflex 0.8B + Full-Duplex Bilingual Voice (Cohere Nano + Audar Q8) + Waraqa Turath
-     * H=96 Pro OCR. The `16.05 GiB` `Ming-Image-0.2-Design` Image Studio downloads lazily on
-     * demand the first time the user taps Generate Image / Image Studio (`flagshipImagePack()`).
+     * Canonical Pack #1 — **Core AI** (`~22.4 GiB` / `24.0 GB`): Core LLM Trunk + Tokenizer +
+     * W2 LM-Head Overlay + DFlash2 Drafter + 10.57 GB Q4 Engram + Vision 27L ViT +
+     * Tier-0 Reflex 0.8B + Waraqa Turath H=96 Arabic OCR (`8` primary files).
+     *
+     * Optional Pack #2 (**Image Generation**, `16.05 GiB`) and Pack #3 (**Voice**, `1.01 GiB`)
+     * are strictly separate 1-click optional packs unless explicitly requested via
+     * [includeImagePack] / [includeVoicePack].
      */
     fun defaultBundleArtifacts(
         engramChoice: EngramChoice = EngramChoice.Q4_FAST,
         catalog: List<ModelArtifact> = defaultArtifacts,
         includeImagePack: Boolean = false,
+        includeVoicePack: Boolean = false,
     ): List<ModelArtifact> {
         val effectiveEngram = if (engramChoice == EngramChoice.I8_MAX) EngramChoice.I8_MAX else EngramChoice.Q4_FAST
         return resolveOnboardingBundle(
@@ -685,6 +720,7 @@ object ModelCatalog {
             includeDflash2 = true,
             includeVision = true,
             includeImagePack = includeImagePack,
+            includeVoicePack = includeVoicePack,
         )
     }
 
@@ -692,18 +728,19 @@ object ModelCatalog {
         preferMaxQuality: Boolean,
         catalog: List<ModelArtifact> = defaultArtifacts,
         includeImagePack: Boolean = false,
+        includeVoicePack: Boolean = false,
     ): List<ModelArtifact> = defaultBundleArtifacts(
         engramChoice = if (preferMaxQuality) EngramChoice.I8_MAX else EngramChoice.Q4_FAST,
         catalog = catalog,
         includeImagePack = includeImagePack,
+        includeVoicePack = includeVoicePack,
     )
 
     /**
-     * Resolves the unified Day-1 onboarding bundle (`~23.4 GiB` / `25.1 GB`) from [catalog],
-     * including Core 35B Brain, W2 LM-Head, DFlash2, 10 GB Q4 Engram, Vision, Reflex 0.8B,
-     * Full-Duplex Bilingual Voice, and Waraqa Turath H=96 OCR. `ModelRole.IMAGE_PACK` (`16.05 GiB`)
-     * is excluded from Day-1 onboarding by default (`includeImagePack = false`) and fetched lazily
-     * on demand via [flagshipImagePack] / [ImageModelCatalog.builtInVerifiedArtifactsForPack].
+     * Resolves the mandatory Pack #1 Core AI bundle (`~22.4 GiB` / `24.0 GB`) from [catalog],
+     * including Core LLM Trunk, Tokenizer, W2 LM-Head, DFlash2, 10 GB Q4 Engram, Vision,
+     * Reflex 0.8B, and Waraqa Arabic OCR. Optional Pack #2 (`IMAGE_PACK`, `16.05 GiB`) and
+     * Pack #3 (`AUDIO_PACK`, `1.01 GiB`) are excluded by default and installed via 1-click packs.
      */
     fun resolveOnboardingBundle(
         catalog: List<ModelArtifact>,
@@ -711,6 +748,7 @@ object ModelCatalog {
         includeDflash2: Boolean = true,
         includeVision: Boolean = true,
         includeImagePack: Boolean = false,
+        includeVoicePack: Boolean = false,
     ): List<ModelArtifact> {
         val out = mutableListOf<ModelArtifact>()
         val seen = HashSet<String>()
@@ -765,13 +803,12 @@ object ModelCatalog {
             addUnique(catalog.firstOrNull { it.role == ModelRole.VISION })
         }
 
-        // Day-1 Core Modalities (Reflex 0.8B, Full-Duplex Bilingual Voice, Arabic OCR Pro).
-        // Image Studio (16.05 GiB) is strictly on-demand unless includeImagePack = true.
+        // Core AI runtime companions (Tier-0 Reflex 0.8B & Waraqa Arabic OCR).
+        // Optional Pack #2 (Image Generation) and Pack #3 (Voice) are strictly separate 1-click packs.
         for (art in catalog) {
             if (!art.recommended) continue
             when (art.role) {
                 ModelRole.REFLEX,
-                ModelRole.AUDIO_PACK,
                 ModelRole.OCR_PACK,
                 -> addUnique(art)
                 else -> Unit
@@ -781,6 +818,10 @@ object ModelCatalog {
             val flagship = ImageModelCatalog.catalogArtifactsForPack(flagshipImagePack(), catalog)
                 .ifEmpty { ImageModelCatalog.builtInVerifiedArtifactsForPack(flagshipImagePack()) }
             flagship.forEach { addUnique(it) }
+        }
+        if (includeVoicePack) {
+            HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE, catalog)
+                .forEach { addUnique(it) }
         }
         return out
     }

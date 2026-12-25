@@ -41,6 +41,8 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
@@ -69,6 +71,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -86,15 +91,17 @@ import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.rememberLiveNetworkStatus
-import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.HarmonyBinaryValidator
+import com.harmony.qwen4.models.HarmonyPackCatalog
+import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.HarmonyPackProgress
+import com.harmony.qwen4.models.HarmonyPackStatus
+import com.harmony.qwen4.models.HarmonyPackTransferSnapshot
 import com.harmony.qwen4.models.ImageModelCatalog
-import com.harmony.qwen4.models.ImageModelPack
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
-import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -108,6 +115,13 @@ private data class PendingModelDeletion(
     val onConfirm: () -> Unit,
 )
 
+/**
+ * Simplified 3-Pack Downloads & Storage screen:
+ * exposes ONLY 3 clean 1-click download cards —
+ * 1. **Core AI (Required)** — 1 click downloads LLM + Engram + Vision/ViT + Arabic OCR + DFlash2 + tokenizer/companions.
+ * 2. **Image Generation (Optional)** — 1 click downloads or removes the complete offline Image Generation pack.
+ * 3. **Voice (Optional)** — 1 click downloads or removes the complete Full-Duplex Voice pack (ASR + TTS + native VAD).
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelsScreen(
@@ -118,16 +132,12 @@ fun ModelsScreen(
     onBack: () -> Unit = {},
 ) {
     var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
-    var showMobileDataDownloadConfirm by rememberSaveable { mutableStateOf(false) }
-    var pendingMobileDataArtifactId by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingMobileDataCoreBundle by rememberSaveable { mutableStateOf(false) }
-    var pendingMobileDataImageStudio by rememberSaveable { mutableStateOf(false) }
-    var pendingMobileDataImagePackId by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~23.4 GiB (25.1 GB)") }
+    var pendingMobileDataPackWire by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~22.4 GiB") }
     var pendingDeletion by remember { mutableStateOf<PendingModelDeletion?>(null) }
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var showMoreImagePacks by rememberSaveable { mutableStateOf(false) }
+
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val networkStatus = rememberLiveNetworkStatus()
@@ -135,76 +145,83 @@ fun ModelsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val requestArtifactDownload: (ModelArtifact) -> Unit = { art ->
-        if (networkStatus == NetworkStatus.OFFLINE) {
-            onToast(strings.offlineDownloadBlockedToast)
-        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, art.sizeBytes)) {
-            pendingMobileDataArtifactId = art.id
-            pendingMobileDataCoreBundle = false
-            pendingMobileDataImageStudio = false
-            pendingMobileDataImagePackId = null
-            pendingMobileDataSizeLabel = NetworkMonitor.formatApproximateDownloadSize(art.sizeBytes)
-            showMobileDataDownloadConfirm = true
-        } else {
-            onRequestNotifications()
-            vm.startArtifactDownload(art)
-            val label = friendlyArtifactTitle(art, strings.isArabic)
-            onToast(if (strings.isArabic) "جارٍ تنزيل $label…" else "Downloading $label…")
+    val installedSizesByName = remember(state.localFiles) {
+        state.localFiles.filter { !it.isPartial }.associate { it.file.name to it.sizeBytes }
+    }
+    val partialSizesByName = remember(state.localFiles) {
+        state.localFiles.filter { it.isPartial }.associate { it.file.name.removeSuffix(".part") to it.sizeBytes }
+    }
+    val activeTransfersByName = remember(state.downloads) {
+        state.downloads.mapValues { (fn, dl) ->
+            HarmonyPackTransferSnapshot(
+                filename = fn,
+                state = dl.state,
+                bytesDone = dl.bytesDone,
+                bytesTotal = dl.bytesTotal,
+                speedBps = dl.speedBps,
+            )
         }
     }
 
-    val defaultImagePack = remember { ImageModelCatalog.defaultOfficialPack() }
-    val defaultImagePackGb = remember(defaultImagePack) { ImageModelCatalog.formatPackSizeGb(defaultImagePack.totalDiskBytes) }
-
-    val requestImagePackDownload: (ImageModelPack) -> Unit = { pack ->
-        val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
-        if (networkStatus == NetworkStatus.OFFLINE) {
-            onToast(strings.offlineDownloadBlockedToast)
-        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, pack.totalDiskBytes)) {
-            pendingMobileDataArtifactId = null
-            pendingMobileDataCoreBundle = false
-            pendingMobileDataImageStudio = true
-            pendingMobileDataImagePackId = pack.id
-            pendingMobileDataSizeLabel = "~$packGb"
-            showMobileDataDownloadConfirm = true
-        } else {
-            onRequestNotifications()
-            onToast(vm.startOptionalImagePackDownload(pack))
+    val packArtifactsMap = remember(state.catalog) {
+        HarmonyPackCatalog.USER_VISIBLE_PACKS.associate { desc ->
+            desc.id to HarmonyPackCatalog.resolvePackArtifacts(desc.id, state.catalog)
+        }
+    }
+    val packProgressMap = remember(
+        packArtifactsMap,
+        installedSizesByName,
+        partialSizesByName,
+        activeTransfersByName,
+        state.installedImagePackIds,
+        state.audioAsrPackInstalled,
+        state.audioTtsPackInstalled,
+    ) {
+        HarmonyPackCatalog.USER_VISIBLE_PACKS.associate { desc ->
+            val arts = packArtifactsMap[desc.id].orEmpty()
+            val installedOverride = when (desc.id) {
+                HarmonyPackId.CORE_AI -> false
+                HarmonyPackId.IMAGE_GENERATION -> ImageModelCatalog.defaultOfficialPack().id in state.installedImagePackIds
+                HarmonyPackId.VOICE -> state.audioAsrPackInstalled && state.audioTtsPackInstalled
+            }
+            desc.id to HarmonyPackCatalog.computePackProgress(
+                packId = desc.id,
+                artifacts = arts,
+                installedSizesByFilename = installedSizesByName,
+                partialSizesByFilename = partialSizesByName,
+                activeTransfersByFilename = activeTransfersByName,
+                installedOverride = installedOverride,
+            )
         }
     }
 
-    val requestImageStudioDownload: () -> Unit = {
+    val coreProgress = packProgressMap[HarmonyPackId.CORE_AI]
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, coreProgress) {
+        val hasCustom = state.activeCustomProfileId.isNotBlank() &&
+            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+        hasCustom ||
+            coreProgress?.status == HarmonyPackStatus.INSTALLED ||
+            state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+    }
+
+    val requestPackDownload: (HarmonyPackId) -> Unit = { packId ->
+        val progress = packProgressMap[packId]
+        val neededBytes = (progress?.remainingBytes ?: 0L).takeIf { it > 0L }
+            ?: (progress?.totalBytes ?: 0L)
         if (networkStatus == NetworkStatus.OFFLINE) {
             onToast(strings.offlineDownloadBlockedToast)
-        } else if (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, defaultImagePack.totalDiskBytes)) {
-            pendingMobileDataArtifactId = null
-            pendingMobileDataCoreBundle = false
-            pendingMobileDataImageStudio = true
-            pendingMobileDataImagePackId = defaultImagePack.id
-            pendingMobileDataSizeLabel = "~$defaultImagePackGb"
-            showMobileDataDownloadConfirm = true
+        } else if (
+            NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, neededBytes) ||
+            (packId == HarmonyPackId.CORE_AI && (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()))
+        ) {
+            pendingMobileDataPackWire = packId.wire
+            pendingMobileDataSizeLabel = "~${HarmonyPackCatalog.formatPackGib(neededBytes)}"
         } else {
             onRequestNotifications()
-            onToast(vm.startOptionalImagePackDownload(defaultImagePack))
+            onToast(vm.startPackDownload(packId))
         }
     }
 
-    val requestCoreBundleDownload: () -> Unit = {
-        if (networkStatus == NetworkStatus.OFFLINE) {
-            onToast(strings.offlineDownloadBlockedToast)
-        } else if (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()) {
-            pendingMobileDataArtifactId = null
-            pendingMobileDataCoreBundle = true
-            pendingMobileDataImageStudio = false
-            pendingMobileDataImagePackId = null
-            pendingMobileDataSizeLabel = "~23.4 GiB (25.1 GB)"
-            showMobileDataDownloadConfirm = true
-        } else {
-            onRequestNotifications()
-            vm.startRecommendedDownload(preferMaxQuality = false)
-            onToast(if (strings.isArabic) "جارٍ تنزيل الحزمة الأساسية لـ Qwen4…" else "Downloading Qwen4 offline core suite…")
-        }
-    }
     val safPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -213,7 +230,7 @@ fun ModelsScreen(
         }
     }
 
-    // Dedicated BYOM .q4img SAF importer (validates Q4IM header on Dispatchers.IO; never opens LLM dialog!)
+    // Dedicated local BYOM .q4img SAF importer (kept strictly inside collapsed Advanced BYOM section)
     val byomImagePackPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -277,39 +294,6 @@ fun ModelsScreen(
         }
     }
 
-    val installedByName = remember(state.localFiles) {
-        state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
-    }
-    val catalogByName = remember(state.catalog) {
-        state.catalog.associateBy { it.filename }
-    }
-    val partialByName = remember(state.localFiles) {
-        state.localFiles.filter { it.isPartial }.associateBy { it.file.name.removeSuffix(".part") }
-    }
-    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
-        val hasCustom = state.activeCustomProfileId.isNotBlank() &&
-            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
-        hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
-    }
-    val pairedLocal = remember(state.localFiles, state.selectedModelFile, state.selectedEngramFile) {
-        ModelRepository.resolvePairedLocalArtifacts(
-            files = state.localFiles,
-            selectedTrunkFilename = state.selectedModelFile,
-            selectedEngramFilename = state.selectedEngramFile,
-        )
-    }
-    val activeEngramFilename = pairedLocal.engram?.file?.name.orEmpty()
-    val engramQ4Artifact = remember(state.catalog) {
-        state.catalog.firstOrNull { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME }
-            ?: state.catalog.firstOrNull {
-                it.role == ModelRole.ENGRAM &&
-                    it.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)
-            }
-    }
-    val engramI8Artifact = remember(state.catalog) {
-        state.catalog.firstOrNull { it.filename == ModelCatalog.ENGRAM_I8_FILENAME }
-            ?: state.catalog.firstOrNull { it.role == ModelRole.ENGRAM && it.filename.contains("i8", ignoreCase = true) }
-    }
     val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
     val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
     val totalSessionFiles = state.prefixCacheSummary.fileCount + state.stateCacheSummary.fileCount
@@ -354,8 +338,8 @@ fun ModelsScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Storage & Status Hero Card (plain English / Arabic with BiDi isolation)
-            item {
+            // 1. Compact Storage & Wi-Fi Summary Card (zero duplicate download button!)
+            item(key = "storage_header") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -385,12 +369,17 @@ fun ModelsScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Text(
+                            text = strings.packsOverviewCaption,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         if (networkStatus != NetworkStatus.WIFI_UNMETERED) {
                             Surface(
                                 color = if (networkStatus == NetworkStatus.OFFLINE) {
                                     MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
                                 } else {
-                                    androidx.compose.ui.graphics.Color(0xFFF59E0B).copy(alpha = 0.14f)
+                                    Color(0xFFF59E0B).copy(alpha = 0.14f)
                                 },
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth(),
@@ -406,9 +395,9 @@ fun ModelsScreen(
                                         tint = if (networkStatus == NetworkStatus.OFFLINE) {
                                             MaterialTheme.colorScheme.error
                                         } else if (isDark) {
-                                            androidx.compose.ui.graphics.Color(0xFFFBBF24)
+                                            Color(0xFFFBBF24)
                                         } else {
-                                            androidx.compose.ui.graphics.Color(0xFFB45309)
+                                            Color(0xFFB45309)
                                         },
                                         modifier = Modifier.size(18.dp),
                                     )
@@ -416,7 +405,7 @@ fun ModelsScreen(
                                         text = strings.imageGen.onboardingNetworkNotice(
                                             isArabic = strings.isArabic,
                                             status = networkStatus,
-                                            totalSizeLabel = "~23.4 GiB (25.1 GB)",
+                                            totalSizeLabel = "~${HarmonyPackCatalog.formatPackGib(HarmonyPackCatalog.CORE_PACK.totalBytes)}",
                                         ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -458,23 +447,6 @@ fun ModelsScreen(
                                 onCheckedChange = null,
                             )
                         }
-                        if (!hasTrunk) {
-                            Button(
-                                onClick = requestCoreBundleDownload,
-                                shape = RoundedCornerShape(24.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Icon(Icons.Default.CloudDownload, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    if (strings.isArabic) {
-                                        "تنزيل الحزمة الأساسية (\u2066~23.4 GiB\u2069)"
-                                    } else {
-                                        "Download Missing Core Files (~23.4 GiB)"
-                                    },
-                                )
-                            }
-                        }
 
                         state.manifestNotice?.let { notice ->
                             Text(
@@ -504,1064 +476,79 @@ fun ModelsScreen(
                 }
             }
 
-            // 1B. Knowledge Memory Switcher: shown ONLY when the legacy 20 GB INT8 Engram pack is already installed or actively downloading on disk
-            val i8InstalledOrDownloading = engramI8Artifact != null && (
-                installedByName[engramI8Artifact.filename] != null ||
-                    state.downloads[engramI8Artifact.filename]?.let { it.state == "RUNNING" || it.state == "ENQUEUED" } == true
+            // 2. THE ONLY 3 USER-FACING DOWNLOAD CARDS (1-Click Each: Core AI, Image Generation, Voice)
+            val imageGenSupportedForRam = HarmonyPackCatalog.isImageGenerationSupportedForRam(
+                state.hardwareCompatibility.totalRamBytes,
+            )
+            items(
+                items = HarmonyPackCatalog.USER_VISIBLE_PACKS,
+                key = { it.id.wire },
+            ) { descriptor ->
+                val progress = packProgressMap[descriptor.id] ?: HarmonyPackProgress(
+                    packId = descriptor.id,
+                    status = HarmonyPackStatus.NOT_INSTALLED,
+                    totalBytes = descriptor.defaultSizeBytes,
+                    downloadedBytes = 0L,
+                    remainingBytes = descriptor.defaultSizeBytes,
+                    fraction = 0f,
+                    percent = 0,
+                    speedBps = 0L,
+                    etaSeconds = -1L,
+                    installedCount = 0,
+                    totalCount = descriptor.artifactCount,
                 )
-            if (i8InstalledOrDownloading) {
-                item {
-                    KnowledgeMemorySwitcherCard(
-                        q4Artifact = engramQ4Artifact,
-                        i8Artifact = engramI8Artifact,
-                        q4Installed = engramQ4Artifact?.let { installedByName[it.filename] },
-                        i8Installed = engramI8Artifact?.let { installedByName[it.filename] },
-                        q4Download = engramQ4Artifact?.let { state.downloads[it.filename] },
-                        i8Download = engramI8Artifact?.let { state.downloads[it.filename] },
-                        activeEngramFilename = activeEngramFilename,
-                        engineRunning = state.telemetry.running,
-                        onDownload = requestArtifactDownload,
-                        onCancel = { fname -> vm.cancelArtifactDownload(fname) },
-                        onSwitchActive = { fname, label ->
-                            vm.selectActiveEngram(fname)
-                            onToast(
-                                if (state.telemetry.running) {
-                                    if (strings.isArabic) {
-                                        "تم تعيين الذاكرة إلى $label — أعد تشغيل المحرك من الإعدادات للتطبيق"
-                                    } else {
-                                        "Active memory set to $label — restart engine in Settings to apply"
-                                    }
-                                } else {
-                                    if (strings.isArabic) "تم تبديل الذاكرة إلى $label" else "Active memory switched to $label"
-                                },
-                            )
-                        },
-                        onDeleteInactive = { file, label ->
-                            val sizeStr = formatBytes(file.length(), strings.isArabic)
-                            pendingDeletion = PendingModelDeletion(
-                                title = label,
-                                sizeLabel = sizeStr,
-                                onConfirm = {
-                                    vm.deleteLocalArtifact(file)
-                                    onToast(
-                                        if (strings.isArabic) "تم حذف $label ($sizeStr)" else "Removed $label ($sizeStr reclaimed)",
-                                    )
-                                },
-                            )
-                        },
-                    )
+                val (icon, title, subtitle) = when (descriptor.id) {
+                    HarmonyPackId.CORE_AI -> Triple(Icons.Default.Psychology, strings.packCoreTitle, strings.packCoreSubtitle)
+                    HarmonyPackId.IMAGE_GENERATION -> Triple(Icons.Default.AutoAwesome, strings.packImageTitle, strings.packImageSubtitle)
+                    HarmonyPackId.VOICE -> Triple(Icons.Default.GraphicEq, strings.packVoiceTitle, strings.packVoiceSubtitle)
                 }
-            }
-
-            // 1C. Dual-Mode Harmony Image Studio Card (Fast default + Studio Max optional, collapsed More Packs)
-            item {
-                val ig = strings.imageGen
-                val installedIds = state.installedImagePackIds
-                val installedName = state.installedImagePackName
-                val activePackId = if (state.selectedImagePackId in installedIds) {
-                    state.selectedImagePackId
-                } else {
-                    installedIds.firstOrNull() ?: state.selectedImagePackId
-                }
-                val activeLicense = state.activeImagePackLicense.ifBlank { defaultImagePack.licenseSpdx }
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
+                val sizeLabel = "~${HarmonyPackCatalog.formatPackGib(progress.totalBytes.takeIf { it > 0L } ?: descriptor.defaultSizeBytes)}"
+                val unavailableNotice = if (
+                    descriptor.id == HarmonyPackId.IMAGE_GENERATION &&
+                    !imageGenSupportedForRam &&
+                    progress.status != HarmonyPackStatus.INSTALLED &&
+                    progress.status != HarmonyPackStatus.DOWNLOADING
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f, fill = false),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Text(
-                                    text = ig.modelsImageStudioSectionTitle,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                            }
-                            val defaultPackDownloading = installedName == null && listOf(
-                                defaultImagePack.ditFilename,
-                                defaultImagePack.teFilename,
-                                defaultImagePack.vaeFilename,
-                                defaultImagePack.tokenizerFilename,
-                            ).any { fn ->
-                                fn.isNotBlank() && state.downloads[fn]?.let { it.state == "RUNNING" || it.state == "ENQUEUED" } == true
-                            }
-                            Surface(
-                                color = when {
-                                    installedName != null -> MaterialTheme.colorScheme.secondaryContainer
-                                    defaultPackDownloading -> MaterialTheme.colorScheme.primaryContainer
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    text = when {
-                                        installedName != null -> "${ig.modelsImageStudioInstalledBadge} · ${isolateLtr(activeLicense)}"
-                                        defaultPackDownloading -> if (strings.isArabic) "جارٍ التنزيل…" else "Downloading…"
-                                        else -> if (strings.isArabic) {
-                                            "عند الطلب · ${isolateLtr("+$defaultImagePackGb")}"
-                                        } else {
-                                            "On-Demand · +$defaultImagePackGb"
-                                        }
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = when {
-                                        installedName != null -> MaterialTheme.colorScheme.onSecondaryContainer
-                                        defaultPackDownloading -> MaterialTheme.colorScheme.onPrimaryContainer
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                )
-                            }
-                        }
-                        Text(
-                            text = if (installedName != null) {
-                                "$installedName · ${isolateLtr(activeLicense)}"
-                            } else if (strings.isArabic) {
-                                "حزمة اختيارية عند الطلب (\u2066~$defaultImagePackGb\u2069) — أنشئ وعدّل صوراً واقعية محلياً 100% على جهازك."
-                            } else {
-                                "Optional on-demand pack (~$defaultImagePackGb) — create & edit photorealistic images 100% locally on your phone."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (installedName == null) {
-                            Text(
-                                text = ig.installPackWifiHintFor(strings.isArabic, defaultImagePackGb),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-
-                        // Single Flagship Image Model Card: Ming-Image-0.2-Design (FP8_E4M3, MIT — zero confusing multi-model picker!)
-                        ImageModelCatalog.consumerCatalogPacks.forEach { pack ->
-                            val isInstalled = pack.id in installedIds
-                            val isActive = isInstalled && pack.id == activePackId
-                            val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
-                            val tileTitle = ig.studioMaxModeTitle
-                            val tileSubtitle = ig.studioMaxModeSubtitle
-                            val packFilenames = remember(pack) {
-                                listOf(
-                                    pack.ditFilename,
-                                    pack.teFilename,
-                                    pack.vaeFilename,
-                                    pack.tokenizerFilename,
-                                ).filter { it.isNotBlank() }
-                            }
-                            val activePackDownloads = packFilenames.mapNotNull { fn ->
-                                state.downloads[fn]?.takeIf { it.state == "RUNNING" || it.state == "ENQUEUED" }
-                            }
-                            val isPackDownloading = !isInstalled && activePackDownloads.isNotEmpty()
-                            val packTotalBytes = packFilenames.sumOf { fn -> catalogByName[fn]?.sizeBytes ?: 0L }
-                                .takeIf { it > 0L } ?: pack.totalDiskBytes.coerceAtLeast(1L)
-                            val packDoneBytes = packFilenames.sumOf { fn ->
-                                val inst = installedByName[fn]
-                                val dl = state.downloads[fn]
-                                when {
-                                    inst != null -> catalogByName[fn]?.sizeBytes ?: inst.sizeBytes
-                                    dl != null -> dl.bytesDone
-                                    else -> 0L
-                                }
-                            }
-                            val packFraction = (packDoneBytes.toDouble() / packTotalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
-                            val packSpeedBps = activePackDownloads.sumOf { it.speedBps }
-                            val packEtaSec = if (packSpeedBps > 0L && packTotalBytes > packDoneBytes) {
-                                (packTotalBytes - packDoneBytes) / packSpeedBps
-                            } else {
-                                -1L
-                            }
-                            Surface(
-                                color = if (isActive) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(
-                                    width = if (isActive) 1.5.dp else 1.dp,
-                                    color = if (isActive) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.outlineVariant
-                                    },
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(enabled = isInstalled && !isActive) {
-                                        vm.selectImagePackMode(pack.id)
-                                        onToast("$tileTitle · ${ig.packStatusActive}")
-                                    },
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        ) {
-                                            if (isActive) {
-                                                Icon(
-                                                    imageVector = Icons.Default.CheckCircle,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(18.dp),
-                                                )
-                                            }
-                                            Column(
-                                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                                            ) {
-                                                Text(
-                                                    text = "$tileTitle · $packGb",
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Text(
-                                                    text = tileSubtitle,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        }
-                                        if (isActive) {
-                                            Surface(
-                                                color = MaterialTheme.colorScheme.primary,
-                                                shape = RoundedCornerShape(999.dp),
-                                            ) {
-                                                Text(
-                                                    text = ig.packStatusActive,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimary,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                )
-                                            }
-                                        } else if (isInstalled) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    vm.selectImagePackMode(pack.id)
-                                                    onToast("$tileTitle · ${ig.packStatusActive}")
-                                                },
-                                                shape = RoundedCornerShape(20.dp),
-                                            ) {
-                                                Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        } else if (isPackDownloading) {
-                                            Surface(
-                                                color = MaterialTheme.colorScheme.primaryContainer,
-                                                shape = RoundedCornerShape(999.dp),
-                                            ) {
-                                                Text(
-                                                    text = if (strings.isArabic) "جارٍ التنزيل…" else "Downloading…",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                                )
-                                            }
-                                        } else if (pack.isDefault && installedName == null) {
-                                            Button(
-                                                onClick = requestImageStudioDownload,
-                                                shape = RoundedCornerShape(20.dp),
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.CloudDownload,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp),
-                                                )
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("+$packGb", style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        } else {
-                                            OutlinedButton(
-                                                onClick = { requestImagePackDownload(pack) },
-                                                shape = RoundedCornerShape(20.dp),
-                                            ) {
-                                                Text("+$packGb", style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        }
-                                    }
-                                    if (isPackDownloading) {
-                                        LinearProgressIndicator(
-                                            progress = { packFraction },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        val speedMb = packSpeedBps / (1024.0 * 1024.0)
-                                        val etaText = formatDownloadEta(packEtaSec)
-                                        val etaSuffix = if (etaText.isNotEmpty()) " · $etaText" else ""
-                                        Text(
-                                            text = if (strings.isArabic) {
-                                                "جارٍ التنزيل… ${isolateLtr(String.format(Locale.US, "%.0f%% · %.1f MB/s%s", packFraction * 100f, speedMb, etaSuffix))}"
-                                            } else {
-                                                String.format(
-                                                    Locale.US,
-                                                    "Downloading… %.0f%% · %.1f MB/s%s",
-                                                    packFraction * 100f,
-                                                    speedMb,
-                                                    etaSuffix,
-                                                )
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-                                    if (isInstalled) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.End,
-                                        ) {
-                                            TextButton(
-                                                onClick = {
-                                                    pendingDeletion = PendingModelDeletion(
-                                                        title = pack.displayName,
-                                                        sizeLabel = packGb,
-                                                        onConfirm = {
-                                                            vm.removeImagePack(pack)
-                                                            onToast("${ig.packActionRemove}: ${pack.displayName}")
-                                                        },
-                                                    )
-                                                },
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Delete,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp),
-                                                )
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Honest 12 GB vs 16 GB Quality Transparency Note (same exact FP8 model, zero quality downgrade)
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = ig.ram12Vs16TransparencyNote,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                            )
-                        }
-
-                        // Image Studio Intelligence Toggles: Prompt Enhance (Qwen4), Transparent PNG (RGBA), True Arabic Typography (HarfBuzz)
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .toggleable(
-                                    value = state.mingPromptEnhanceEnabled,
-                                    role = Role.Switch,
-                                    onValueChange = { vm.setMingPromptEnhanceEnabled(it) },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = ig.mingPromptEnhanceTitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = ig.mingPromptEnhanceSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Switch(
-                                checked = state.mingPromptEnhanceEnabled,
-                                onCheckedChange = null,
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .toggleable(
-                                    value = state.imageTransparentRgbaEnabled,
-                                    role = Role.Switch,
-                                    onValueChange = { vm.setImageTransparentRgbaEnabled(it) },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = ig.transparentRgbaTitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = ig.transparentRgbaSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Switch(
-                                checked = state.imageTransparentRgbaEnabled,
-                                onCheckedChange = null,
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .toggleable(
-                                    value = state.arabicTypographyHarmonizerEnabled,
-                                    role = Role.Switch,
-                                    onValueChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = ig.arabicTypographyToggleTitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = ig.arabicTypographyToggleSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Switch(
-                                checked = state.arabicTypographyHarmonizerEnabled,
-                                onCheckedChange = null,
-                            )
-                        }
-
-                        // Collapsed "More Packs & Custom Import" expander (FireRed Pro Photo-Edit, already-downloaded legacy compat, BYOM)
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .semantics {
-                                    stateDescription = if (showMoreImagePacks) strings.expandedStateDesc else strings.collapsedStateDesc
-                                }
-                                .clickable { showMoreImagePacks = !showMoreImagePacks }
-                                .padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = ig.morePacksExpanderTitle,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                imageVector = if (showMoreImagePacks) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (showMoreImagePacks) {
-                            // Surface legacy packs ONLY if already downloaded on disk so existing users can switch/remove cleanly
-                            ImageModelCatalog.legacyCompatPacks.filter { it.id in installedIds }.forEach { pack ->
-                                val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
-                                val isLegacyActive = pack.id == activePackId
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f, fill = false),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = pack.displayName,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = "${pack.licenseSpdx} · $packGb · ${pack.tierBadge}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (!isLegacyActive) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                vm.selectImagePackMode(pack.id)
-                                                onToast("${pack.displayName} · ${ig.packStatusActive}")
-                                            },
-                                            shape = RoundedCornerShape(20.dp),
-                                        ) {
-                                            Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            pendingDeletion = PendingModelDeletion(
-                                                title = pack.displayName,
-                                                sizeLabel = packGb,
-                                                onConfirm = {
-                                                    vm.removeImagePack(pack)
-                                                    onToast("${ig.packActionRemove}: ${pack.displayName}")
-                                                },
-                                            )
-                                        },
-                                    ) {
-                                        Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                            ImageModelCatalog.extraPacks.filter { it.availableForDownload || it.id in installedIds }.forEach { pack ->
-                                val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
-                                val isExtraInstalled = pack.id in installedIds
-                                val isExtraActive = isExtraInstalled && pack.id == activePackId
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f, fill = false),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = pack.displayName,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = "${pack.licenseSpdx} · +$packGb · ${pack.tierBadge}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (isExtraInstalled) {
-                                        if (!isExtraActive) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    vm.selectImagePackMode(pack.id)
-                                                    onToast("${pack.displayName} · ${ig.packStatusActive}")
-                                                },
-                                                shape = RoundedCornerShape(20.dp),
-                                            ) {
-                                                Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        }
-                                        TextButton(
-                                            onClick = {
-                                                pendingDeletion = PendingModelDeletion(
-                                                    title = pack.displayName,
-                                                    sizeLabel = packGb,
-                                                    onConfirm = {
-                                                        vm.removeImagePack(pack)
-                                                        onToast("${ig.packActionRemove}: ${pack.displayName}")
-                                                    },
-                                                )
-                                            },
-                                        ) {
-                                            Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = { requestImagePackDownload(pack) },
-                                            shape = RoundedCornerShape(20.dp),
-                                        ) {
-                                            Text("+$packGb", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                }
-                            }
-                            // Optional Pro Multi-Layer RGBA packs (e.g., Ming-Image-0.2-Design-Layer)
-                            ImageModelCatalog.optionalLayerPacks.filter { it.availableForDownload || it.id in installedIds }.forEach { pack ->
-                                val deltaGb = if (defaultImagePack.id in installedIds) {
-                                    ImageModelCatalog.formatPackSizeGb(ImageModelCatalog.MING_LAYER_DIT_SIZE_BYTES)
-                                } else {
-                                    ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
-                                }
-                                val isLayerInstalled = pack.id in installedIds
-                                val isLayerActive = isLayerInstalled && pack.id == activePackId
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f, fill = false),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = pack.displayName,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = "${pack.licenseSpdx} · +$deltaGb · ${pack.tierBadge}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (isLayerActive) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.primary,
-                                            shape = RoundedCornerShape(999.dp),
-                                        ) {
-                                            Text(
-                                                text = ig.packStatusActive,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onPrimary,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                            )
-                                        }
-                                    } else if (isLayerInstalled) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                vm.selectImagePackMode(pack.id)
-                                                onToast("${pack.displayName} · ${ig.packStatusActive}")
-                                            },
-                                            shape = RoundedCornerShape(20.dp),
-                                        ) {
-                                            Text(ig.packActionTapToUse, style = MaterialTheme.typography.labelSmall)
-                                        }
-                                        TextButton(
-                                            onClick = {
-                                                pendingDeletion = PendingModelDeletion(
-                                                    title = pack.displayName,
-                                                    sizeLabel = deltaGb,
-                                                    onConfirm = {
-                                                        vm.removeImagePack(pack)
-                                                        onToast("${ig.packActionRemove}: ${pack.displayName}")
-                                                    },
-                                                )
-                                            },
-                                        ) {
-                                            Text(ig.packActionRemove, style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = { requestImagePackDownload(pack) },
-                                            shape = RoundedCornerShape(20.dp),
-                                        ) {
-                                            Text("+$deltaGb", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
-                                        .onFailure {
-                                            onToast(
-                                                if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
-                                            )
-                                        }
-                                },
-                                shape = RoundedCornerShape(20.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(ig.importByomImagePackBtn, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1D. Single Clean 2-File Offline Voice Bundle (~1.01 GiB studio flagship, 12 GB-RAM-safe, 0 MB RAM when Voice is closed)
-            item {
-                val aw = strings.audioWorkflow
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f, fill = false),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.GraphicEq,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = aw.voiceBundleSectionTitle,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                            }
-                            Surface(
-                                color = if (state.audioAsrPackInstalled && state.audioTtsPackInstalled) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                shape = RoundedCornerShape(50),
-                            ) {
-                                Text(
-                                    text = if (state.audioAsrPackInstalled && state.audioTtsPackInstalled) {
-                                        aw.voiceBundleInstalledBadge
-                                    } else {
-                                        aw.voiceBundleOptionalBadge
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                        Text(
-                            text = aw.voiceBundleSectionSubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        AudioModelCatalog.OFFICIAL_PACKS.forEach { pack ->
-                            val installed = if (pack.kind.isAsr) {
-                                state.audioAsrPackInstalled
-                            } else {
-                                state.audioTtsPackInstalled
-                            }
-                            val title = if (pack.kind.isAsr) aw.voiceEarsLabel else aw.voiceMouthLabel
-                            val detail = if (pack.kind.isAsr) aw.voiceEarsDetail else aw.voiceMouthDetail
-                            val audioDl = state.downloads[pack.filename]
-                            val isAudioDownloading = audioDl != null && (audioDl.state == "RUNNING" || audioDl.state == "ENQUEUED")
-                            val matchingArt = catalogByName[pack.filename] ?: ModelArtifact(
-                                id = pack.id,
-                                name = pack.displayName,
-                                filename = pack.filename,
-                                role = ModelRole.AUDIO_PACK,
-                                sizeBytes = pack.sizeBytes,
-                                sha256 = pack.expectedSha256,
-                                description = pack.description,
-                            )
-                            val localAudioFile = installedByName[pack.filename]?.file
-                                ?: File(AudioModelCatalog.audioModelsDir(context), pack.filename).takeIf { it.isFile }
-                            Surface(
-                                color = MaterialTheme.colorScheme.surface,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    FlowRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.weight(1f, fill = false),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                                        ) {
-                                            Text(
-                                                text = title,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                            )
-                                            Text(
-                                                text = detail,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                        if (isAudioDownloading) {
-                                            OutlinedButton(
-                                                onClick = { vm.cancelArtifactDownload(pack.filename) },
-                                                shape = RoundedCornerShape(20.dp),
-                                            ) {
-                                                Text(
-                                                    if (strings.isArabic) "إيقاف" else "Pause",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                )
-                                            }
-                                        } else if (installed) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                Surface(
-                                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                                    shape = RoundedCornerShape(50),
-                                                ) {
-                                                    Text(
-                                                        text = aw.voiceBundleInstalledBadge,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                                    )
-                                                }
-                                                if (localAudioFile != null) {
-                                                    IconButton(
-                                                        onClick = {
-                                                            val sz = formatBytes(localAudioFile.length(), strings.isArabic)
-                                                            pendingDeletion = PendingModelDeletion(
-                                                                title = title,
-                                                                sizeLabel = sz,
-                                                                onConfirm = {
-                                                                    vm.deleteLocalArtifact(localAudioFile)
-                                                                    onToast(
-                                                                        if (strings.isArabic) "تمت إزالة $title" else "Removed $title",
-                                                                    )
-                                                                },
-                                                            )
-                                                        },
-                                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.Delete,
-                                                            contentDescription = if (strings.isArabic) "إزالة $title" else "Remove $title",
-                                                            tint = MaterialTheme.colorScheme.error,
-                                                            modifier = Modifier.size(18.dp),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            OutlinedButton(
-                                                onClick = { requestArtifactDownload(matchingArt) },
-                                                shape = RoundedCornerShape(20.dp),
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.CloudDownload,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp),
-                                                )
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(
-                                                    if (strings.isArabic) "تنزيل" else "Download",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (audioDl != null && (audioDl.state == "RUNNING" || audioDl.state == "ENQUEUED")) {
-                                        LinearProgressIndicator(
-                                            progress = { (audioDl.percent / 100f).coerceIn(0f, 1f) },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        Text(
-                                            text = isolateLtr(
-                                                String.format(
-                                                    Locale.US,
-                                                    "%d%% · %.1f MB/s",
-                                                    audioDl.percent,
-                                                    audioDl.speedBps / (1024.0 * 1024.0),
-                                                ),
-                                            ),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Graceful V4/V5-A -> V6-B Upgrade Banner (shown only when legacy trunk installed without V6-B)
-            if (state.v4Migration.showBanner) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = if (state.v4Migration.v5aLiveDownloadable) {
-                                    "New Qwen4 V6-B Upgrade Available"
-                                } else {
-                                    "Legacy Qwen4 Active · V6-B Ready"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                            Text(
-                                text = state.v4Migration.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (state.v4Migration.v5aLiveDownloadable) {
-                                    Button(
-                                        onClick = {
-                                            onRequestNotifications()
-                                            onToast(vm.startV5aUpgrade())
-                                        },
-                                    ) {
-                                        Icon(Icons.Default.CloudDownload, contentDescription = null)
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Upgrade")
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = {
-                                            vm.refreshRemoteManifest()
-                                            onToast("Checking for V6-B release…")
-                                        },
-                                    ) {
-                                        Text("Check Updates")
-                                    }
-                                }
-                                TextButton(onClick = { vm.dismissV4MigrationBanner() }) {
-                                    Text("Dismiss")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Core Components Header
-            item {
-                Text(
-                    text = strings.coreComponentsTitle,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .padding(start = 4.dp, top = 4.dp)
-                        .semantics { heading() },
-                )
-            }
-
-            val visibleCatalog = state.catalog.filter { art ->
-                val isHiddenEngramI8 = art.filename == ModelCatalog.ENGRAM_I8_FILENAME
-                val isHiddenUnwiredVit = art.filename == ImageModelCatalog.MING_VIT_STAGE1_FILENAME
-                if (!isHiddenEngramI8 && !isHiddenUnwiredVit) {
-                    true
+                    strings.packImageLowRamNotice(state.hardwareCompatibility.detectedRamGbLabel)
                 } else {
-                    installedByName[art.filename] != null ||
-                        partialByName[art.filename] != null ||
-                        state.downloads[art.filename]?.let { it.state == "RUNNING" || it.state == "ENQUEUED" } == true
+                    null
                 }
-            }
+                val unavailableBadge = if (unavailableNotice != null) strings.packImageLowRamBadge else null
 
-            items(visibleCatalog, key = { it.id }) { artifact ->
-                val installed = installedByName[artifact.filename]
-                val partial = partialByName[artifact.filename]
-                val dl = state.downloads[artifact.filename]
-                val isSelectedTrunk = artifact.role == ModelRole.TRUNK &&
-                    state.activeCustomProfileId.isBlank() &&
-                    state.selectedModelFile == artifact.filename
-                val isSelectedEngram = artifact.role == ModelRole.ENGRAM &&
-                    state.activeCustomProfileId.isBlank() &&
-                    activeEngramFilename == artifact.filename
-                val isOverlayReady = artifact.role == ModelRole.OVERLAY &&
-                    installed?.file?.let { ModelRepository.isOverlayReady(it) } == true
-
-                ModelArtifactCard(
-                    artifact = artifact,
-                    installedFile = installed?.file,
-                    installedBytes = installed?.sizeBytes,
-                    partialBytes = partial?.sizeBytes,
-                    downloadState = dl,
-                    isSelectedTrunk = isSelectedTrunk,
-                    isSelectedEngram = isSelectedEngram,
-                    isOverlayReady = isOverlayReady,
-                    swiftOverlayEnabled = state.swiftOverlayEnabled,
-                    showTechnicalDetails = showAdvanced,
-                    onToggleSwiftOverlay = { enabled ->
-                        vm.setSwiftOverlayEnabled(enabled)
+                HarmonyThreePackCard(
+                    packId = descriptor.id,
+                    icon = icon,
+                    title = title,
+                    subtitle = subtitle,
+                    required = descriptor.required,
+                    sizeLabel = sizeLabel,
+                    progress = progress,
+                    unavailableBadge = unavailableBadge,
+                    unavailableNotice = unavailableNotice,
+                    onDownloadOrResume = { requestPackDownload(descriptor.id) },
+                    onPause = {
+                        vm.pausePackDownload(descriptor.id)
                         onToast(
-                            if (state.telemetry.running) {
-                                "Swift Mode ${if (enabled) "enabled" else "disabled"} — restart engine to apply"
-                            } else {
-                                "Swift Mode ${if (enabled) "enabled" else "disabled"}"
-                            },
+                            if (strings.isArabic) "تم إيقاف تنزيل $title مؤقتاً" else "Paused $title download",
                         )
                     },
-                    onDownload = {
-                        requestArtifactDownload(artifact)
-                    },
-                    onCancel = { vm.cancelArtifactDownload(artifact.filename) },
-                    onSelectTrunk = {
-                        vm.selectActiveTrunk(artifact.filename)
-                        onToast("Selected ${friendlyArtifactTitle(artifact)}")
-                    },
-                    onSelectEngram = {
-                        vm.selectActiveEngram(artifact.filename)
-                        onToast(
-                            if (state.telemetry.running) {
-                                "Selected ${friendlyArtifactTitle(artifact)} — restart engine to apply"
-                            } else {
-                                "Selected ${friendlyArtifactTitle(artifact)}"
+                    onRemove = {
+                        pendingDeletion = PendingModelDeletion(
+                            title = title,
+                            sizeLabel = sizeLabel,
+                            onConfirm = {
+                                vm.removePack(descriptor.id)
+                                onToast(
+                                    if (strings.isArabic) "تمت إزالة $title" else "Removed $title",
+                                )
                             },
                         )
-                    },
-                    onVerify = {
-                        installed?.file?.let { vm.verifyLocalArtifact(it, artifact.sha256) }
-                    },
-                    onDelete = {
-                        installed?.file?.let { file ->
-                            val title = friendlyArtifactTitle(artifact)
-                            pendingDeletion = PendingModelDeletion(
-                                title = title,
-                                sizeLabel = formatBytes(file.length()),
-                                onConfirm = {
-                                    vm.deleteLocalArtifact(file)
-                                    onToast("Removed $title")
-                                },
-                            )
-                        }
                     },
                 )
             }
 
-            // 3. Collapsible Advanced & Custom Models (BYOM) card at bottom (100% intact!)
-            item {
+            // 3. Collapsed-by-Default Storage Cleanup & Local BYOM Card (zero extra official download options!)
+            item(key = "advanced_storage_byom") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1617,10 +604,26 @@ fun ModelsScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = { safPicker.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
                                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Import File")
+                                    Text(if (strings.isArabic) "استيراد ملف" else "Import File")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
+                                            .onFailure {
+                                                onToast(
+                                                    if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
+                                                )
+                                            }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(strings.imageGen.importByomImagePackBtn)
                                 }
                                 if (state.storageSummary.orphanTempCount > 0) {
                                     OutlinedButton(
@@ -1628,6 +631,7 @@ fun ModelsScreen(
                                             vm.cleanOrphanTempFiles()
                                             onToast("Cleaning temporary files…")
                                         },
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                     ) {
                                         Text("Clean ${state.storageSummary.orphanTempCount} Temp")
                                     }
@@ -1640,7 +644,9 @@ fun ModelsScreen(
                                         vm.clearSessionCache()
                                         onToast("Clearing saved session caches…")
                                     },
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
                                 ) {
                                     Text("Clear Session Cache ($totalSessionFiles files · ${formatBytes(totalSessionBytes)})")
                                 }
@@ -1732,41 +738,17 @@ fun ModelsScreen(
         )
     }
 
-    if (showMobileDataDownloadConfirm) {
+    pendingMobileDataPackWire?.let { wire ->
         MobileDataDownloadDialog(
             sizeLabel = pendingMobileDataSizeLabel,
-            onWaitForWifi = {
-                showMobileDataDownloadConfirm = false
-                pendingMobileDataArtifactId = null
-                pendingMobileDataCoreBundle = false
-                pendingMobileDataImageStudio = false
-                pendingMobileDataImagePackId = null
-            },
+            onWaitForWifi = { pendingMobileDataPackWire = null },
             onDownloadOnMobileData = {
-                val artId = pendingMobileDataArtifactId
-                val runCore = pendingMobileDataCoreBundle
-                val runImgStudio = pendingMobileDataImageStudio
-                val targetPackId = pendingMobileDataImagePackId
-                showMobileDataDownloadConfirm = false
-                pendingMobileDataArtifactId = null
-                pendingMobileDataCoreBundle = false
-                pendingMobileDataImageStudio = false
-                pendingMobileDataImagePackId = null
+                val chosenPack = HarmonyPackId.fromWire(wire)
+                pendingMobileDataPackWire = null
                 vm.setWifiOnlyDownloads(false)
                 onRequestNotifications()
-                if (runCore) {
-                    vm.startRecommendedDownload(preferMaxQuality = false)
-                    onToast(if (strings.isArabic) "جارٍ تنزيل الحزمة الأساسية لـ Qwen4…" else "Downloading Qwen4 offline core suite…")
-                } else if (runImgStudio) {
-                    val chosenPack = targetPackId?.let { ImageModelCatalog.packById(it) }
-                        ?: defaultImagePack
-                    onToast(vm.startOptionalImagePackDownload(chosenPack))
-                } else if (artId != null) {
-                    state.catalog.firstOrNull { it.id == artId }?.let { art ->
-                        vm.startArtifactDownload(art)
-                        val title = friendlyArtifactTitle(art, strings.isArabic)
-                        onToast(if (strings.isArabic) "جارٍ تنزيل $title…" else "Downloading $title…")
-                    }
+                if (chosenPack != null) {
+                    onToast(vm.startPackDownload(chosenPack))
                 }
             },
         )
@@ -1785,7 +767,7 @@ fun ModelsScreen(
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         text = if (strings.isArabic) {
-                            "سيؤدي هذا إلى حذف \"${target.title}\" (${target.sizeLabel}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
+                            "سيؤدي هذا إلى حذف \"${target.title}\" (${isolateLtr(target.sizeLabel)}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
                         } else {
                             "Permanently delete \"${target.title}\" (${target.sizeLabel}) from this device? You will need to re-download it to use it again."
                         },
@@ -1824,9 +806,9 @@ fun ModelsScreen(
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         if (strings.isArabic) {
-                            "تبلغ الحزمة الأساسية لـ Qwen4 نحو \u2066~23.4 GiB (25.1 GB)\u2069 (وتصل الحزمة الكاملة مع استوديو الصور عند الطلب إلى \u2066~39.4 GiB\u2069). هل تسمح بالتنزيل عبر بيانات الجوال؟"
+                            "يبلغ حجم حزمة الذكاء الأساسي نحو \u2066~22.4 GiB (24.0 GB)\u2069، وحزمة توليد الصور \u2066~16.1 GiB\u2069، وحزمة الصوت \u2066~1.0 GiB\u2069. هل تسمح بالتنزيل عبر بيانات الجوال؟"
                         } else {
-                            "Offline Day-1 Core packs are ~23.4 GiB (25.1 GB) (up to ~39.4 GiB with optional Image Studio). Allow downloads on metered cellular networks?"
+                            "Offline packs are ~22.4 GiB (24.0 GB) for Core AI, ~16.1 GiB for Image Generation, and ~1.0 GiB for Voice. Allow downloads on metered cellular networks?"
                         },
                     )
                 }
@@ -1845,6 +827,247 @@ fun ModelsScreen(
                 }
             },
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HarmonyThreePackCard(
+    packId: HarmonyPackId,
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    required: Boolean,
+    sizeLabel: String,
+    progress: HarmonyPackProgress,
+    unavailableBadge: String? = null,
+    unavailableNotice: String? = null,
+    onDownloadOrResume: () -> Unit,
+    onPause: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val isPackDownloading = progress.status == HarmonyPackStatus.DOWNLOADING
+    val isInstalled = progress.status == HarmonyPackStatus.INSTALLED
+    val isPartial = progress.status == HarmonyPackStatus.PAUSED_PARTIAL
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(
+            width = if (isInstalled) 1.5.dp else 1.dp,
+            color = when {
+                isInstalled -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
+                isPackDownloading -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (isInstalled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp),
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Surface(
+                            color = if (required) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = if (required) strings.packBadgeRequired else strings.packBadgeOptional,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (required) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = isolateLtr(sizeLabel),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (unavailableBadge != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = unavailableBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        if (isInstalled) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = strings.packBadgeInstalled,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (isPackDownloading) {
+                LinearProgressIndicator(
+                    progress = { progress.fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                )
+                val speedMb = progress.speedBps / (1024.0 * 1024.0)
+                val etaText = formatDownloadEta(progress.etaSeconds)
+                val etaSuffix = if (etaText.isNotEmpty()) " · $etaText" else ""
+                Text(
+                    text = if (strings.isArabic) {
+                        "جارٍ التنزيل… \u2066${progress.percent}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)}$etaSuffix\u2069"
+                    } else {
+                        String.format(Locale.US, "Downloading… %d%% · %.1f MB/s%s", progress.percent, speedMb, etaSuffix)
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                OutlinedButton(
+                    onClick = onPause,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.packActionPause)
+                }
+            } else if (isInstalled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onRemove,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.packActionRemove, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            } else if (unavailableNotice != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = unavailableNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            } else {
+                if (isPartial && progress.remainingBytes > 0L) {
+                    val remLabel = HarmonyPackCatalog.formatPackGib(progress.remainingBytes)
+                    Text(
+                        text = if (strings.isArabic) {
+                            "متوقف مؤقتاً · المتبقي ${isolateLtr(remLabel)}"
+                        } else {
+                            "Paused · $remLabel remaining"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                val actionText = if (isPartial) strings.packActionResume else strings.packActionDownload
+                val displaySize = if (isPartial && progress.remainingBytes > 0L) {
+                    "~${HarmonyPackCatalog.formatPackGib(progress.remainingBytes)}"
+                } else {
+                    sizeLabel
+                }
+                if (packId == HarmonyPackId.CORE_AI) {
+                    Button(
+                        onClick = onDownloadOrResume,
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("$actionText (${isolateLtr(displaySize)})")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onDownloadOrResume,
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("$actionText (${isolateLtr(displaySize)})")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1876,6 +1099,7 @@ internal fun formatModelsStorageSummary(usedGb: Double, freeGb: Double, isArabic
 
 internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = false): String = when (artifact.role) {
     ModelRole.TRUNK -> when (artifact.generation) {
+        ModelGeneration.V7 -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V7)\u2069" else "Qwen4 AI Core (V7)"
         ModelGeneration.V6B -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V6-B · 11.33 GiB)\u2069" else "Qwen4 AI Core (V6-B · 11.33 GiB)"
         ModelGeneration.V5A -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V5-A)\u2069" else "Qwen4 AI Core (V5-A)"
         else -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4\u2069" else "Qwen4 AI Core"
@@ -1908,478 +1132,6 @@ internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = 
     ModelRole.REFLEX -> if (isArabic) "مساعد \u2066Reflex 0.8B\u2069 الفوري على المعالج" else "Tier-0 Reflex 0.8B (Instant CPU Triage)"
     ModelRole.OCR_PACK -> if (isArabic) "حزمة ورقة التراثية \u2066H=96\u2069 للقراءة العربية" else "Waraqa Turath H=96 Classical Arabic OCR"
     else -> artifact.name
-}
-
-private fun friendlyArtifactSubtitle(artifact: ModelArtifact, isArabic: Boolean = false): String = when (artifact.role) {
-    ModelRole.TRUNK -> if (isArabic) {
-        "الذكاء الأساسي بدون إنترنت للمحادثة والاستدلال"
-    } else {
-        "Core offline intelligence powering chat and reasoning"
-    }
-    ModelRole.ENGRAM -> if (artifact.filename.substringBeforeLast('.').contains("q4", ignoreCase = true)) {
-        if (isArabic) {
-            "تطابق \u206695.49%\u2069 مع النموذج الكامل · تنزيل أسرع بمرتين ويوفر \u206610.6 GB\u2069"
-        } else {
-            "95.49% full-model match · Downloads ~2× faster & saves 10.6 GB"
-        }
-    } else {
-        if (isArabic) {
-            "تطابق \u206696.02%\u2069 مع النموذج الكامل (\u2066+0.53%\u2069 مقابل \u2066+10.6 GB\u2069 مساحة إضافية)"
-        } else {
-            "96.02% full-model match (+0.53% higher for +10.6 GB storage)"
-        }
-    }
-    ModelRole.VISION -> if (isArabic) {
-        "مشمول افتراضياً · قراءة اللوحات والقوائم والمستندات ومقاطع الفيديو القصيرة"
-    } else {
-        "Included by default · Read signs, menus, documents & short video clips"
-    }
-    ModelRole.DFLASH2 -> {
-        val fn = artifact.filename.lowercase()
-        when {
-            fn.contains("dfly2") -> if (isArabic) "مسرّع اختياري للسياق الطويل (\u206632K–128K\u2069)" else "Optional zero-KV long-context (32K–128K) companion drafter"
-            fn.contains("hmx") || fn.contains("fitq_t4") -> if (isArabic) "نسخة مسرّع مدمجة اختيارية لـ \u2066Harmony V6-B\u2069" else "Optional compact FITQ-t4 HMX20 drafter variant for Harmony V6-B"
-            else -> if (isArabic) "مشمول افتراضياً · يسرّع توليد الردود محلياً على الجهاز" else "Included by default · Accelerates response generation speed on-device"
-        }
-    }
-    ModelRole.OVERLAY -> if (isArabic) "وضع اختياري لإجابات أسرع وأكثر دقة" else "Optional mode for faster, sharper replies"
-    ModelRole.TOKENIZER -> if (isArabic) "مفردات اللغة وتنسيق المحادثة" else "Text vocabulary and chat formatting"
-    ModelRole.REFLEX -> if (isArabic) "مرافق اختياري (\u2066Apache-2.0\u2069) يُبقي الواجهة فورية أثناء تبديل \u2066NPU\u2069" else "Optional Apache-2.0 CPU companion keeping UI triage alive during NPU handoffs"
-    ModelRole.OCR_PACK -> if (isArabic) "حزمة اختيارية (\u2066~35 MB\u2069) للنصوص التراثية والتشكيل الكامل (\u2066Apache-2.0\u2069)" else "Optional ~35 MB Classical Arabic & full-tashkeel H=96 OCR pack (Apache-2.0)"
-    else -> artifact.description
-}
-
-@Composable
-private fun KnowledgeMemorySwitcherCard(
-    q4Artifact: ModelArtifact?,
-    i8Artifact: ModelArtifact?,
-    q4Installed: com.harmony.qwen4.models.LocalModelFile?,
-    i8Installed: com.harmony.qwen4.models.LocalModelFile?,
-    q4Download: DownloadUiState?,
-    i8Download: DownloadUiState?,
-    activeEngramFilename: String,
-    engineRunning: Boolean,
-    onDownload: (ModelArtifact) -> Unit,
-    onCancel: (String) -> Unit,
-    onSwitchActive: (String, String) -> Unit,
-    onDeleteInactive: (File, String) -> Unit,
-) {
-    val strings = LocalAppStrings.current
-    val q4Active = q4Installed != null && activeEngramFilename == q4Installed.file.name
-    val i8Active = i8Installed != null && activeEngramFilename == i8Installed.file.name
-    val activeSummary = when {
-        i8Active -> "20 GB · ${ModelCatalog.ENGRAM_I8_MATCH_PCT} (${strings.knowledgeMemoryActiveBadge})"
-        q4Active -> "10 GB · ${ModelCatalog.ENGRAM_Q4_MATCH_PCT} (${strings.knowledgeMemoryActiveBadge})"
-        else -> strings.modelsNeededSubtitle
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = strings.knowledgeMemoryTitle,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.semantics { heading() },
-                )
-                Text(
-                    text = activeSummary,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = strings.onboardingReassuranceNote,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            // Tier 1: 10 GB Recommended (95.49%)
-            KnowledgeMemoryTierRow(
-                title = strings.qualityRecommendedTitle,
-                metric = strings.qualityRecommendedMetric,
-                installed = q4Installed,
-                isActive = q4Active,
-                canDeleteSafely = q4Installed != null && i8Installed != null && !q4Active,
-                downloadState = q4Download,
-                addButtonLabel = strings.knowledgeMemoryAdd10Gb,
-                activeBadgeLabel = strings.knowledgeMemoryActiveBadge,
-                switchButtonLabel = strings.knowledgeMemorySwitchActive,
-                removeButtonLabel = strings.knowledgeMemoryDeleteInactive,
-                onDownload = { q4Artifact?.let(onDownload) },
-                onCancel = { q4Artifact?.let { onCancel(it.filename) } },
-                onSwitchActive = { q4Installed?.let { onSwitchActive(it.file.name, "10 GB (95.49%)") } },
-                onDeleteInactive = { q4Installed?.let { onDeleteInactive(it.file, "10 GB Compact Memory") } },
-            )
-
-            // Tier 2: 20 GB Max Quality (96.02%, +0.53%)
-            KnowledgeMemoryTierRow(
-                title = strings.qualityStudioTitle,
-                metric = strings.qualityStudioMetric,
-                installed = i8Installed,
-                isActive = i8Active,
-                canDeleteSafely = i8Installed != null && q4Installed != null && !i8Active,
-                downloadState = i8Download,
-                addButtonLabel = strings.knowledgeMemoryAdd20Gb,
-                activeBadgeLabel = strings.knowledgeMemoryActiveBadge,
-                switchButtonLabel = strings.knowledgeMemorySwitchActive,
-                removeButtonLabel = strings.knowledgeMemoryDeleteInactive,
-                onDownload = { i8Artifact?.let(onDownload) },
-                onCancel = { i8Artifact?.let { onCancel(it.filename) } },
-                onSwitchActive = { i8Installed?.let { onSwitchActive(it.file.name, "20 GB Max Quality (96.02%)") } },
-                onDeleteInactive = { i8Installed?.let { onDeleteInactive(it.file, "20 GB Max Quality Memory") } },
-            )
-
-            if (engineRunning && q4Installed != null && i8Installed != null) {
-                Text(
-                    text = "Tip: Restart the engine in Settings after switching to reload the selected memory pack.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun KnowledgeMemoryTierRow(
-    title: String,
-    metric: String,
-    installed: com.harmony.qwen4.models.LocalModelFile?,
-    isActive: Boolean,
-    canDeleteSafely: Boolean,
-    downloadState: DownloadUiState?,
-    addButtonLabel: String,
-    activeBadgeLabel: String,
-    switchButtonLabel: String,
-    removeButtonLabel: String,
-    onDownload: () -> Unit,
-    onCancel: () -> Unit,
-    onSwitchActive: () -> Unit,
-    onDeleteInactive: () -> Unit,
-) {
-    Surface(
-        color = if (isActive) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        },
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(
-            width = if (isActive) 1.5.dp else 1.dp,
-            color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = metric,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (isActive) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primary,
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text(
-                            text = activeBadgeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            }
-
-            if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
-                LinearProgressIndicator(
-                    progress = { (downloadState.percent / 100f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                val tierIsArabic = LocalAppStrings.current.isArabic
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = isolateLtr(String.format(Locale.US, "%d%% · %.1f MB/s", downloadState.percent, downloadState.speedBps / (1024.0 * 1024.0))),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    OutlinedButton(onClick = onCancel) {
-                        Text(if (tierIsArabic) "إيقاف مؤقت" else "Pause")
-                    }
-                }
-            } else if (installed != null) {
-                if (!isActive) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Button(onClick = onSwitchActive) {
-                            Text(switchButtonLabel)
-                        }
-                        if (canDeleteSafely) {
-                            OutlinedButton(onClick = onDeleteInactive) {
-                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("$removeButtonLabel (${formatBytes(installed.sizeBytes)})")
-                            }
-                        }
-                    }
-                }
-            } else {
-                OutlinedButton(
-                    onClick = onDownload,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(addButtonLabel)
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ModelArtifactCard(
-    artifact: ModelArtifact,
-    installedFile: java.io.File?,
-    installedBytes: Long?,
-    partialBytes: Long?,
-    downloadState: DownloadUiState?,
-    isSelectedTrunk: Boolean,
-    isSelectedEngram: Boolean,
-    isOverlayReady: Boolean,
-    swiftOverlayEnabled: Boolean,
-    showTechnicalDetails: Boolean,
-    onToggleSwiftOverlay: (Boolean) -> Unit,
-    onDownload: () -> Unit,
-    onCancel: () -> Unit,
-    onSelectTrunk: () -> Unit,
-    onSelectEngram: () -> Unit,
-    onVerify: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val strings = LocalAppStrings.current
-    val isArabic = strings.isArabic
-    val displayTitle = friendlyArtifactTitle(artifact, isArabic)
-    val displaySub = friendlyArtifactSubtitle(artifact, isArabic)
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = displayTitle,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = if (showTechnicalDetails) {
-                            "${isolateLtr(artifact.filename)} · ${formatBytes(artifact.sizeBytes, isArabic)}"
-                        } else {
-                            formatBytes(installedBytes ?: artifact.sizeBytes, isArabic)
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (installedFile != null) {
-                    Icon(
-                        Icons.Default.CheckCircle,
-                        contentDescription = if (isArabic) "مثبّت" else "Installed",
-                        tint = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-            }
-
-            Text(
-                text = displaySub,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            if (artifact.role == ModelRole.OVERLAY && installedFile != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .toggleable(
-                            value = swiftOverlayEnabled && isOverlayReady,
-                            enabled = isOverlayReady,
-                            role = Role.Switch,
-                            onValueChange = onToggleSwiftOverlay,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isOverlayReady) {
-                                if (isArabic) "الوضع السريع نشط" else "Swift Mode Active"
-                            } else {
-                                if (isArabic) "ملف الإعداد غير مكتمل" else "Setup file incomplete"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isOverlayReady) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
-                        )
-                        Text(
-                            text = if (isOverlayReady) {
-                                if (isArabic) "إجابات أسرع وأكثر دقة" else "Faster, sharper replies"
-                            } else {
-                                if (isArabic) "اضغط إكمال التنزيل بالأسفل لتفعيل الوضع السريع." else "Tap Finish Download below to enable Swift Mode."
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = swiftOverlayEnabled && isOverlayReady,
-                        enabled = isOverlayReady,
-                        onCheckedChange = null,
-                    )
-                }
-            }
-
-            if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
-                LinearProgressIndicator(
-                    progress = { (downloadState.percent / 100f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                val speedMb = downloadState.speedBps / (1024.0 * 1024.0)
-                val etaText = formatDownloadEta(downloadState.etaSeconds)
-                val etaInfo = if (etaText.isNotEmpty()) " · $etaText" else ""
-                Text(
-                    text = isolateLtr(String.format(Locale.US, "%d%% · %.1f MB/s%s", downloadState.percent, speedMb, etaInfo)),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            } else if (downloadState != null && downloadState.error.isNotBlank()) {
-                Text(
-                    text = downloadState.error,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            } else if (partialBytes != null && installedFile == null) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text(
-                        text = if (isArabic) {
-                            "متوقف مؤقتاً عند ${formatBytes(partialBytes, true)} — جاهز للاستئناف"
-                        } else {
-                            "Paused at ${formatBytes(partialBytes, false)} — ready to resume"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(2.dp))
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
-                    OutlinedButton(onClick = onCancel) {
-                        Text(if (isArabic) "إيقاف مؤقت" else "Pause")
-                    }
-                } else if (installedFile == null) {
-                    val awaitingV5aRelease = artifact.generation == ModelGeneration.V5A && artifact.sha256.length != 64
-                    Button(
-                        onClick = onDownload,
-                        enabled = !awaitingV5aRelease,
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            when {
-                                awaitingV5aRelease -> if (isArabic) "قريباً" else "Coming Soon"
-                                partialBytes != null -> if (isArabic) "استئناف" else "Resume"
-                                else -> if (isArabic) "تنزيل" else "Download"
-                            },
-                        )
-                    }
-                } else {
-                    if (artifact.role == ModelRole.TRUNK) {
-                        if (isSelectedTrunk) {
-                            OutlinedButton(onClick = {}, enabled = false) {
-                                Text(if (isArabic) "نشط" else "Active")
-                            }
-                        } else {
-                            Button(onClick = onSelectTrunk) {
-                                Text(if (isArabic) "استخدام" else "Use")
-                            }
-                        }
-                    } else if (artifact.role == ModelRole.ENGRAM) {
-                        if (isSelectedEngram) {
-                            OutlinedButton(onClick = {}, enabled = false) {
-                                Text(if (isArabic) "نشط" else "Active")
-                            }
-                        } else {
-                            Button(onClick = onSelectEngram) {
-                                Text(if (isArabic) "تفعيل" else "Switch Active")
-                            }
-                        }
-                    } else if (artifact.role == ModelRole.OVERLAY && !isOverlayReady) {
-                        Button(onClick = onDownload) {
-                            Text(if (isArabic) "إكمال التنزيل" else "Finish Download")
-                        }
-                    }
-                    if (showTechnicalDetails) {
-                        OutlinedButton(onClick = onVerify) {
-                            Icon(Icons.Default.VerifiedUser, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (isArabic) "تحقق" else "Verify")
-                        }
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = if (isArabic) "حذف المكون" else "Remove component",
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            }
-        }
-    }
 }
 
 internal fun formatDownloadEta(etaSeconds: Long): String {
@@ -2432,7 +1184,7 @@ private fun CustomModelsSectionCard(
                         modifier = Modifier.semantics { heading() },
                     )
                     Text(
-                        text = "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc (e.g. GSQ-RCO IQ2_S + IQ4_NL Engram)",
+                        text = "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -2549,7 +1301,7 @@ private fun CustomModelsSectionCard(
                             }
                             if (isActive && engineRunning) {
                                 Text(
-                                    text = "Restart :engine in API & Tools if switching models while running.",
+                                    text = "Restart :engine in Settings if switching models while running.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -2598,11 +1350,7 @@ private fun LoadCustomModelDialog(
     var engineLockError by remember { mutableStateOf<String?>(null) }
 
     fun applyValidation(role: ModelRole, file: File?, res: HarmonyBinaryValidator.ValidationResult) {
-        if (res.isBlockedEngineBinary) {
-            engineLockError = res.errorMessage
-        } else {
-            engineLockError = null
-        }
+        engineLockError = if (res.isBlockedEngineBinary) res.errorMessage else null
         if (res.isRawGguf) {
             ggufAlert = res
         } else if (res.valid) {
@@ -2742,7 +1490,7 @@ private fun LoadCustomModelDialog(
                                 )
                             }
                             Text(
-                                text = "Harmony's locked Hexagon engine runs lossless repacked containers (natively preserving GSQ-RCO IQ2_S & IQ4_NL):",
+                                text = "Harmony's locked Hexagon engine runs lossless repacked containers:",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
@@ -2771,12 +1519,11 @@ private fun LoadCustomModelDialog(
                 OutlinedTextField(
                     value = profileName,
                     onValueChange = { profileName = it },
-                    label = { Text("Profile Name (e.g. GSQ-RCO IQ2_S + IQ4_NL)") },
+                    label = { Text("Profile Name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                // 1. Trunk (.q4rm, Required)
                 CustomSlotSection(
                     title = "1. Model Trunk (.q4rm · Required)",
                     path = trunkPath,
@@ -2813,7 +1560,6 @@ private fun LoadCustomModelDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
-                // 2. Engram (.q4e / .q4e2)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2828,7 +1574,7 @@ private fun LoadCustomModelDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("2. Use Official Harmony Engram", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "Turn OFF to load custom .q4e (IQ4_NL / Q8_0 / BF16) or .q4e2",
+                            text = "Turn OFF to load custom .q4e or .q4e2",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -2873,7 +1619,6 @@ private fun LoadCustomModelDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
-                // 3. Tokenizer (.q4t)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2920,7 +1665,6 @@ private fun LoadCustomModelDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
-                // 4. Optional Drafter (.q4d) & Dense Overlay (.q4sc)
                 CustomSlotSection(
                     title = "4. Optional DFlash2 Drafter (.q4d)",
                     path = drafterPath,
@@ -2968,7 +1712,6 @@ private fun LoadCustomModelDialog(
             Button(
                 enabled = canSave,
                 onClick = {
-                    // Fail-closed re-validation on save so manual path edits cannot bypass magic-byte checks
                     val recheckTrunk = vm.validateLocalCustomPath(trunkPath, ModelRole.TRUNK)
                     applyValidation(ModelRole.TRUNK, if (recheckTrunk.valid) File(trunkPath.trim()) else null, recheckTrunk)
                     if (!recheckTrunk.valid) return@Button

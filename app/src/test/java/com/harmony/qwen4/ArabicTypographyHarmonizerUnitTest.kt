@@ -303,9 +303,9 @@ class ArabicTypographyHarmonizerUnitTest {
             assertTrue("Expected Arabic script in '$a'", OfflineTtsController.containsArabicScript(a))
         }
 
-        val modelsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
-        assertTrue(modelsSrc.contains("arabicTypographyHarmonizerEnabled"))
-        assertTrue(modelsSrc.contains("setArabicTypographyHarmonizerEnabled("))
+        val settingsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
+        assertTrue(settingsSrc.contains("arabicTypographyHarmonizerEnabled"))
+        assertTrue(settingsSrc.contains("setArabicTypographyHarmonizerEnabled("))
 
         val componentsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt").readText()
         assertTrue(componentsSrc.contains("ArabicTypographyAdjustDialog"))

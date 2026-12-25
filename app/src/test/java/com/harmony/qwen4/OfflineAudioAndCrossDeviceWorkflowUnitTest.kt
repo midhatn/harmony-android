@@ -487,8 +487,9 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         assertTrue(vmSrc.contains("buildDurationAwareLangHint"))
 
         val modelsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
-        assertTrue(modelsSrc.contains("AudioModelCatalog.OFFICIAL_PACKS"))
-        assertTrue(modelsSrc.contains("voiceBundleSectionTitle"))
+        assertTrue(modelsSrc.contains("HarmonyPackCatalog.USER_VISIBLE_PACKS"))
+        assertTrue(modelsSrc.contains("HarmonyPackId.VOICE"))
+        assertTrue(modelsSrc.contains("strings.packVoiceTitle"))
 
         assertTrue(CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN.stepLabels.first().contains("Cohere Transcribe 2.0 Nano"))
 

@@ -23,10 +23,10 @@
     <string name="hw_gate_try_demo_cta">Try Interactive Demo</string>
     <string name="hw_gate_load_smaller_model_link">Load a smaller custom model</string>
     <string name="hw_gate_cpu_slow_title">Snapdragon AI Chip Recommended</string>
-    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite (including Gen 5, Gen 6 &amp; Extreme) or 8 Gen 5 AI chip is required for accelerated local 35B chat. Preview the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint before downloading the ~23.4 GiB (25.1 GB) Day-1 core suite (+~16.1 GiB on-demand Image Studio).</string>
-    <string name="hw_gate_cpu_slow_dialog_title">Download ~23.4 GiB Core Suite?</string>
-    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, local 35B chat is not accelerated on this device (try the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint instead). Continue downloading the ~23.4 GiB (25.1 GB) Day-1 core suite (~39.4 GiB full suite with on-demand Image Studio)?</string>
-    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~23.4 GiB)</string>
+    <string name="hw_gate_cpu_slow_body">A supported Snapdragon 8 Elite (including Gen 5, Gen 6 &amp; Extreme) or 8 Gen 5 AI chip is required for accelerated local 35B chat. Preview the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint before downloading Core AI (~22.4 GiB / 24.0 GB; optional Image Generation ~16.1 GiB, optional Voice ~1.0 GiB).</string>
+    <string name="hw_gate_cpu_slow_dialog_title">Download ~22.4 GiB Core AI?</string>
+    <string name="hw_gate_cpu_slow_dialog_body">Without a supported Snapdragon AI accelerator, local 35B chat is not accelerated on this device (try the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint instead). Continue downloading Core AI (~22.4 GiB / 24.0 GB)?</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">Download Anyway (~22.4 GiB)</string>
     <string name="attach_file_title">Attach File</string>
     <string name="attach_file_subtitle">PDF, Markdown, HTML, Word, Excel, PowerPoint, EPUB &amp; code</string>
     <string name="api_hub_title">API Hub</string>

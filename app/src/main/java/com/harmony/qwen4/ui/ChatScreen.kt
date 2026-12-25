@@ -237,6 +237,7 @@ import com.harmony.qwen4.data.VoiceNoteSegmentSearch
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.image.ArabicTypographyPreset
+import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
@@ -280,7 +281,6 @@ fun ChatScreen(
     var showAnswerStyleSheet by rememberSaveable { mutableStateOf(false) }
     var showAttachSheet by rememberSaveable { mutableStateOf(false) }
     var showCreativeStudioSheet by rememberSaveable { mutableStateOf(false) }
-    var showBboxLayerDialog by rememberSaveable { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var dismissedStatusBanner by rememberSaveable { mutableStateOf<String?>(null) }
     var lastAttachCount by remember { mutableIntStateOf(state.pendingDocuments.size + state.pendingAttachments.size) }
@@ -805,6 +805,15 @@ fun ChatScreen(
                                     },
                                     onCancelImageGen = { vm.cancelImageGeneration() },
                                     onOpenModelsForImagePack = onOpenModels,
+                                    imageGenLowRamNotice = if (
+                                        HarmonyPackCatalog.isImageGenerationSupportedForRam(
+                                            state.hardwareCompatibility.totalRamBytes,
+                                        )
+                                    ) {
+                                        null
+                                    } else {
+                                        strings.packImageLowRamNotice(state.hardwareCompatibility.detectedRamGbLabel)
+                                    },
                                     onSaveGeneratedImage = { ref ->
                                         scope.launch {
                                             val ok = MediaCache.saveImageToGallery(context, ref, isAiGenerated = true)
@@ -956,18 +965,6 @@ fun ChatScreen(
                 onExtractArabicOcr = {
                     vm.extractArabicTextFromPendingImages()
                 },
-                onArmMingRiggingPreset = {
-                    vm.armMingCharacterRiggingPreset()
-                    onToast(
-                        if (strings.isArabic) {
-                            "تم تجهيز قالب تفكيك الشخصيات للتحريك"
-                        } else {
-                            "Character Rigging layer preset armed"
-                        },
-                    )
-                    runCatching { composerFocusRequester.requestFocus() }
-                },
-                onOpenBboxLayerDialog = { showBboxLayerDialog = true },
                 onVoiceInput = {
                     requireVoiceConsent {
                         if (!voiceAvailable) {
@@ -1202,11 +1199,6 @@ fun ChatScreen(
                         },
                     )
                 },
-                onDownloadSwift = {
-                    showAnswerStyleSheet = false
-                    onRequestNotifications()
-                    onToast(vm.downloadMatchingSwiftOverlay())
-                },
                 onCompactMemory = {
                     showAnswerStyleSheet = false
                     vm.compactConversationInPlace()
@@ -1290,24 +1282,6 @@ fun ChatScreen(
                 onDismiss = { showCreativeStudioSheet = false },
             )
         }
-    }
-
-    if (showBboxLayerDialog) {
-        BboxLayerPresetDialog(
-            onDismiss = { showBboxLayerDialog = false },
-            onApply = { targets, _ ->
-                showBboxLayerDialog = false
-                vm.applyMingBboxLayerPrompt(targets)
-                onToast(
-                    if (strings.isArabic) {
-                        "تم إدراج أمر تفكيك الطبقات بالإحداثيات"
-                    } else {
-                        "Inserted Ming BBox layer prompt"
-                    },
-                )
-                runCatching { composerFocusRequester.requestFocus() }
-            },
-        )
     }
 
     flaggingMessage?.let { target ->
@@ -2304,7 +2278,6 @@ private fun AnswerStyleSheetContent(
     isCompacting: Boolean,
     onSelectMode: (ThinkingMode) -> Unit,
     onToggleSwift: (Boolean) -> Unit,
-    onDownloadSwift: () -> Unit,
     onCompactMemory: () -> Unit,
     onOpenEngineSettings: () -> Unit,
 ) {
@@ -2383,59 +2356,49 @@ private fun AnswerStyleSheetContent(
             }
         }
 
-        // Clean Swift Mode row (zero .q4sc / +0 B RAM jargon)
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .then(
-                        if (overlayReady) {
-                            Modifier.toggleable(
-                                value = swiftOverlayEnabled,
-                                role = Role.Switch,
-                                onValueChange = onToggleSwift,
-                            )
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+        // Clean Swift Mode toggle ONLY when an overlay is already installed on disk (zero extra download buttons!)
+        if (overlayReady) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(
-                    imageVector = Icons.Default.Bolt,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = strings.swiftModeTitle,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = swiftOverlayEnabled,
+                            role = Role.Switch,
+                            onValueChange = onToggleSwift,
+                        )
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp),
                     )
-                    Text(
-                        text = strings.swiftModeSubtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (overlayReady) {
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.swiftModeTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = strings.swiftModeSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Switch(
                         checked = swiftOverlayEnabled,
                         onCheckedChange = null,
                     )
-                } else {
-                    TextButton(onClick = onDownloadSwift) {
-                        Text(strings.swiftModeAdd)
-                    }
                 }
             }
         }
@@ -2506,6 +2469,7 @@ private fun AnswerStyleSheetContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AttachMediaSheetContent(
     onTakePhoto: () -> Unit,
@@ -2533,39 +2497,41 @@ private fun AttachMediaSheetContent(
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.semantics { heading() },
         )
-        AttachOptionTile(
-            icon = Icons.Default.Description,
-            title = strings.attachFileTitle,
-            subtitle = strings.attachFileSubtitle,
-            onClick = onPickFile,
-        )
-        AttachOptionTile(
-            icon = Icons.Outlined.PhotoCamera,
-            title = strings.attachCameraTitle,
-            subtitle = strings.attachCameraSubtitle,
-            onClick = onTakePhoto,
-        )
-        AttachOptionTile(
-            icon = Icons.Outlined.Image,
-            title = strings.attachLibraryTitle,
-            subtitle = strings.attachLibrarySubtitle,
-            onClick = onPickPhoto,
-        )
-        AttachOptionTile(
-            icon = Icons.Default.Videocam,
-            title = strings.attachVideoTitle,
-            subtitle = strings.attachVideoSubtitle,
-            onClick = onPickVideo,
-        )
-        AttachOptionTile(
-            icon = Icons.Default.GraphicEq,
-            title = strings.audioWorkflow.importAudioNoteTitle,
-            subtitle = strings.audioWorkflow.importAudioNoteSubtitle,
-            onClick = onImportAudioNote,
-        )
+        // Compact quick-attach action grid (zero bloated 5-row vertical stack!)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AttachQuickPill(
+                icon = Icons.Default.Description,
+                label = strings.attachFileTitle,
+                onClick = onPickFile,
+            )
+            AttachQuickPill(
+                icon = Icons.Outlined.PhotoCamera,
+                label = strings.attachCameraTitle,
+                onClick = onTakePhoto,
+            )
+            AttachQuickPill(
+                icon = Icons.Outlined.Image,
+                label = strings.attachLibraryTitle,
+                onClick = onPickPhoto,
+            )
+            AttachQuickPill(
+                icon = Icons.Default.Videocam,
+                label = strings.attachVideoTitle,
+                onClick = onPickVideo,
+            )
+            AttachQuickPill(
+                icon = Icons.Default.GraphicEq,
+                label = if (strings.isArabic) "ملف صوتي" else "Audio",
+                onClick = onImportAudioNote,
+            )
+        }
 
         HorizontalDivider(
-            modifier = Modifier.padding(vertical = 4.dp),
+            modifier = Modifier.padding(vertical = 2.dp),
             color = MaterialTheme.colorScheme.outlineVariant,
         )
 
@@ -2594,18 +2560,48 @@ private fun AttachMediaSheetContent(
             subtitle = strings.modeAgentTeamSubtitle,
             onClick = { onSelectAgentMode(AgentMode.SERIAL_TEAM) },
         )
-
-        HorizontalDivider(
-            modifier = Modifier.padding(vertical = 4.dp),
-            color = MaterialTheme.colorScheme.outlineVariant,
-        )
-
         AttachOptionTile(
             icon = Icons.Default.AutoAwesome,
             title = strings.studio.entryTitle,
             subtitle = strings.studio.entrySubtitle,
             onClick = onOpenCreativeStudio,
         )
+    }
+}
+
+@Composable
+private fun AttachQuickPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -2682,8 +2678,6 @@ private fun UnifiedComposerBar(
     onOpenAttachment: (String) -> Unit,
     onQuickPhotoPrompt: (String) -> Unit,
     onExtractArabicOcr: () -> Unit,
-    onArmMingRiggingPreset: () -> Unit,
-    onOpenBboxLayerDialog: () -> Unit,
     onVoiceInput: () -> Unit,
     onOpenLiveVoice: () -> Unit,
     onClearAgentMode: () -> Unit,
@@ -3249,14 +3243,6 @@ private fun UnifiedComposerBar(
                             label = strings.quickChipExplain,
                             onClick = { onQuickPhotoPrompt(HarmonyViewModel.QUICK_PHOTO_EXPLAIN_PROMPT) },
                         )
-                        QuickPhotoChip(
-                            label = if (isArabic) "طبقات تحريك (Rigging)" else "Rigging Layers",
-                            onClick = onArmMingRiggingPreset,
-                        )
-                        QuickPhotoChip(
-                            label = if (isArabic) "طبقات إحداثيات (BBox)" else "BBox Layers",
-                            onClick = onOpenBboxLayerDialog,
-                        )
                     }
                 } else if (hasAttachments && !state.isGenerating && !state.waraqaOcrRunning) {
                     Row(
@@ -3268,14 +3254,6 @@ private fun UnifiedComposerBar(
                         QuickPhotoChip(
                             label = strings.quickChipExtractArabicOcr,
                             onClick = onExtractArabicOcr,
-                        )
-                        QuickPhotoChip(
-                            label = if (isArabic) "طبقات تحريك (Rigging)" else "Rigging Layers",
-                            onClick = onArmMingRiggingPreset,
-                        )
-                        QuickPhotoChip(
-                            label = if (isArabic) "طبقات إحداثيات (BBox)" else "BBox Layers",
-                            onClick = onOpenBboxLayerDialog,
                         )
                     }
                 }
@@ -4061,6 +4039,7 @@ private fun ChatMessageCard(
     onOpenGeneratedImage: (String) -> Unit = {},
     onCancelImageGen: () -> Unit = {},
     onOpenModelsForImagePack: () -> Unit = {},
+    imageGenLowRamNotice: String? = null,
     onSaveGeneratedImage: (String) -> Unit = {},
     onShareGeneratedImage: (String) -> Unit = {},
     onEditGeneratedImage: (String) -> Unit = {},
@@ -4407,7 +4386,10 @@ private fun ChatMessageCard(
             val imgGen = msg.imageGenState
             if (imgGen != null) {
                 if (imgGen.phase == ImageGenPhase.NEEDS_PACK) {
-                    ImagePackInstallPromptCard(onOpenModels = onOpenModelsForImagePack)
+                    ImagePackInstallPromptCard(
+                        onOpenModels = onOpenModelsForImagePack,
+                        lowRamNotice = imageGenLowRamNotice,
+                    )
                 } else {
                     ImageGeneratingShimmerCard(
                         genState = imgGen,

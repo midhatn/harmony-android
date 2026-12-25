@@ -938,7 +938,7 @@ val EnglishStrings = AppStrings(
     privacyPolicyLabel = "Privacy Policy",
     continueLabel = "Continue",
     onboardingTitle = "All-In-One Harmony Setup",
-    onboardingSubtitle = "Core 35B Brain, Vision, Full-Duplex Voice, Reflex & Arabic OCR (~23.4 GiB / 25.1 GB Day-1 Core) with On-Demand Image Studio (~16.1 GiB). Zero cloud uploads, zero accounts.",
+    onboardingSubtitle = "Download Core AI (~22.4 GiB / 24.0 GB) once to chat offline with Vision, Arabic OCR & speed booster. Add optional Image Generation or Voice anytime.",
     qualityRecommendedTitle = "10 GB Memory · Default",
     qualityRecommendedBadge = "Recommended · Fastest",
     qualityRecommendedMetric = "95.49% full-model match",
@@ -971,10 +971,10 @@ val EnglishStrings = AppStrings(
     hwTryInteractiveDemoCta = "Try Interactive Demo",
     hwLoadSmallerCustomModelLink = "Load a smaller custom model",
     hwCpuSlowNoticeTitle = "Snapdragon AI Chip Recommended",
-    hwCpuSlowNoticeBody = "A supported Snapdragon 8 Elite (including Gen 5, Gen 6 & Extreme) or 8 Gen 5 AI chip is required for accelerated local 35B chat. Preview the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint before downloading the ~23.4 GiB (25.1 GB) Day-1 core suite (+~16.1 GiB on-demand Image Studio).",
-    hwCpuSlowDialogTitle = "Download ~23.4 GiB Core Suite?",
-    hwCpuSlowDialogBody = "Without a supported Snapdragon AI accelerator, local 35B chat is not accelerated on this device (try the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint instead). Continue downloading the ~23.4 GiB (25.1 GB) Day-1 core suite (~39.4 GiB full suite with on-demand Image Studio)?",
-    hwCpuSlowProceedAnywayBtn = "Download Anyway (~23.4 GiB)",
+    hwCpuSlowNoticeBody = "A supported Snapdragon 8 Elite (including Gen 5, Gen 6 & Extreme) or 8 Gen 5 AI chip is required for accelerated local 35B chat. Preview the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint before downloading Core AI (~22.4 GiB / 24.0 GB; optional Image Generation ~16.1 GiB, optional Voice ~1.0 GiB).",
+    hwCpuSlowDialogTitle = "Download ~22.4 GiB Core AI?",
+    hwCpuSlowDialogBody = "Without a supported Snapdragon AI accelerator, local 35B chat is not accelerated on this device (try the interactive demo, Waraqa OCR, or a Custom HTTPS endpoint instead). Continue downloading Core AI (~22.4 GiB / 24.0 GB)?",
+    hwCpuSlowProceedAnywayBtn = "Download Anyway (~22.4 GiB)",
     consentCameraTitle = FeatureConsentType.CAMERA.title,
     consentCameraBody = FeatureConsentType.CAMERA.disclosure,
     consentCameraConfirm = FeatureConsentType.CAMERA.positiveLabel,
@@ -1460,7 +1460,7 @@ val ArabicStrings = AppStrings(
     privacyPolicyLabel = "سياسة الخصوصية",
     continueLabel = "متابعة",
     onboardingTitle = "إعداد هارموني المتكامل",
-    onboardingSubtitle = "الذكاء الأساسي 35B والرؤية والصوت التفاعلي المباشر وReflex وورقة العربية (\u2066~23.4 GiB / 25.1 GB\u2069) مع استوديو الصور عند الطلب (\u2066~16.1 GiB\u2069) — دون إنترنت أو سحابة.",
+    onboardingSubtitle = "حمّل الذكاء الأساسي (\u2066~22.4 GiB / 24.0 GB\u2069) مرة واحدة للمحادثة بدون إنترنت مع الرؤية وورقة العربية والمسرّع. أضف توليد الصور أو الصوت اختيارياً في أي وقت.",
     qualityRecommendedTitle = "ذاكرة \u206610 GB\u2069 · الافتراضية",
     qualityRecommendedBadge = "موصى به · الأسرع",
     qualityRecommendedMetric = "تطابق \u206695.49%\u2069 مع النموذج الكامل",
@@ -1493,10 +1493,10 @@ val ArabicStrings = AppStrings(
     hwTryInteractiveDemoCta = "تجربة المعاينة التفاعلية",
     hwLoadSmallerCustomModelLink = "تحميل نموذج مخصص أصغر",
     hwCpuSlowNoticeTitle = "يُنصح بشريحة ذكاء Snapdragon",
-    hwCpuSlowNoticeBody = "تتطلب محادثة \u206635B\u2069 المحلية السريعة شريحة \u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و\u2066Gen 6\u2069 و\u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل الحزمة الأساسية (\u2066~23.4 GiB / 25.1 GB\u2069 + استوديو الصور عند الطلب \u2066~16.1 GiB\u2069).",
-    hwCpuSlowDialogTitle = "تنزيل الحزمة الأساسية \u2066~23.4 GiB\u2069؟",
-    hwCpuSlowDialogBody = "بدون مسرّع ذكاء \u2066Snapdragon\u2069 المدعوم، لن تتسارع محادثة \u206635B\u2069 المحلية على هذا الجهاز (جرّب المعاينة التفاعلية أو ورقة \u2066OCR\u2069 أو خادم \u2066HTTPS\u2069 المخصص). هل تريد المتابعة لتنزيل الحزمة الأساسية \u2066~23.4 GiB (25.1 GB)\u2069 (\u2066~39.4 GiB\u2069 مع استوديو الصور عند الطلب)؟",
-    hwCpuSlowProceedAnywayBtn = "متابعة التنزيل (\u2066~23.4 GiB\u2069)",
+    hwCpuSlowNoticeBody = "تتطلب محادثة \u206635B\u2069 المحلية السريعة شريحة \u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و\u2066Gen 6\u2069 و\u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل الذكاء الأساسي (\u2066~22.4 GiB / 24.0 GB\u2069؛ وتوليد الصور \u2066~16.1 GiB\u2069 والصوت \u2066~1.0 GiB\u2069 اختياريان).",
+    hwCpuSlowDialogTitle = "تنزيل الذكاء الأساسي \u2066~22.4 GiB\u2069؟",
+    hwCpuSlowDialogBody = "بدون مسرّع ذكاء \u2066Snapdragon\u2069 المدعوم، لن تتسارع محادثة \u206635B\u2069 المحلية على هذا الجهاز (جرّب المعاينة التفاعلية أو ورقة \u2066OCR\u2069 أو خادم \u2066HTTPS\u2069 المخصص). هل تريد المتابعة لتنزيل الذكاء الأساسي \u2066~22.4 GiB (24.0 GB)\u2069؟",
+    hwCpuSlowProceedAnywayBtn = "متابعة التنزيل (\u2066~22.4 GiB\u2069)",
     consentCameraTitle = "استخدام الكاميرا مع هارموني",
     consentCameraBody = "يفتح هارموني تطبيق الكاميرا في هاتفك لالتقاط صورة. تتم معالجة الصور بخصوصية تامة على جهازك ولا تُرفع لأي خادم، ولا يطلب التطبيق صلاحية الكاميرا في الخلفية.",
     consentCameraConfirm = "متابعة إلى الكاميرا",
@@ -1957,6 +1957,63 @@ fun AppStrings.voiceQualityStepDesc(stepLabel: String): String =
 
 fun AppStrings.linesCountLabel(count: Int): String =
     if (isArabic) "${isolateLtr(count.toString())} سطر" else "$count lines"
+
+// Simplified 3-Pack Download UX (1. Core AI Required, 2. Image Generation Optional, 3. Voice Optional)
+val AppStrings.packCoreTitle: String get() = if (isArabic) "الذكاء الأساسي" else "Core AI"
+val AppStrings.packCoreSubtitle: String get() = if (isArabic) {
+    "النموذج اللغوي وذاكرة Engram والرؤية وقراءة ورقة العربية والمسرّع — كل ما تحتاجه للمحادثة بدون إنترنت."
+} else {
+    "LLM, Engram memory, Vision, Arabic OCR & speed booster — everything needed to chat offline."
+}
+val AppStrings.packImageTitle: String get() = if (isArabic) "توليد الصور" else "Image Generation"
+val AppStrings.packImageSubtitle: String get() = if (isArabic) {
+    "إنشاء وتعديل صور واقعية محلياً 100% على جهازك."
+} else {
+    "Create and edit photorealistic images 100% offline on your phone."
+}
+val AppStrings.packVoiceTitle: String get() = if (isArabic) "الصوت" else "Voice"
+val AppStrings.packVoiceSubtitle: String get() = if (isArabic) {
+    "محادثة صوتية فورية بدون إنترنت (التعرف على الكلام والصوت الطبيعي وكشف الكلام)."
+} else {
+    "Offline full-duplex voice conversation (speech recognition, natural voice & VAD)."
+}
+val AppStrings.packBadgeRequired: String get() = if (isArabic) "مطلوب" else "Required"
+val AppStrings.packBadgeOptional: String get() = if (isArabic) "اختياري" else "Optional"
+val AppStrings.packBadgeInstalled: String get() = if (isArabic) "مثبّت" else "Installed"
+val AppStrings.packActionDownload: String get() = if (isArabic) "تنزيل" else "Download"
+val AppStrings.packActionResume: String get() = if (isArabic) "استئناف" else "Resume"
+val AppStrings.packActionPause: String get() = if (isArabic) "إيقاف مؤقت" else "Pause"
+val AppStrings.packActionRemove: String get() = if (isArabic) "إزالة" else "Remove"
+val AppStrings.packsOverviewCaption: String get() = if (isArabic) {
+    "3 حزم فقط بنقرة واحدة — الذكاء الأساسي مطلوب؛ وتوليد الصور والصوت اختياريان."
+} else {
+    "3 simple 1-click packs — Core AI is required; Image Generation and Voice are optional."
+}
+val AppStrings.onboardingOptionalLaterBadge: String get() = if (isArabic) "اختياري · لاحقاً" else "Optional · anytime"
+val AppStrings.packImageLowRamBadge: String get() = if (isArabic) "${isolateLtr("12 GB+")} ذاكرة" else "12 GB+ RAM"
+
+fun AppStrings.packImageLowRamNotice(detectedRamLabel: String): String {
+    val cleanRam = detectedRamLabel.trim()
+    return if (isArabic) {
+        if (cleanRam.isNotBlank()) {
+            "توليد الصور يتطلب ذاكرة ${isolateLtr("12 GB+")} (جهازك ${isolateLtr(cleanRam)}). يعمل الذكاء الأساسي والصوت بسلاسة على هواتف ${isolateLtr("8 GB")}، بينما يتوقف تنزيل الصور على الأجهزة الأقل من ${isolateLtr("10 GB")} لحمايتها من نفاد الذاكرة."
+        } else {
+            "توليد الصور يتطلب ذاكرة ${isolateLtr("12 GB+")}. يعمل الذكاء الأساسي والصوت بسلاسة على هواتف ${isolateLtr("8 GB")}، بينما يتوقف تنزيل الصور على الأجهزة الأقل من ${isolateLtr("10 GB")} لحمايتها من نفاد الذاكرة."
+        }
+    } else {
+        if (cleanRam.isNotBlank()) {
+            "Image Generation requires 12 GB+ RAM (detected $cleanRam). Core AI and Voice work on 8 GB phones; Image Generation is disabled on devices under 10 GB RAM to prevent out-of-memory crashes."
+        } else {
+            "Image Generation requires 12 GB+ RAM. Core AI and Voice work on 8 GB phones; Image Generation is disabled on devices under 10 GB RAM to prevent out-of-memory crashes."
+        }
+    }
+}
+
+fun AppStrings.packCoreDownloadCta(sizeLabel: String): String = if (isArabic) {
+    "تنزيل الذكاء الأساسي (${isolateLtr(sizeLabel)})"
+} else {
+    "Download Core AI ($sizeLabel)"
+}
 
 fun AppStrings.localizeFlagCategory(rawCategory: String): String {
     if (!isArabic) return rawCategory
