@@ -11,8 +11,13 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.os.SystemClock
+import android.system.Os
 import com.harmony.qwen4.data.PngProvenanceWriter
+import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DspSkelExtractor
+import com.harmony.qwen4.engine.ImageDitCacheMode
+import com.harmony.qwen4.engine.LiveMemorySnapshot
+import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +124,16 @@ class HarmonyImageService : Service() {
                 val seed = args.getLong(KEY_SEED, System.currentTimeMillis())
                 val outputRgba = args.getBoolean(KEY_OUTPUT_RGBA, false)
                 val layerCount = args.getInt(KEY_LAYER_COUNT, 1).coerceIn(1, 8)
+                val requestedDitCacheMb = args.getInt(KEY_DIT_CACHE_MB, 0)
+                val requestedEnableGpuVae = args.getBoolean(KEY_ENABLE_GPU_VAE, true)
+                val memTotalMb = runCatching {
+                    MemoryGuard.readPhysicalMemInfo(this@HarmonyImageService).memTotalMb
+                }.getOrDefault(0L)
+                val effectiveDitCacheMb = resolveEffectiveDitCacheMb(
+                    requestedDitCacheMb = requestedDitCacheMb,
+                    memTotalMb = memTotalMb,
+                )
+                val effectiveEnableGpuVae = if (effectiveDitCacheMb < 0) true else requestedEnableGpuVae
 
                 data class SlotSpec(
                     val slotId: String,
@@ -192,6 +207,10 @@ class HarmonyImageService : Service() {
                     }
                 }
 
+                applyImageRuntimeEnvironment(
+                    ditCacheMb = effectiveDitCacheMb,
+                    enableGpuVae = effectiveEnableGpuVae,
+                )
                 val skel = DspSkelExtractor.extractImageSkelIfNeeded(this@HarmonyImageService)
                 val dspDir = if (skel.skelPresent) skel.dspDirPath else ""
                 val openRc = HarmonyImageNative.safeImageOpen(
@@ -447,7 +466,69 @@ class HarmonyImageService : Service() {
         const val KEY_SEED = "seed"
         const val KEY_OUTPUT_RGBA = "output_rgba"
         const val KEY_LAYER_COUNT = "layer_count"
+        const val KEY_DIT_CACHE_MB = "dit_cache_mb"
+        const val KEY_ENABLE_GPU_VAE = "enable_gpu_vae"
         const val KEY_STEP = "step"
+
+        /**
+         * Forward-compatible `:image` runtime environment variables (zero JNI ABI breaks).
+         *
+         * Scope note: `ENGINE_VERSION.json` in `harmony-android` is currently pinned to `v3.0.1`
+         * (`9c089387`), whose `src_img/q4_img_jni.c` does not yet read these env vars directly.
+         * Exporting them in `:image` before JNI invocation establishes the Android contract ready
+         * for the `v3.0.2` native `.so` sync (`q4_img_jni.c` `getenv` wiring).
+         */
+        const val ENV_IMG_DIT_CACHE_MB = "HARMONY_IMG_DIT_CACHE_MB"
+        const val ENV_IMG_DISABLE_GPU_VAE = "HARMONY_IMG_DISABLE_GPU_VAE"
+
+        /**
+         * Defense-in-depth Path-A-strict resolver inside `:image`:
+         * on `8 GB..10 GB` (`6,144 .. < 10,000 MiB`) devices, ALWAYS enforces `ditCacheMb = -1`
+         * (`--dit-cache-mb -1`, 1.37 GiB drop / 100% bit-exact) even if a caller passed `0`.
+         */
+        fun resolveEffectiveDitCacheMb(
+            requestedDitCacheMb: Int,
+            memTotalMb: Long,
+        ): Int {
+            val profile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(
+                LiveMemorySnapshot.fromMb(memTotalMb = memTotalMb, memAvailMb = 0L),
+            )
+            return if (profile.ditCacheMode == ImageDitCacheMode.PATH_A_STRICT) {
+                ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
+            } else {
+                requestedDitCacheMb
+            }
+        }
+
+        /**
+         * Pure JVM-testable `:image` environment plan (forward-compatible contract awaiting
+         * `v3.0.2` native `.so` sync / `q4_img_jni.c` env-var wiring; 0 JNI ABI breaks):
+         * - `ditCacheMb < 0` -> `HARMONY_IMG_DIT_CACHE_MB="-1"` (Path-A-strict 2-slab UFS streaming)
+         * - `ditCacheMb > 0` -> `HARMONY_IMG_DIT_CACHE_MB="<mb>"`
+         * - `ditCacheMb == 0` -> unset (`null`, auto lmkd-safe RAM cache)
+         * - `enableGpuVae == true` -> `HARMONY_IMG_DISABLE_GPU_VAE=null` (Adreno OpenCL `WanVAE` ON!)
+         * - `enableGpuVae == false` -> `HARMONY_IMG_DISABLE_GPU_VAE="1"`
+         */
+        fun buildImageRuntimeEnvPlan(
+            ditCacheMb: Int,
+            enableGpuVae: Boolean = true,
+        ): Map<String, String?> = linkedMapOf(
+            ENV_IMG_DIT_CACHE_MB to when {
+                ditCacheMb < 0 -> "-1"
+                ditCacheMb > 0 -> ditCacheMb.toString()
+                else -> null
+            },
+            ENV_IMG_DISABLE_GPU_VAE to if (enableGpuVae) null else "1",
+        )
+
+        private fun applyImageRuntimeEnvironment(ditCacheMb: Int, enableGpuVae: Boolean) {
+            val plan = buildImageRuntimeEnvPlan(ditCacheMb = ditCacheMb, enableGpuVae = enableGpuVae)
+            for ((k, v) in plan) {
+                runCatching {
+                    if (v != null) Os.setenv(k, v, true) else Os.unsetenv(k)
+                }
+            }
+        }
         const val KEY_TOTAL_STEPS = "total_steps"
         const val KEY_PREVIEW_RGB = "preview_rgb"
         const val KEY_PREVIEW_WIDTH = "preview_width"

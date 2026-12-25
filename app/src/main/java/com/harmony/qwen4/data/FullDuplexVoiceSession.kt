@@ -1214,13 +1214,18 @@ class AndroidFullDuplexAudioDriver(
                     try {
                         if (activeMediaFriendlyMode) micPausedForTts = true
                         var pos = 0
+                        val maxWriteChunkFrames = LowLatencyAudioTrackPolicy.resolveLowLatencyWriteChunkFrames(
+                            activeSampleRateHz,
+                        )
                         while (pos < item.pcm.size && running.get() && playbackQueue.isChunkCurrent(item)) {
                             if (softPaused.get()) {
                                 runCatching { Thread.sleep(10L) }
                                 continue
                             }
-                            val chunk = minOf(640, item.pcm.size - pos)
-                            val written = runCatching { track.write(item.pcm, pos, chunk) }.getOrDefault(-1)
+                            val chunk = minOf(maxWriteChunkFrames, item.pcm.size - pos)
+                            val written = runCatching {
+                                track.write(item.pcm, pos, chunk, AudioTrack.WRITE_BLOCKING)
+                            }.getOrDefault(-1)
                             if (written <= 0) break
                             totalFramesWritten.addAndGet(written.toLong())
                             pos += written
@@ -1303,11 +1308,17 @@ class AndroidFullDuplexAudioDriver(
 
     private fun createSharedSessionPlaybackTrack(audioSessionId: Int, mediaFriendlyMode: Boolean): AudioTrack? {
         val rate = activeSampleRateHz
-        val minBuf = AudioTrack.getMinBufferSize(
+        val halMinBuf = AudioTrack.getMinBufferSize(
             rate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(2048)
+        )
+        val minBuf = LowLatencyAudioTrackPolicy.resolveSafeMinBufferBytes(
+            halMinBufferBytes = halMinBuf,
+            sampleRateHz = rate,
+            channelCount = 1,
+            minFloorBytes = LowLatencyAudioTrackPolicy.DEFAULT_MIN_BUFFER_FLOOR_BYTES,
+        )
         val attrs = AudioAttributes.Builder()
             .setUsage(
                 if (mediaFriendlyMode) {
@@ -1323,21 +1334,12 @@ class AndroidFullDuplexAudioDriver(
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
-        val track = runCatching {
-            val builder = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-            if (!mediaFriendlyMode) {
-                builder.setSessionId(audioSessionId)
-            }
-            builder.build()
-        }.getOrNull() ?: return null
-        if (track.state != AudioTrack.STATE_INITIALIZED) {
-            runCatching { track.release() }
-            return null
-        }
+        val track = LowLatencyAudioTrackPolicy.buildStreamingAudioTrack(
+            audioAttributes = attrs,
+            audioFormat = format,
+            bufferSizeInBytes = minBuf,
+            sessionId = if (mediaFriendlyMode) null else audioSessionId,
+        ) ?: return null
         val playStarted = runCatching {
             val spd = playbackSpeed
             if (kotlin.math.abs(spd - 1.0f) >= 0.02f) {
@@ -1427,13 +1429,10 @@ class AndroidFullDuplexAudioDriver(
         playbackQueue.flush()
         totalFramesWritten.set(0L)
         softPaused.set(false)
-        trackRef.get()?.let { track ->
-            runCatching {
-                track.pause()
-                track.flush()
-                if (running.get()) track.play()
-            }
-        }
+        LowLatencyAudioTrackPolicy.stopForBargeInImmediate(
+            track = trackRef.get(),
+            resumeIfRunning = running.get(),
+        )
     }
 
     fun stopAndRelease() {

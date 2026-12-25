@@ -302,23 +302,23 @@ class SimplifiedThreePackUxUnitTest {
         // Unknown telemetry fails open so devices with unreadable RAM are never falsely locked out
         assertTrue(HarmonyPackCatalog.isImageGenerationSupportedForRam(0L))
         assertTrue(HarmonyPackCatalog.isImageGenerationSupportedForRam(-1L))
-        // 8 GB phones (~7.0–7.7 GiB usable MemTotal) show clean < 10 GB Image Gen notice
+        // Sub-8 GB phones (< 6,144 MiB kernel MemTotal, e.g. 6 GB trims) stay cleanly guarded
+        assertFalse(HarmonyPackCatalog.isImageGenerationSupportedForRam(5_500L * 1024L * 1024L))
         assertFalse(HarmonyPackCatalog.isImageGenerationSupportedForRam(6_000L * 1024L * 1024L))
-        assertFalse(HarmonyPackCatalog.isImageGenerationSupportedForRam(7_500L * 1024L * 1024L))
         assertFalse(HarmonyPackCatalog.isImageGenerationSupportedForRam(HarmonyPackCatalog.IMAGE_GEN_MIN_RAM_BYTES - 1L))
-        // 12 GB+ phones (>= 10_000 MiB kernel MemTotal) enable Image Generation 1-click download
+        // >= 8 GB phones (>= 6,144 MiB kernel MemTotal) unlock Image Generation 1-click download automatically!
         assertTrue(HarmonyPackCatalog.isImageGenerationSupportedForRam(HarmonyPackCatalog.IMAGE_GEN_MIN_RAM_BYTES))
+        assertTrue(HarmonyPackCatalog.isImageGenerationSupportedForRam(7_500L * 1024L * 1024L))
         assertTrue(HarmonyPackCatalog.isImageGenerationSupportedForRam(11_200L * 1024L * 1024L))
         assertTrue(HarmonyPackCatalog.isImageGenerationSupportedForRam(15_200L * 1024L * 1024L))
 
-        val enNotice = EnglishStrings.packImageLowRamNotice("~8 GB")
-        val arNotice = ArabicStrings.packImageLowRamNotice("~8 GB")
-        assertTrue(enNotice.contains("12 GB+"))
-        assertTrue(enNotice.contains("~8 GB"))
-        assertTrue(enNotice.contains("8 GB"))
+        val enNotice = EnglishStrings.packImageLowRamNotice("~6 GB")
+        val arNotice = ArabicStrings.packImageLowRamNotice("~6 GB")
+        assertTrue(enNotice.contains("8 GB+"))
+        assertTrue(enNotice.contains("~6 GB"))
         assertTrue(OfflineTtsController.containsArabicScript(arNotice))
-        assertTrue(arNotice.contains("~8 GB"))
-        assertTrue(EnglishStrings.packImageLowRamBadge.contains("12 GB+"))
+        assertTrue(arNotice.contains("~6 GB"))
+        assertTrue(EnglishStrings.packImageLowRamBadge.contains("8 GB+"))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.packImageLowRamBadge))
     }
 

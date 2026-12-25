@@ -1030,6 +1030,8 @@ data class PipelineRunResult(
     val imageCapabilityBlocked: Boolean = false,
     val imageBlockReason: ImageCapabilityBlockReason = ImageCapabilityBlockReason.NONE,
     val visionShrinkTriggeredCount: Int = 0,
+    val imagePathAStrictApplied: Boolean = false,
+    val imageDitCacheMb: Int = 0,
 )
 
 /**
@@ -1113,11 +1115,19 @@ class HardwareLeaseScheduler(
     }
 
     /**
-     * Evaluates local Image Generation (`~5.2 GiB` peak stage) capability on the current device
-     * physical RAM tier (`< 10 GB` blocked cleanly with typed reason & bilingual message).
+     * Evaluates local Image Generation capability on the current device physical RAM tier
+     * (`>= 8 GB` unlocked automatically; `< 8 GB` guarded cleanly with typed reason & bilingual message).
      */
     fun checkImageGenerationCapability(): ImageCapabilityDecision =
         DeviceMemoryTierPolicy.evaluateImageGenerationCapability(executor.readLiveMemorySnapshot())
+
+    /**
+     * Resolves the automatic zero-button Image Generation execution profile (`< 8 GB` blocked,
+     * `8 GB..10 GB` Path-A-strict `ditCacheMb = -1` + OpenCL `WanVAE` + proactive `:engine` shrink/unload,
+     * `>= 10 GB` auto-cache `ditCacheMb = 0`).
+     */
+    fun resolveImageGenExecutionProfile(): ImageGenExecutionProfile =
+        DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(executor.readLiveMemorySnapshot())
 
     /**
      * Standalone P0-3 Vision (`27L ViT`) pre-load lease handoff for direct Chat multimodal turns:
@@ -1306,6 +1316,8 @@ class HardwareLeaseScheduler(
         var imageCapabilityBlocked = false
         var imageBlockReason = ImageCapabilityBlockReason.NONE
         var visionShrinkTriggeredCount = 0
+        var imagePathAStrictApplied = false
+        var imageDitCacheMb = 0
 
         fun publishSteps() {
             onStepsUpdated(steps.toList())
@@ -1530,19 +1542,39 @@ class HardwareLeaseScheduler(
                     }
 
                     is AgentStage.ImageT2iStage -> {
-                        val imgCap = checkImageGenerationCapability()
+                        val imgSnap = executor.readLiveMemorySnapshot()
+                        val imgCap = DeviceMemoryTierPolicy.evaluateImageGenerationCapability(imgSnap)
+                        val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(imgSnap)
                         if (!imgCap.supported) {
                             imageCapabilityBlocked = true
                             imageBlockReason = imgCap.reasonCode
                             StageDirective.Abort(imgCap.localizedMessage(blackboard.isArabicUi), ImageGenPhase.FAILED)
                         } else {
-                            val jobs = stage.slotsProvider(blackboard).take(MAX_BATCHED_IMAGE_SLOTS)
+                            val isPathAStrict = imgProfile.ditCacheMode == ImageDitCacheMode.PATH_A_STRICT
+                            if (isPathAStrict) {
+                                imagePathAStrictApplied = true
+                            }
+                            imageDitCacheMb = imgProfile.ditCacheMb
+                            blackboard.extras[EXTRA_IMAGE_DIT_CACHE_MB] = imgProfile.ditCacheMb
+                            blackboard.extras[EXTRA_IMAGE_ENABLE_GPU_VAE] = imgProfile.enableGpuVae
+                            blackboard.extras[EXTRA_IMAGE_PATH_A_STRICT] = isPathAStrict
+                            val rawJobs = stage.slotsProvider(blackboard).take(MAX_BATCHED_IMAGE_SLOTS)
+                            val jobs = if (isPathAStrict) {
+                                rawJobs.map { j -> clampJobFor8GbPathAStrict(j, imgProfile.recommendedBaseResolution) }
+                            } else {
+                                rawJobs
+                            }
                             if (jobs.isEmpty()) {
                                 StageDirective.Continue
                             } else {
                                 activeWorkerSuffix = IMAGE_WORKER_SUFFIX
                                 val jobKey = etaKeyFor(stage, blackboard, jobs.first())
                                 activeStageEtaKey = jobKey
+                                val effectiveReqMemMb = if (isPathAStrict) {
+                                    minOf(stage.requiredMemMb, imgProfile.requiredMemMb)
+                                } else {
+                                    stage.requiredMemMb
+                                }
                                 runExclusiveEphemeral(
                                     stage = stage,
                                     workerProcessSuffix = IMAGE_WORKER_SUFFIX,
@@ -1550,6 +1582,9 @@ class HardwareLeaseScheduler(
                                     alreadySuspended = engineSuspended,
                                     markSuspended = { engineSuspended = it },
                                     budget = budget,
+                                    requiredMemMbOverride = effectiveReqMemMb,
+                                    preShrinkBeforeSuspend = imgProfile.shrinkAndUnloadEngineBeforeImage,
+                                    preShrinkTargetMb = imgProfile.requiredMemMb,
                                     onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
                                 ) { remTimeoutMs ->
                                     val results = withTimeout(remTimeoutMs) {
@@ -1578,16 +1613,36 @@ class HardwareLeaseScheduler(
                     }
 
                     is AgentStage.ImageEditStage -> {
-                        val imgCap = checkImageGenerationCapability()
+                        val imgSnap = executor.readLiveMemorySnapshot()
+                        val imgCap = DeviceMemoryTierPolicy.evaluateImageGenerationCapability(imgSnap)
+                        val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(imgSnap)
                         if (!imgCap.supported) {
                             imageCapabilityBlocked = true
                             imageBlockReason = imgCap.reasonCode
                             StageDirective.Abort(imgCap.localizedMessage(blackboard.isArabicUi), ImageGenPhase.FAILED)
                         } else {
-                            val job = stage.jobProvider(blackboard)
+                            val isPathAStrict = imgProfile.ditCacheMode == ImageDitCacheMode.PATH_A_STRICT
+                            if (isPathAStrict) {
+                                imagePathAStrictApplied = true
+                            }
+                            imageDitCacheMb = imgProfile.ditCacheMb
+                            blackboard.extras[EXTRA_IMAGE_DIT_CACHE_MB] = imgProfile.ditCacheMb
+                            blackboard.extras[EXTRA_IMAGE_ENABLE_GPU_VAE] = imgProfile.enableGpuVae
+                            blackboard.extras[EXTRA_IMAGE_PATH_A_STRICT] = isPathAStrict
+                            val rawJob = stage.jobProvider(blackboard)
+                            val job = if (isPathAStrict) {
+                                clampJobFor8GbPathAStrict(rawJob, imgProfile.recommendedBaseResolution)
+                            } else {
+                                rawJob
+                            }
                             activeWorkerSuffix = IMAGE_WORKER_SUFFIX
                             val jobKey = etaKeyFor(stage, blackboard, job)
                             activeStageEtaKey = jobKey
+                            val effectiveReqMemMb = if (isPathAStrict) {
+                                minOf(stage.requiredMemMb, imgProfile.requiredMemMb)
+                            } else {
+                                stage.requiredMemMb
+                            }
                             runExclusiveEphemeral(
                                 stage = stage,
                                 workerProcessSuffix = IMAGE_WORKER_SUFFIX,
@@ -1595,6 +1650,9 @@ class HardwareLeaseScheduler(
                                 alreadySuspended = engineSuspended,
                                 markSuspended = { engineSuspended = it },
                                 budget = budget,
+                                requiredMemMbOverride = effectiveReqMemMb,
+                                preShrinkBeforeSuspend = imgProfile.shrinkAndUnloadEngineBeforeImage,
+                                preShrinkTargetMb = imgProfile.requiredMemMb,
                                 onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
                             ) { remTimeoutMs ->
                                 val results = withTimeout(remTimeoutMs) {
@@ -1790,7 +1848,18 @@ class HardwareLeaseScheduler(
             imageCapabilityBlocked = imageCapabilityBlocked,
             imageBlockReason = imageBlockReason,
             visionShrinkTriggeredCount = visionShrinkTriggeredCount,
+            imagePathAStrictApplied = imagePathAStrictApplied,
+            imageDitCacheMb = imageDitCacheMb,
         )
+    }
+
+    private fun clampJobFor8GbPathAStrict(
+        job: ImageRenderJob,
+        baseRes: Int = DeviceMemoryTierPolicy.IMAGE_GEN_8GB_BASE_RESOLUTION,
+    ): ImageRenderJob {
+        if (max(job.width, job.height) <= 672) return job
+        val (w, h) = ImageOrchestrator.dimensionsForAspectRatio(job.aspectRatio, baseRes = baseRes)
+        return job.copy(width = w, height = h)
     }
 
     private suspend fun runExclusiveEphemeral(
@@ -1800,10 +1869,25 @@ class HardwareLeaseScheduler(
         alreadySuspended: Boolean,
         markSuspended: (Boolean) -> Unit,
         budget: NonRefundableExecutionBudget,
+        requiredMemMbOverride: Long = stage.requiredMemMb,
+        preShrinkBeforeSuspend: Boolean = false,
+        preShrinkTargetMb: Long = 0L,
         onError: (String) -> StageDirective,
         block: suspend (remTimeoutMs: Long) -> StageDirective,
     ): StageDirective {
         if (!alreadySuspended) {
+            if (preShrinkBeforeSuspend && !executor.defersSuspendAndMemCheckToService) {
+                regrowChurnGuard.recordProactiveLeaseShrink(
+                    reason = "image_gen_8gb_pre_unload",
+                    nowMs = clockNs() / 1_000_000L,
+                )
+                runCatching {
+                    executor.shrinkEngineForLease(
+                        reason = "image_gen_8gb_pre_unload",
+                        targetReclaimMb = preShrinkTargetMb,
+                    )
+                }
+            }
             leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
             val suspended = runCatching { executor.suspendEngine(isIncognito) }.getOrDefault(false)
             if (!suspended) {
@@ -1825,7 +1909,7 @@ class HardwareLeaseScheduler(
             lastPostSuspendMemAvailMb = freshPostSuspendMemAvail
             val memCheck = ImageHandoffLeasePolicy.evaluateMemAvailable(
                 memAvailMb = freshPostSuspendMemAvail,
-                requiredImageMb = stage.requiredMemMb,
+                requiredImageMb = requiredMemMbOverride,
             )
             if (!memCheck.allowed) {
                 leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
@@ -1914,6 +1998,9 @@ class HardwareLeaseScheduler(
     companion object {
         const val MAX_BATCHED_IMAGE_SLOTS: Int = 2
         const val IMAGE_WORKER_SUFFIX: String = ":image"
+        const val EXTRA_IMAGE_DIT_CACHE_MB: String = "imageDitCacheMb"
+        const val EXTRA_IMAGE_ENABLE_GPU_VAE: String = "imageEnableGpuVae"
+        const val EXTRA_IMAGE_PATH_A_STRICT: String = "imagePathAStrict"
         const val DEFAULT_IMAGE_PIPELINE_BUDGET_MS: Long = 120_000L
         const val DEFAULT_RESEARCH_ARTIFACT_BUDGET_MS: Long = 180_000L
         const val DEFAULT_RECONCILE_MIN_MEM_MB: Long = 2_048L

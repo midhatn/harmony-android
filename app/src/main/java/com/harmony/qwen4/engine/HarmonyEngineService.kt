@@ -667,6 +667,8 @@ class HarmonyEngineService : Service() {
         val isIncognito = intent.getBooleanExtra(EXTRA_IMAGE_IS_INCOGNITO, false)
         val outputRgba = intent.getBooleanExtra(EXTRA_IMAGE_OUTPUT_RGBA, false)
         val layerCount = intent.getIntExtra(EXTRA_IMAGE_LAYER_COUNT, 1).coerceIn(1, 16)
+        val requestedDitCacheMb = intent.getIntExtra(EXTRA_IMAGE_DIT_CACHE_MB, 0)
+        val requestedEnableGpuVae = intent.getBooleanExtra(EXTRA_IMAGE_ENABLE_GPU_VAE, true)
         val targetServiceClass = intent.getStringExtra(EXTRA_EPHEMERAL_SERVICE_CLASS)
             ?.takeIf { it.isNotBlank() } ?: HarmonyImageService::class.java.name
         val workerProcessSuffix = intent.getStringExtra(EXTRA_EPHEMERAL_PROCESS_SUFFIX)
@@ -677,9 +679,11 @@ class HarmonyEngineService : Service() {
             return
         }
 
-        // P0-3 < 10 GB capability guard: refuse `:image` (~5.2 GiB) cleanly BEFORE suspending `:engine`!
+        // Gate 2 Path-A-strict 8 GB unlock: guard `< 8 GB` cleanly BEFORE suspending `:engine`,
+        // and on `8 GB..10 GB` automatically enforce `ditCacheMb = -1` + Adreno OpenCL `WanVAE`!
         val initialMemSnap = MemoryGuard.readLiveMemorySnapshot(this)
         val imgCapability = DeviceMemoryTierPolicy.evaluateImageGenerationCapability(initialMemSnap)
+        val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(initialMemSnap)
         if (!imgCapability.supported && workerProcessSuffix == HardwareLeaseScheduler.IMAGE_WORKER_SUFFIX) {
             broadcastImageResult(
                 jobId = jobId,
@@ -688,6 +692,17 @@ class HarmonyEngineService : Service() {
                 errorMsg = imgCapability.messageEn,
             )
             return
+        }
+        val effectiveDitCacheMb = if (imgProfile.ditCacheMb < 0) {
+            ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
+        } else {
+            requestedDitCacheMb
+        }
+        val effectiveEnableGpuVae = if (effectiveDitCacheMb < 0) true else requestedEnableGpuVae
+        val effectiveRequiredMb = if (effectiveDitCacheMb < 0) {
+            minOf(requiredMb, imgProfile.requiredMemMb)
+        } else {
+            requiredMb
         }
 
         enterForeground(
@@ -719,8 +734,14 @@ class HarmonyEngineService : Service() {
             try {
                 syncPowerLocks(busy = true, lanMode = false)
 
-                // Step 1: Suspend `:engine` cleanly if Qwen4 is currently running
+                // Step 1: Shrink elastic caches (8 GB..10 GB) & suspend `:engine` cleanly if Qwen4 is running
                 if (hadLiveEngine) {
+                    if (imgProfile.shrinkAndUnloadEngineBeforeImage) {
+                        runCatching {
+                            localTrimClient.shrinkEngineElastic(port = activePort, apiKey = activeApiKey)
+                            localTrimClient.trimEngineMemory(port = activePort, apiKey = activeApiKey, level = "critical")
+                        }
+                    }
                     if (!isIncognito) {
                         runCatching {
                             val (availB, totalB) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
@@ -746,12 +767,12 @@ class HarmonyEngineService : Service() {
                     broadcastImageProgress(jobId, ImageHandoffPhase.PHASE_SUSPENDED.wire, 0, steps)
                 }
 
-                // Step 2: Verify physical MemAvailable >= requiredImageMb + 768 MiB
+                // Step 2: Verify physical MemAvailable >= effectiveRequiredMb + 768 MiB
                 lease.transitionTo(HardwareLeaseState.VERIFYING_MEM_AVAIL)
                 val mem = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
                 val memDecision = ImageHandoffLeasePolicy.evaluateMemAvailable(
                     memAvailMb = mem.memAvailMb,
-                    requiredImageMb = requiredMb,
+                    requiredImageMb = effectiveRequiredMb,
                 )
                 if (!memDecision.allowed) {
                     resultError = memDecision.reason
@@ -861,6 +882,8 @@ class HarmonyEngineService : Service() {
                                     putLong(HarmonyImageService.KEY_SEED, seed)
                                     putBoolean(HarmonyImageService.KEY_OUTPUT_RGBA, outputRgba)
                                     putInt(HarmonyImageService.KEY_LAYER_COUNT, layerCount)
+                                    putInt(HarmonyImageService.KEY_DIT_CACHE_MB, effectiveDitCacheMb)
+                                    putBoolean(HarmonyImageService.KEY_ENABLE_GPU_VAE, effectiveEnableGpuVae)
                                 }
                             }
                             remoteMessenger.send(req)
@@ -1373,6 +1396,8 @@ class HarmonyEngineService : Service() {
         const val EXTRA_IMAGE_IS_INCOGNITO = "extra_image_is_incognito"
         const val EXTRA_IMAGE_OUTPUT_RGBA = "extra_image_output_rgba"
         const val EXTRA_IMAGE_LAYER_COUNT = "extra_image_layer_count"
+        const val EXTRA_IMAGE_DIT_CACHE_MB = "extra_image_dit_cache_mb"
+        const val EXTRA_IMAGE_ENABLE_GPU_VAE = "extra_image_enable_gpu_vae"
         const val EXTRA_IMAGE_PHASE = "extra_image_phase"
         const val EXTRA_IMAGE_STEP = "extra_image_step"
         const val EXTRA_IMAGE_TOTAL_STEPS = "extra_image_total_steps"
@@ -1585,6 +1610,8 @@ class HarmonyEngineService : Service() {
             isIncognito: Boolean,
             outputRgba: Boolean = false,
             layerCount: Int = 1,
+            ditCacheMb: Int = 0,
+            enableGpuVae: Boolean = true,
         ): Intent = Intent(context, HarmonyEngineService::class.java).apply {
             action = ACTION_RUN_IMAGE_GENERATION
             putExtra(EXTRA_IMAGE_JOB_ID, jobId)
@@ -1603,6 +1630,8 @@ class HarmonyEngineService : Service() {
             putExtra(EXTRA_IMAGE_IS_INCOGNITO, isIncognito)
             putExtra(EXTRA_IMAGE_OUTPUT_RGBA, outputRgba)
             putExtra(EXTRA_IMAGE_LAYER_COUNT, layerCount.coerceIn(1, 16))
+            putExtra(EXTRA_IMAGE_DIT_CACHE_MB, ditCacheMb)
+            putExtra(EXTRA_IMAGE_ENABLE_GPU_VAE, enableGpuVae)
         }
 
         fun buildCancelImageGenerationIntent(context: Context): Intent =

@@ -117,11 +117,15 @@ import com.harmony.qwen4.data.RepetitionLoopBreaker
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
 import com.harmony.qwen4.data.SafPathSecurity
+import com.harmony.qwen4.data.AttachmentCacheKey
+import com.harmony.qwen4.data.PrewarmResult
+import com.harmony.qwen4.data.PrewarmedAttachmentPayload
 import com.harmony.qwen4.data.SafWorkspaceInfo
 import com.harmony.qwen4.data.SafWorkspaceStore
 import com.harmony.qwen4.data.SecureKeyVault
 import com.harmony.qwen4.data.SentenceSpeechQueue
 import com.harmony.qwen4.data.SerialAgentRunner
+import com.harmony.qwen4.data.SpeculativeAttachmentPrewarmer
 import com.harmony.qwen4.data.TtsVoiceQualityMode
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
@@ -132,6 +136,8 @@ import com.harmony.qwen4.data.ToolCallRecord
 import com.harmony.qwen4.data.TypingPrewarmController
 import com.harmony.qwen4.data.TypingPrewarmPolicy
 import com.harmony.qwen4.data.TypingPrewarmSnapshot
+import com.harmony.qwen4.data.TypingStartPrefixPrewarmPolicy
+import com.harmony.qwen4.data.TypingStartPrefixPrewarmer
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.VitCritiqueOutcome
 import com.harmony.qwen4.data.WebResearchEngine
@@ -263,6 +269,7 @@ import java.io.File
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -917,22 +924,119 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private var streamJob: Job? = null
     private var pollJob: Job? = null
     private var startupHydrationJob: Job? = null
-    private val prewarmController = TypingPrewarmController(
+    private val attachmentPrewarmer = SpeculativeAttachmentPrewarmer(
         scope = viewModelScope,
-        debounceMs = HarmonyPreferences.TYPING_PREWARM_DEBOUNCE_MS,
+        ioDispatcher = Dispatchers.IO,
+        maxCacheEntries = SpeculativeAttachmentPrewarmer.DEFAULT_MAX_CACHE_ENTRIES,
+    )
+    // Keyed strictly by compact 64-char SHA-256 media digest (`buildOcrKeyForMediaRef(ref).keyHash`)
+    // — NEVER raw base64 JPEG data URIs — and cleared on every Send / delete / reset.
+    private val pendingAttachmentSourceUris = ConcurrentHashMap<String, String>()
+    private val pendingDocSourceUris = ConcurrentHashMap<String, String>()
+    private val preparingSendTurn = AtomicBoolean(false)
+
+    private fun clearPendingAttachmentSourceTracking(
+        clearAttachments: Boolean = true,
+        clearDocuments: Boolean = true,
+    ) {
+        if (clearAttachments) pendingAttachmentSourceUris.clear()
+        if (clearDocuments) pendingDocSourceUris.clear()
+    }
+
+    /**
+     * Reads PowerManager / battery / thermal Binder state strictly on `Dispatchers.IO` right
+     * before dispatching a debounced `/api/prewarm` call — ZERO Main-thread Binder IPC per keystroke!
+     */
+    private suspend fun isDeviceReadyForTypingPrewarmIo(): Boolean = withContext(Dispatchers.IO) {
+        if (!uiForeground.value) return@withContext false
+        val pm = runCatching {
+            appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.getOrNull()
+        val isScreenInteractive = runCatching { pm?.isInteractive ?: true }.getOrDefault(true)
+        val isPowerSave = runCatching { pm?.isPowerSaveMode ?: false }.getOrDefault(false)
+        val thermalBattery = runCatching {
+            ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
+        }.getOrNull()
+        val batteryPct = thermalBattery?.batteryPercent ?: 100
+        val isCharging = thermalBattery?.isCharging ?: false
+        val thermalStatus = thermalBattery?.thermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+        val s = _ui.value
+        TypingStartPrefixPrewarmPolicy.shouldTrigger(
+            enabled = s.typingPrewarmEnabled,
+            endpointMode = s.endpointMode,
+            engineRunning = s.telemetry.running,
+            modelLoaded = s.telemetry.modelLoaded,
+            isGenerating = s.isGenerating,
+            isUiForeground = uiForeground.value,
+            isScreenInteractive = isScreenInteractive,
+            batteryPercent = batteryPct,
+            isCharging = isCharging,
+            isPowerSaveMode = isPowerSave,
+            thermalStatus = thermalStatus,
+            draftText = "wake",
+        )
+    }
+
+    private val typingStartPrewarmer = TypingStartPrefixPrewarmer(
+        scope = viewModelScope,
+        debounceMs = TypingStartPrefixPrewarmPolicy.DEFAULT_DEBOUNCE_MS,
+        minIntervalMs = TypingStartPrefixPrewarmPolicy.DEFAULT_RATE_LIMIT_MS,
         dispatch = { snap ->
-            api.sendPrewarm(
-                port = snap.port,
-                apiKey = snap.apiKey,
-                messages = snap.messages,
-                draftText = snap.draftText,
-                reasoningEffort = snap.reasoningEffort,
-                priority = "typing",
-            )
+            if (!isDeviceReadyForTypingPrewarmIo()) {
+                PrewarmResult(
+                    httpCode = 202,
+                    status = "skipped",
+                    reason = "device_guard",
+                    silentSkip = true,
+                    dispatched = false,
+                )
+            } else {
+                api.sendPrewarm(
+                    port = snap.port,
+                    apiKey = snap.apiKey,
+                    messages = snap.messages,
+                    draftText = snap.draftText,
+                    reasoningEffort = snap.reasoningEffort,
+                    priority = "typing",
+                )
+            }
         },
         onResult = { res ->
             if (res.isSuccess && res.warmedTokens > 0) {
                 _ui.update { it.copy(lastPrewarmWarmedTokens = res.warmedTokens) }
+            }
+        },
+    )
+
+    private val prewarmController = TypingPrewarmController(
+        scope = viewModelScope,
+        debounceMs = HarmonyPreferences.TYPING_PREWARM_DEBOUNCE_MS,
+        dispatch = { snap ->
+            if (!isDeviceReadyForTypingPrewarmIo()) {
+                PrewarmResult(
+                    httpCode = 202,
+                    status = "skipped",
+                    reason = "device_guard",
+                    silentSkip = true,
+                    dispatched = false,
+                )
+            } else {
+                api.sendPrewarm(
+                    port = snap.port,
+                    apiKey = snap.apiKey,
+                    messages = snap.messages,
+                    draftText = snap.draftText,
+                    reasoningEffort = snap.reasoningEffort,
+                    priority = "typing",
+                )
+            }
+        },
+        onResult = { res ->
+            if (res.isSuccess) {
+                typingStartPrewarmer.markPrewarmedNow()
+                if (res.warmedTokens > 0) {
+                    _ui.update { it.copy(lastPrewarmWarmedTokens = res.warmedTokens) }
+                }
             }
         },
     )
@@ -1147,6 +1251,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
             val wantRgba = (blackboard.extras["transparentRgba"] as? Boolean)
                 ?: _ui.value.imageTransparentRgbaEnabled
+            val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(readLiveMemorySnapshot())
+            val effectiveDitCacheMb = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_DIT_CACHE_MB] as? Int)
+                ?: imgProfile.ditCacheMb
+            val effectiveEnableGpuVae = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_ENABLE_GPU_VAE] as? Boolean)
+                ?: imgProfile.enableGpuVae
+            val effectiveRequiredMb = if (effectiveDitCacheMb < 0) {
+                minOf(pack.requiredRamMb, imgProfile.requiredMemMb)
+            } else {
+                pack.requiredRamMb
+            }
             val intent = HarmonyEngineService.buildRunImageGenerationIntent(
                 context = appContext,
                 jobId = jobId,
@@ -1161,8 +1275,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 height = firstJob.height,
                 steps = firstJob.steps,
                 seed = firstJob.seed,
-                requiredMb = pack.requiredRamMb,
+                requiredMb = effectiveRequiredMb,
                 isIncognito = blackboard.isIncognito,
+                ditCacheMb = effectiveDitCacheMb,
+                enableGpuVae = effectiveEnableGpuVae,
             ).apply {
                 putExtra(HarmonyEngineService.EXTRA_IMAGE_BATCH_JSON, batchArr.toString())
                 putExtra(HarmonyEngineService.EXTRA_IMAGE_OUTPUT_RGBA, wantRgba)
@@ -1441,16 +1557,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     )
                     var spokenAloud = false
                     if (!res.isError && speakAloud && res.combinedText.isNotBlank()) {
-                        val synth = offlineAudioOrchestrator.speakOrFallback(
-                            text = res.combinedText,
-                            neuralVoiceEnabled = _ui.value.neuralVoiceTtsEnabled,
-                            speed = _ui.value.ttsSpeechRate,
-                            isArabicUi = _ui.value.appLanguage == AppLanguage.ARABIC,
-                            voicePreset = preset,
-                            onFallbackToSystemTts = { cleaned ->
-                                ttsController.speak("appfn_voice_brief", cleaned)
-                            },
-                        )
+                        val synth = withContext(Dispatchers.IO) {
+                            offlineAudioOrchestrator.speakOrFallback(
+                                text = res.combinedText,
+                                neuralVoiceEnabled = _ui.value.neuralVoiceTtsEnabled,
+                                speed = _ui.value.ttsSpeechRate,
+                                isArabicUi = _ui.value.appLanguage == AppLanguage.ARABIC,
+                                voicePreset = preset,
+                                onFallbackToSystemTts = { cleaned ->
+                                    ttsController.speak("appfn_voice_brief", cleaned)
+                                },
+                            )
+                        }
                         spokenAloud = synth.usedNeuralEngine || synth.fellBackToSystemTts
                     }
                     val meta = JSONObject()
@@ -1688,6 +1806,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (screenOff) {
                 parallelOrchestrator.onScreenLockChanged(true)
             }
+            cancelTypingPrewarm(resetFingerprint = false)
+            attachmentPrewarmer.cancelAll(clearCache = true)
+            clearPendingAttachmentSourceTracking()
             pollJob?.cancel()
             pollJob = null
         }
@@ -1716,7 +1837,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     @Suppress("DEPRECATION")
     private fun executeElasticTrim(level: ElasticTrimLevel) {
-        // Reclaim UI bitmap, parsed Markdown AST caches & lazy CPU Waraqa OCR handle
+        // Reclaim UI bitmap, parsed Markdown AST caches, speculative prewarm cache & lazy CPU Waraqa OCR handle
+        attachmentPrewarmer.onTrimMemory()
         MediaCache.clearMemoryCache()
         MarkdownParser.clearParsedCache()
         val androidLevel = when (level) {
@@ -2066,8 +2188,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun scheduleTypingPrewarm(draftText: String) {
+        // Pure in-memory short-circuit on Main thread (0 Binder IPCs per keystroke!).
+        // Live PowerManager / battery / thermal checks execute on Dispatchers.IO inside
+        // isDeviceReadyForTypingPrewarmIo() only after the debounce window fires.
         val s = _ui.value
-        val eligible = TypingPrewarmPolicy.shouldTrigger(
+        val isForeground = uiForeground.value
+        val trimmedLen = draftText.trim().length
+        if (
+            !isForeground ||
+            !s.typingPrewarmEnabled ||
+            s.endpointMode != EndpointMode.LOCAL_NPU ||
+            !s.telemetry.running ||
+            !s.telemetry.modelLoaded ||
+            s.isGenerating ||
+            trimmedLen < TypingStartPrefixPrewarmPolicy.DEFAULT_MIN_CHARS
+        ) {
+            prewarmController.onDraftChanged(eligible = false, snapshot = null)
+            typingStartPrewarmer.onTypingChanged(eligible = false, snapshot = null)
+            return
+        }
+
+        val fullDraftEligible = TypingPrewarmPolicy.shouldTrigger(
             enabled = s.typingPrewarmEnabled,
             endpointMode = s.endpointMode,
             engineRunning = s.telemetry.running,
@@ -2076,10 +2217,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             hasPendingMedia = s.pendingAttachments.isNotEmpty(),
             draftText = draftText,
         )
-        if (!eligible) {
+        if (!fullDraftEligible) {
             prewarmController.onDraftChanged(eligible = false, snapshot = null)
-            return
+            if (typingStartPrewarmer.remainingCooldownMs() > 0L || typingStartPrewarmer.isDispatchInFlight) {
+                return
+            }
         }
+
         val effectiveMemorySnapshot = when {
             s.isIncognito || !s.memoryEnabled -> ""
             s.activeMemorySnapshot.isNotBlank() -> s.activeMemorySnapshot
@@ -2113,37 +2257,54 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             compactedUpToSeq = s.compactedUpToSeq,
             rsiDirective = prewarmDirective,
         )
-        val prewarmDraftText = if (!s.isIncognito && s.memoryEnabled && s.memories.isNotEmpty()) {
-            val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
-                memorySnapshot = effectiveMemorySnapshot,
-                priorRecalledContexts = s.messages.map { it.recalledContext },
-            )
-            val hits = runCatching {
-                memoryRepo.retrieveRelevant(
-                    query = draftText,
-                    excludeNormalizedContents = alreadyInjected,
-                    limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
+
+        if (fullDraftEligible) {
+            typingStartPrewarmer.cancelActive()
+            val prewarmDraftText = if (!s.isIncognito && s.memoryEnabled && s.memories.isNotEmpty()) {
+                val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
+                    memorySnapshot = effectiveMemorySnapshot,
+                    priorRecalledContexts = s.messages.map { it.recalledContext },
                 )
-            }.getOrDefault(emptyList())
-            val zoneB = MemoryPromptComposer.buildTurnRecalledContext(hits)
-            if (zoneB.blockText.isNotBlank()) "${zoneB.blockText}\n\n$draftText" else draftText
+                val hits = runCatching {
+                    memoryRepo.retrieveRelevant(
+                        query = draftText,
+                        excludeNormalizedContents = alreadyInjected,
+                        limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
+                    )
+                }.getOrDefault(emptyList())
+                val zoneB = MemoryPromptComposer.buildTurnRecalledContext(hits)
+                if (zoneB.blockText.isNotBlank()) "${zoneB.blockText}\n\n$draftText" else draftText
+            } else {
+                draftText
+            }
+            prewarmController.onDraftChanged(
+                eligible = true,
+                snapshot = TypingPrewarmSnapshot(
+                    port = s.port,
+                    apiKey = s.apiKey,
+                    messages = wireMsgs,
+                    draftText = prewarmDraftText,
+                    reasoningEffort = s.thinkingMode.wireEffort,
+                ),
+            )
         } else {
-            draftText
+            prewarmController.onDraftChanged(eligible = false, snapshot = null)
+            typingStartPrewarmer.onTypingChanged(
+                eligible = true,
+                snapshot = TypingPrewarmSnapshot(
+                    port = s.port,
+                    apiKey = s.apiKey,
+                    messages = wireMsgs,
+                    draftText = draftText,
+                    reasoningEffort = s.thinkingMode.wireEffort,
+                ),
+            )
         }
-        prewarmController.onDraftChanged(
-            eligible = true,
-            snapshot = TypingPrewarmSnapshot(
-                port = s.port,
-                apiKey = s.apiKey,
-                messages = wireMsgs,
-                draftText = prewarmDraftText,
-                reasoningEffort = s.thinkingMode.wireEffort,
-            ),
-        )
     }
 
     fun cancelTypingPrewarm(resetFingerprint: Boolean = false) {
         prewarmController.cancelActive(resetFingerprint = resetFingerprint)
+        typingStartPrewarmer.cancelActive(resetRateLimit = false)
     }
 
     fun setReasoningEffort(effort: String) {
@@ -3138,6 +3299,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearAllLocalChatsAndMedia() {
         cancelTypingPrewarm(resetFingerprint = true)
+        attachmentPrewarmer.cancelAll(clearCache = true)
+        clearPendingAttachmentSourceTracking()
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         selectConversationJob?.cancel()
@@ -3224,6 +3387,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun toggleIncognitoChat() {
         val next = !_ui.value.isIncognito
         cancelTypingPrewarm(resetFingerprint = true)
+        attachmentPrewarmer.cancelAll(clearCache = true)
+        clearPendingAttachmentSourceTracking()
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         selectConversationJob?.cancel()
@@ -3654,11 +3819,66 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun speculativelyPrewarmImageOcr(att: MediaAttachment) {
+        val state = _ui.value
+        if (att.kind != MediaAttachment.Kind.IMAGE) return
+        if (!state.hybridArabicVisionGrounding || state.endpointMode == EndpointMode.DEMO_REPLAY) return
+        if (!uiForeground.value) return
+        val primaryRef = att.dataUris.firstOrNull()?.takeIf { it.isNotBlank() } ?: return
+        val ocrKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(primaryRef)
+        attachmentPrewarmer.prewarm(ocrKey) {
+            if (!WaraqaOcrService.isAvailable(appContext)) return@prewarm null
+            val bmp = MediaCache.loadFullBitmapAsync(appContext, primaryRef, maxDim = 2048)
+                ?: return@prewarm null
+            val pageRes = try {
+                WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            PrewarmedAttachmentPayload.OcrPayload(pageRes)
+        }
+    }
+
+    private fun speculativelyPrewarmDocumentChunks(doc: AttachedDocument) {
+        if (!doc.isLargeDocument || doc.extractedText.isBlank() || !uiForeground.value) return
+        val convId = _ui.value.activeConversationId.ifBlank { "__pending_conv__" }
+        val chunkKey = SpeculativeAttachmentPrewarmer.buildDocChunksKey(doc)
+        attachmentPrewarmer.prewarm(chunkKey) {
+            val chunks = DocumentChunker.chunkDocument(convId = convId, doc = doc)
+            if (chunks.isEmpty()) null else PrewarmedAttachmentPayload.DocumentChunksPayload(doc.id, chunks)
+        }
+    }
+
     fun attachImageUri(uri: Uri) {
         val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
-            val res = MediaEncoder.encodeImageUri(appContext, uri, maxDim = maxDim)
-            res.onSuccess { att ->
+            val (sizeBytes, lastModifiedMs) = withContext(Dispatchers.IO) {
+                SpeculativeAttachmentPrewarmer.resolveUriMetadata(appContext, uri)
+            }
+            val imgKey = AttachmentCacheKey(
+                uriString = uri.toString(),
+                sizeBytes = sizeBytes,
+                lastModifiedMs = lastModifiedMs,
+                variant = AttachmentCacheKey.imageVariant(maxDim),
+            )
+            var encodeError: Throwable? = null
+            val payload = attachmentPrewarmer.awaitOrCompute(imgKey) {
+                val res = MediaEncoder.encodeImageUri(appContext, uri, maxDim = maxDim)
+                res.onFailure { encodeError = it }
+                res.getOrNull()?.let { att ->
+                    PrewarmedAttachmentPayload.ImagePayload(
+                        attachment = att,
+                        normalizedMaxDim = maxDim,
+                    )
+                }
+            } as? PrewarmedAttachmentPayload.ImagePayload
+
+            val att = payload?.attachment
+            if (att != null) {
+                att.dataUris.firstOrNull()?.let { ref ->
+                    val compactDigestKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref).keyHash
+                    pendingAttachmentSourceUris[compactDigestKey] = uri.toString()
+                }
                 cacheAttachmentAsync(att)
                 _ui.update {
                     it.copy(
@@ -3667,13 +3887,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         visionFreedNotice = false,
                     )
                 }
+                speculativelyPrewarmImageOcr(att)
                 autoStartColdEngineIfReady()
-            }.onFailure { err ->
+            } else {
                 _ui.update {
                     it.copy(
                         engineStatusBanner = formatFriendlyMediaError(
                             kind = "image",
-                            rawMessage = err.message,
+                            rawMessage = encodeError?.message,
                             isArabic = resolveIsArabic(it.appLanguage),
                         ),
                     )
@@ -3695,6 +3916,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         visionFreedNotice = false,
                     )
                 }
+                speculativelyPrewarmImageOcr(att)
                 autoStartColdEngineIfReady()
             }.onFailure { err ->
                 _ui.update {
@@ -3723,6 +3945,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         visionFreedNotice = false,
                     )
                 }
+                speculativelyPrewarmImageOcr(att)
                 autoStartColdEngineIfReady()
             }.onFailure { err ->
                 _ui.update {
@@ -3773,10 +3996,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removeAttachment(index: Int) {
+        var removed: MediaAttachment? = null
         _ui.update { cur ->
             val list = cur.pendingAttachments.toMutableList()
-            if (index in list.indices) list.removeAt(index)
+            if (index in list.indices) {
+                removed = list.removeAt(index)
+            }
             cur.copy(pendingAttachments = list)
+        }
+        removed?.dataUris?.forEach { ref ->
+            val ocrKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref)
+            pendingAttachmentSourceUris.remove(ocrKey.keyHash)?.let { srcUri ->
+                attachmentPrewarmer.cancelForUri(srcUri)
+            }
+            attachmentPrewarmer.cancelForUri(ocrKey.uriString)
         }
     }
 
@@ -3831,71 +4064,112 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 AttachmentUriRoute.DOCUMENT -> Unit
             }
 
-            _ui.update {
-                it.copy(
-                    readingDocumentName = resolvedName.take(48).ifBlank { tentativeName },
-                    waraqaOcrProgressLabel = "",
-                )
+            val (sizeBytes, lastModifiedMs) = withContext(Dispatchers.IO) {
+                SpeculativeAttachmentPrewarmer.resolveUriMetadata(appContext, uri)
             }
-            val res = DocumentReader.readFromUri(
-                context = appContext,
-                uri = uri,
-                mimeHint = resolvedMime,
-                onOcrProgress = { prog ->
-                    _ui.update {
-                        it.copy(
-                            waraqaOcrProgressLabel = "Waraqa OCR · page ${prog.completedPages}/${prog.totalPages}…",
-                        )
-                    }
-                },
+            val docKey = AttachmentCacheKey(
+                uriString = uri.toString(),
+                sizeBytes = sizeBytes,
+                lastModifiedMs = lastModifiedMs,
+                variant = AttachmentCacheKey.VARIANT_DOCUMENT,
             )
-            res.onSuccess { rawDoc ->
-                val doc = if (rawDoc.kind in setOf(DocumentKind.DOCX, DocumentKind.XLSX, DocumentKind.PPTX)) {
-                    val staged = withContext(Dispatchers.IO) {
-                        runCatching {
-                            appContext.contentResolver.openInputStream(uri)?.use { stream ->
-                                OfficeDocumentToolset.stageInputStreamIntoWorkspace(
-                                    workspaceDir = officeWorkspaceDir(_ui.value.isIncognito),
-                                    displayName = rawDoc.displayName,
-                                    input = stream,
-                                )
-                            }
-                        }.getOrNull()
-                    }
-                    if (staged != null) rawDoc.copy(stagedOfficePath = staged.absolutePath) else rawDoc
-                } else {
-                    rawDoc
-                }
-                for (img in doc.scannedPageImages) {
-                    cacheAttachmentAsync(img)
-                }
-                _ui.update { cur ->
-                    val nextDocs = (cur.pendingDocuments + doc).takeLast(4)
-                    val nextMedia = if (doc.scannedPageImages.isNotEmpty()) {
-                        cur.pendingAttachments + doc.scannedPageImages
-                    } else {
-                        cur.pendingAttachments
-                    }
-                    cur.copy(
-                        pendingDocuments = nextDocs,
-                        pendingAttachments = nextMedia,
-                        readingDocumentName = null,
-                        waraqaOcrProgressLabel = "",
-                        engineStatusBanner = resolveBannerAfterAttachmentSuccess(
-                            currentBanner = cur.engineStatusBanner,
-                            warningNote = doc.warningNote,
-                        ),
-                        visionFreedNotice = false,
-                    )
-                }
-                autoStartColdEngineIfReady()
-            }.onFailure { err ->
+            val cachedPayload = attachmentPrewarmer.peekCached(docKey) as? PrewarmedAttachmentPayload.DocumentPayload
+            if (cachedPayload == null) {
                 _ui.update {
                     it.copy(
-                        readingDocumentName = null,
+                        readingDocumentName = resolvedName.take(48).ifBlank { tentativeName },
                         waraqaOcrProgressLabel = "",
-                        engineStatusBanner = "Could not read file: ${err.message ?: "unsupported format"}",
                     )
+                }
+            }
+            var readError: Throwable? = null
+            var clearedReadingIndicator = false
+            try {
+                val payload = attachmentPrewarmer.awaitOrCompute(docKey) {
+                    val res = DocumentReader.readFromUri(
+                        context = appContext,
+                        uri = uri,
+                        mimeHint = resolvedMime,
+                        onOcrProgress = { prog ->
+                            _ui.update {
+                                it.copy(
+                                    waraqaOcrProgressLabel = "Waraqa OCR · page ${prog.completedPages}/${prog.totalPages}…",
+                                )
+                            }
+                        },
+                    )
+                    res.onFailure { readError = it }
+                    res.getOrNull()?.let { PrewarmedAttachmentPayload.DocumentPayload(it) }
+                } as? PrewarmedAttachmentPayload.DocumentPayload
+
+                val rawDoc = payload?.document
+                if (rawDoc != null) {
+                    val doc = if (rawDoc.kind in setOf(DocumentKind.DOCX, DocumentKind.XLSX, DocumentKind.PPTX)) {
+                        val staged = withContext(Dispatchers.IO) {
+                            runCatching {
+                                appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                                    OfficeDocumentToolset.stageInputStreamIntoWorkspace(
+                                        workspaceDir = officeWorkspaceDir(_ui.value.isIncognito),
+                                        displayName = rawDoc.displayName,
+                                        input = stream,
+                                    )
+                                }
+                            }.getOrNull()
+                        }
+                        if (staged != null) rawDoc.copy(stagedOfficePath = staged.absolutePath) else rawDoc
+                    } else {
+                        rawDoc
+                    }
+                    pendingDocSourceUris[doc.id] = uri.toString()
+                    for (img in doc.scannedPageImages) {
+                        cacheAttachmentAsync(img)
+                        speculativelyPrewarmImageOcr(img)
+                    }
+                    var keptDocIds: Set<String> = emptySet()
+                    _ui.update { cur ->
+                        val nextDocs = (cur.pendingDocuments + doc).takeLast(4)
+                        keptDocIds = nextDocs.map { it.id }.toSet()
+                        val nextMedia = if (doc.scannedPageImages.isNotEmpty()) {
+                            cur.pendingAttachments + doc.scannedPageImages
+                        } else {
+                            cur.pendingAttachments
+                        }
+                        cur.copy(
+                            pendingDocuments = nextDocs,
+                            pendingAttachments = nextMedia,
+                            readingDocumentName = null,
+                            waraqaOcrProgressLabel = "",
+                            engineStatusBanner = resolveBannerAfterAttachmentSuccess(
+                                currentBanner = cur.engineStatusBanner,
+                                warningNote = doc.warningNote,
+                            ),
+                            visionFreedNotice = false,
+                        )
+                    }
+                    clearedReadingIndicator = true
+                    if (keptDocIds.isNotEmpty()) {
+                        pendingDocSourceUris.keys.retainAll(keptDocIds)
+                    }
+                    speculativelyPrewarmDocumentChunks(doc)
+                    autoStartColdEngineIfReady()
+                } else {
+                    _ui.update {
+                        it.copy(
+                            readingDocumentName = null,
+                            waraqaOcrProgressLabel = "",
+                            engineStatusBanner = "Could not read file: ${readError?.message ?: "unsupported format"}",
+                        )
+                    }
+                    clearedReadingIndicator = true
+                }
+            } finally {
+                if (!clearedReadingIndicator) {
+                    _ui.update {
+                        it.copy(
+                            readingDocumentName = null,
+                            waraqaOcrProgressLabel = "",
+                        )
+                    }
                 }
             }
         }
@@ -4092,10 +4366,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removePendingDocument(index: Int) {
+        var removed: AttachedDocument? = null
         _ui.update { cur ->
             val list = cur.pendingDocuments.toMutableList()
-            if (index in list.indices) list.removeAt(index)
+            if (index in list.indices) {
+                removed = list.removeAt(index)
+            }
             cur.copy(pendingDocuments = list)
+        }
+        removed?.let { doc ->
+            pendingDocSourceUris.remove(doc.id)?.let { srcUri ->
+                attachmentPrewarmer.cancelForUri(srcUri)
+            }
+            attachmentPrewarmer.cancelForUri("doc://${doc.id}")
         }
     }
 
@@ -4108,6 +4391,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun newChat() {
         cancelTypingPrewarm(resetFingerprint = true)
+        attachmentPrewarmer.cancelAll(clearCache = true)
+        clearPendingAttachmentSourceTracking()
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         selectConversationJob?.cancel()
@@ -4160,6 +4445,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectConversation(convId: String) {
         cancelTypingPrewarm(resetFingerprint = true)
+        attachmentPrewarmer.cancelAll(clearCache = true)
+        clearPendingAttachmentSourceTracking()
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         selectConversationJob?.cancel()
@@ -4290,6 +4577,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
             val deletingActive = _ui.value.activeConversationId == convId
             if (deletingActive) {
+                attachmentPrewarmer.cancelAll(clearCache = true)
+                clearPendingAttachmentSourceTracking()
                 if (pendingSelectConversationId == convId) {
                     selectConversationJob?.cancel()
                     selectConversationJob = null
@@ -4737,9 +5026,94 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val docs = if (explicitAttachments == null) state.pendingDocuments else emptyList()
         val prompt = resolveEffectivePrompt(rawPrompt, atts.isNotEmpty(), docs.isNotEmpty())
         if ((prompt.isEmpty() && atts.isEmpty() && docs.isEmpty()) || state.isGenerating) return
+        if (!preparingSendTurn.compareAndSet(false, true)) return
 
+        val largeDocs = docs.filter { it.extractedText.isNotBlank() && it.isLargeDocument }
+        val prewarmedChunksByDocId = HashMap<String, List<DocumentChunk>>(largeDocs.size)
+        var needsAsyncDocChunkJoin = false
+        for (doc in largeDocs) {
+            val cached = (
+                attachmentPrewarmer.peekCached(
+                    SpeculativeAttachmentPrewarmer.buildDocChunksKey(doc),
+                ) as? PrewarmedAttachmentPayload.DocumentChunksPayload
+                )?.chunks
+            if (cached != null) {
+                prewarmedChunksByDocId[doc.id] = cached
+            } else {
+                needsAsyncDocChunkJoin = true
+            }
+        }
+
+        if (!needsAsyncDocChunkJoin) {
+            try {
+                completeSendMessageInternal(
+                    state = state,
+                    atts = atts,
+                    docs = docs,
+                    prompt = prompt,
+                    clearComposer = clearComposer,
+                    voiceMode = voiceMode,
+                    explicitAttachments = explicitAttachments,
+                    prewarmedChunksByDocId = prewarmedChunksByDocId,
+                )
+            } finally {
+                preparingSendTurn.set(false)
+            }
+            return
+        }
+
+        // Join any in-flight speculative document chunking (or chunk off-main-thread on Dispatchers.IO)
+        // so tapping Send early NEVER duplicates DocumentChunker.chunkDocument() on the Main thread!
+        val initialConvId = state.activeConversationId
+        viewModelScope.launch {
+            try {
+                val targetConvId = initialConvId.ifBlank { UUID.randomUUID().toString() }
+                for (doc in largeDocs) {
+                    if (prewarmedChunksByDocId.containsKey(doc.id)) continue
+                    val chunkKey = SpeculativeAttachmentPrewarmer.buildDocChunksKey(doc)
+                    val payload = attachmentPrewarmer.awaitOrCompute(chunkKey) {
+                        val computed = DocumentChunker.chunkDocument(convId = targetConvId, doc = doc)
+                        PrewarmedAttachmentPayload.DocumentChunksPayload(documentId = doc.id, chunks = computed)
+                    } as? PrewarmedAttachmentPayload.DocumentChunksPayload
+                    if (payload != null) {
+                        prewarmedChunksByDocId[doc.id] = payload.chunks
+                    }
+                }
+                val freshState = _ui.value
+                if (freshState.isGenerating || freshState.activeConversationId != initialConvId) {
+                    return@launch
+                }
+                completeSendMessageInternal(
+                    state = freshState,
+                    atts = atts,
+                    docs = docs,
+                    prompt = prompt,
+                    clearComposer = clearComposer,
+                    voiceMode = voiceMode,
+                    explicitAttachments = explicitAttachments,
+                    prewarmedChunksByDocId = prewarmedChunksByDocId,
+                    overrideConvId = targetConvId,
+                )
+            } finally {
+                preparingSendTurn.set(false)
+            }
+        }
+    }
+
+    private fun completeSendMessageInternal(
+        state: HarmonyUiState,
+        atts: List<MediaAttachment>,
+        docs: List<AttachedDocument>,
+        prompt: String,
+        clearComposer: Boolean,
+        voiceMode: Boolean,
+        explicitAttachments: List<MediaAttachment>?,
+        prewarmedChunksByDocId: Map<String, List<DocumentChunk>>,
+        overrideConvId: String? = null,
+    ) {
         val incognito = state.isIncognito
-        val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val convId = overrideConvId?.takeIf { it.isNotBlank() }
+            ?: state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
         val docLabels = docs.map { "${it.displayName} (${it.badgeText})" }
         val combinedAttachmentLabels = atts.map { it.label } + docLabels
         val convTitle = if (state.messages.isEmpty() || state.activeConversationTitle == "New Chat" || state.activeConversationTitle == "Temporary Chat") {
@@ -4799,7 +5173,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 docContextParts += DocumentPromptComposer.buildSmallDocumentBlock(doc)
             } else {
                 attachedLargeDocThisTurn = true
-                val chunks = DocumentChunker.chunkDocument(convId = convId, doc = doc)
+                val rawPrewarmed = prewarmedChunksByDocId[doc.id]
+                val chunks = if (rawPrewarmed != null) {
+                    if (rawPrewarmed.firstOrNull()?.convId == convId) {
+                        rawPrewarmed
+                    } else {
+                        rawPrewarmed.map { it.copy(convId = convId) }
+                    }
+                } else {
+                    DocumentChunker.chunkDocument(convId = convId, doc = doc)
+                }
                 if (chunks.isNotEmpty()) {
                     val queryBackend = if (incognito) {
                         incognitoDocIndex.insertDocumentChunks(chunks)
@@ -4882,6 +5265,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     isGenerating = false,
                     liveVoiceCaptionAssistant = if (voiceMode) safety.refusalMessage else it.liveVoiceCaptionAssistant,
                 )
+            }
+            if (explicitAttachments == null) {
+                clearPendingAttachmentSourceTracking()
             }
             persistIncrementalTurn(
                 convId = convId,
@@ -4983,6 +5369,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         isGenerating = false,
                     )
                 }
+                if (explicitAttachments == null) {
+                    clearPendingAttachmentSourceTracking()
+                }
                 persistIncrementalTurn(convId, convTitle, listOf(userMsg, safeRefusal), updatedHistory, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
                 return
             }
@@ -5037,6 +5426,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 engineStatusBanner = "",
                 visionFreedNotice = false,
             )
+        }
+        if (explicitAttachments == null) {
+            clearPendingAttachmentSourceTracking()
         }
         persistIncrementalTurn(
             convId = convId,
@@ -5461,13 +5853,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             } else {
                                 val ocrResults = ArrayList<WaraqaPageResult>(imageRefs.size)
                                 for (ref in imageRefs) {
-                                    val bmp = MediaCache.loadFullBitmapAsync(appContext, ref, maxDim = 2048) ?: continue
-                                    val pageRes = try {
-                                        WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
-                                    } finally {
-                                        if (!bmp.isRecycled) bmp.recycle()
+                                    val ocrKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref)
+                                    val prewarmed = attachmentPrewarmer.awaitOrCompute(ocrKey) {
+                                        val bmp = MediaCache.loadFullBitmapAsync(appContext, ref, maxDim = 2048)
+                                            ?: return@awaitOrCompute null
+                                        val pageRes = try {
+                                            WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
+                                        } finally {
+                                            if (!bmp.isRecycled) bmp.recycle()
+                                        }
+                                        PrewarmedAttachmentPayload.OcrPayload(pageRes)
+                                    } as? PrewarmedAttachmentPayload.OcrPayload
+                                    if (prewarmed != null) {
+                                        ocrResults += prewarmed.pageResult
                                     }
-                                    ocrResults += pageRes
                                 }
                                 WaraqaVisionGrounder.evaluateMultiPage(
                                     results = ocrResults,
@@ -6601,7 +7000,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val jobId = "lease_$runId"
         val assistantMsgId = UUID.randomUUID().toString()
 
-        // P0-3 < 10 GB Image Generation capability guard: clean typed refusal with zero extra UI buttons!
+        // Gate 2 Path-A-strict 8 GB unlock: guard `< 8 GB` cleanly with zero extra UI buttons!
         val imgCapability = leaseScheduler.checkImageGenerationCapability()
         if (!imgCapability.supported) {
             val blockedMsg = ChatMessage(
@@ -6624,6 +7023,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
                     isGenerating = false,
                 )
+            }
+            if (clearPendingAttachments) {
+                clearPendingAttachmentSourceTracking(clearAttachments = true, clearDocuments = false)
             }
             persistIncrementalTurn(convId, convTitle, listOf(userMsg, blockedMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
             return
@@ -6666,6 +7068,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     isGenerating = false,
                 )
             }
+            if (clearPendingAttachments) {
+                clearPendingAttachmentSourceTracking(clearAttachments = true, clearDocuments = false)
+            }
             persistIncrementalTurn(convId, convTitle, listOf(userMsg, packPromptMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
             return
         }
@@ -6702,6 +7107,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
                 isGenerating = true,
             )
+        }
+        if (clearPendingAttachments) {
+            clearPendingAttachmentSourceTracking(clearAttachments = true, clearDocuments = false)
         }
         persistIncrementalTurn(convId, convTitle, listOf(userMsg, assistantMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
 
@@ -7440,7 +7848,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val isAr = resolveIsArabic(cur.appLanguage)
         val strings = stringsForLanguage(isAr)
         val ig = strings.imageGen
-        // Defense-in-depth < 10 GB RAM guard (matches ModelsScreen & ImagePackInstallPromptCard)
+        // Defense-in-depth < 8 GB RAM guard (matches ModelsScreen & ImagePackInstallPromptCard; >= 8 GB unlocked via Path-A-strict!)
         if (!HarmonyPackCatalog.isImageGenerationSupportedForRam(cur.hardwareCompatibility.totalRamBytes)) {
             return strings.packImageLowRamNotice(cur.hardwareCompatibility.detectedRamGbLabel)
         }
@@ -9339,6 +9747,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         runCatching { appContext.unregisterReceiver(stateReceiver) }
         runCatching { appContext.unregisterReceiver(batteryShutdownReceiver) }
         cancelTypingPrewarm(resetFingerprint = true)
+        attachmentPrewarmer.cancelAll(clearCache = true)
+        clearPendingAttachmentSourceTracking()
         searchDebounceJob?.cancel()
         draftDebounceJob?.cancel()
         ttsController.shutdown()

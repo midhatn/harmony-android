@@ -159,16 +159,48 @@ data class VisionLeaseResult(
 )
 
 /**
- * Typed capability guard reason for local Image Generation (`~5.2 GiB` peak stage in `:image`).
+ * DiT weight caching mode for local Image Generation (`Ming-Image-0.2-Design` / `FLUX.2`).
+ * Backed by live SM8850 Gate 2 silicon verification (`#2019`):
+ * - `>= 10 GB` (`AUTO_CACHE`, `--dit-cache-mb 0`): auto lmkd-safe RAM cache (`52.02 s`).
+ * - `8 GB..10 GB` (`PATH_A_STRICT`, `--dit-cache-mb -1`): strict 2-slab UFS ping-pong streaming +
+ *   Adreno OpenCL `WanVAE` (`52.15 s`, `+0.24%` overhead, `1.37 GiB` total system drop / `-4.50 GiB` saved,
+ *   `100%` bit-exact SHA-256).
+ */
+enum class ImageDitCacheMode(val wire: String, val ditCacheMb: Int) {
+    AUTO_CACHE("auto_cache", 0),
+    PATH_A_STRICT("path_a_strict", -1),
+}
+
+/**
+ * Automatic zero-button runtime execution profile for local Image Generation resolved from
+ * physical device DRAM (`< 8 GB` blocked, `8 GB..10 GB` Path-A-strict + OpenCL VAE + `:engine`
+ * shrink/unload, `>= 10 GB` auto-cache + OpenCL VAE).
+ */
+data class ImageGenExecutionProfile(
+    val supported: Boolean,
+    val ramTier: DeviceRamTier,
+    val ditCacheMode: ImageDitCacheMode,
+    val ditCacheMb: Int,
+    val enableGpuVae: Boolean,
+    val requiredMemMb: Long,
+    val shrinkAndUnloadEngineBeforeImage: Boolean,
+    val recommendedBaseResolution: Int,
+    val reason: String,
+)
+
+/**
+ * Typed capability guard reason for local Image Generation (`:image`).
  */
 enum class ImageCapabilityBlockReason(val wire: String) {
     NONE("none"),
+    RAM_BELOW_8GB("ram_below_8gb"),
+    @Deprecated("Superseded by RAM_BELOW_8GB after Gate 2 Path-A-strict 8 GB unlock")
     RAM_BELOW_10GB("ram_below_10gb"),
     LIVE_MEM_AVAILABLE_TOO_LOW("live_mem_available_too_low"),
 }
 
 /**
- * Pure typed capability check result for local Image Generation (`~5.2 GiB` peak stage).
+ * Pure typed capability check result for local Image Generation.
  * Requires zero extra UI buttons or settings toggles.
  */
 data class ImageCapabilityDecision(
@@ -179,6 +211,10 @@ data class ImageCapabilityDecision(
     val minRequiredRamMb: Long = DeviceMemoryTierPolicy.IMAGE_GEN_MIN_TOTAL_RAM_MB,
     val messageEn: String = "",
     val messageAr: String = "",
+    val ditCacheMb: Int = 0,
+    val pathAStrict: Boolean = false,
+    val enableGpuVae: Boolean = true,
+    val recommendedBaseResolution: Int = 1024,
 ) {
     fun localizedMessage(isArabic: Boolean): String = if (isArabic) messageAr else messageEn
 }
@@ -208,8 +244,27 @@ object DeviceMemoryTierPolicy {
     /** Real 16 GB+ flagships report `>= 14.5 GiB` (`14,500 MiB`). */
     const val SIXTEEN_GB_MIN_TOTAL_RAM_MB: Long = 14_500L
 
-    /** Hard capability floor for `~5.2 GiB` Ming-Image-0.2-Design `:image` stage (`< 10 GB` blocked cleanly). */
-    const val IMAGE_GEN_MIN_TOTAL_RAM_MB: Long = 10_000L
+    /**
+     * Hard capability floor for local Image Generation (`>= 8 GB` unlocked via Path-A-strict
+     * `--dit-cache-mb -1` + Adreno OpenCL `WanVAE` at `1.37 GiB` system drop; `< 8 GB` safely guarded).
+     */
+    const val IMAGE_GEN_MIN_TOTAL_RAM_MB: Long = EIGHT_GB_MIN_TOTAL_RAM_MB // 6_144L
+
+    /** Devices in `8 GB..10 GB` (`6,144 .. < 10,000 MiB`) automatically enforce Path-A-strict (`ditCacheMb = -1`). */
+    const val IMAGE_GEN_PATH_A_STRICT_MAX_RAM_MB: Long = TWELVE_GB_MIN_TOTAL_RAM_MB // 10_000L
+
+    /**
+     * Verified post-suspend RAM requirement for 8 GB Path-A-strict (`--dit-cache-mb -1` + OpenCL WanVAE):
+     * live SM8850 Gate 2B measured `1,401 MiB` (`1.37 GiB`) peak system drop (`136 MiB` VmHWM).
+     * With `ImageHandoffLeasePolicy.HEADROOM_MARGIN_MB` (`768 MiB`), requires `>= 2,304 MiB` free after `:engine` unload.
+     */
+    const val IMAGE_GEN_8GB_PATH_A_REQUIRED_MB: Long = 1_536L
+
+    /** Default base resolution for 8 GB Path-A-strict (Gate 2B verified `512×512` in `52.15 s`). */
+    const val IMAGE_GEN_8GB_BASE_RESOLUTION: Int = 512
+
+    /** Default flagship base resolution for `>= 10 GB` devices (`12 GB / 16 GB+`). */
+    const val IMAGE_GEN_DEFAULT_BASE_RESOLUTION: Int = 1024
 
     /** Verified component peak memory footprints (`MOBIINFER_8GB_12GB_V7_ARCHITECTURE.md` §4). */
     const val VISION_VIT_ESTIMATED_RAM_MB: Long = 520L
@@ -428,38 +483,97 @@ object DeviceMemoryTierPolicy {
     }
 
     /**
-     * Evaluates whether local Image Generation (`~5.2 GiB` peak stage in `:image`) is supported on
-     * this device. Cleanly blocks `< 10 GB` (`< 10,000 MiB` physical DRAM) with a typed reason and
-     * bilingual EN/AR user message — zero extra UI buttons or settings toggles.
+     * Resolves the automatic zero-knob execution profile for local Image Generation (`:image`):
+     * - `< 8 GB` (`SUB_8GB`, `< 6,144 MiB`): safely blocked (`supported = false`).
+     * - `8 GB..10 GB` (`TIER_8GB`, `6,144 .. < 10,000 MiB`): unlocked automatically with
+     *   **Path-A-strict (`--dit-cache-mb -1`, `ditCacheMb = -1`)**, Adreno OpenCL `WanVAE` kept
+     *   **enabled** (`enableGpuVae = true`), proactive `:engine` shrink + unload before `:image`,
+     *   `1,536 MiB` stage budget (Gate 2B measured `1,401 MiB` total system drop), and `512` base res.
+     * - `>= 10 GB` (`TIER_12GB` / `TIER_16GB_PLUS` / unknown `<= 0L`): full auto-cache (`ditCacheMb = 0`)
+     *   + OpenCL `WanVAE` enabled (`1024` default base res).
+     */
+    fun resolveImageGenExecutionProfile(snapshot: LiveMemorySnapshot): ImageGenExecutionProfile {
+        val totalMb = snapshot.memTotalMb
+        val tier = snapshot.ramTier
+        return when {
+            totalMb in 1L until IMAGE_GEN_MIN_TOTAL_RAM_MB -> ImageGenExecutionProfile(
+                supported = false,
+                ramTier = tier,
+                ditCacheMode = ImageDitCacheMode.PATH_A_STRICT,
+                ditCacheMb = ImageDitCacheMode.PATH_A_STRICT.ditCacheMb,
+                enableGpuVae = true,
+                requiredMemMb = IMAGE_GEN_8GB_PATH_A_REQUIRED_MB,
+                shrinkAndUnloadEngineBeforeImage = true,
+                recommendedBaseResolution = IMAGE_GEN_8GB_BASE_RESOLUTION,
+                reason = "ram_below_8gb_blocked",
+            )
+
+            totalMb in IMAGE_GEN_MIN_TOTAL_RAM_MB until IMAGE_GEN_PATH_A_STRICT_MAX_RAM_MB -> ImageGenExecutionProfile(
+                supported = true,
+                ramTier = DeviceRamTier.TIER_8GB,
+                ditCacheMode = ImageDitCacheMode.PATH_A_STRICT,
+                ditCacheMb = ImageDitCacheMode.PATH_A_STRICT.ditCacheMb,
+                enableGpuVae = true,
+                requiredMemMb = IMAGE_GEN_8GB_PATH_A_REQUIRED_MB,
+                shrinkAndUnloadEngineBeforeImage = true,
+                recommendedBaseResolution = IMAGE_GEN_8GB_BASE_RESOLUTION,
+                reason = "8gb_auto_path_a_strict_opencl_vae",
+            )
+
+            else -> ImageGenExecutionProfile(
+                supported = true,
+                ramTier = tier,
+                ditCacheMode = ImageDitCacheMode.AUTO_CACHE,
+                ditCacheMb = ImageDitCacheMode.AUTO_CACHE.ditCacheMb,
+                enableGpuVae = true,
+                requiredMemMb = ImageHandoffLeasePolicy.DEFAULT_FLUX2_REQUIRED_MB,
+                shrinkAndUnloadEngineBeforeImage = false,
+                recommendedBaseResolution = IMAGE_GEN_DEFAULT_BASE_RESOLUTION,
+                reason = "10gb_plus_auto_cache_opencl_vae",
+            )
+        }
+    }
+
+    /**
+     * Evaluates whether local Image Generation is supported on this device.
+     * - `>= 8 GB` (`>= 6,144 MiB` physical DRAM): unlocked automatically (`8 GB..10 GB` enforces
+     *   Path-A-strict `ditCacheMb = -1` + Adreno OpenCL `WanVAE` with ZERO extra UI buttons!).
+     * - `< 8 GB` (`< 6,144 MiB` physical DRAM): cleanly guarded with typed reason & bilingual message.
      */
     fun evaluateImageGenerationCapability(snapshot: LiveMemorySnapshot): ImageCapabilityDecision {
         val totalMb = snapshot.memTotalMb
-        val tier = snapshot.ramTier
-        if (totalMb in 1L until IMAGE_GEN_MIN_TOTAL_RAM_MB) {
+        val profile = resolveImageGenExecutionProfile(snapshot)
+        if (!profile.supported) {
             val approxGb = formatApproxGb(totalMb)
             return ImageCapabilityDecision(
                 supported = false,
-                reasonCode = ImageCapabilityBlockReason.RAM_BELOW_10GB,
-                ramTier = tier,
+                reasonCode = ImageCapabilityBlockReason.RAM_BELOW_8GB,
+                ramTier = profile.ramTier,
                 detectedRamMb = totalMb,
                 minRequiredRamMb = IMAGE_GEN_MIN_TOTAL_RAM_MB,
-                messageEn = "Local image generation requires at least 10 GB of device RAM ($approxGb detected). " +
-                    "Core AI chat, vision, and voice work automatically on this device.",
-                messageAr = "يتطلب إنشاء الصور محلياً ذاكرة لا تقل عن 10 جيجابايت (تم اكتشاف $approxGb). " +
-                    "تعمل المحادثة والرؤية والصوت تلقائياً على هذا الجهاز.",
+                messageEn = "Local image generation requires at least 8 GB of device RAM ($approxGb detected).",
+                messageAr = "يتطلب إنشاء الصور محلياً ذاكرة لا تقل عن 8 جيجابايت (تم اكتشاف $approxGb).",
+                ditCacheMb = profile.ditCacheMb,
+                pathAStrict = true,
+                enableGpuVae = profile.enableGpuVae,
+                recommendedBaseResolution = profile.recommendedBaseResolution,
             )
         }
         return ImageCapabilityDecision(
             supported = true,
             reasonCode = ImageCapabilityBlockReason.NONE,
-            ramTier = tier,
+            ramTier = profile.ramTier,
             detectedRamMb = totalMb,
             minRequiredRamMb = IMAGE_GEN_MIN_TOTAL_RAM_MB,
+            ditCacheMb = profile.ditCacheMb,
+            pathAStrict = profile.ditCacheMode == ImageDitCacheMode.PATH_A_STRICT,
+            enableGpuVae = profile.enableGpuVae,
+            recommendedBaseResolution = profile.recommendedBaseResolution,
         )
     }
 
     private fun formatApproxGb(memTotalMb: Long): String {
-        if (memTotalMb <= 0L) return "< 10 GB"
+        if (memTotalMb <= 0L) return "< 8 GB"
         val gib = memTotalMb.toDouble() / 1024.0
         val bucket = when {
             gib <= 2.2 -> 2

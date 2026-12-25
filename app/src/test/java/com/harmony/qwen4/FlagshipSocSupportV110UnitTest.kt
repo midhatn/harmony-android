@@ -242,11 +242,13 @@ class FlagshipSocSupportV110UnitTest {
             assertTrue(report8Gb.allowsDirectDownload)
             assertTrue(report8Gb.usesAutomatic8GbElasticProfile)
             assertFalse(report8Gb.blocksOfficial35bDownload)
-            assertFalse("8 GB trim on $soc must gate local Image Gen (< 10 GB)", report8Gb.supportsImageGeneration)
+            assertTrue("8 GB trim on $soc must unlock local Image Gen via Path-A-strict", report8Gb.supportsImageGeneration)
+            assertTrue("8 GB trim on $soc must enforce Path-A-strict automatically", report8Gb.usesImagePathAStrict)
 
             val report6Gb = HardwareCompatibility.classify(gib(5.5), profile)
             assertEquals("6 GB trim on $soc must block as INSUFFICIENT_RAM", HardwareCompatibilityTier.INSUFFICIENT_RAM, report6Gb.tier)
             assertTrue(report6Gb.blocksOfficial35bDownload)
+            assertFalse("6 GB trim on $soc must remain guarded for Image Gen", report6Gb.supportsImageGeneration)
         }
     }
 
@@ -258,11 +260,13 @@ class FlagshipSocSupportV110UnitTest {
             val below = HardwareCompatibility.classify(HardwareCompatibility.MIN_REQUIRED_RAM_BYTES - 1L, profile)
             assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, below.tier)
             assertTrue(below.blocksOfficial35bDownload)
+            assertFalse(below.supportsImageGeneration)
 
             val atCoreFloor = HardwareCompatibility.classify(HardwareCompatibility.MIN_REQUIRED_RAM_BYTES, profile)
             assertEquals(HardwareCompatibilityTier.TIER1_READY, atCoreFloor.tier)
             assertTrue(atCoreFloor.allowsDirectDownload)
-            assertFalse(atCoreFloor.supportsImageGeneration)
+            assertTrue(atCoreFloor.supportsImageGeneration)
+            assertTrue(atCoreFloor.usesImagePathAStrict)
 
             val atImgFloor = HardwareCompatibility.classify(HardwareCompatibility.IMAGE_GEN_MIN_RAM_BYTES, profile)
             assertEquals(HardwareCompatibilityTier.TIER1_READY, atImgFloor.tier)

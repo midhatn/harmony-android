@@ -44,9 +44,13 @@ data class HardwareCompatibilityReport(
     val usesAutomatic8GbElasticProfile: Boolean
         get() = !ramUnknownFallback && ramTier == DeviceRamTier.TIER_8GB
 
-    /** Local Image Generation (`~5.2 GiB` peak stage) requires `>= 10 GB` (`10,000 MiB`) physical RAM. */
+    /** Local Image Generation unlocks automatically on `>= 8 GB` (`>= 6,144 MiB`) physical RAM (`8 GB..10 GB` runs Path-A-strict automatically). */
     val supportsImageGeneration: Boolean
         get() = ramUnknownFallback || totalRamBytes >= HardwareCompatibility.IMAGE_GEN_MIN_RAM_BYTES
+
+    /** `true` when `8 GB..10 GB` physical DRAM automatically enforces Path-A-strict (`--dit-cache-mb -1`) + OpenCL `WanVAE`. */
+    val usesImagePathAStrict: Boolean
+        get() = !ramUnknownFallback && ramTier == DeviceRamTier.TIER_8GB
 }
 
 /**
@@ -55,8 +59,8 @@ data class HardwareCompatibilityReport(
  *
  * Kernel RAM carveouts (modem, TrustZone, display/GPU pools) mean real Android phones typically report:
  * - 6 GB phones: `~5.2–5.8 GiB` -> blocked as [HardwareCompatibilityTier.INSUFFICIENT_RAM] (`< 6,144 MiB`)
- * - 8 GB phones: `~7.0–7.9 GiB` -> first-class Core AI via automatic 8 GB elastic mode (`supportsImageGeneration = false`)
- * - 12 GB phones: `~10.5–12.0 GiB` -> full Core AI + Image Generation (`>= 10,000 MiB`)
+ * - 8 GB phones: `~7.0–7.9 GiB` -> first-class Core AI + automatic Path-A-strict Image Generation (`supportsImageGeneration = true`)
+ * - 12 GB phones: `~10.5–12.0 GiB` -> full Core AI + auto-cache Image Generation (`>= 10,000 MiB`)
  * - 16 GB+ phones: `>= 14.5 GiB` -> flagship full-resident mode
  */
 object HardwareCompatibility {
@@ -64,12 +68,12 @@ object HardwareCompatibility {
     const val MIN_REQUIRED_RAM_MIB: Long = DeviceMemoryTierPolicy.EIGHT_GB_MIN_TOTAL_RAM_MB
     const val MIN_REQUIRED_RAM_BYTES: Long = MIN_REQUIRED_RAM_MIB * 1024L * 1024L // 6_442_450_944L B
 
-    /** Local Image Generation (`~5.2 GiB` stage) physical RAM floor (`10,000 MiB` = `10_485_760_000L B`). */
+    /** Local Image Generation physical RAM floor (`6,144 MiB` = `6_442_450_944L B`; `8 GB..10 GB` runs Path-A-strict automatically). */
     const val IMAGE_GEN_MIN_RAM_MIB: Long = DeviceMemoryTierPolicy.IMAGE_GEN_MIN_TOTAL_RAM_MB
-    const val IMAGE_GEN_MIN_RAM_BYTES: Long = IMAGE_GEN_MIN_RAM_MIB * 1024L * 1024L // 10_485_760_000L B
+    const val IMAGE_GEN_MIN_RAM_BYTES: Long = IMAGE_GEN_MIN_RAM_MIB * 1024L * 1024L // 6_442_450_944L B
 
     const val ADVERTISED_MIN_RAM_GB: Int = 8
-    const val ADVERTISED_IMAGE_GEN_MIN_RAM_GB: Int = 10
+    const val ADVERTISED_IMAGE_GEN_MIN_RAM_GB: Int = 8
 
     fun isTier1Npu(tier: DspSkelExtractor.SupportTier): Boolean = when (tier) {
         DspSkelExtractor.SupportTier.BETA_SM8975,
@@ -210,9 +214,9 @@ object HardwareCompatibility {
         DeviceMemoryTierPolicy.classifyRamTierFromBytes(totalRamBytes)
 
     /**
-     * Typed capability check for local Image Generation (`~5.2 GiB` peak stage in `:image`).
-     * Cleanly guards `< 10 GB` (`< 10,000 MiB`) devices while keeping Core AI chat, vision, and
-     * turn-taking voice automatic on 8 GB phones.
+     * Typed capability check for local Image Generation (`:image`):
+     * unlocks `>= 8 GB` (`>= 6,144 MiB`) automatically (`8 GB..10 GB` enforces Path-A-strict
+     * `ditCacheMb = -1` + Adreno OpenCL `WanVAE`) while keeping `< 8 GB` (`SUB_8GB`) safely guarded.
      */
     fun evaluateImageGenerationCapability(
         totalRamBytes: Long,

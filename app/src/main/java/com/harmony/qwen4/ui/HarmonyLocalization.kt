@@ -1990,21 +1990,21 @@ val AppStrings.packsOverviewCaption: String get() = if (isArabic) {
     "3 simple 1-click packs — Core AI is required; Image Generation and Voice are optional."
 }
 val AppStrings.onboardingOptionalLaterBadge: String get() = if (isArabic) "اختياري · لاحقاً" else "Optional · anytime"
-val AppStrings.packImageLowRamBadge: String get() = if (isArabic) "${isolateLtr("12 GB+")} ذاكرة" else "12 GB+ RAM"
+val AppStrings.packImageLowRamBadge: String get() = if (isArabic) "${isolateLtr("8 GB+")} ذاكرة" else "8 GB+ RAM"
 
 fun AppStrings.packImageLowRamNotice(detectedRamLabel: String): String {
     val cleanRam = detectedRamLabel.trim()
     return if (isArabic) {
         if (cleanRam.isNotBlank()) {
-            "توليد الصور يتطلب ذاكرة ${isolateLtr("12 GB+")} (جهازك ${isolateLtr(cleanRam)}). يعمل الذكاء الأساسي والصوت بسلاسة على هواتف ${isolateLtr("8 GB")}، بينما يتوقف تنزيل الصور على الأجهزة الأقل من ${isolateLtr("10 GB")} لحمايتها من نفاد الذاكرة."
+            "توليد الصور يتطلب ذاكرة ${isolateLtr("8 GB+")} (جهازك ${isolateLtr(cleanRam)}). يتوقف تنزيل الصور على الأجهزة الأقل من ${isolateLtr("8 GB")} لحمايتها من نفاد الذاكرة."
         } else {
-            "توليد الصور يتطلب ذاكرة ${isolateLtr("12 GB+")}. يعمل الذكاء الأساسي والصوت بسلاسة على هواتف ${isolateLtr("8 GB")}، بينما يتوقف تنزيل الصور على الأجهزة الأقل من ${isolateLtr("10 GB")} لحمايتها من نفاد الذاكرة."
+            "توليد الصور يتطلب ذاكرة ${isolateLtr("8 GB+")}. يتوقف تنزيل الصور على الأجهزة الأقل من ${isolateLtr("8 GB")} لحمايتها من نفاد الذاكرة."
         }
     } else {
         if (cleanRam.isNotBlank()) {
-            "Image Generation requires 12 GB+ RAM (detected $cleanRam). Core AI and Voice work on 8 GB phones; Image Generation is disabled on devices under 10 GB RAM to prevent out-of-memory crashes."
+            "Image Generation requires 8 GB+ RAM (detected $cleanRam). Image Generation is disabled on devices under 8 GB RAM to prevent out-of-memory crashes."
         } else {
-            "Image Generation requires 12 GB+ RAM. Core AI and Voice work on 8 GB phones; Image Generation is disabled on devices under 10 GB RAM to prevent out-of-memory crashes."
+            "Image Generation requires 8 GB+ RAM. Image Generation is disabled on devices under 8 GB RAM to prevent out-of-memory crashes."
         }
     }
 }
