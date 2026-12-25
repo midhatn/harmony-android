@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -74,6 +75,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -188,6 +194,7 @@ fun CreativeStudioSheetContent(
                     text = st.studioTitle,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
                     text = st.studioSubtitle,
@@ -232,7 +239,9 @@ fun CreativeStudioSheetContent(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 Text(
@@ -246,7 +255,9 @@ fun CreativeStudioSheetContent(
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
                 Text(
                     text = studioUi.errorText,
@@ -304,6 +315,7 @@ fun CreativeStudioSheetContent(
                         text = st.slideToPptxTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = st.slideToPptxSubtitle,
@@ -384,6 +396,7 @@ fun CreativeStudioSheetContent(
                         text = st.pictureToCodeTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = st.pictureToCodeSubtitle,
@@ -391,7 +404,14 @@ fun CreativeStudioSheetContent(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .toggleable(
+                                value = visualFirstMode,
+                                role = Role.Switch,
+                                onValueChange = { visualFirstMode = it },
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -408,7 +428,7 @@ fun CreativeStudioSheetContent(
                         }
                         Switch(
                             checked = visualFirstMode,
-                            onCheckedChange = { visualFirstMode = it },
+                            onCheckedChange = null,
                         )
                     }
                     OutlinedTextField(
@@ -552,6 +572,7 @@ fun CreativeStudioSheetContent(
                         text = if (isAr) "تفكيك طبقات الشخصيات للتحريك (2D Rigging)" else "2D Character Rigging Layers (Ming)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = if (isAr) {
@@ -610,6 +631,7 @@ fun CreativeStudioSheetContent(
                         text = if (isAr) "تفكيك الطبقات بالإحداثيات (BBox 0–999)" else "Bounding-Box Layer Decomposition (0–999 xyxy)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
