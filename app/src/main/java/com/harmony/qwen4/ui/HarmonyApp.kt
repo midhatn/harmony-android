@@ -118,6 +118,23 @@ enum class AppDestination {
     MODELS,
     API_HUB,
     SETTINGS,
+    DEVELOPER_OPTIONS,
+}
+
+/**
+ * Pure JVM-testable parent-back resolver so pressing Back from Developer Options,
+ * Settings -> AI Models, or Developer Options -> API Hub returns to the exact caller screen.
+ */
+internal fun resolveBackDestination(
+    current: AppDestination,
+    modelsReturnDest: AppDestination = AppDestination.CHAT,
+    apiHubReturnDest: AppDestination = AppDestination.CHAT,
+): AppDestination = when (current) {
+    AppDestination.CHAT -> AppDestination.CHAT
+    AppDestination.DEVELOPER_OPTIONS -> AppDestination.SETTINGS
+    AppDestination.SETTINGS -> AppDestination.CHAT
+    AppDestination.MODELS -> if (modelsReturnDest == AppDestination.SETTINGS) AppDestination.SETTINGS else AppDestination.CHAT
+    AppDestination.API_HUB -> if (apiHubReturnDest == AppDestination.DEVELOPER_OPTIONS) AppDestination.DEVELOPER_OPTIONS else AppDestination.CHAT
 }
 
 /**
@@ -152,6 +169,8 @@ fun HarmonyApp(
     val context = LocalContext.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
     var dest by rememberSaveable { mutableStateOf(AppDestination.CHAT) }
+    var modelsReturnDest by rememberSaveable { mutableStateOf(AppDestination.CHAT) }
+    var apiHubReturnDest by rememberSaveable { mutableStateOf(AppDestination.CHAT) }
     var sidebarVisible by rememberSaveable { mutableStateOf(true) }
     var renamingConversation by remember { mutableStateOf<ConversationSummary?>(null) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -194,9 +213,9 @@ fun HarmonyApp(
     ) {
         // Predictive-back for secondary destinations and modal drawer.
         // Compose BackHandler uses LIFO precedence: later handler runs first, so closing
-        // an open navigation drawer ALWAYS takes priority over returning dest to CHAT.
+        // an open navigation drawer ALWAYS takes priority over returning dest to parent/CHAT.
         BackHandler(enabled = dest != AppDestination.CHAT && (adaptive.usePermanentDrawer || !drawerState.isOpen)) {
-            dest = AppDestination.CHAT
+            dest = resolveBackDestination(dest, modelsReturnDest, apiHubReturnDest)
         }
         BackHandler(enabled = !adaptive.usePermanentDrawer && drawerState.isOpen) {
             scope.launch { drawerState.close() }
@@ -275,10 +294,12 @@ fun HarmonyApp(
                 onSearchChange = { vm.setHistorySearchQuery(it) },
                 onOpenModels = {
                     if (!permanent) scope.launch { drawerState.close() }
+                    modelsReturnDest = AppDestination.CHAT
                     dest = AppDestination.MODELS
                 },
                 onOpenApiHub = {
                     if (!permanent) scope.launch { drawerState.close() }
+                    apiHubReturnDest = AppDestination.CHAT
                     dest = AppDestination.API_HUB
                 },
                 onOpenSettings = {
@@ -328,7 +349,11 @@ fun HarmonyApp(
                                 onToast = showToast,
                                 showHistoryButton = !adaptive.usePermanentDrawer || !sidebarVisible,
                                 onOpenHistory = toggleHistoryDrawer,
-                                onOpenModels = { dest = AppDestination.MODELS },
+                                onOpenModels = {
+                                    modelsReturnDest = AppDestination.CHAT
+                                    dest = AppDestination.MODELS
+                                },
+                                onOpenCustomModels = { dest = AppDestination.DEVELOPER_OPTIONS },
                                 onOpenSettings = { dest = AppDestination.SETTINGS },
                             )
                             AppDestination.MODELS -> ModelsScreen(
@@ -336,14 +361,24 @@ fun HarmonyApp(
                                 vm = vm,
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
-                                onBack = { dest = AppDestination.CHAT },
+                                onBack = { dest = resolveBackDestination(AppDestination.MODELS, modelsReturnDest, apiHubReturnDest) },
+                                backContentDescription = if (modelsReturnDest == AppDestination.SETTINGS) {
+                                    strings.backToSettingsDesc
+                                } else {
+                                    strings.backToChatDesc
+                                },
                             )
                             AppDestination.API_HUB -> ApiHubScreen(
                                 state = state,
                                 vm = vm,
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
-                                onBack = { dest = AppDestination.CHAT },
+                                onBack = { dest = resolveBackDestination(AppDestination.API_HUB, modelsReturnDest, apiHubReturnDest) },
+                                backContentDescription = if (apiHubReturnDest == AppDestination.DEVELOPER_OPTIONS) {
+                                    strings.backToDeveloperOptionsDesc
+                                } else {
+                                    null
+                                },
                             )
                             AppDestination.SETTINGS -> ApiIntegrationsScreen(
                                 state = state,
@@ -351,7 +386,26 @@ fun HarmonyApp(
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
                                 onBack = { dest = AppDestination.CHAT },
-                                onOpenApiHub = { dest = AppDestination.API_HUB },
+                                onOpenModels = {
+                                    modelsReturnDest = AppDestination.SETTINGS
+                                    dest = AppDestination.MODELS
+                                },
+                                onOpenDeveloperOptions = { dest = AppDestination.DEVELOPER_OPTIONS },
+                                onOpenApiHub = {
+                                    apiHubReturnDest = AppDestination.DEVELOPER_OPTIONS
+                                    dest = AppDestination.API_HUB
+                                },
+                            )
+                            AppDestination.DEVELOPER_OPTIONS -> DeveloperOptionsScreen(
+                                state = state,
+                                vm = vm,
+                                onRequestNotifications = requestNotifIfNeeded,
+                                onToast = showToast,
+                                onBack = { dest = AppDestination.SETTINGS },
+                                onOpenApiHub = {
+                                    apiHubReturnDest = AppDestination.DEVELOPER_OPTIONS
+                                    dest = AppDestination.API_HUB
+                                },
                             )
                         }
                     }
@@ -389,7 +443,7 @@ fun HarmonyApp(
                         },
                         onOpenCustomModels = {
                             vm.dismissOnboarding()
-                            dest = AppDestination.MODELS
+                            dest = AppDestination.DEVELOPER_OPTIONS
                         },
                         onOpenPrivacyPolicy = {
                             runCatching {

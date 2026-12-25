@@ -2015,6 +2015,41 @@ fun AppStrings.packCoreDownloadCta(sizeLabel: String): String = if (isArabic) {
     "Download Core AI ($sizeLabel)"
 }
 
+// Ultra-Simple Consumer Settings & Dedicated Developer Options Localization
+val AppStrings.settingsAiModelsTitle: String get() = if (isArabic) "نماذج الذكاء الاصطناعي" else "AI Models"
+val AppStrings.settingsSimpleSubtitle: String get() = if (isArabic) "النماذج، اللغة، المظهر" else "Models, language, appearance"
+val AppStrings.settingsAboutStorageTitle: String get() = if (isArabic) "حول التطبيق والتخزين" else "About & Storage"
+val AppStrings.settingsPrivateOnDeviceLine: String get() = if (isArabic) {
+    "ذكاء اصطناعي خاص 100% على جهازك · بدون حساب أو سحابة"
+} else {
+    "100% private on-device AI · No account or cloud required"
+}
+val AppStrings.settingsClearChatsBtn: String get() = if (isArabic) "مسح المحادثات" else "Clear Chats"
+val AppStrings.developerOptionsTitle: String get() = if (isArabic) "خيارات المطور" else "Developer Options"
+val AppStrings.developerOptionsSubtitle: String get() = if (isArabic) {
+    "المحرك، الواجهة البرمجية، خوادم MCP، النماذج المخصصة والتشخيص"
+} else {
+    "Engine, local API, MCP servers, voice tuning, BYOM & diagnostics"
+}
+val AppStrings.backToSettingsDesc: String get() = if (isArabic) "العودة إلى الإعدادات" else "Back to settings"
+val AppStrings.backToDeveloperOptionsDesc: String get() = if (isArabic) "العودة إلى خيارات المطور" else "Back to Developer Options"
+val AppStrings.devVoiceAudioTitle: String get() = if (isArabic) "ضبط الصوت والميكروفون" else "Voice & Audio Tuning"
+val AppStrings.devApiMcpWorkspaceTitle: String get() = if (isArabic) {
+    "الواجهة البرمجية المحلية وMCP ومساحة العمل"
+} else {
+    "Local API, MCP & Workspace"
+}
+val AppStrings.devByomStorageTitle: String get() = if (isArabic) {
+    "النماذج المخصصة (BYOM) وصيانة التخزين"
+} else {
+    "Custom Models (BYOM) & Storage"
+}
+val AppStrings.devDebugOverlaysHint: String get() = if (isArabic) {
+    "يُظهر مؤشرات السرعة (tok/s) في المحادثة واختصار مركز الواجهة البرمجية في القائمة."
+} else {
+    "Shows live tok/s telemetry in Chat, extra voice controls, and the API Hub shortcut in the drawer."
+}
+
 fun AppStrings.localizeFlagCategory(rawCategory: String): String {
     if (!isArabic) return rawCategory
     return when (rawCategory) {
