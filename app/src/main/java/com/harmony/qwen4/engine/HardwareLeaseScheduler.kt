@@ -31,7 +31,7 @@ import kotlin.math.exp
 import kotlin.math.max
 
 /**
- * Hardware exclusivity requirement for any sequential [AgentStage].
+ * Hardware exclusivity requirement for any sequential [AgentStage] or multimodal pillar.
  */
 enum class LeaseRequirement {
     /** `:app` CPU/network work only; `:engine` stays warm in idle-DCVS unless MemAvail is critically low. */
@@ -40,20 +40,36 @@ enum class LeaseRequirement {
     /** `:engine` owns Hexagon VTCM+HMX + Vulkan and preserves `.q4state` v2 + sticky L0 `Q4PC` prefix. */
     ENGINE_RESIDENT,
 
+    /**
+     * `:engine` triggers an elastic shrink (`POST /v1/harmony/shrink` + `POST /api/trim`) BEFORE
+     * the stage maps memory (e.g., Vision `27L ViT` on `<= 12 GB` or Voice on `12 GB`), without
+     * requiring full `:engine` suspend/teardown.
+     */
+    SHRINK_LLM_BEFORE_LOAD,
+
+    /**
+     * Strict 8 GB sequential turn-taking lease (e.g., Voice ASR/TTS phases): shrink/pause LLM
+     * elastic chunks, map ONLY one sibling component at a time, and unload it before LLM resumes.
+     */
+    TURN_TAKING_EXCLUSIVE,
+
     /** `:engine` MUST suspend -> release VTCM/Vulkan/DMA-BUF -> ephemeral worker executes -> PID killed -> resume. */
     EXCLUSIVE_EPHEMERAL,
 }
 
 /**
- * Lightweight CPU voice session telemetry registered with [HardwareLeaseScheduler] under
- * [LeaseRequirement.NONE] (`GAP-A02`): records active CPU voice concurrency (`4..6T` on ARM64)
- * for diagnostics & thermal awareness without ever suspending or evicting the resident Qwen4 NPU.
+ * Voice session telemetry registered with [HardwareLeaseScheduler].
+ * On 16 GB+ devices with healthy headroom (`GAP-A02`), voice remains [LeaseRequirement.NONE]
+ * (zero Qwen4 NPU eviction). On 12 GB and 8 GB devices, records the active RAM-tier lease mode
+ * ([LeaseRequirement.SHRINK_LLM_BEFORE_LOAD] / [LeaseRequirement.TURN_TAKING_EXCLUSIVE]).
  */
 data class CpuVoiceLeaseSnapshot(
     val active: Boolean = false,
     val threads: Int = 0,
     val leaseRequirement: LeaseRequirement = LeaseRequirement.NONE,
     val updatedAtMs: Long = 0L,
+    val ramTier: DeviceRamTier = DeviceRamTier.TIER_16GB_PLUS,
+    val voicePhase: VoiceTurnPhase = VoiceTurnPhase.IDLE,
 )
 
 enum class LlmRole {
@@ -846,6 +862,53 @@ interface HardwareLeaseExecutor {
     fun readMemAvailableMb(): Long
 
     /**
+     * Total physical DRAM in MiB (`ActivityManager.MemoryInfo.totalMem` / `/proc/meminfo` `MemTotal`).
+     * Defaults to `0L` (`TIER_16GB_PLUS` fallback) for legacy unit-test fakes that do not simulate RAM tiers.
+     */
+    fun readTotalPhysicalRamMb(): Long = 0L
+
+    /**
+     * Returns `(swapTotalMb, swapFreeMb)` from `/proc/meminfo` (`swapFreeMb = -1L` when unavailable).
+     */
+    fun readSwapInfoMb(): Pair<Long, Long> = 0L to -1L
+
+    /** Returns `ActivityManager.MemoryInfo.lowMemory` when available. */
+    fun readLowMemoryFlag(): Boolean = false
+
+    /**
+     * Live combined memory snapshot (`totalMem` + `availMem` + `/proc/meminfo` `SwapFree`) used for
+     * RAM-tier-aware Vision, Voice, and Image Generation leasing (P0-3).
+     */
+    fun readLiveMemorySnapshot(): LiveMemorySnapshot {
+        val (swapTotal, swapFree) = readSwapInfoMb()
+        return LiveMemorySnapshot.fromMb(
+            memTotalMb = readTotalPhysicalRamMb(),
+            memAvailMb = readMemAvailableMb(),
+            swapTotalMb = swapTotal,
+            swapFreeMb = swapFree,
+            lowMemoryFlag = readLowMemoryFlag(),
+        )
+    }
+
+    /**
+     * Proactively shrinks `:engine` elastic DMA-BUF growth chunks / caches (`POST /v1/harmony/shrink`
+     * + `POST /api/trim`) BEFORE a `<= 12 GB` Vision ViT encode or 8 GB/12 GB Voice phase loads weights.
+     */
+    suspend fun shrinkEngineForLease(reason: String, targetReclaimMb: Long = 0L): Boolean = true
+
+    /**
+     * Requests `:engine` elastic regrow (`POST /v1/harmony/reclaim`) after a temporary lease ends.
+     * Invoked ONLY when [ElasticRegrowChurnGuard.canRegrow] permits regrow (never on HyperOS after shrink).
+     */
+    suspend fun reclaimEngineAfterLease(reason: String): Boolean = true
+
+    /**
+     * Releases native ASR/TTS `.q4aud` weight mappings (`0 MiB` idle voice RSS) during 8 GB sequential
+     * turn-taking before LLM generation runs.
+     */
+    suspend fun releaseVoiceWeightsForTurnTaking(reason: String) {}
+
+    /**
      * Timestamped thermal sample hook for [EarnedRecoveryThermalGate] freshness & monotonicity checks.
      */
     fun readThermalGateSample(nowMs: Long): ThermalGateSample {
@@ -964,11 +1027,19 @@ data class PipelineRunResult(
     val leaseHistory: List<HardwareLeaseState> = emptyList(),
     val executedStageIds: List<String> = emptyList(),
     val skippedStageIds: List<String> = emptyList(),
+    val imageCapabilityBlocked: Boolean = false,
+    val imageBlockReason: ImageCapabilityBlockReason = ImageCapabilityBlockReason.NONE,
+    val visionShrinkTriggeredCount: Int = 0,
 )
 
 /**
- * Unified Sequential-Agent Hardware-Lease Scheduler with fail-closed hardening:
+ * Unified Sequential-Agent Hardware-Lease Scheduler with fail-closed hardening & P0-3 RAM-tier leasing:
  * - Single exclusive hardware lease (`Mutex`) + `FAULT_RECONCILE` latch on uncertain teardown.
+ * - RAM-tier-aware leasing (`8 GB` / `12 GB` / `16 GB+`):
+ *   - Vision (`ViT`): automatic shrink-LLM-before-load on `<= 12 GB` (or live pressure on `16 GB+`).
+ *   - Voice (`ASR + TTS`): turn-taking sequential lease on `8 GB`, elastic shrink on `12 GB`, non-evicting `NONE` on healthy `16 GB+`.
+ *   - Image Generation (`~5.2 GiB`): exclusive LLM unload before `:image`, plus clean `< 10 GB` typed capability guard.
+ * - HyperOS / LMKD No-Regrow-Churn Guard ([ElasticRegrowChurnGuard]) blocking shrink→regrow→OOM oscillation.
  * - Non-refundable monotonic cross-stage execution budget (`120 s` Image+Critique+Retry, `180 s` Research+HTML).
  * - Asymmetric 5 s earned-recovery thermal hysteresis + post-suspend `/proc/meminfo` freshness re-check.
  * - Context-separated in-RAM Peak-EWMA + empirical `p90` stage ETA (`0` prompt PII, invalidates on error).
@@ -979,6 +1050,7 @@ class HardwareLeaseScheduler(
     private val clockNs: () -> Long = ::defaultMonotonicClockNs,
     val thermalGate: EarnedRecoveryThermalGate = EarnedRecoveryThermalGate(clockMs = { clockNs() / 1_000_000L }),
     val stageEtaEstimator: StageEtaEstimator = StageEtaEstimator(clockMs = { clockNs() / 1_000_000L }),
+    val regrowChurnGuard: ElasticRegrowChurnGuard = ElasticRegrowChurnGuard(clockMs = { clockNs() / 1_000_000L }),
 ) {
     private val leaseMutex = Mutex()
     private val runIdCounter = AtomicLong(0L)
@@ -1040,6 +1112,155 @@ class HardwareLeaseScheduler(
         }
     }
 
+    /**
+     * Evaluates local Image Generation (`~5.2 GiB` peak stage) capability on the current device
+     * physical RAM tier (`< 10 GB` blocked cleanly with typed reason & bilingual message).
+     */
+    fun checkImageGenerationCapability(): ImageCapabilityDecision =
+        DeviceMemoryTierPolicy.evaluateImageGenerationCapability(executor.readLiveMemorySnapshot())
+
+    /**
+     * Standalone P0-3 Vision (`27L ViT`) pre-load lease handoff for direct Chat multimodal turns:
+     * enforces shrink-LLM-before-load on `<= 12 GB` devices (and pressured `16 GB+` devices) before
+     * ViT maps `~458–520 MiB` of memory.
+     */
+    suspend fun prepareForVisionTurn(reason: String = "chat_vision_turn"): VisionLeaseResult {
+        val snapshot = executor.readLiveMemorySnapshot()
+        val policy = DeviceMemoryTierPolicy.resolveVisionLeasePolicy(snapshot)
+        if (policy == VisionLeasePolicy.SHRINK_LLM_BEFORE_LOAD) {
+            val nowMs = clockNs() / 1_000_000L
+            regrowChurnGuard.recordProactiveLeaseShrink(reason = reason, nowMs = nowMs)
+            val shrunk = runCatching {
+                executor.shrinkEngineForLease(
+                    reason = reason,
+                    targetReclaimMb = DeviceMemoryTierPolicy.VISION_VIT_ESTIMATED_RAM_MB,
+                )
+            }.getOrDefault(false)
+            return VisionLeaseResult(
+                policy = policy,
+                leaseRequirement = LeaseRequirement.SHRINK_LLM_BEFORE_LOAD,
+                ramTier = snapshot.ramTier,
+                shrunkEngineBeforeLoad = shrunk,
+                snapshot = snapshot,
+                reason = "${snapshot.ramTier.wire}:$reason",
+            )
+        }
+        return VisionLeaseResult(
+            policy = policy,
+            leaseRequirement = LeaseRequirement.ENGINE_RESIDENT,
+            ramTier = snapshot.ramTier,
+            shrunkEngineBeforeLoad = false,
+            snapshot = snapshot,
+            reason = "16gb_co_resident",
+        )
+    }
+
+    /**
+     * Completes a Vision (`ViT`) turn, triggering elastic regrow ONLY if the turn previously shrank
+     * the LLM AND [regrowChurnGuard] confirms regrow is safe (never regrows on Xiaomi HyperOS or
+     * during an active LMKD pressure cooldown!).
+     */
+    suspend fun completeVisionTurn(
+        leaseResult: VisionLeaseResult,
+        reason: String = "chat_vision_post_encode",
+    ): Boolean {
+        if (!leaseResult.shrunkEngineBeforeLoad) return false
+        val fresh = executor.readLiveMemorySnapshot()
+        val decision = regrowChurnGuard.canRegrow(
+            nowMs = clockNs() / 1_000_000L,
+            memAvailMb = fresh.effectiveAvailMb,
+            swapTotalMb = fresh.swapTotalMb,
+            swapFreeMb = fresh.swapFreeMb,
+            ramTier = fresh.ramTier,
+        )
+        if (!decision.allowed) return false
+        return runCatching { executor.reclaimEngineAfterLease(reason) }.getOrDefault(false)
+    }
+
+    /**
+     * P0-3 RAM-tier-aware Voice lease coordination:
+     * - `8 GB`: enforces strict turn-taking sequential lease (shrink LLM -> load ONLY ASR or ONLY TTS ->
+     *   unload voice weights before LLM turn so Voice never collides with full LLM RSS!).
+     * - `12 GB`: shrinks LLM growth chunks before Voice opens while allowing elastic coexistence.
+     * - `16 GB+` (healthy): keeps `LeaseRequirement.NONE` (`GAP-A02`), escalating automatically under live pressure.
+     */
+    suspend fun prepareForVoicePhase(
+        phase: VoiceTurnPhase,
+        threads: Int = 0,
+    ): VoiceLeaseDecision {
+        val snapshot = executor.readLiveMemorySnapshot()
+        val decision = DeviceMemoryTierPolicy.resolveVoiceLeaseDecision(snapshot, phase)
+        val nowMs = clockNs() / 1_000_000L
+        if (decision.unloadVoiceBeforeLlm) {
+            runCatching { executor.releaseVoiceWeightsForTurnTaking(decision.reason) }
+        }
+        if (decision.shrinkLlmBeforeLoad) {
+            regrowChurnGuard.recordProactiveLeaseShrink(reason = decision.reason, nowMs = nowMs)
+            runCatching {
+                executor.shrinkEngineForLease(
+                    reason = decision.reason,
+                    targetReclaimMb = decision.targetReclaimMb,
+                )
+            }
+        }
+        val voiceActive = phase == VoiceTurnPhase.ASR_LISTENING || phase == VoiceTurnPhase.TTS_SPEAKING
+        recordCpuVoiceSessionActive(
+            active = voiceActive,
+            threads = if (voiceActive) threads.coerceAtLeast(1) else 0,
+            clockMs = nowMs,
+            memTotalMb = snapshot.memTotalMb,
+            memAvailMb = snapshot.effectiveAvailMb,
+            swapTotalMb = snapshot.swapTotalMb,
+            swapFreeMb = snapshot.swapFreeMb,
+            voicePhase = phase,
+        )
+        return decision
+    }
+
+    /**
+     * Completes a Voice phase: unconditionally releases voice weights on 8 GB turn-taking (or IDLE),
+     * and optionally requests elastic regrow on `>= 12 GB` ONLY when [regrowChurnGuard] permits.
+     */
+    suspend fun completeVoicePhase(decision: VoiceLeaseDecision): Boolean {
+        val nowMs = clockNs() / 1_000_000L
+        if (decision.releaseVoiceAfterPhase || decision.phase == VoiceTurnPhase.IDLE) {
+            runCatching { executor.releaseVoiceWeightsForTurnTaking("complete_${decision.phase.wire}") }
+            recordCpuVoiceSessionActive(
+                active = false,
+                threads = 0,
+                clockMs = nowMs,
+                voicePhase = VoiceTurnPhase.IDLE,
+            )
+        }
+        if (!decision.shrinkLlmBeforeLoad) return false
+        val fresh = executor.readLiveMemorySnapshot()
+        val canRegrow = regrowChurnGuard.canRegrow(
+            nowMs = nowMs,
+            memAvailMb = fresh.effectiveAvailMb,
+            swapTotalMb = fresh.swapTotalMb,
+            swapFreeMb = fresh.swapFreeMb,
+            ramTier = fresh.ramTier,
+        )
+        if (!canRegrow.allowed) return false
+        return runCatching { executor.reclaimEngineAfterLease("voice_phase_complete") }.getOrDefault(false)
+    }
+
+    /**
+     * Handles an Android LMKD / `onTrimMemory` / `MemAvailable` / `SwapFree` pressure shrink,
+     * engaging [regrowChurnGuard] (session lock on Xiaomi HyperOS or cooldown on standard OEMs)
+     * and forwarding the shrink cleanly to `:engine`.
+     */
+    suspend fun onMemoryPressureShrink(
+        reason: String,
+        targetReclaimMb: Long = 0L,
+    ): Boolean {
+        val nowMs = clockNs() / 1_000_000L
+        regrowChurnGuard.recordPressureShrink(reason = reason, nowMs = nowMs)
+        return runCatching {
+            executor.shrinkEngineForLease(reason = reason, targetReclaimMb = targetReclaimMb)
+        }.getOrDefault(false)
+    }
+
     suspend fun run(
         stages: List<AgentStage>,
         blackboard: PipelineBlackboard,
@@ -1081,6 +1302,9 @@ class HardwareLeaseScheduler(
         var abortedPhase: ImageGenPhase? = null
         var errorMessage = ""
         var activeStageEtaKey: StageEtaKey? = null
+        var imageCapabilityBlocked = false
+        var imageBlockReason = ImageCapabilityBlockReason.NONE
+        var visionShrinkTriggeredCount = 0
 
         fun publishSteps() {
             onStepsUpdated(steps.toList())
@@ -1259,28 +1483,109 @@ class HardwareLeaseScheduler(
                             } else {
                                 engineSuspended = false
                                 leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
+                                val visionLease = if (stage.requiresVision) {
+                                    prepareForVisionTurn("stage:${stage.stageId}").also {
+                                        if (it.shrunkEngineBeforeLoad) visionShrinkTriggeredCount++
+                                    }
+                                } else {
+                                    null
+                                }
+                                try {
+                                    val msgs = stage.buildMessages(blackboard)
+                                    val out = withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
+                                        executor.runLlmStage(stage, msgs, blackboard)
+                                    }
+                                    stage.onComplete(blackboard, out)
+                                } finally {
+                                    if (visionLease != null) {
+                                        withContext(NonCancellable) {
+                                            completeVisionTurn(visionLease, "stage_done:${stage.stageId}")
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val visionLease = if (stage.requiresVision) {
+                                prepareForVisionTurn("stage:${stage.stageId}").also {
+                                    if (it.shrunkEngineBeforeLoad) visionShrinkTriggeredCount++
+                                }
+                            } else {
+                                null
+                            }
+                            try {
                                 val msgs = stage.buildMessages(blackboard)
                                 val out = withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
                                     executor.runLlmStage(stage, msgs, blackboard)
                                 }
                                 stage.onComplete(blackboard, out)
+                            } finally {
+                                if (visionLease != null) {
+                                    withContext(NonCancellable) {
+                                        completeVisionTurn(visionLease, "stage_done:${stage.stageId}")
+                                    }
+                                }
                             }
-                        } else {
-                            val msgs = stage.buildMessages(blackboard)
-                            val out = withTimeout(budget.clampedStageTimeoutMs(stage.timeoutMs).coerceAtLeast(1L)) {
-                                executor.runLlmStage(stage, msgs, blackboard)
-                            }
-                            stage.onComplete(blackboard, out)
                         }
                     }
 
                     is AgentStage.ImageT2iStage -> {
-                        val jobs = stage.slotsProvider(blackboard).take(MAX_BATCHED_IMAGE_SLOTS)
-                        if (jobs.isEmpty()) {
-                            StageDirective.Continue
+                        val imgCap = checkImageGenerationCapability()
+                        if (!imgCap.supported) {
+                            imageCapabilityBlocked = true
+                            imageBlockReason = imgCap.reasonCode
+                            StageDirective.Abort(imgCap.localizedMessage(blackboard.isArabicUi), ImageGenPhase.FAILED)
                         } else {
+                            val jobs = stage.slotsProvider(blackboard).take(MAX_BATCHED_IMAGE_SLOTS)
+                            if (jobs.isEmpty()) {
+                                StageDirective.Continue
+                            } else {
+                                activeWorkerSuffix = IMAGE_WORKER_SUFFIX
+                                val jobKey = etaKeyFor(stage, blackboard, jobs.first())
+                                activeStageEtaKey = jobKey
+                                runExclusiveEphemeral(
+                                    stage = stage,
+                                    workerProcessSuffix = IMAGE_WORKER_SUFFIX,
+                                    isIncognito = blackboard.isIncognito,
+                                    alreadySuspended = engineSuspended,
+                                    markSuspended = { engineSuspended = it },
+                                    budget = budget,
+                                    onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
+                                ) { remTimeoutMs ->
+                                    val results = withTimeout(remTimeoutMs) {
+                                        executor.runEphemeralImageBatch(jobs, blackboard) { slotIdx, step, total, rgb, _, _ ->
+                                            val frac = ((slotIdx.toFloat() + (step.toFloat() / total.coerceAtLeast(1))) / jobs.size.coerceAtLeast(1))
+                                                .coerceIn(0.05f, 0.95f)
+                                            val curMs = clockNs() / 1_000_000L
+                                            val etaTxt = StageEtaEstimator.formatEtaLabel(
+                                                stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
+                                                isArabic = blackboard.isArabicUi,
+                                            )
+                                            val detail = if (etaTxt.isNotBlank()) "Step $step/$total · $etaTxt" else "Step $step/$total"
+                                            upsertStep(
+                                                stage = stage,
+                                                status = AgentStepStatus.RUNNING,
+                                                detail = detail,
+                                                progressFraction = frac,
+                                                previewBytes = rgb,
+                                            )
+                                        }
+                                    }
+                                    stage.onBatchComplete(blackboard, results)
+                                }
+                            }
+                        }
+                    }
+
+                    is AgentStage.ImageEditStage -> {
+                        val imgCap = checkImageGenerationCapability()
+                        if (!imgCap.supported) {
+                            imageCapabilityBlocked = true
+                            imageBlockReason = imgCap.reasonCode
+                            StageDirective.Abort(imgCap.localizedMessage(blackboard.isArabicUi), ImageGenPhase.FAILED)
+                        } else {
+                            val job = stage.jobProvider(blackboard)
                             activeWorkerSuffix = IMAGE_WORKER_SUFFIX
-                            val jobKey = etaKeyFor(stage, blackboard, jobs.first())
+                            val jobKey = etaKeyFor(stage, blackboard, job)
                             activeStageEtaKey = jobKey
                             runExclusiveEphemeral(
                                 stage = stage,
@@ -1292,9 +1597,8 @@ class HardwareLeaseScheduler(
                                 onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
                             ) { remTimeoutMs ->
                                 val results = withTimeout(remTimeoutMs) {
-                                    executor.runEphemeralImageBatch(jobs, blackboard) { slotIdx, step, total, rgb, _, _ ->
-                                        val frac = ((slotIdx.toFloat() + (step.toFloat() / total.coerceAtLeast(1))) / jobs.size.coerceAtLeast(1))
-                                            .coerceIn(0.05f, 0.95f)
+                                    executor.runEphemeralImageBatch(listOf(job), blackboard) { _, step, total, rgb, _, _ ->
+                                        val frac = (step.toFloat() / total.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
                                         val curMs = clockNs() / 1_000_000L
                                         val etaTxt = StageEtaEstimator.formatEtaLabel(
                                             stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
@@ -1310,46 +1614,10 @@ class HardwareLeaseScheduler(
                                         )
                                     }
                                 }
-                                stage.onBatchComplete(blackboard, results)
+                                val first = results.firstOrNull()
+                                    ?: ImageRenderSlotResult(job.slotId, success = false, errorMsg = "Empty edit result")
+                                stage.onEditComplete(blackboard, first)
                             }
-                        }
-                    }
-
-                    is AgentStage.ImageEditStage -> {
-                        val job = stage.jobProvider(blackboard)
-                        activeWorkerSuffix = IMAGE_WORKER_SUFFIX
-                        val jobKey = etaKeyFor(stage, blackboard, job)
-                        activeStageEtaKey = jobKey
-                        runExclusiveEphemeral(
-                            stage = stage,
-                            workerProcessSuffix = IMAGE_WORKER_SUFFIX,
-                            isIncognito = blackboard.isIncognito,
-                            alreadySuspended = engineSuspended,
-                            markSuspended = { engineSuspended = it },
-                            budget = budget,
-                            onError = { msg -> StageDirective.Abort(msg, ImageGenPhase.FAILED) },
-                        ) { remTimeoutMs ->
-                            val results = withTimeout(remTimeoutMs) {
-                                executor.runEphemeralImageBatch(listOf(job), blackboard) { _, step, total, rgb, _, _ ->
-                                    val frac = (step.toFloat() / total.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                                    val curMs = clockNs() / 1_000_000L
-                                    val etaTxt = StageEtaEstimator.formatEtaLabel(
-                                        stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
-                                        isArabic = blackboard.isArabicUi,
-                                    )
-                                    val detail = if (etaTxt.isNotBlank()) "Step $step/$total · $etaTxt" else "Step $step/$total"
-                                    upsertStep(
-                                        stage = stage,
-                                        status = AgentStepStatus.RUNNING,
-                                        detail = detail,
-                                        progressFraction = frac,
-                                        previewBytes = rgb,
-                                    )
-                                }
-                            }
-                            val first = results.firstOrNull()
-                                ?: ImageRenderSlotResult(job.slotId, success = false, errorMsg = "Empty edit result")
-                            stage.onEditComplete(blackboard, first)
                         }
                     }
 
@@ -1518,6 +1786,9 @@ class HardwareLeaseScheduler(
             leaseHistory = leaseMachine.history,
             executedStageIds = executedIds.toList(),
             skippedStageIds = skippedIds.toList(),
+            imageCapabilityBlocked = imageCapabilityBlocked,
+            imageBlockReason = imageBlockReason,
+            visionShrinkTriggeredCount = visionShrinkTriggeredCount,
         )
     }
 
@@ -1651,26 +1922,53 @@ class HardwareLeaseScheduler(
         val cpuVoiceLeaseSnapshot: StateFlow<CpuVoiceLeaseSnapshot> = _cpuVoiceLease.asStateFlow()
 
         /**
-         * Registers or releases a non-evicting CPU voice activity telemetry lease (`LeaseRequirement.NONE`)
-         * for `libharmony_audio_engine.so` (`Audar-TTS` / `Cohere ASR`). Never evicts Qwen4 NPU.
+         * Registers or releases CPU voice activity telemetry for `libharmony_audio_engine.so`
+         * (`Audar-TTS` / `Cohere ASR`) with RAM-tier-aware [LeaseRequirement]:
+         * - `16 GB+` healthy (or unspecified default `memTotalMb == 0L`): [LeaseRequirement.NONE] (`GAP-A02`).
+         * - `12 GB` (or pressured `16 GB+`): [LeaseRequirement.SHRINK_LLM_BEFORE_LOAD].
+         * - `8 GB`: [LeaseRequirement.TURN_TAKING_EXCLUSIVE].
          */
         fun recordCpuVoiceSessionActive(
             active: Boolean,
             threads: Int = 0,
             clockMs: Long = defaultMonotonicClockMs(),
+            memTotalMb: Long = 0L,
+            memAvailMb: Long = 0L,
+            swapTotalMb: Long = 0L,
+            swapFreeMb: Long = -1L,
+            voicePhase: VoiceTurnPhase = if (active) VoiceTurnPhase.ASR_LISTENING else VoiceTurnPhase.IDLE,
         ) {
             val safeThreads = if (active) threads.coerceIn(1, 8) else 0
+            val snap = LiveMemorySnapshot.fromMb(
+                memTotalMb = memTotalMb,
+                memAvailMb = memAvailMb,
+                swapTotalMb = swapTotalMb,
+                swapFreeMb = swapFreeMb,
+            )
+            val effectiveReq = if (!active) {
+                LeaseRequirement.NONE
+            } else {
+                when (DeviceMemoryTierPolicy.resolveVoiceLeasePolicy(snap)) {
+                    VoiceLeasePolicy.CO_RESIDENT_NONE -> LeaseRequirement.NONE
+                    VoiceLeasePolicy.ELASTIC_SHRINK_COEXIST -> LeaseRequirement.SHRINK_LLM_BEFORE_LOAD
+                    VoiceLeasePolicy.TURN_TAKING_SEQUENTIAL -> LeaseRequirement.TURN_TAKING_EXCLUSIVE
+                }
+            }
             _cpuVoiceLease.value = CpuVoiceLeaseSnapshot(
                 active = active,
                 threads = safeThreads,
-                leaseRequirement = LeaseRequirement.NONE,
+                leaseRequirement = effectiveReq,
                 updatedAtMs = clockMs,
+                ramTier = snap.ramTier,
+                voicePhase = if (active) voicePhase else VoiceTurnPhase.IDLE,
             )
         }
 
         private fun badgeFor(req: LeaseRequirement): String = when (req) {
             LeaseRequirement.NONE -> "CPU/Web"
             LeaseRequirement.ENGINE_RESIDENT -> "NPU · Qwen4"
+            LeaseRequirement.SHRINK_LLM_BEFORE_LOAD -> "Elastic NPU Shrink"
+            LeaseRequirement.TURN_TAKING_EXCLUSIVE -> "Turn-Taking Voice Lease"
             LeaseRequirement.EXCLUSIVE_EPHEMERAL -> "Exclusive NPU Lease"
         }
     }

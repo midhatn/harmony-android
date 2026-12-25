@@ -10,7 +10,11 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
+import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
+import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.models.InstalledAudioPacksStatus
@@ -263,6 +267,7 @@ class OfflineAudioOrchestrator(
     private val backend: HarmonyAudioBackend = NativeHarmonyAudioBackend,
     private val pcmPlayer: (ParsedWavPcm16, ByteArray) -> Boolean = { _, _ -> false },
     private val nThreads: Int = defaultAdaptiveAudioThreads(),
+    private val memTotalMbProvider: () -> Long = { 0L },
 ) {
     private val lock = Any()
     private var nativeHandle: Long = 0L
@@ -271,6 +276,16 @@ class OfflineAudioOrchestrator(
 
     val configuredThreads: Int
         get() = nThreads.coerceIn(1, 8)
+
+    /**
+     * `true` on 8 GB / sub-8 GB devices where ASR (`~281 MiB`) and TTS (`~752 MiB`) MUST NEVER
+     * be mapped simultaneously alongside Qwen4 (strict turn-taking single-component leasing).
+     */
+    val isTurnTakingSingleComponentMode: Boolean
+        get() {
+            val tier = DeviceMemoryTierPolicy.classifyRamTier(memTotalMbProvider())
+            return tier == DeviceRamTier.TIER_8GB || tier == DeviceRamTier.SUB_8GB
+        }
 
     fun inspectPacks(): InstalledAudioPacksStatus = AudioModelCatalog.inspectInstalledPacks(audioModelsDir)
 
@@ -284,19 +299,73 @@ class OfflineAudioOrchestrator(
      * Lazily opens/reuses the native audio session handle for installed ASR/TTS packs so
      * [FullDuplexVoiceSession] shares zero-duplicate native weights (returns `0L` if not yet staged;
      * `nativeVadStep(0L, ...)` still runs cleanly via static VAD state).
+     *
+     * On 8 GB devices ([isTurnTakingSingleComponentMode]), defaults to ASR-only unless TTS is
+     * explicitly requested via [getOrOpenTtsOnlySessionHandle] so ASR + TTS never co-reside.
      */
     fun getOrOpenSessionHandle(): Long {
         if (!backend.isAvailable) return 0L
         val packs = inspectPacks()
         val asrPath = packs.asrPackFile?.absolutePath.orEmpty()
-        val ttsPath = packs.ttsPackFile?.absolutePath.orEmpty()
+        val ttsPath = if (isTurnTakingSingleComponentMode && asrPath.isNotEmpty()) {
+            ""
+        } else {
+            packs.ttsPackFile?.absolutePath.orEmpty()
+        }
         if (asrPath.isEmpty() && ttsPath.isEmpty()) return 0L
         return synchronized(lock) {
-            ensureSessionLocked(asrPath, ttsPath)
+            ensureSessionLocked(asrPath, ttsPath, VoiceTurnPhase.ASR_LISTENING)
         }
     }
 
-    private fun ensureSessionLocked(asrPath: String, ttsPath: String): Long {
+    /**
+     * Opens an ASR-only native handle (`ttsPath = ""`) for 8 GB turn-taking listening/transcription,
+     * unloading any previously mapped TTS weights first.
+     */
+    fun getOrOpenAsrOnlySessionHandle(): Long {
+        if (!backend.isAvailable) return 0L
+        val asrPath = inspectPacks().asrPackFile?.absolutePath.orEmpty()
+        if (asrPath.isEmpty()) return 0L
+        return synchronized(lock) {
+            ensureSessionLocked(asrPath = asrPath, ttsPath = "", phase = VoiceTurnPhase.ASR_LISTENING)
+        }
+    }
+
+    /**
+     * Opens a TTS-only native handle (`asrPath = ""`) for 8 GB turn-taking speech synthesis,
+     * unloading any previously mapped ASR weights first.
+     */
+    fun getOrOpenTtsOnlySessionHandle(): Long {
+        if (!backend.isAvailable) return 0L
+        val ttsPath = inspectPacks().ttsPackFile?.absolutePath.orEmpty()
+        if (ttsPath.isEmpty()) return 0L
+        return synchronized(lock) {
+            ensureSessionLocked(asrPath = "", ttsPath = ttsPath, phase = VoiceTurnPhase.TTS_SPEAKING)
+        }
+    }
+
+    /**
+     * Phase-aware session handle resolver for [FullDuplexVoiceSession]:
+     * - On `>= 12 GB` devices: reuses the combined session handle cleanly.
+     * - On `8 GB` turn-taking devices: maps ONLY ASR during listening/transcribing, ONLY TTS during
+     *   speaking, and `0L` (zero voice weights) during pure LLM thinking / idle.
+     */
+    fun getOrOpenSessionHandleForPhase(phase: VoiceTurnPhase): Long {
+        if (!isTurnTakingSingleComponentMode) {
+            return getOrOpenSessionHandle()
+        }
+        return when (phase) {
+            VoiceTurnPhase.ASR_LISTENING -> getOrOpenAsrOnlySessionHandle()
+            VoiceTurnPhase.TTS_SPEAKING -> getOrOpenTtsOnlySessionHandle()
+            VoiceTurnPhase.LLM_THINKING, VoiceTurnPhase.IDLE -> 0L
+        }
+    }
+
+    private fun ensureSessionLocked(
+        asrPath: String,
+        ttsPath: String,
+        phase: VoiceTurnPhase = VoiceTurnPhase.ASR_LISTENING,
+    ): Long {
         if (!backend.isAvailable) return 0L
         if (nativeHandle != 0L && loadedAsrPath == asrPath && loadedTtsPath == ttsPath) {
             return nativeHandle
@@ -315,7 +384,12 @@ class OfflineAudioOrchestrator(
             nativeHandle = opened
             loadedAsrPath = asrPath
             loadedTtsPath = ttsPath
-            HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = true, threads = effectiveThreads)
+            HardwareLeaseScheduler.recordCpuVoiceSessionActive(
+                active = true,
+                threads = effectiveThreads,
+                memTotalMb = memTotalMbProvider(),
+                voicePhase = phase,
+            )
         }
         return opened
     }
@@ -369,7 +443,8 @@ class OfflineAudioOrchestrator(
                 error = "Offline audio engine (${HarmonyAudioNative.NATIVE_LIB_NAME}) is not bundled in this build.",
             )
         }
-        val ttsPath = packs.ttsPackFile?.absolutePath.orEmpty()
+        val turnTaking = isTurnTakingSingleComponentMode
+        val ttsPath = if (turnTaking) "" else packs.ttsPackFile?.absolutePath.orEmpty()
         val langHint = buildDurationAwareLangHint(
             explicitLangHint = explicitLangHint,
             isArabicUi = isArabicUi,
@@ -394,7 +469,7 @@ class OfflineAudioOrchestrator(
         }
         val rawJson = try {
             synchronized(lock) {
-                val handle = ensureSessionLocked(asrFile.absolutePath, ttsPath)
+                val handle = ensureSessionLocked(asrFile.absolutePath, ttsPath, VoiceTurnPhase.ASR_LISTENING)
                 if (handle == 0L) {
                     return ImportedAudioNoteResult(
                         ok = false,
@@ -407,7 +482,7 @@ class OfflineAudioOrchestrator(
             }
         } finally {
             transcodedTempWav?.let { runCatching { it.delete() } }
-            if (releaseAfterTranscribe) {
+            if (releaseAfterTranscribe || turnTaking) {
                 releaseNativeSession()
             }
         }
@@ -479,9 +554,10 @@ class OfflineAudioOrchestrator(
 
         scratchDir.mkdirs()
         val outWav = File(scratchDir, "neural_tts_${UUID.randomUUID().toString().take(8)}.wav")
-        val asrPath = packs.asrPackFile?.absolutePath.orEmpty()
+        val turnTaking = isTurnTakingSingleComponentMode
+        val asrPath = if (turnTaking) "" else packs.asrPackFile?.absolutePath.orEmpty()
         val rc = synchronized(lock) {
-            val handle = ensureSessionLocked(asrPath, ttsFile.absolutePath)
+            val handle = ensureSessionLocked(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING)
             if (handle == 0L) {
                 HarmonyAudioNative.RC_INVALID_HANDLE
             } else {
@@ -493,6 +569,11 @@ class OfflineAudioOrchestrator(
                     speed = HarmonyPreferences.clampSpeechRate(speed),
                 )
             }
+        }
+        if (turnTaking) {
+            // Release 752 MiB TTS weights immediately after synthesizing WAV on 8 GB turn-taking devices
+            // without tripping AudioTrack playback cancellation!
+            releaseNativeWeightsOnly()
         }
         if (rc != HarmonyAudioNative.RC_OK || !outWav.isFile) {
             runCatching { outWav.delete() }
@@ -545,13 +626,7 @@ class OfflineAudioOrchestrator(
         )
     }
 
-    /**
-     * Immediately releases the native audio session (`nativeClose` -> `munmap` `.q4aud` weight files)
-     * so audio packs impose **0 MB RAM overhead** during normal `Qwen4-35B-A3B` text/code usage
-     * (critical on 12 GB phones). Idempotent and thread-safe.
-     */
-    fun releaseNativeSession() {
-        stopActivePlayback()
+    private fun releaseNativeWeightsOnly() {
         synchronized(lock) {
             if (nativeHandle != 0L) {
                 runCatching { backend.close(nativeHandle) }
@@ -561,6 +636,16 @@ class OfflineAudioOrchestrator(
             }
             HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = false, threads = 0)
         }
+    }
+
+    /**
+     * Immediately releases the native audio session (`nativeClose` -> `munmap` `.q4aud` weight files)
+     * so audio packs impose **0 MB RAM overhead** during normal `Qwen4-35B-A3B` text/code usage
+     * (critical on 12 GB phones). Idempotent and thread-safe.
+     */
+    fun releaseNativeSession() {
+        stopActivePlayback()
+        releaseNativeWeightsOnly()
     }
 
     fun close() {
@@ -1108,6 +1193,9 @@ class OfflineAudioOrchestrator(
 
         fun createDefault(context: Context): OfflineAudioOrchestrator {
             val appCtx = context.applicationContext
+            val cachedMemTotalMb = lazy(LazyThreadSafetyMode.PUBLICATION) {
+                runCatching { MemoryGuard.readPhysicalMemInfo(appCtx).memTotalMb }.getOrDefault(0L)
+            }
             return OfflineAudioOrchestrator(
                 audioModelsDir = AudioModelCatalog.audioModelsDir(appCtx),
                 scratchDir = File(appCtx.cacheDir, "offline_audio"),
@@ -1115,6 +1203,7 @@ class OfflineAudioOrchestrator(
                 pcmPlayer = { parsed, bytes ->
                     playPcm16ViaAudioTrack(parsed, bytes, startOffsetMs = 0L, speed = requestedPlaybackSpeed.get())
                 },
+                memTotalMbProvider = { cachedMemTotalMb.value },
             )
         }
     }

@@ -232,21 +232,26 @@ class FlagshipSocSupportV110UnitTest {
     }
 
     @Test
-    fun newFlagshipsWith8GbRamStrictlyBlockedAsInsufficientRam() {
+    fun newFlagshipsWith8GbRamUseAutomaticElasticCoreAndGateImageGenWhile6GbBlocks() {
         val socs = listOf("SM8975", "SM8950", "SM8835", "SM9050")
         for (soc in socs) {
             val profile = DspSkelExtractor.resolveSocProfile(soc)
-            val report = HardwareCompatibility.classify(gib(7.5), profile)
-            assertEquals("8 GB trim on $soc must block 35B download as INSUFFICIENT_RAM", HardwareCompatibilityTier.INSUFFICIENT_RAM, report.tier)
-            assertEquals("~8 GB", report.detectedRamGbLabel)
-            assertTrue(report.blocksOfficial35bDownload)
-            assertFalse(report.allowsDirectDownload)
-            assertFalse(report.requiresSlowCpuConfirmation)
+            val report8Gb = HardwareCompatibility.classify(gib(7.5), profile)
+            assertEquals("8 GB trim on $soc must allow automatic elastic Core AI", HardwareCompatibilityTier.TIER1_READY, report8Gb.tier)
+            assertEquals("~8 GB", report8Gb.detectedRamGbLabel)
+            assertTrue(report8Gb.allowsDirectDownload)
+            assertTrue(report8Gb.usesAutomatic8GbElasticProfile)
+            assertFalse(report8Gb.blocksOfficial35bDownload)
+            assertFalse("8 GB trim on $soc must gate local Image Gen (< 10 GB)", report8Gb.supportsImageGeneration)
+
+            val report6Gb = HardwareCompatibility.classify(gib(5.5), profile)
+            assertEquals("6 GB trim on $soc must block as INSUFFICIENT_RAM", HardwareCompatibilityTier.INSUFFICIENT_RAM, report6Gb.tier)
+            assertTrue(report6Gb.blocksOfficial35bDownload)
         }
     }
 
     @Test
-    fun exactTenThousandMibBoundaryAppliesToAllNewFlagships() {
+    fun exactRamFloorsApplyToAllNewFlagships() {
         val socs = listOf("SM8975", "SM8950", "SM8835", "SM9050")
         for (soc in socs) {
             val profile = DspSkelExtractor.resolveSocProfile(soc)
@@ -254,9 +259,14 @@ class FlagshipSocSupportV110UnitTest {
             assertEquals(HardwareCompatibilityTier.INSUFFICIENT_RAM, below.tier)
             assertTrue(below.blocksOfficial35bDownload)
 
-            val atFloor = HardwareCompatibility.classify(HardwareCompatibility.MIN_REQUIRED_RAM_BYTES, profile)
-            assertEquals(HardwareCompatibilityTier.TIER1_READY, atFloor.tier)
-            assertTrue(atFloor.allowsDirectDownload)
+            val atCoreFloor = HardwareCompatibility.classify(HardwareCompatibility.MIN_REQUIRED_RAM_BYTES, profile)
+            assertEquals(HardwareCompatibilityTier.TIER1_READY, atCoreFloor.tier)
+            assertTrue(atCoreFloor.allowsDirectDownload)
+            assertFalse(atCoreFloor.supportsImageGeneration)
+
+            val atImgFloor = HardwareCompatibility.classify(HardwareCompatibility.IMAGE_GEN_MIN_RAM_BYTES, profile)
+            assertEquals(HardwareCompatibilityTier.TIER1_READY, atImgFloor.tier)
+            assertTrue(atImgFloor.supportsImageGeneration)
         }
     }
 

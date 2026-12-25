@@ -306,6 +306,7 @@ data class PhysicalMemInfo(
     val memTotalMb: Long,
     val memAvailMb: Long,
     val swapTotalMb: Long,
+    val swapFreeMb: Long = -1L,
 )
 
 data class MemoryPreflightResult(
@@ -336,31 +337,39 @@ data class SelfHealDecision(
 
 object MemoryGuard {
     private const val MIN_OS_HEADROOM_MB = 1536L
-    private const val MIN_PHYSICAL_RAM_FOR_35B_MB = 9728L // 9.5 GiB physical DRAM floor (ignores OEM RAM Plus swap)
+    private const val MIN_8GB_OS_HEADROOM_MB = 640L
+    private const val MIN_PHYSICAL_RAM_FOR_35B_MB = 9728L // 9.5 GiB physical DRAM floor (legacy 12 GB+ mode)
+    private const val MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB = DeviceMemoryTierPolicy.EIGHT_GB_MIN_TOTAL_RAM_MB // 6.0 GiB (all real 8 GB phones)
+    private const val EIGHT_GB_DMA40_CAP_MB = DeviceMemoryTierPolicy.EIGHT_GB_DMA40_CAP_MB // <= 3.0 GiB elastic cap on 8 GB phones
+    private const val EIGHT_GB_MIN_WORKING_SET_MB = 1536L
     private const val TWELVE_GB_UPPER_MB = 13312L         // <= 13 GiB physical -> 12 GB phone tier
     private const val TWELVE_GB_DMA40_CAP_MB = 6656L      // <= 6.5 GiB reclaim-exempt cap on 12 GB phones
     const val MIN_SELF_HEAL_BUDGET_MB = 3072
+    const val MIN_SELF_HEAL_BUDGET_8GB_MB = 1536
     const val SELF_HEAL_STEP_DOWN_MB = 1024
 
     /**
      * Parses Linux `/proc/meminfo` text to extract true physical `MemTotal`, `MemAvailable`,
-     * and `SwapTotal` (explicitly isolating OEM virtual RAM / RAM Plus / Memory Extension).
+     * `SwapTotal`, and `SwapFree` (explicitly isolating OEM virtual RAM / ZRAM exhaustion).
      */
     fun parseProcMemInfo(raw: String): PhysicalMemInfo {
         var totalKb = 0L
         var availKb = 0L
-        var swapKb = 0L
+        var swapTotalKb = 0L
+        var swapFreeKb = -1L
         for (line in raw.lineSequence()) {
             when {
                 line.startsWith("MemTotal:") -> totalKb = extractKb(line)
                 line.startsWith("MemAvailable:") -> availKb = extractKb(line)
-                line.startsWith("SwapTotal:") -> swapKb = extractKb(line)
+                line.startsWith("SwapTotal:") -> swapTotalKb = extractKb(line)
+                line.startsWith("SwapFree:") -> swapFreeKb = extractKb(line)
             }
         }
         return PhysicalMemInfo(
             memTotalMb = totalKb / 1024L,
             memAvailMb = availKb / 1024L,
-            swapTotalMb = swapKb / 1024L,
+            swapTotalMb = swapTotalKb / 1024L,
+            swapFreeMb = if (swapFreeKb >= 0L) swapFreeKb / 1024L else -1L,
         )
     }
 
@@ -372,6 +381,11 @@ object MemoryGuard {
      * Evaluates whether loading a model trunk is safe strictly against **physical `MemTotal`**
      * and kernel `MemAvailable` — ignoring OEM virtual RAM (`SwapTotal`) which cannot back
      * reclaim-exempt `dma40` / `rpcmem` buffers.
+     *
+     * When [allow8GbElasticMode] is `true` (used by `HarmonyEngineService` for automatic 8 GB
+     * elastic chunk-paged execution), real 8 GB phones (`6.0 GiB .. < 9.5 GiB` physical DRAM)
+     * run automatically under a strict `<= 3.0 GiB` elastic budget cap, while `< 6.0 GiB` phones
+     * remain hard-blocked even with OEM RAM Plus swap.
      */
     fun evaluatePreflight(
         memAvailMb: Long,
@@ -379,6 +393,7 @@ object MemoryGuard {
         requestedBudgetMb: Int = 0,
         memTotalMb: Long = 0L,
         swapTotalMb: Long = 0L,
+        allow8GbElasticMode: Boolean = false,
     ): MemoryPreflightResult {
         if (memAvailMb <= 0L) {
             return MemoryPreflightResult(
@@ -393,30 +408,44 @@ object MemoryGuard {
         }
         val modelMb = (modelBytes + (1024L * 1024L - 1L)) / (1024L * 1024L)
         val isLarge35B = modelMb >= 4096L
+        val minPhysicalMb = if (allow8GbElasticMode) {
+            MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB
+        } else {
+            MIN_PHYSICAL_RAM_FOR_35B_MB
+        }
 
-        // Strict physical MemTotal guard (blocks < 9.5 GiB physical DRAM even if OEM RAM Plus adds +8 GB swap!)
-        if (isLarge35B && memTotalMb in 1L until MIN_PHYSICAL_RAM_FOR_35B_MB) {
+        // Strict physical MemTotal guard (ignores OEM RAM Plus swap!)
+        if (isLarge35B && memTotalMb in 1L until minPhysicalMb) {
             val swapNote = if (swapTotalMb >= 2048L) {
                 " (OEM Virtual RAM/Swap ${swapTotalMb / 1024} GB cannot back NPU DMA buffers.)"
             } else {
                 ""
             }
+            val requiredLabel = if (allow8GbElasticMode) ">= 6.0 GiB (8 GB device)" else ">= 9.5 GiB"
             return MemoryPreflightResult(
                 allowed = false,
                 memTotalMb = memTotalMb,
                 memAvailMb = memAvailMb,
                 swapTotalMb = swapTotalMb,
-                estimatedNeedMb = MIN_PHYSICAL_RAM_FOR_35B_MB,
+                estimatedNeedMb = minPhysicalMb,
                 recommendedRamBudgetMb = 0,
-                reason = "Physical RAM too low (${String.format("%.1f", memTotalMb / 1024.0)} GiB DRAM; >= 9.5 GiB required for Qwen4-35B).$swapNote Use Preview Demo or Custom HTTPS Endpoint mode.",
+                reason = "Physical RAM too low (${String.format("%.1f", memTotalMb / 1024.0)} GiB DRAM; $requiredLabel required for Qwen4-35B).$swapNote Use Preview Demo or Custom HTTPS Endpoint mode.",
             )
         }
 
-        val minWorkingSetMb = if (isLarge35B) 2560L else maxOf(512L, modelMb / 2L)
-        val safeAvailBudgetMb = (memAvailMb - MIN_OS_HEADROOM_MB).coerceAtLeast(0L)
+        val is8GbElasticTier = allow8GbElasticMode &&
+            memTotalMb in MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB until MIN_PHYSICAL_RAM_FOR_35B_MB
+        val osHeadroomMb = if (is8GbElasticTier) MIN_8GB_OS_HEADROOM_MB else MIN_OS_HEADROOM_MB
+        val minWorkingSetMb = when {
+            is8GbElasticTier -> EIGHT_GB_MIN_WORKING_SET_MB
+            isLarge35B -> 2560L
+            else -> maxOf(512L, modelMb / 2L)
+        }
+        val safeAvailBudgetMb = (memAvailMb - osHeadroomMb).coerceAtLeast(0L)
 
-        // Cap 12 GB physical phones strictly at <= 6.5 GiB reclaim-exempt dma40; unlock full budget on 16 GB+
+        // Cap 8 GB phones at <= 3.0 GiB elastic budget; 12 GB phones at <= 6.5 GiB; unlock full budget on 16 GB+
         val physicalTierCapMb = when {
+            is8GbElasticTier -> EIGHT_GB_DMA40_CAP_MB
             memTotalMb in MIN_PHYSICAL_RAM_FOR_35B_MB..TWELVE_GB_UPPER_MB -> TWELVE_GB_DMA40_CAP_MB
             else -> Long.MAX_VALUE
         }
@@ -433,20 +462,24 @@ object MemoryGuard {
                 memTotalMb = memTotalMb,
                 memAvailMb = memAvailMb,
                 swapTotalMb = swapTotalMb,
-                estimatedNeedMb = minWorkingSetMb + MIN_OS_HEADROOM_MB,
+                estimatedNeedMb = minWorkingSetMb + osHeadroomMb,
                 recommendedRamBudgetMb = 0,
                 reason = "Insufficient MemAvailable (${memAvailMb} MiB). Need at least " +
-                    "${minWorkingSetMb + MIN_OS_HEADROOM_MB} MiB to load safely without OS OOM.",
+                    "${minWorkingSetMb + osHeadroomMb} MiB to load safely without OS OOM.",
             )
         }
 
-        val tierTag = if (physicalTierCapMb == TWELVE_GB_DMA40_CAP_MB) " [12 GB tier cap <= 6.5 GiB]" else ""
+        val tierTag = when (physicalTierCapMb) {
+            EIGHT_GB_DMA40_CAP_MB -> " [8 GB elastic tier cap <= 3.0 GiB]"
+            TWELVE_GB_DMA40_CAP_MB -> " [12 GB tier cap <= 6.5 GiB]"
+            else -> ""
+        }
         return MemoryPreflightResult(
             allowed = true,
             memTotalMb = memTotalMb,
             memAvailMb = memAvailMb,
             swapTotalMb = swapTotalMb,
-            estimatedNeedMb = minWorkingSetMb + MIN_OS_HEADROOM_MB,
+            estimatedNeedMb = minWorkingSetMb + osHeadroomMb,
             recommendedRamBudgetMb = targetBudgetMb.toInt().coerceAtLeast(1024),
             reason = "OK (${memAvailMb} MiB free, budget ${targetBudgetMb} MiB$tierTag)",
         )
@@ -537,10 +570,50 @@ object MemoryGuard {
                 memTotalMb = mi.totalMem / (1024L * 1024L),
                 memAvailMb = mi.availMem / (1024L * 1024L),
                 swapTotalMb = 0L,
+                swapFreeMb = -1L,
             )
         } catch (_: Throwable) {
-            PhysicalMemInfo(0L, 0L, 0L)
+            PhysicalMemInfo(0L, 0L, 0L, -1L)
         }
+    }
+
+    /**
+     * Reads a live memory snapshot combining `ActivityManager.MemoryInfo` (`totalMem`, `availMem`,
+     * `lowMemory`) with Linux `/proc/meminfo` (`MemTotal`, `MemAvailable`, `SwapTotal`, `SwapFree`)
+     * for RAM-tier-aware leasing (8 GB / 12 GB / 16 GB+) and ZRAM exhaustion detection.
+     */
+    fun readLiveMemorySnapshot(context: Context): LiveMemorySnapshot {
+        val proc = try {
+            val file = File("/proc/meminfo")
+            if (file.canRead()) parseProcMemInfo(file.readText()) else PhysicalMemInfo(0L, 0L, 0L, -1L)
+        } catch (_: Throwable) {
+            PhysicalMemInfo(0L, 0L, 0L, -1L)
+        }
+        val mi = ActivityManager.MemoryInfo()
+        val hasAm = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                am.getMemoryInfo(mi)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        val totalBytes = when {
+            hasAm && mi.totalMem > 0L -> mi.totalMem
+            proc.memTotalMb > 0L -> proc.memTotalMb * 1024L * 1024L
+            else -> 0L
+        }
+        val amAvailBytes = if (hasAm && mi.availMem > 0L) mi.availMem else 0L
+        return LiveMemorySnapshot(
+            totalMemBytes = totalBytes,
+            availMemBytes = amAvailBytes,
+            procMemAvailMb = proc.memAvailMb,
+            swapTotalMb = proc.swapTotalMb,
+            swapFreeMb = proc.swapFreeMb,
+            lowMemoryFlag = hasAm && mi.lowMemory,
+        )
     }
 
     fun readMemAvailableMb(context: Context): Long = readPhysicalMemInfo(context).memAvailMb

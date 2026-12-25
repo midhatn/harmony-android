@@ -170,6 +170,14 @@ data class PrewarmResult(
         get() = httpCode == 200 || httpCode == 202 || silentSkip || cancelled
 }
 
+data class ElasticShrinkResult(
+    val ok: Boolean = false,
+    val action: String = "shrink",
+    val shrunk: Boolean = false,
+    val bytesReclaimed: Long = 0L,
+    val elapsedMs: Double = 0.0,
+)
+
 /**
  * Generalized OpenAI HTTP/SSE client speaking to Harmony `:engine` (`LOCAL_NPU`),
  * user-supplied HTTPS OpenAI servers (`CUSTOM_URL`), or zero-download interactive
@@ -241,6 +249,88 @@ class HarmonyApiClient {
             shortClient.newCall(req).execute().use { it.isSuccessful }
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    /**
+     * Triggers native `:engine` `POST /api/trim` (`moderate` | `ui_hidden` | `critical`) to flush
+     * reclaimable prefix/visual/engram caches immediately on Android memory pressure.
+     */
+    suspend fun trimEngineMemory(
+        port: Int,
+        apiKey: String = "",
+        level: String = "moderate",
+        baseUrlOverride: String? = null,
+    ): ElasticShrinkResult = withContext(Dispatchers.IO) {
+        val safeLevel = when (level.lowercase(Locale.ROOT)) {
+            "critical", "ui_hidden", "moderate" -> level.lowercase(Locale.ROOT)
+            else -> "moderate"
+        }
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        val body = JSONObject().put("level", safeLevel).toString()
+        try {
+            val req = Request.Builder()
+                .url("$root/api/trim")
+                .applyAuth(apiKey)
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+                parseElasticShrinkJson(resp.body?.string().orEmpty(), fallbackAction = "trim:$safeLevel")
+            }
+        } catch (_: Throwable) {
+            ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+        }
+    }
+
+    /**
+     * Triggers native `:engine` `POST /v1/harmony/shrink` (`q4_engine_elastic_shrink()`) to
+     * reclaim elastic expert-cache growth chunks / KV spill / visual cache cleanly before Vision/Voice
+     * or under Android LMKD pressure.
+     */
+    suspend fun shrinkEngineElastic(
+        port: Int,
+        apiKey: String = "",
+        baseUrlOverride: String? = null,
+    ): ElasticShrinkResult = withContext(Dispatchers.IO) {
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        try {
+            val req = Request.Builder()
+                .url("$root/v1/harmony/shrink")
+                .applyAuth(apiKey)
+                .post("""{"action":"shrink"}""".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "shrink")
+                parseElasticShrinkJson(resp.body?.string().orEmpty(), fallbackAction = "shrink")
+            }
+        } catch (_: Throwable) {
+            ElasticShrinkResult(ok = false, action = "shrink")
+        }
+    }
+
+    /**
+     * Triggers native `:engine` `POST /v1/harmony/reclaim` (`q4_engine_elastic_reclaim()`) to
+     * restore elastic buffers ONLY when permitted by `ElasticRegrowChurnGuard`.
+     */
+    suspend fun reclaimEngineElastic(
+        port: Int,
+        apiKey: String = "",
+        baseUrlOverride: String? = null,
+    ): ElasticShrinkResult = withContext(Dispatchers.IO) {
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        try {
+            val req = Request.Builder()
+                .url("$root/v1/harmony/reclaim")
+                .applyAuth(apiKey)
+                .post("""{"action":"reclaim"}""".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "reclaim")
+                parseElasticShrinkJson(resp.body?.string().orEmpty(), fallbackAction = "reclaim")
+            }
+        } catch (_: Throwable) {
+            ElasticShrinkResult(ok = false, action = "reclaim")
         }
     }
 
@@ -534,6 +624,22 @@ class HarmonyApiClient {
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun parseElasticShrinkJson(raw: String, fallbackAction: String = "shrink"): ElasticShrinkResult {
+            if (raw.isBlank()) return ElasticShrinkResult(ok = false, action = fallbackAction)
+            return try {
+                val obj = JSONObject(raw)
+                ElasticShrinkResult(
+                    ok = obj.optBoolean("ok", false),
+                    action = obj.optString("action", fallbackAction).ifBlank { fallbackAction },
+                    shrunk = obj.optBoolean("shrunk", false),
+                    bytesReclaimed = obj.optLong("bytes_reclaimed", 0L).coerceAtLeast(0L),
+                    elapsedMs = obj.optDouble("elapsed_ms", 0.0).coerceAtLeast(0.0),
+                )
+            } catch (_: Throwable) {
+                ElasticShrinkResult(ok = false, action = fallbackAction)
+            }
+        }
 
         fun buildChatRequestJson(
             model: String,

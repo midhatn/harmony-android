@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -30,6 +31,7 @@ import androidx.core.app.NotificationCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.ApiHubConfig
+import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
@@ -97,6 +99,9 @@ class HarmonyEngineService : Service() {
     private var activeBindHost: String = "127.0.0.1"
 
     @Volatile
+    private var activeApiKey: String = ""
+
+    @Volatile
     private var activeModelLabel: String = "Standby"
 
     @Volatile
@@ -121,12 +126,58 @@ class HarmonyEngineService : Service() {
         .writeTimeout(400, TimeUnit.MILLISECONDS)
         .build()
 
+    private val localTrimClient = HarmonyApiClient()
+
+    /**
+     * `:engine`-process-local memory pressure & HyperOS no-regrow-churn controller.
+     * Receives Android `Service.onTrimMemory(level)` callbacks and proactive `/proc/meminfo`
+     * (`MemAvailable` + `SwapFree`) monitor ticks even when the `:app` UI Activity is backgrounded.
+     */
+    private val serviceMemoryPressureController = MemoryPressureController(
+        scope = scope,
+        onExecuteElasticTrim = { level, reason ->
+            dispatchEngineMemoryTrimAsync(level, reason)
+        },
+    )
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
         registerThermalListener()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            serviceMemoryPressureController.onTrimMemory(level)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        serviceMemoryPressureController.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }
+
+    private fun dispatchEngineMemoryTrimAsync(level: ElasticTrimLevel, reason: String) {
+        if (attachedExternal || imageHandoffInProgress || !HarmonyNative.safeIsRunning()) return
+        val port = activePort
+        val key = activeApiKey
+        scope.launch {
+            recordProcessBreadcrumb("phase=TRIM;lvl=${level.wire};r=${reason.take(24)}")
+            val trimWire = when (level) {
+                ElasticTrimLevel.CRITICAL_RELEASE -> "critical"
+                ElasticTrimLevel.MODERATE_KV -> "moderate"
+                else -> "moderate"
+            }
+            if (level == ElasticTrimLevel.CRITICAL_RELEASE || level == ElasticTrimLevel.MODERATE_KV) {
+                localTrimClient.shrinkEngineElastic(port = port, apiKey = key)
+            }
+            localTrimClient.trimEngineMemory(port = port, apiKey = key, level = trimWire)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -167,6 +218,7 @@ class HarmonyEngineService : Service() {
                 lastStartConfig = cfg
                 activePort = cfg.port
                 activeBindHost = cfg.bindHost
+                activeApiKey = cfg.apiKey
                 activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
                 keepLoaded = cfg.keepEngineLoaded
                 apiHubKeepAwake = intent?.getBooleanExtra(EXTRA_API_HUB_KEEP_AWAKE, false) ?: false
@@ -247,9 +299,11 @@ class HarmonyEngineService : Service() {
                 return@launch
             }
 
-            // 5. Stage 2/4: Physical MemTotal + MemAvailable preflight (immune to OEM virtual RAM)
+            // 5. Stage 2/4: Physical MemTotal + MemAvailable preflight (immune to OEM virtual RAM;
+            // automatically enables 8 GB elastic tier cap <= 3.0 GiB without any extra user buttons!)
             recordProcessBreadcrumb("phase=PREFLIGHT")
             broadcastState(running = false, loadStage = "2/4 Mapping DMA-BUF…")
+            serviceMemoryPressureController.advanceEpoch()
             val memInfo = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
             val preflight = MemoryGuard.evaluatePreflight(
                 memAvailMb = memInfo.memAvailMb,
@@ -257,10 +311,18 @@ class HarmonyEngineService : Service() {
                 requestedBudgetMb = cfg.ramBudgetMb,
                 memTotalMb = memInfo.memTotalMb,
                 swapTotalMb = memInfo.swapTotalMb,
+                allow8GbElasticMode = true,
             )
             if (!preflight.allowed) {
                 failAndStop("Harmony RAM Guard", preflight.reason)
                 return@launch
+            }
+            val effectiveMaxContext = if (
+                DeviceMemoryTierPolicy.classifyRamTier(memInfo.memTotalMb) == DeviceRamTier.TIER_8GB
+            ) {
+                cfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
+            } else {
+                cfg.maxContext
             }
 
             // 6. Stage 3/4: Start native C11 Hexagon / ARM64 engine & loopback HTTP server
@@ -309,7 +371,7 @@ class HarmonyEngineService : Service() {
                 bindHost = cfg.bindHost,
                 port = cfg.port,
                 apiKey = cfg.apiKey,
-                maxContext = cfg.maxContext,
+                maxContext = effectiveMaxContext,
                 ramBudgetMb = preflight.recommendedRamBudgetMb,
                 enableShortlist = if (cfg.enableShortlist) 1 else 0,
                 moeTier2Mode = cfg.moeTier2Mode,
@@ -414,7 +476,9 @@ class HarmonyEngineService : Service() {
                         break
                     }
 
-                    val memMb = MemoryGuard.readMemAvailableMb(this@HarmonyEngineService)
+                    val liveMem = MemoryGuard.readLiveMemorySnapshot(this@HarmonyEngineService)
+                    val memMb = liveMem.effectiveAvailMb
+                    serviceMemoryPressureController.evaluateLiveSnapshot(liveMem)
                     val tpsSuffix = if (tel.lastWriteTps > 0.1) {
                         String.format(" • %.1f tok/s", tel.lastWriteTps)
                     } else {
@@ -610,6 +674,19 @@ class HarmonyEngineService : Service() {
 
         if (imageHandoffInProgress) {
             broadcastImageResult(jobId, success = false, outPngPath = "", errorMsg = "Another hardware-lease stage is already active")
+            return
+        }
+
+        // P0-3 < 10 GB capability guard: refuse `:image` (~5.2 GiB) cleanly BEFORE suspending `:engine`!
+        val initialMemSnap = MemoryGuard.readLiveMemorySnapshot(this)
+        val imgCapability = DeviceMemoryTierPolicy.evaluateImageGenerationCapability(initialMemSnap)
+        if (!imgCapability.supported && workerProcessSuffix == HardwareLeaseScheduler.IMAGE_WORKER_SUFFIX) {
+            broadcastImageResult(
+                jobId = jobId,
+                success = false,
+                outPngPath = "",
+                errorMsg = imgCapability.messageEn,
+            )
             return
         }
 
@@ -1358,7 +1435,12 @@ class HarmonyEngineService : Service() {
                 it.isNotBlank() && ModelRepository.isOverlayReady(File(it))
             }
             val clampedRamSlots = HarmonyPreferences.clampPrefixCacheRamSlots(cfg.prefixCacheRamSlots)
-            val ramSlotsVal = if (clampedRamSlots < 0) null else clampedRamSlots.toString()
+            val is8GbTier = DeviceMemoryTierPolicy.classifyRamTier(memTotalMb) == DeviceRamTier.TIER_8GB
+            val ramSlotsVal = when {
+                is8GbTier -> "0" // 8 GB tier: strictly disk-only prefix cache (0 MiB RAM prefix slots)
+                clampedRamSlots < 0 -> null
+                else -> clampedRamSlots.toString()
+            }
             val effTopK = HarmonyPreferences.resolveEffectiveMoeTopK(cfg.moeTopK, memTotalMb)
             val topKVal = if (effTopK > HarmonyPreferences.DEFAULT_MOE_TOP_K) effTopK.toString() else null
             val clampedGpuShare = HarmonyPreferences.clampPrefillGpuShare(cfg.prefillGpuShare)
@@ -1379,7 +1461,8 @@ class HarmonyEngineService : Service() {
             }
             val prefillModeVal = if (cfg.twoPassPrefillEnabled) "two-pass" else null
             val kSuperVal = if (cfg.twoPassPrefillEnabled) {
-                HarmonyPreferences.clampTwoPassKSuper(cfg.twoPassKSuper).toString()
+                val baseKSuper = HarmonyPreferences.clampTwoPassKSuper(cfg.twoPassKSuper)
+                (if (is8GbTier) minOf(baseKSuper, 512) else baseKSuper).toString()
             } else {
                 null
             }
