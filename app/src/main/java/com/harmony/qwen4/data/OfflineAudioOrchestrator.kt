@@ -1666,17 +1666,23 @@ class OfflineAudioOrchestrator(
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(channelMask)
                 .build()
+            val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
+            val needsRateChange = LowLatencyAudioTrackPolicy.requiresPlaybackRateChange(clampedSpeed)
             val track = LowLatencyAudioTrackPolicy.buildStreamingAudioTrack(
                 audioAttributes = attrs,
                 audioFormat = format,
                 bufferSizeInBytes = minBuf,
+                allowPlaybackRateChange = needsRateChange,
             ) ?: return false
-            val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
-            if (kotlin.math.abs(clampedSpeed - 1.0f) >= 0.02f) {
+            val rateApplied = if (needsRateChange) {
                 runCatching {
                     track.playbackParams = track.playbackParams.setSpeed(clampedSpeed)
-                }
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
             }
+            val effectiveSpeed = LowLatencyAudioTrackPolicy.resolveEffectivePlaybackSpeed(clampedSpeed, rateApplied)
             activeTrackRef.set(track)
             val frameBytes = (parsed.channels * (parsed.bitsPerSample / 8)).coerceAtLeast(2)
             val writeChunkBytes = minOf(
@@ -1707,7 +1713,7 @@ class OfflineAudioOrchestrator(
                 if (totalFrames > 0L) {
                     val initialHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFrames)
                     val remainingFrames = (totalFrames - initialHead).coerceAtLeast(0L)
-                    val maxDrainMs = (((remainingFrames * 1000L) / parsed.sampleRateHz.coerceAtLeast(8_000).toLong()) / clampedSpeed).toLong()
+                    val maxDrainMs = (((remainingFrames * 1000L) / parsed.sampleRateHz.coerceAtLeast(8_000).toLong()) / effectiveSpeed).toLong()
                         .coerceIn(40L, 4_000L) + 250L
                     val deadline = System.nanoTime() + maxDrainMs * 1_000_000L
                     while (!playbackCancelled.get() && activeTrackRef.get() === track && System.nanoTime() < deadline) {

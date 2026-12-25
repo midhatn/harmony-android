@@ -7,6 +7,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.database.sqlite.SQLiteStatement
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
@@ -433,14 +434,19 @@ class ChatHistoryStore(context: Context) :
         if (db.isReadOnly) {
             return runQueries()
         }
-        db.beginTransactionNonExclusive()
-        return try {
-            val window = runQueries()
-            db.setTransactionSuccessful()
-            window
-        } finally {
-            db.endTransaction()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            db.beginTransactionReadOnly()
+            return try {
+                val window = runQueries()
+                db.setTransactionSuccessful()
+                window
+            } finally {
+                db.endTransaction()
+            }
         }
+        // API 31-34 WAL mode: execute read queries directly on WAL's concurrent reader pool
+        // without calling beginTransactionNonExclusive() (BEGIN IMMEDIATE RESERVED write lock).
+        return runQueries()
     }
 
     fun countMessages(convId: String): Int {

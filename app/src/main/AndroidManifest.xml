@@ -17,13 +17,17 @@
         android:name="android.hardware.microphone"
         android:required="false" />
 
-    <!-- Android 11+ (API 30+) package visibility for zero-RECORD_AUDIO speech pack checks & RecognizerIntent -->
+    <!-- Android 11+ (API 30+) package visibility for zero-RECORD_AUDIO speech pack checks, RecognizerIntent, & home launcher verification -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
         </intent>
     </queries>
 

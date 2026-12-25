@@ -1367,7 +1367,11 @@ class HardwareLeaseScheduler(
                 if (budget.isExhausted()) {
                     budgetExhausted = true
                     abortedPhase = ImageGenPhase.FAILED
-                    errorMessage = "Execution budget exhausted (${totalBudgetMs / 1000L} s limit reached)"
+                    errorMessage = if (blackboard.isArabicUi) {
+                        "انتهت مهلة التنفيذ (\u2066${totalBudgetMs / 1000L}s\u2069)"
+                    } else {
+                        "Execution budget exhausted (${totalBudgetMs / 1000L} s limit reached)"
+                    }
                     leaseMachine.transitionTo(HardwareLeaseState.FAILED)
                     break
                 }
@@ -1392,7 +1396,11 @@ class HardwareLeaseScheduler(
                 if (thermalPolicy == ThermalRetryPolicy.DEFER_OVERHEATED || !gateDecision.allowHeavyStage) {
                     if (stage.optionalSkippable) {
                         skippedIds += stage.stageId
-                        upsertStep(stage, AgentStepStatus.DONE, detail = "Skipped (device warm)")
+                        upsertStep(
+                            stage,
+                            AgentStepStatus.DONE,
+                            detail = if (blackboard.isArabicUi) "تم التخطي (الجهاز دافئ)" else "Skipped (device warm)",
+                        )
                         continue
                     }
                     if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
@@ -1409,7 +1417,11 @@ class HardwareLeaseScheduler(
                     }
                 } else if (thermalPolicy == ThermalRetryPolicy.ALLOW_RENDER_NO_RETRY && stage.optionalSkippable) {
                     skippedIds += stage.stageId
-                    upsertStep(stage, AgentStepStatus.DONE, detail = "Skipped (thermal/battery guard)")
+                    upsertStep(
+                        stage,
+                        AgentStepStatus.DONE,
+                        detail = if (blackboard.isArabicUi) "تم التخطي (حماية الحرارة/البطارية)" else "Skipped (thermal/battery guard)",
+                    )
                     continue
                 }
 
@@ -1417,7 +1429,11 @@ class HardwareLeaseScheduler(
                 if (stageTimeoutMs <= 0L) {
                     budgetExhausted = true
                     abortedPhase = ImageGenPhase.FAILED
-                    errorMessage = "Execution budget exhausted (${totalBudgetMs / 1000L} s limit reached)"
+                    errorMessage = if (blackboard.isArabicUi) {
+                        "انتهت مهلة التنفيذ (\u2066${totalBudgetMs / 1000L}s\u2069)"
+                    } else {
+                        "Execution budget exhausted (${totalBudgetMs / 1000L} s limit reached)"
+                    }
                     upsertStep(stage, AgentStepStatus.FAILED, detail = errorMessage)
                     leaseMachine.transitionTo(HardwareLeaseState.FAILED)
                     break
@@ -1433,7 +1449,9 @@ class HardwareLeaseScheduler(
                 upsertStep(stage, AgentStepStatus.RUNNING, detail = initialEta, progressFraction = 0.05f)
                 executedIds += stage.stageId
 
-                val directive: StageDirective = when (stage) {
+                var stageTimedOutSkipped = false
+                val directive: StageDirective = try {
+                    when (stage) {
                     is AgentStage.NetworkCpuStage -> {
                         val lowMemSuspend = !executor.defersSuspendAndMemCheckToService &&
                             stage.suspendEngineIfLowMemMb > 0L &&
@@ -1596,7 +1614,12 @@ class HardwareLeaseScheduler(
                                                 stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
                                                 isArabic = blackboard.isArabicUi,
                                             )
-                                            val detail = if (etaTxt.isNotBlank()) "Step $step/$total · $etaTxt" else "Step $step/$total"
+                                            val stepPrefix = if (blackboard.isArabicUi) {
+                                                "خطوة \u2066$step/$total\u2069"
+                                            } else {
+                                                "Step $step/$total"
+                                            }
+                                            val detail = if (etaTxt.isNotBlank()) "$stepPrefix · $etaTxt" else stepPrefix
                                             upsertStep(
                                                 stage = stage,
                                                 status = AgentStepStatus.RUNNING,
@@ -1663,7 +1686,12 @@ class HardwareLeaseScheduler(
                                             stageEtaEstimator.estimateRemainingMs(jobKey, curMs - stageStartMs, curMs),
                                             isArabic = blackboard.isArabicUi,
                                         )
-                                        val detail = if (etaTxt.isNotBlank()) "Step $step/$total · $etaTxt" else "Step $step/$total"
+                                        val stepPrefix = if (blackboard.isArabicUi) {
+                                            "خطوة \u2066$step/$total\u2069"
+                                        } else {
+                                            "Step $step/$total"
+                                        }
+                                        val detail = if (etaTxt.isNotBlank()) "$stepPrefix · $etaTxt" else stepPrefix
                                         upsertStep(
                                             stage = stage,
                                             status = AgentStepStatus.RUNNING,
@@ -1705,11 +1733,36 @@ class HardwareLeaseScheduler(
                             stage.onResult(blackboard, res)
                         }
                     }
+                    }
+                } catch (te: TimeoutCancellationException) {
+                    if (stage.optionalSkippable && !activeCancelled.get() && !budget.isExhausted() && !leaseMachine.isFaultLatched) {
+                        activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
+                        skippedIds += stage.stageId
+                        upsertStep(
+                            stage,
+                            AgentStepStatus.DONE,
+                            detail = if (blackboard.isArabicUi) {
+                                "تم التخطي (انتهت المهلة)"
+                            } else {
+                                "Skipped (timed out — continuing)"
+                            },
+                            progressFraction = 1.0f,
+                        )
+                        stageTimedOutSkipped = true
+                        StageDirective.Continue
+                    } else {
+                        throw te
+                    }
                 }
+                if (stageTimedOutSkipped) continue
 
                 if (activeCancelled.get()) {
                     activeStageEtaKey?.let { stageEtaEstimator.recordFailureOrCancel(it) }
-                    upsertStep(stage, AgentStepStatus.FAILED, detail = "Cancelled")
+                    upsertStep(
+                        stage,
+                        AgentStepStatus.FAILED,
+                        detail = if (blackboard.isArabicUi) "تم الإلغاء" else "Cancelled",
+                    )
                     if (!leaseMachine.isFaultLatched) {
                         leaseMachine.transitionTo(HardwareLeaseState.CANCELLED)
                     }
@@ -1941,8 +1994,11 @@ class HardwareLeaseScheduler(
         return try {
             block(remTimeoutMs)
         } catch (te: TimeoutCancellationException) {
-            onError("Stage ${stage.stageId} timed out after ${(remTimeoutMs / 1000L).coerceAtLeast(1L)}s")
+            runCatching { executor.cancelActiveNativeWork(activeRunId.get()) }
+            val secs = (remTimeoutMs / 1000L).coerceAtLeast(1L)
+            onError("Stage ${stage.stageId} timed out after ${secs}s")
         } catch (ce: CancellationException) {
+            runCatching { executor.cancelActiveNativeWork(activeRunId.get()) }
             throw ce
         } catch (t: Throwable) {
             onError(t.message ?: "Ephemeral worker crashed unexpectedly")
@@ -2002,9 +2058,21 @@ class HardwareLeaseScheduler(
         const val EXTRA_IMAGE_ENABLE_GPU_VAE: String = "imageEnableGpuVae"
         const val EXTRA_IMAGE_PATH_A_STRICT: String = "imagePathAStrict"
         const val DEFAULT_IMAGE_PIPELINE_BUDGET_MS: Long = 120_000L
+        const val MING_IMAGE_STAGE_TIMEOUT_MS: Long = 300_000L
+        const val MING_IMAGE_PIPELINE_BUDGET_MS: Long = 360_000L
         const val DEFAULT_RESEARCH_ARTIFACT_BUDGET_MS: Long = 180_000L
         const val DEFAULT_RECONCILE_MIN_MEM_MB: Long = 2_048L
         const val DEFAULT_CUA_LOW_MEM_SUSPEND_MB: Long = 1_024L
+
+        /**
+         * Resolves pipeline budget cleanly: preserves `120 s` for fast 4-step packs while granting
+         * `360 s` for 8–12 step Ming-Image UFS-streaming renders on 12 GB phones so suspend +
+         * render_initial never prematurely times out at ~103 s.
+         */
+        fun recommendedImagePipelineBudgetMs(
+            steps: Int,
+            @Suppress("UNUSED_PARAMETER") memTotalMb: Long = 0L,
+        ): Long = if (steps >= 8) MING_IMAGE_PIPELINE_BUDGET_MS else DEFAULT_IMAGE_PIPELINE_BUDGET_MS
 
         private val _cpuVoiceLease = MutableStateFlow(CpuVoiceLeaseSnapshot())
         val cpuVoiceLeaseSnapshot: StateFlow<CpuVoiceLeaseSnapshot> = _cpuVoiceLease.asStateFlow()

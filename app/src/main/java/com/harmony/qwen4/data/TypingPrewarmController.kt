@@ -2,6 +2,7 @@
 package com.harmony.qwen4.data
 
 import android.os.PowerManager
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -121,7 +122,7 @@ class TypingStartPrefixPrewarmer(
     private val scope: CoroutineScope,
     val debounceMs: Long = TypingStartPrefixPrewarmPolicy.DEFAULT_DEBOUNCE_MS,
     val minIntervalMs: Long = TypingStartPrefixPrewarmPolicy.DEFAULT_RATE_LIMIT_MS,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = { monotonicClockMs() },
     private val dispatch: suspend (TypingPrewarmSnapshot) -> PrewarmResult,
     private val onResult: (PrewarmResult) -> Unit = {},
 ) {
@@ -224,6 +225,13 @@ class TypingStartPrefixPrewarmer(
             prev
         }
         toCancel?.cancel()
+    }
+
+    companion object {
+        internal fun monotonicClockMs(): Long {
+            val rt = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+            return if (rt > 0L) rt else System.nanoTime() / 1_000_000L
+        }
     }
 }
 

@@ -3,6 +3,8 @@ package com.harmony.qwen4.mcp
 
 import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.quran.QuranMetadataCatalog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1584,10 +1586,40 @@ class McpLocalServerHandler(
 
         fun extractHostFromHostHeader(hostHeader: String): String {
             val clean = hostHeader.trim()
-            if (clean.startsWith("[")) {
-                return clean.substringAfter("[").substringBefore("]").lowercase(Locale.ROOT)
+            if (clean.isEmpty()) return ""
+            for (ch in clean) {
+                if (ch.isWhitespace() || ch.code < 0x21 || ch.code > 0x7E) return ""
+                if (ch == '@' || ch == '/' || ch == '\\' || ch == '?' || ch == '#') return ""
             }
-            return clean.substringBefore(':').lowercase(Locale.ROOT)
+            if (clean.startsWith("[")) {
+                val closeIdx = clean.indexOf(']')
+                if (closeIdx <= 1) return ""
+                val hostPart = clean.substring(1, closeIdx).lowercase(Locale.ROOT)
+                val suffix = clean.substring(closeIdx + 1)
+                if (suffix.isNotEmpty()) {
+                    if (!suffix.startsWith(":")) return ""
+                    val portStr = suffix.substring(1)
+                    if (!isValidHostHeaderPort(portStr)) return ""
+                }
+                return hostPart
+            }
+            if (clean.contains(']')) return ""
+            val colonIdx = clean.indexOf(':')
+            if (colonIdx >= 0) {
+                if (clean.indexOf(':', colonIdx + 1) >= 0) return ""
+                val hostPart = clean.substring(0, colonIdx).lowercase(Locale.ROOT)
+                val portStr = clean.substring(colonIdx + 1)
+                if (hostPart.isEmpty() || !isValidHostHeaderPort(portStr)) return ""
+                return hostPart
+            }
+            return clean.lowercase(Locale.ROOT)
+        }
+
+        private fun isValidHostHeaderPort(portStr: String): Boolean {
+            if (portStr.isEmpty() || portStr.length > 5) return false
+            if (!portStr.all { it in '0'..'9' }) return false
+            val num = portStr.toIntOrNull() ?: return false
+            return num in 1..65535
         }
 
         fun isAllowedHostHeader(hostHeader: String, allowPrivateLan: Boolean): Boolean {
@@ -1635,6 +1667,11 @@ class McpLocalHttpServer(
     val isRunning: Boolean
         get() = synchronized(lock) { serverSocket?.let { !it.isClosed } == true }
 
+    val isLanBound: Boolean
+        get() = synchronized(lock) {
+            serverSocket?.let { !it.isClosed } == true && !isLoopbackBindHost(boundHost)
+        }
+
     fun start(
         bindHost: String = "127.0.0.1",
         port: Int = ApiHubConfig.DEFAULT_MCP_PORT,
@@ -1642,7 +1679,7 @@ class McpLocalHttpServer(
     ): Int = synchronized(lock) {
         stopLocked()
         val cleanHost = bindHost.trim().ifBlank { "127.0.0.1" }
-        val isLoopback = cleanHost == "127.0.0.1" || cleanHost == "localhost"
+        val isLoopback = isLoopbackBindHost(cleanHost)
         if (!isLoopback && !ApiHubConfig.isValidLanBearerToken(requireValidLanToken)) {
             throw IllegalStateException("LAN MCP server requires a valid >= 24-char Bearer token.")
         }
@@ -1655,7 +1692,8 @@ class McpLocalHttpServer(
         boundHost = cleanHost
         boundPort = ss.localPort
 
-        val srvScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val connExHandler = CoroutineExceptionHandler { _, _ -> }
+        val srvScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + connExHandler)
         scope = srvScope
         acceptJob = srvScope.launch {
             while (isActive && !ss.isClosed) {
@@ -1686,6 +1724,11 @@ class McpLocalHttpServer(
                 srvScope.launch {
                     try {
                         handleConnection(client)
+                    } catch (ce: CancellationException) {
+                        runCatching { client.close() }
+                        throw ce
+                    } catch (_: Throwable) {
+                        runCatching { client.close() }
                     } finally {
                         connectionSemaphore.release()
                     }
@@ -1800,15 +1843,26 @@ class McpLocalHttpServer(
                 headers[k] = v
                 headerCount++
             }
-            if (!sawHeaderTerminator && headerCount >= MAX_HEADERS) {
-                writeHttpResponse(
-                    output,
-                    McpHttpResponse(
-                        431,
-                        "Request Header Fields Too Large",
-                        bodyBytes = JSONObject().put("error", "Too many HTTP headers (max $MAX_HEADERS)").toString().toByteArray(Charsets.UTF_8),
-                    ),
-                )
+            if (!sawHeaderTerminator) {
+                if (headerCount >= MAX_HEADERS) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            431,
+                            "Request Header Fields Too Large",
+                            bodyBytes = JSONObject().put("error", "Too many HTTP headers (max $MAX_HEADERS)").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                } else {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            400,
+                            "Bad Request",
+                            bodyBytes = JSONObject().put("error", "Incomplete HTTP headers before EOF").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                }
                 return
             }
 
@@ -1823,9 +1877,20 @@ class McpLocalHttpServer(
             val contentLengthEntry = headers.entries
                 .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
 
-            val transferEncoding = transferEncodingEntry?.value.orEmpty().lowercase(Locale.ROOT)
+            val transferEncoding = transferEncodingEntry?.value?.trim().orEmpty().lowercase(Locale.ROOT)
+            if (transferEncodingEntry != null && transferEncoding != "chunked") {
+                writeHttpResponse(
+                    output,
+                    McpHttpResponse(
+                        501,
+                        "Not Implemented",
+                        bodyBytes = JSONObject().put("error", "Unsupported Transfer-Encoding '$transferEncoding'").toString().toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                return
+            }
 
-            val bodyBytes = if (transferEncoding.contains("chunked")) {
+            val bodyBytes = if (transferEncoding == "chunked") {
                 try {
                     readChunkedBody(input, MAX_REQUEST_BODY_BYTES)
                 } catch (e: ChunkPayloadTooLargeException) {
@@ -1992,6 +2057,11 @@ class McpLocalHttpServer(
         private const val MAX_TOTAL_HEADER_BYTES = 32_768
         private const val STREAM_BUFFER_BYTES = 8192
         private const val MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB max (supports base64 OCR images)
+
+        fun isLoopbackBindHost(host: String): Boolean {
+            val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+            return h == "127.0.0.1" || h == "localhost" || h == "::1"
+        }
         private val SINGLE_VALUE_HTTP_HEADERS = setOf(
             "host",
             "origin",

@@ -252,38 +252,151 @@ data class TaskCapabilityEnvelope(
         private val URL_RE = Regex("https?://[^\\s\"'<>\\])]+", RegexOption.IGNORE_CASE)
         private val HANDLE_RE = Regex("(?<![A-Za-z0-9._-])@([a-zA-Z][a-zA-Z0-9_-]{0,19})\\b")
         private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+        private val NUMERIC_IPV4_LABEL_RE = Regex("^(?:0[xX][0-9a-fA-F]+|\\d+)$")
         private val INTEGER_HOST_RE = Regex("^\\d+$")
 
         /**
-         * Rejects loopback, link-local, RFC1918 private LAN, and IPv6 ULA/loopback targets so
-         * WebView CUA cannot pivot into `127.0.0.1` (`Qwen4` local API) or internal LAN services.
+         * Rejects loopback, link-local, RFC1918 private LAN, octal/hex/shorthand IPv4, multicast,
+         * and non-canonical / IPv4-mapped IPv6 targets so WebView CUA cannot pivot into `127.0.0.1`
+         * (`Qwen4` local API) or internal LAN services.
          */
         fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
             val h = rawHost.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]").trimEnd('.')
             if (h.isEmpty()) return true
             if (h == "localhost" || h.endsWith(".localhost") || h == "ip6-localhost" || h == "0.0.0.0") return true
             if (INTEGER_HOST_RE.matches(h) || h.startsWith("0x")) return true
+
+            // Reject non-canonical IPv4 literals (octal 0177.0.0.1, hex 0x7f.0.0.1, shorthand 127.1 / 10.1)
+            val labels = h.split('.')
+            if (!h.contains(':') && labels.size in 1..4 && labels.all { NUMERIC_IPV4_LABEL_RE.matches(it) }) {
+                if (labels.size != 4) return true
+                if (labels.any { it.startsWith("0x") || (it.length > 1 && it.startsWith("0")) }) return true
+            }
+
             val m = IPV4_RE.matchEntire(h)
             if (m != null) {
                 val a = m.groupValues[1].toIntOrNull() ?: return true
                 val b = m.groupValues[2].toIntOrNull() ?: return true
                 val c = m.groupValues[3].toIntOrNull() ?: return true
                 val d = m.groupValues[4].toIntOrNull() ?: return true
-                if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
-                return a == 0 ||
-                    a == 10 ||
-                    a == 127 ||
-                    (a == 169 && b == 254) ||
-                    (a == 172 && b in 16..31) ||
-                    (a == 192 && b == 168) ||
-                    (a == 100 && b in 64..127)
+                return isPrivateOrReservedIpv4Octets(a, b, c, d)
             }
             if (h.contains(':')) {
                 val cleanV6 = h.substringBefore('%')
-                if (cleanV6 == "::1" || cleanV6 == "::" || cleanV6 == "0:0:0:0:0:0:0:1") return true
-                if (cleanV6.startsWith("fc") || cleanV6.startsWith("fd") || cleanV6.startsWith("fe80") || cleanV6.startsWith("::ffff:")) {
-                    return true
+                val bytes = parseIpv6ToBytes(cleanV6) ?: return true // fail closed on unparseable IPv6
+                return isPrivateOrReservedIpv6Bytes(bytes)
+            }
+            return false
+        }
+
+        private fun isPrivateOrReservedIpv4Octets(a: Int, b: Int, c: Int, d: Int): Boolean {
+            if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
+            return a == 0 ||
+                a == 10 ||
+                a == 127 ||
+                (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                (a == 100 && b in 64..127) ||
+                a >= 224 // multicast (224.0.0.0/4) & reserved (240.0.0.0/4)
+        }
+
+        private fun parseIpv6ToBytes(rawV6: String): ByteArray? {
+            if (rawV6.isEmpty()) return null
+            val dblIdx = rawV6.indexOf("::")
+            if (dblIdx >= 0 && rawV6.indexOf("::", dblIdx + 2) >= 0) return null
+
+            fun parseGroups(segment: String): List<Int>? {
+                if (segment.isEmpty()) return emptyList()
+                val parts = segment.split(':')
+                val out = ArrayList<Int>(parts.size + 1)
+                for (i in parts.indices) {
+                    val p = parts[i]
+                    if (p.isEmpty()) return null
+                    if (p.contains('.')) {
+                        if (i != parts.lastIndex) return null
+                        val v4 = IPV4_RE.matchEntire(p) ?: return null
+                        val a = v4.groupValues[1].toIntOrNull() ?: return null
+                        val b = v4.groupValues[2].toIntOrNull() ?: return null
+                        val c = v4.groupValues[3].toIntOrNull() ?: return null
+                        val d = v4.groupValues[4].toIntOrNull() ?: return null
+                        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return null
+                        out += ((a shl 8) or b)
+                        out += ((c shl 8) or d)
+                    } else {
+                        if (p.length > 4) return null
+                        val v = p.toIntOrNull(16) ?: return null
+                        if (v !in 0..0xFFFF) return null
+                        out += v
+                    }
                 }
+                return out
+            }
+
+            val words: IntArray = if (dblIdx >= 0) {
+                val left = parseGroups(rawV6.substring(0, dblIdx)) ?: return null
+                val right = parseGroups(rawV6.substring(dblIdx + 2)) ?: return null
+                val missing = 8 - (left.size + right.size)
+                if (missing < 1) return null
+                IntArray(8).apply {
+                    for (i in left.indices) this[i] = left[i]
+                    for (i in right.indices) this[left.size + missing + i] = right[i]
+                }
+            } else {
+                val all = parseGroups(rawV6) ?: return null
+                if (all.size != 8) return null
+                all.toIntArray()
+            }
+            val bytes = ByteArray(16)
+            for (i in 0 until 8) {
+                bytes[i * 2] = ((words[i] ushr 8) and 0xFF).toByte()
+                bytes[i * 2 + 1] = (words[i] and 0xFF).toByte()
+            }
+            return bytes
+        }
+
+        private fun isPrivateOrReservedIpv6Bytes(b: ByteArray): Boolean {
+            if (b.size != 16) return true
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            // Unspecified :: and loopback ::1
+            val first15Zero = (0 until 15).all { b[it] == 0.toByte() }
+            if (first15Zero && (b[15] == 0.toByte() || b[15] == 1.toByte())) return true
+            // Multicast ff00::/8
+            if (b0 == 0xFF) return true
+            // Unique local fc00::/7
+            if ((b0 and 0xFE) == 0xFC) return true
+            // Link-local fe80::/10
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            // Site-local deprecated fec0::/10
+            if (b0 == 0xFE && (b1 and 0xC0) == 0xC0) return true
+            // IPv4-mapped ::ffff:0:0/96
+            val isV4Mapped = (0 until 10).all { b[it] == 0.toByte() } &&
+                (b[10].toInt() and 0xFF) == 0xFF &&
+                (b[11].toInt() and 0xFF) == 0xFF
+            if (isV4Mapped) {
+                return isPrivateOrReservedIpv4Octets(
+                    b[12].toInt() and 0xFF,
+                    b[13].toInt() and 0xFF,
+                    b[14].toInt() and 0xFF,
+                    b[15].toInt() and 0xFF,
+                )
+            }
+            // IPv4-compatible ::/96 (deprecated)
+            val isV4Compat = (0 until 12).all { b[it] == 0.toByte() }
+            if (isV4Compat) return true
+            // NAT64 well-known prefix 64:ff9b::/96 -> check embedded IPv4
+            val isNat64 = b0 == 0x00 && b1 == 0x64 &&
+                (b[2].toInt() and 0xFF) == 0xFF &&
+                (b[3].toInt() and 0xFF) == 0x9B &&
+                (4 until 12).all { b[it] == 0.toByte() }
+            if (isNat64) {
+                return isPrivateOrReservedIpv4Octets(
+                    b[12].toInt() and 0xFF,
+                    b[13].toInt() and 0xFF,
+                    b[14].toInt() and 0xFF,
+                    b[15].toInt() and 0xFF,
+                )
             }
             return false
         }

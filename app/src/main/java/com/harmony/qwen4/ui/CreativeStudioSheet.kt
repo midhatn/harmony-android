@@ -65,6 +65,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,6 +93,7 @@ import com.harmony.qwen4.studio.WebUiProjectBundle
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class CreativeStudioUiState(
@@ -770,6 +772,8 @@ object StudioWebViewSandbox {
     private val STYLES_LINK_RE = Regex("""<link[^>]+href=["']styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE)
     private val APP_JS_SCRIPT_RE = Regex("""<script[^>]+src=["']app\.js["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE)
     private val VIEWPORT_META_RE = Regex("""<meta[^>]+name=["']viewport["'][^>]*>""", RegexOption.IGNORE_CASE)
+    private val CLOSING_STYLE_TAG_RE = Regex("""</style""", RegexOption.IGNORE_CASE)
+    private val CLOSING_SCRIPT_TAG_RE = Regex("""</script""", RegexOption.IGNORE_CASE)
 
     fun isAllowedStudioRequestUrl(url: String): Boolean {
         if (url.isEmpty()) return false
@@ -780,15 +784,17 @@ object StudioWebViewSandbox {
 
     /**
      * Builds a self-contained HTML string using lambda `Regex.replace` (zero `$` / `\` regex group
-     * interpretation!), inlining CSS, JS, and base64 PNG assets cleanly without crashing on JS
-     * template literals like `` `${value}` ``.
+     * interpretation!), inlining CSS, JS (escaping `</style` / `</script` breakouts), and base64
+     * PNG assets cleanly without crashing on JS template literals like `` `${value}` ``.
      */
     fun buildSafeStandalonePreviewHtml(bundle: WebUiProjectBundle): String {
+        val safeCss = CLOSING_STYLE_TAG_RE.replace(bundle.stylesCss) { "<\\/style" }
+        val safeJs = CLOSING_SCRIPT_TAG_RE.replace(bundle.appJs) { "<\\/script" }
         var html = STYLES_LINK_RE.replace(bundle.indexHtml) {
-            "<style>\n${bundle.stylesCss}\n</style>"
+            "<style>\n$safeCss\n</style>"
         }
         html = APP_JS_SCRIPT_RE.replace(html) {
-            "<script>\n${bundle.appJs}\n</script>"
+            "<script>\n$safeJs\n</script>"
         }
         for ((relativePath, pngBytes) in bundle.assets) {
             val b64 = Base64.getEncoder().encodeToString(pngBytes)
@@ -846,161 +852,166 @@ private fun SandboxedStudioWebView(
     val hardenedHtml = remember(htmlContent, viewport) {
         StudioWebViewSandbox.hardenPreviewHtml(htmlContent, viewport)
     }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var renderCrashRecoveryKey by remember { mutableIntStateOf(0) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            destroyStudioWebViewSafely(webViewRef)
-            webViewRef = null
+    key(renderCrashRecoveryKey) {
+        // Scope WebView ref & DisposableEffect strictly inside key() so a previous generation's
+        // onDispose can NEVER destroy the newly recreated WebView (#159 [SEC-08]).
+        val localWebViewRef = remember { AtomicReference<WebView?>(null) }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                destroyStudioWebViewSafely(localWebViewRef.getAndSet(null))
+            }
         }
+
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
+                    settings.javaScriptEnabled = true
+                    settings.blockNetworkLoads = true
+                    settings.domStorageEnabled = false
+                    @Suppress("DEPRECATION")
+                    settings.databaseEnabled = false
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    @Suppress("DEPRECATION")
+                    settings.allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    settings.allowUniversalAccessFromFileURLs = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    settings.setSupportMultipleWindows(false)
+                    settings.javaScriptCanOpenWindowsAutomatically = false
+                    @Suppress("DEPRECATION")
+                    settings.setGeolocationEnabled(false)
+                    settings.safeBrowsingEnabled = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                        @Deprecated("Deprecated in Android API")
+                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?,
+                        ): Boolean {
+                            val claimed = localWebViewRef.getAndSet(null) ?: view
+                            destroyStudioWebViewSafely(claimed)
+                            onConsoleError("Preview renderer restarted cleanly")
+                            renderCrashRecoveryKey++
+                            return true
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString().orEmpty()
+                            if (StudioWebViewSandbox.isAllowedStudioRequestUrl(url)) {
+                                return super.shouldInterceptRequest(view, request)
+                            }
+                            return WebResourceResponse(
+                                "text/plain",
+                                "UTF-8",
+                                403,
+                                "Forbidden",
+                                emptyMap(),
+                                ByteArrayInputStream(ByteArray(0)),
+                            )
+                        }
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                            if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                onConsoleError(consoleMessage.message().orEmpty())
+                            }
+                            return true
+                        }
+
+                        override fun onPermissionRequest(request: PermissionRequest?) {
+                            request?.deny()
+                        }
+
+                        override fun onGeolocationPermissionsShowPrompt(
+                            origin: String?,
+                            callback: GeolocationPermissions.Callback?,
+                        ) {
+                            callback?.invoke(origin, false, false)
+                        }
+
+                        override fun onJsAlert(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            result: JsResult?,
+                        ): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsConfirm(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            result: JsResult?,
+                        ): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsPrompt(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            defaultValue: String?,
+                            result: JsPromptResult?,
+                        ): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsBeforeUnload(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            result: JsResult?,
+                        ): Boolean {
+                            result?.confirm()
+                            return true
+                        }
+                    }
+                    localWebViewRef.set(this)
+                }
+            },
+            update = { webView ->
+                webView.setInitialScale(scalePct)
+                val loadKey = "${viewport.name}:$renderCrashRecoveryKey:${hardenedHtml.hashCode()}:${hardenedHtml.length}"
+                if (webView.tag != loadKey) {
+                    webView.tag = loadKey
+                    webView.loadDataWithBaseURL(
+                        StudioWebViewSandbox.STUDIO_BASE_URL,
+                        hardenedHtml,
+                        "text/html",
+                        "UTF-8",
+                        null,
+                    )
+                }
+            },
+            onRelease = { webView ->
+                val claimed = localWebViewRef.getAndSet(null)
+                if (claimed != null) {
+                    destroyStudioWebViewSafely(claimed)
+                } else if (webView.parent != null) {
+                    destroyStudioWebViewSafely(webView)
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(300.dp),
+        )
     }
-
-    AndroidView(
-        factory = { ctx ->
-            runCatching { CookieManager.getInstance().setAcceptCookie(false) }
-            WebView(ctx).apply {
-                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
-                settings.javaScriptEnabled = true
-                settings.blockNetworkLoads = true
-                settings.domStorageEnabled = false
-                @Suppress("DEPRECATION")
-                settings.databaseEnabled = false
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                @Suppress("DEPRECATION")
-                settings.allowFileAccessFromFileURLs = false
-                @Suppress("DEPRECATION")
-                settings.allowUniversalAccessFromFileURLs = false
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                settings.setSupportMultipleWindows(false)
-                settings.javaScriptCanOpenWindowsAutomatically = false
-                @Suppress("DEPRECATION")
-                settings.setGeolocationEnabled(false)
-                settings.safeBrowsingEnabled = true
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
-
-                    @Deprecated("Deprecated in Android API")
-                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
-
-                    override fun onRenderProcessGone(
-                        view: WebView?,
-                        detail: RenderProcessGoneDetail?,
-                    ): Boolean {
-                        destroyStudioWebViewSafely(view)
-                        if (webViewRef === view) webViewRef = null
-                        onConsoleError("Preview renderer restarted cleanly")
-                        renderCrashRecoveryKey++
-                        return true
-                    }
-
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                    ): WebResourceResponse? {
-                        val url = request?.url?.toString().orEmpty()
-                        if (StudioWebViewSandbox.isAllowedStudioRequestUrl(url)) {
-                            return super.shouldInterceptRequest(view, request)
-                        }
-                        return WebResourceResponse(
-                            "text/plain",
-                            "UTF-8",
-                            403,
-                            "Forbidden",
-                            emptyMap(),
-                            ByteArrayInputStream(ByteArray(0)),
-                        )
-                    }
-                }
-                webChromeClient = object : WebChromeClient() {
-                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                        if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                            onConsoleError(consoleMessage.message().orEmpty())
-                        }
-                        return true
-                    }
-
-                    override fun onPermissionRequest(request: PermissionRequest?) {
-                        request?.deny()
-                    }
-
-                    override fun onGeolocationPermissionsShowPrompt(
-                        origin: String?,
-                        callback: GeolocationPermissions.Callback?,
-                    ) {
-                        callback?.invoke(origin, false, false)
-                    }
-
-                    override fun onJsAlert(
-                        view: WebView?,
-                        url: String?,
-                        message: String?,
-                        result: JsResult?,
-                    ): Boolean {
-                        result?.cancel()
-                        return true
-                    }
-
-                    override fun onJsConfirm(
-                        view: WebView?,
-                        url: String?,
-                        message: String?,
-                        result: JsResult?,
-                    ): Boolean {
-                        result?.cancel()
-                        return true
-                    }
-
-                    override fun onJsPrompt(
-                        view: WebView?,
-                        url: String?,
-                        message: String?,
-                        defaultValue: String?,
-                        result: JsPromptResult?,
-                    ): Boolean {
-                        result?.cancel()
-                        return true
-                    }
-
-                    override fun onJsBeforeUnload(
-                        view: WebView?,
-                        url: String?,
-                        message: String?,
-                        result: JsResult?,
-                    ): Boolean {
-                        result?.confirm()
-                        return true
-                    }
-                }
-                webViewRef = this
-            }
-        },
-        update = { webView ->
-            webView.setInitialScale(scalePct)
-            val loadKey = "${viewport.name}:$renderCrashRecoveryKey:${hardenedHtml.hashCode()}:${hardenedHtml.length}"
-            if (webView.tag != loadKey) {
-                webView.tag = loadKey
-                webView.loadDataWithBaseURL(
-                    StudioWebViewSandbox.STUDIO_BASE_URL,
-                    hardenedHtml,
-                    "text/html",
-                    "UTF-8",
-                    null,
-                )
-            }
-        },
-        onRelease = { webView ->
-            destroyStudioWebViewSafely(webView)
-            if (webViewRef === webView) {
-                webViewRef = null
-            }
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(300.dp),
-    )
 }

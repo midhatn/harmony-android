@@ -49,6 +49,7 @@ class HarmonyImageService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cancelled = AtomicBoolean(false)
     private val killingSelf = AtomicBoolean(false)
+    private val nativeOpened = AtomicBoolean(false)
     private val generationCounter = AtomicLong(0L)
     private val activeGenerationId = AtomicLong(0L)
     private var activeJob: Job? = null
@@ -84,9 +85,22 @@ class HarmonyImageService : Service() {
     override fun onDestroy() {
         cancelled.set(true)
         activeJob?.cancel()
-        HarmonyImageNative.safeImageClose()
+        // Never block the Main thread in native safeImageClose()!
+        Thread(
+            { closeNativeIfOpened() },
+            "harmony-img-close",
+        ).apply {
+            isDaemon = true
+            start()
+        }
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun closeNativeIfOpened() {
+        if (nativeOpened.compareAndSet(true, false)) {
+            runCatching { HarmonyImageNative.safeImageClose() }
+        }
     }
 
     private fun startGeneration(args: Bundle, replyTo: Messenger?) {
@@ -107,7 +121,6 @@ class HarmonyImageService : Service() {
         activeGenerationId.set(myGenId)
         activeJob = scope.launch {
             val t0 = SystemClock.elapsedRealtime()
-            var opened = false
             val writtenSlotFiles = mutableListOf<File>()
             try {
                 val ditPath = args.getString(KEY_DIT_PATH).orEmpty()
@@ -231,7 +244,7 @@ class HarmonyImageService : Service() {
                     )
                     return@launch
                 }
-                opened = true
+                nativeOpened.set(true)
 
                 val outResults = JSONArray()
                 var firstOutPath = ""
@@ -330,6 +343,9 @@ class HarmonyImageService : Service() {
                 }
 
                 val elapsed = SystemClock.elapsedRealtime() - t0
+                // Release Hexagon VTCM / SMMU / Vulkan native resources STRICTLY BEFORE notifying
+                // `:engine` via sendResult(...) so Qwen4 resume never races with live `:image` VTCM!
+                closeNativeIfOpened()
                 if (cancelled.get()) {
                     // Clean up ALL previously written batch slot PNGs on cancellation (zero orphans!)
                     cleanupWrittenSlotFiles(writtenSlotFiles)
@@ -354,6 +370,7 @@ class HarmonyImageService : Service() {
                     batchResultsJson = outResults.toString(),
                 )
             } catch (ce: CancellationException) {
+                closeNativeIfOpened()
                 cleanupWrittenSlotFiles(writtenSlotFiles)
                 sendResult(
                     replyTo = replyTo,
@@ -365,6 +382,7 @@ class HarmonyImageService : Service() {
                 )
                 throw ce
             } catch (t: Throwable) {
+                closeNativeIfOpened()
                 cleanupWrittenSlotFiles(writtenSlotFiles)
                 sendResult(
                     replyTo = replyTo,
@@ -374,9 +392,7 @@ class HarmonyImageService : Service() {
                     elapsedMs = SystemClock.elapsedRealtime() - t0,
                 )
             } finally {
-                if (opened) {
-                    HarmonyImageNative.safeImageClose()
-                }
+                closeNativeIfOpened()
                 // Only self-kill if this job is still the active generation owner!
                 if (activeGenerationId.compareAndSet(myGenId, 0L)) {
                     scheduleSelfKill(delayMs = 75L)
@@ -435,10 +451,25 @@ class HarmonyImageService : Service() {
 
     private fun scheduleSelfKill(delayMs: Long) {
         if (!killingSelf.compareAndSet(false, true)) return
-        scope.launch {
-            delay(delayMs)
-            runCatching { stopSelf() }
-            Process.killProcess(Process.myPid())
+        spawnDetachedSelfKill(delayMs)
+    }
+
+    /**
+     * Runs delayed process self-kill on a detached JVM daemon thread immune to `scope.cancel()`
+     * in `onDestroy()`, guaranteeing `:image` never lingers with leaked native allocations.
+     */
+    private fun spawnDetachedSelfKill(delayMs: Long) {
+        Thread(
+            {
+                runCatching { Thread.sleep(delayMs.coerceAtLeast(0L)) }
+                closeNativeIfOpened()
+                runCatching { stopSelf() }
+                Process.killProcess(Process.myPid())
+            },
+            "harmony-img-selfkill",
+        ).apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -479,6 +510,30 @@ class HarmonyImageService : Service() {
          */
         const val ENV_IMG_DIT_CACHE_MB = "HARMONY_IMG_DIT_CACHE_MB"
         const val ENV_IMG_DISABLE_GPU_VAE = "HARMONY_IMG_DISABLE_GPU_VAE"
+
+        /**
+         * Fail-closed runtime guard: `ENGINE_VERSION.json` is currently pinned to `v3.0.1` (`9c089387`),
+         * whose `libharmony_image_engine.so` ignores `HARMONY_IMG_DIT_CACHE_MB`. Keep `false` until the
+         * matching `v3.0.2`/`v4.0.0` native `.so` is synced so 8 GB phones do not drop `requiredMb`
+         * to `1,536 MiB` prematurely and trigger `lmkd` OOM kills.
+         */
+        const val NATIVE_SUPPORTS_PATH_A_STRICT_ENV: Boolean = false
+
+        /**
+         * Pure JVM-testable `:image` required-memory resolver scoping the 8 GB Path-A-strict clamp
+         * strictly to `:image` workers AND only when the bundled native `.so` enforces `HARMONY_IMG_DIT_CACHE_MB`.
+         */
+        fun resolveEffectiveImageRequiredMb(
+            requestedRequiredMb: Long,
+            isImageWorker: Boolean,
+            ditCacheMb: Int,
+            profileRequiredMemMb: Long,
+            nativeSupportsPathAStrictEnv: Boolean = NATIVE_SUPPORTS_PATH_A_STRICT_ENV,
+        ): Long = if (isImageWorker && ditCacheMb < 0 && nativeSupportsPathAStrictEnv) {
+            minOf(requestedRequiredMb, profileRequiredMemMb)
+        } else {
+            requestedRequiredMb
+        }
 
         /**
          * Defense-in-depth Path-A-strict resolver inside `:image`:

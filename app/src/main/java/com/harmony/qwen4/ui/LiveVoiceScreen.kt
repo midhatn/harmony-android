@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,15 +27,17 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,7 +59,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -90,6 +92,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -403,7 +406,12 @@ fun LiveVoiceDialog(
         if (state.isGenerating) vm.abortGeneration()
         onDismiss()
     }
-    val fontScale = LocalDensity.current.fontScale
+    val density = LocalDensity.current
+    val fontScale = density.fontScale
+    // Capture host Activity system bar insets outside Dialog as fallback when OEM / Android 17
+    // Dialog windows report zero navigationBars/statusBars insets (#158, #164 [LIVE-VOICE-1]).
+    val hostStatusTopPx = WindowInsets.statusBars.getTop(density)
+    val hostNavBottomPx = WindowInsets.navigationBars.getBottom(density)
     val showLegacyOdePill = remember(state.localFiles) {
         shouldShowLegacyOdeStepChip(state.localFiles)
     }
@@ -421,17 +429,31 @@ fun LiveVoiceDialog(
             closeLiveVoiceNow()
         }
 
-        // Enforce crisp light status/nav icons over AMOLED #000000 even when the app theme is Light Mode!
+        // Enforce true edge-to-edge full-screen Dialog window & crisp light system bar icons
+        // over AMOLED #000000 even when the app theme is Light Mode or on 3-button nav (#158, #164).
         val dialogView = LocalView.current
-        SideEffect {
+        DisposableEffect(dialogView) {
             val window = (dialogView.parent as? DialogWindowProvider)?.window
             if (window != null) {
+                window.setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                )
+                window.setDimAmount(0f)
+                window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 val insetsController = WindowCompat.getInsetsController(window, window.decorView)
                 insetsController.isAppearanceLightStatusBars = false
                 insetsController.isAppearanceLightNavigationBars = false
+                ViewCompat.requestApplyInsets(window.decorView)
             }
+            onDispose {}
         }
+
+        val dialogStatusTopPx = WindowInsets.statusBars.getTop(density)
+        val dialogNavBottomPx = WindowInsets.navigationBars.getBottom(density)
+        val extraTopInsetDp = with(density) { (hostStatusTopPx - dialogStatusTopPx).coerceAtLeast(0).toDp() }
+        val extraBottomInsetDp = with(density) { (hostNavBottomPx - dialogNavBottomPx).coerceAtLeast(0).toDp() }
 
         Surface(
             color = Color(0xFF000000),
@@ -442,7 +464,7 @@ fun LiveVoiceDialog(
                     .fillMaxSize()
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .safeDrawingPadding()
+                    .padding(top = extraTopInsetDp, bottom = extraBottomInsetDp)
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -929,9 +951,7 @@ fun LiveVoiceDialog(
                     @Composable
                     fun ControlThumbBar(buttonSizeDp: Int, modifier: Modifier = Modifier) {
                         Row(
-                            modifier = modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding(),
+                            modifier = modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

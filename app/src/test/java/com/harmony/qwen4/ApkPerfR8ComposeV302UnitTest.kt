@@ -346,7 +346,7 @@ class ApkPerfR8ComposeV302UnitTest {
     @Test
     fun baselineAndStartupProfilesCoverAllColdStartAndStreamingHotClasses() {
         val baselineProf = resolveRepoFile("app/src/main/baseline-prof.txt").readText()
-        val startupProf = resolveRepoFile("app/src/main/startup-prof.txt").readText()
+        val startupProf = resolveRepoFile("app/src/main/baselineProfiles/startup-prof.txt").readText()
 
         val requiredClasses = listOf(
             "Lcom/harmony/qwen4/MainActivity;",

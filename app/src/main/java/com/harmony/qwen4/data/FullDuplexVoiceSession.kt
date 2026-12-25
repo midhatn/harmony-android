@@ -175,6 +175,7 @@ class FullDuplexVoiceSession(
     private val audioHandleLease: AudioHandleLease? = null,
     private val smartTurnHandleProvider: () -> Long = { 0L },
     private val smartTurnThreshold: Float = HarmonyAudioNative.SMART_TURN_DEFAULT_THRESHOLD,
+    private val asrExecutor: ((() -> Unit) -> Unit)? = null,
 ) {
     private sealed interface TtsQueueItem {
         val epoch: Long
@@ -666,20 +667,30 @@ class FullDuplexVoiceSession(
         mergedPcm: ShortArray,
         sampleRate: Int,
     ) {
-        val rawJson = withAsrHandle { handle ->
-            backend.transcribePcm16(handle, mergedPcm, sampleRate, langHint)
-        }
-        val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
-        if (turnEpoch.get() == ep) {
-            if (parsed.ok && parsed.text.isNotBlank()) {
-                callbacks.onUtteranceTranscribed(ep, parsed.text, parsed.language.ifBlank { langHint })
-            } else {
-                synchronized(lock) {
-                    if (turnEpoch.get() == ep && _snapshot.value.state == FullDuplexState.TRANSCRIBING) {
-                        _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+        val runTranscribe: () -> Unit = {
+            if (turnEpoch.get() == ep) {
+                val rawJson = withAsrHandle { handle ->
+                    backend.transcribePcm16(handle, mergedPcm, sampleRate, langHint)
+                }
+                val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
+                if (turnEpoch.get() == ep) {
+                    if (parsed.ok && parsed.text.isNotBlank()) {
+                        callbacks.onUtteranceTranscribed(ep, parsed.text, parsed.language.ifBlank { langHint })
+                    } else {
+                        synchronized(lock) {
+                            if (turnEpoch.get() == ep && _snapshot.value.state == FullDuplexState.TRANSCRIBING) {
+                                _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+                            }
+                        }
                     }
                 }
             }
+        }
+        val exec = asrExecutor
+        if (exec != null) {
+            exec(runTranscribe)
+        } else {
+            runTranscribe()
         }
     }
 
@@ -1187,6 +1198,7 @@ class AndroidFullDuplexAudioDriver(
         runCatching { appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
 
     private val running = AtomicBoolean(false)
+    private val sessionGeneration = AtomicLong(0L)
     private val softPaused = AtomicBoolean(false)
     private val playbackBusy = AtomicBoolean(false)
     private val totalFramesWritten = AtomicLong(0L)
@@ -1199,6 +1211,9 @@ class AndroidFullDuplexAudioDriver(
 
     @Volatile
     private var playbackSpeed: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE
+
+    @Volatile
+    private var playbackRateApplied: Boolean = false
 
     private var prevAudioMode: Int = AudioManager.MODE_NORMAL
     private var commDeviceApplied: Boolean = false
@@ -1239,6 +1254,7 @@ class AndroidFullDuplexAudioDriver(
         onFrame: (ShortArray) -> Unit,
     ): Boolean {
         if (!running.compareAndSet(false, true)) return true
+        val myGen = sessionGeneration.incrementAndGet()
         softPaused.set(false)
         micPausedForTts = false
         totalFramesWritten.set(0L)
@@ -1309,16 +1325,16 @@ class AndroidFullDuplexAudioDriver(
             ) {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
                 val reusableFrame = ShortArray(FullDuplexVoiceSession.FRAME_SAMPLES_20MS)
-                while (running.get()) {
+                while (running.get() && sessionGeneration.get() == myGen) {
                     val read = runCatching {
                         record.read(reusableFrame, 0, reusableFrame.size, AudioRecord.READ_BLOCKING)
                     }.getOrDefault(-1)
                     if (activeMediaFriendlyMode && micPausedForTts) {
                         continue
                     }
-                    if (read == reusableFrame.size && running.get()) {
+                    if (read == reusableFrame.size && running.get() && sessionGeneration.get() == myGen) {
                         runCatching { onFrame(reusableFrame) }
-                    } else if (read > 0 && running.get()) {
+                    } else if (read > 0 && running.get() && sessionGeneration.get() == myGen) {
                         runCatching { onFrame(reusableFrame.copyOf(read)) }
                     } else if (read < 0) {
                         break
@@ -1333,7 +1349,7 @@ class AndroidFullDuplexAudioDriver(
                 name = "harmony-fd-spk",
             ) {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-                while (running.get()) {
+                while (running.get() && sessionGeneration.get() == myGen) {
                     val item = playbackQueue.poll(40L) ?: continue
                     if (!playbackQueue.isChunkCurrent(item)) continue
                     val track = trackRef.get() ?: continue
@@ -1344,7 +1360,7 @@ class AndroidFullDuplexAudioDriver(
                         val maxWriteChunkFrames = LowLatencyAudioTrackPolicy.resolveLowLatencyWriteChunkFrames(
                             activeSampleRateHz,
                         )
-                        while (pos < item.pcm.size && running.get() && playbackQueue.isChunkCurrent(item)) {
+                        while (pos < item.pcm.size && running.get() && sessionGeneration.get() == myGen && playbackQueue.isChunkCurrent(item)) {
                             if (softPaused.get()) {
                                 runCatching { Thread.sleep(10L) }
                                 continue
@@ -1361,7 +1377,7 @@ class AndroidFullDuplexAudioDriver(
                         playbackBusy.set(false)
                     }
                     if (activeMediaFriendlyMode && playbackQueue.isEmpty) {
-                        waitForTrackHardwareDrain(track) { !running.get() || !playbackQueue.isEmpty }
+                        waitForTrackHardwareDrain(track) { !running.get() || sessionGeneration.get() != myGen || !playbackQueue.isEmpty }
                         if (playbackQueue.isEmpty) {
                             micPausedForTts = false
                         }
@@ -1461,18 +1477,23 @@ class AndroidFullDuplexAudioDriver(
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
+        val spd = playbackSpeed
+        val needsRateChange = LowLatencyAudioTrackPolicy.requiresPlaybackRateChange(spd)
         val track = LowLatencyAudioTrackPolicy.buildStreamingAudioTrack(
             audioAttributes = attrs,
             audioFormat = format,
             bufferSizeInBytes = minBuf,
             sessionId = if (mediaFriendlyMode) null else audioSessionId,
+            allowPlaybackRateChange = needsRateChange,
         ) ?: return null
         val playStarted = runCatching {
-            val spd = playbackSpeed
-            if (kotlin.math.abs(spd - 1.0f) >= 0.02f) {
+            playbackRateApplied = if (needsRateChange) {
                 runCatching {
                     track.playbackParams = track.playbackParams.setSpeed(spd)
-                }
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
             }
             track.play()
             true
@@ -1508,9 +1529,10 @@ class AndroidFullDuplexAudioDriver(
         val clamped = HarmonyPreferences.clampSpeechRate(speed)
         playbackSpeed = clamped
         trackRef.get()?.let { track ->
-            runCatching {
+            playbackRateApplied = runCatching {
                 track.playbackParams = track.playbackParams.setSpeed(clamped)
-            }
+                LowLatencyAudioTrackPolicy.requiresPlaybackRateChange(clamped)
+            }.getOrDefault(false)
         }
     }
 
@@ -1534,11 +1556,11 @@ class AndroidFullDuplexAudioDriver(
         val targetFrames = totalFramesWritten.get()
         if (targetFrames <= 0L) return
         val rate = activeSampleRateHz.coerceAtLeast(8_000)
-        val spd = playbackSpeed.coerceIn(0.5f, 2.0f)
+        val effectiveSpeed = LowLatencyAudioTrackPolicy.resolveEffectivePlaybackSpeed(playbackSpeed, playbackRateApplied)
         val initialHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
         val remainingFrames = (targetFrames - initialHead).coerceAtLeast(0L)
         if (remainingFrames <= 0L) return
-        val maxWaitMs = (((remainingFrames * 1000L) / rate.toLong()) / spd).toLong().coerceIn(50L, 4_000L) + 200L
+        val maxWaitMs = (((remainingFrames * 1000L) / rate.toLong()) / effectiveSpeed).toLong().coerceIn(50L, 4_000L) + 200L
         val deadline = System.nanoTime() + maxWaitMs * 1_000_000L
         while (!shouldAbort() && System.nanoTime() < deadline) {
             if (softPaused.get()) {
@@ -1564,7 +1586,9 @@ class AndroidFullDuplexAudioDriver(
 
     fun stopAndRelease() {
         running.set(false)
+        sessionGeneration.incrementAndGet()
         softPaused.set(false)
+        playbackRateApplied = false
         playbackQueue.reset()
 
         // Step 1: Stop native I/O first so blocking `AudioRecord.read()` and `AudioTrack.write()`

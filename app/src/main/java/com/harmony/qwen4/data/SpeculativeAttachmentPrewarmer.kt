@@ -3,7 +3,9 @@ package com.harmony.qwen4.data
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.harmony.qwen4.ocr.WaraqaPageResult
 import kotlinx.coroutines.CancellationException
@@ -15,7 +17,10 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -123,7 +128,7 @@ class SpeculativeAttachmentPrewarmer(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     maxCacheEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = { monotonicClockMs() },
     private val maxEntryAgeMs: Long = DEFAULT_ENTRY_TTL_MS,
 ) {
     val maxEntries: Int = maxCacheEntries.coerceIn(1, MAX_ALLOWED_CACHE_ENTRIES)
@@ -224,16 +229,22 @@ class SpeculativeAttachmentPrewarmer(
      * Consumes a pre-warmed payload on Send (or attachment completion):
      * 1. **Instant cache hit**: returns immediately (`0` recomputation) if cached & fresh.
      * 2. **In-flight join**: awaits the already-running speculative coroutine if in flight (`0` duplicate work).
-     * 3. **Fallback miss**: runs [fallbackCompute] on [ioDispatcher] and caches the result.
+     * 3. **Fallback miss**: runs [fallbackCompute] on [ioDispatcher] (caching only when [retainInCache] is `true`).
+     *
+     * Distinguishes caller cancellation from speculative-deferred cancellation (e.g. `onTrimMemory()` or
+     * `setUiForeground(false)` when opening a second picker), cleanly recovering via [fallbackCompute]
+     * whenever the caller coroutine itself is still active.
      */
     suspend fun awaitOrCompute(
         key: AttachmentCacheKey,
+        retainInCache: Boolean = true,
         fallbackCompute: suspend () -> PrewarmedAttachmentPayload?,
     ): PrewarmedAttachmentPayload? {
         val toCancel = ArrayList<Deferred<*>>()
         var newlyCreated: Deferred<PrewarmedAttachmentPayload?>? = null
         var joinedExisting = false
         var immediateHit: PrewarmedAttachmentPayload? = null
+        var runUncachedDirect = false
         val targetDeferred: Deferred<PrewarmedAttachmentPayload?>? = synchronized(lock) {
             val now = clockMs()
             invalidateStaleForSlotLocked(key, toCancel)
@@ -254,7 +265,12 @@ class SpeculativeAttachmentPrewarmer(
                         active.deferred
                     } else {
                         missesCount++
-                        createTrackedDeferredLocked(key, fallbackCompute).also { newlyCreated = it }
+                        if (retainInCache) {
+                            createTrackedDeferredLocked(key, fallbackCompute).also { newlyCreated = it }
+                        } else {
+                            runUncachedDirect = true
+                            null
+                        }
                     }
                 }
             } else {
@@ -265,18 +281,39 @@ class SpeculativeAttachmentPrewarmer(
                     active.deferred
                 } else {
                     missesCount++
-                    createTrackedDeferredLocked(key, fallbackCompute).also { newlyCreated = it }
+                    if (retainInCache) {
+                        createTrackedDeferredLocked(key, fallbackCompute).also { newlyCreated = it }
+                    } else {
+                        runUncachedDirect = true
+                        null
+                    }
                 }
             }
         }
         toCancel.forEach { it.cancel() }
         newlyCreated?.start()
         if (immediateHit != null) return immediateHit
+        if (runUncachedDirect) {
+            return withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                fallbackCompute()
+            }
+        }
 
         val result = try {
             targetDeferred?.await()
         } catch (ce: CancellationException) {
-            throw ce
+            // Re-throw ONLY if the caller coroutine itself was cancelled; if only the shared
+            // speculative deferred was cancelled (e.g. onTrimMemory / picker onStop), recover cleanly!
+            currentCoroutineContext().ensureActive()
+            return withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                val recovered = fallbackCompute()
+                if (recovered != null && retainInCache) {
+                    synchronized(lock) { putLruLocked(key, recovered) }
+                }
+                recovered
+            }
         } catch (_: Throwable) {
             null
         }
@@ -284,6 +321,14 @@ class SpeculativeAttachmentPrewarmer(
             synchronized(lock) { hitsCount++ }
         }
         return result
+    }
+
+    /**
+     * Cancels in-flight speculative prewarm jobs while optionally preserving completed RAM cache
+     * entries (used when `Activity.onStop` fires while opening a second photo/document picker).
+     */
+    fun cancelSpeculativePrewarms(clearCache: Boolean = false) {
+        cancelAll(clearCache = clearCache)
     }
 
     /**
@@ -419,11 +464,26 @@ class SpeculativeAttachmentPrewarmer(
         const val MAX_ALLOWED_CACHE_ENTRIES: Int = 2
         const val DEFAULT_ENTRY_TTL_MS: Long = 5L * 60_000L
 
+        internal fun monotonicClockMs(): Long {
+            val rt = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+            return if (rt > 0L) rt else System.nanoTime() / 1_000_000L
+        }
+
         /**
-         * Queries `(sizeBytes, lastModifiedMs)` for a content URI without reading its full stream.
-         * Returns `(-1L, -1L)` gracefully when a provider omits metadata columns.
+         * Queries `(sizeBytes, lastModifiedMs)` for a `content://` or `file://` URI without reading
+         * its full stream. Checks `DocumentsContract.COLUMN_LAST_MODIFIED`, `MediaStore.DATE_MODIFIED`,
+         * and `File.lastModified()` for `file://` URIs.
          */
         fun resolveUriMetadata(context: Context, uri: Uri): Pair<Long, Long> {
+            if ("file".equals(uri.scheme, ignoreCase = true)) {
+                val p = uri.path?.takeIf { it.isNotBlank() }
+                if (p != null) {
+                    val f = File(p)
+                    if (f.isFile) {
+                        return f.length() to f.lastModified()
+                    }
+                }
+            }
             var size = -1L
             var mtime = -1L
             runCatching {
@@ -451,6 +511,28 @@ class SpeculativeAttachmentPrewarmer(
                             val idx = c.getColumnIndex(OpenableColumns.SIZE)
                             if (idx >= 0 && !c.isNull(idx)) {
                                 size = c.getLong(idx)
+                            }
+                        }
+                    }
+                }
+            }
+            if (mtime < 0L) {
+                runCatching {
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.MediaColumns.DATE_MODIFIED),
+                        null,
+                        null,
+                        null,
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                            if (idx >= 0 && !c.isNull(idx)) {
+                                val raw = c.getLong(idx)
+                                if (raw > 0L) {
+                                    // MediaStore.DATE_MODIFIED is in seconds; normalize to ms
+                                    mtime = if (raw < 10_000_000_000L) raw * 1_000L else raw
+                                }
                             }
                         }
                     }

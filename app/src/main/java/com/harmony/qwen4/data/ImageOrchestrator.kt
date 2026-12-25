@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.PowerManager
 import com.harmony.qwen4.engine.AgentStage
 import com.harmony.qwen4.engine.EarnedRecoveryThermalGate
+import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.ImageHandoffLeasePolicy
 import com.harmony.qwen4.engine.ImageRenderJob
 import com.harmony.qwen4.engine.LlmRole
@@ -584,6 +585,8 @@ object ImageOrchestrator {
                 stepTitleEn = if (enableMingPromptEnhance) "Enhancing prompt (Qwen4 Figma JSON)…" else "Drafting scene…",
                 stepTitleAr = if (enableMingPromptEnhance) "جاري تحسين الوصف (Qwen4)…" else "جاري صياغة المشهد…",
                 role = LlmRole.PROMPT_ARCHITECT,
+                optionalSkippable = true,
+                timeoutMs = 60_000L,
                 buildMessages = { bb ->
                     if (bb.extras["mingLayerRiggingMode"] == true) {
                         listOf(
@@ -785,6 +788,11 @@ object ImageOrchestrator {
             stepTitleEn = "Creating image…",
             stepTitleAr = "جاري إنشاء الصورة…",
             requiredMemMb = requiredMemMb,
+            timeoutMs = if (defaultSteps >= 8) {
+                HardwareLeaseScheduler.MING_IMAGE_STAGE_TIMEOUT_MS
+            } else {
+                180_000L
+            },
             slotsProvider = { bb ->
                 val refCardPath = (bb.extras["arabicRefCardPath"] as? String).orEmpty()
                 val activePlan = bb.extras["arabicTypographyPlan"] as? ArabicTypographyPlan

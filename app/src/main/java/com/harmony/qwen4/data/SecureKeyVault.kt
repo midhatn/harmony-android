@@ -38,12 +38,22 @@ class SecureKeyVault(
             prefs.edit().remove(key).apply()
             return true
         }
-        val secretKey = keyProvider() ?: return false
-        return runCatching {
-            val encrypted = encryptToBase64(secretKey, trimmed)
-            prefs.edit().putString(key, encrypted).apply()
-            true
-        }.getOrDefault(false)
+        repeat(2) { attempt ->
+            val secretKey = keyProvider() ?: return false
+            try {
+                val encrypted = encryptToBase64(secretKey, trimmed)
+                prefs.edit().putString(key, encrypted).apply()
+                return true
+            } catch (t: Throwable) {
+                val invalidated = t is KeyPermanentlyInvalidatedException || t is InvalidKeyException
+                if (invalidated && attempt == 0) {
+                    deleteAndInvalidateKeystoreKey()
+                } else {
+                    return false
+                }
+            }
+        }
+        return false
     }
 
     fun getSecret(key: String): String {
@@ -116,6 +126,18 @@ class SecureKeyVault(
             cachedKeystoreSecretKey = null
         }
 
+        internal fun deleteAndInvalidateKeystoreKey() {
+            synchronized(keystoreLock) {
+                cachedKeystoreSecretKey = null
+                runCatching {
+                    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                    if (ks.containsAlias(KEY_ALIAS)) {
+                        ks.deleteEntry(KEY_ALIAS)
+                    }
+                }
+            }
+        }
+
         /**
          * Pure JVM-testable AES-GCM-256 encryption returning Base64(`12-byte IV || ciphertext+tag`).
          */
@@ -167,7 +189,7 @@ class SecureKeyVault(
                     t is KeyPermanentlyInvalidatedException ||
                     t is InvalidKeyException
                 if (t is KeyPermanentlyInvalidatedException || t is InvalidKeyException) {
-                    invalidateCachedKeystoreKey()
+                    deleteAndInvalidateKeystoreKey()
                 }
                 if (isPermanent) DecryptOutcome.PermanentCorruption else DecryptOutcome.TransientFailure
             }

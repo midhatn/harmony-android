@@ -654,20 +654,26 @@ fun ChatScreen(
 
             // Self-heal notice if previous session recovered from OS memory pressure
             if (state.selfHealBanner.isNotBlank()) {
+                val localizedSelfHeal = remember(state.selfHealBanner, strings.isArabic) {
+                    formatSelfHealBanner(state.selfHealBanner, strings.isArabic)
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 6.dp)
+                        .padding(top = if (adaptive.isCompactHeight) 3.dp else 6.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp,
+                            vertical = if (adaptive.isCompactHeight) 4.dp else 6.dp,
+                        ),
                     ) {
                         Text(
-                            text = state.selfHealBanner,
+                            text = localizedSelfHeal,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -686,10 +692,16 @@ fun ChatScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(
+                            horizontal = 12.dp,
+                            vertical = if (adaptive.isCompactHeight) 2.dp else 4.dp,
+                        ),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp,
+                            vertical = if (adaptive.isCompactHeight) 4.dp else 8.dp,
+                        ),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -812,12 +824,12 @@ fun ChatScreen(
                                     showPerformanceStats = state.showPerformanceStats,
                                     onCopy = { text ->
                                         clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
-                                        onToast("Copied to clipboard")
+                                        onToast(if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard")
                                     },
                                     onRegenerate = { vm.regenerateFrom(msg.id) },
                                     onFork = {
                                         vm.forkConversationFrom(msg.id)
-                                        onToast("Branched conversation")
+                                        onToast(if (isArabic) "تم تفريع المحادثة" else "Branched conversation")
                                     },
                                     onEditUser = { editingMessage = msg },
                                     onShare = { text -> sharePlainText("Harmony Reply", text) },
@@ -1267,14 +1279,16 @@ fun ChatScreen(
                 onPickFile = {
                     showAttachSheet = false
                     runCatching { filePicker.launch(arrayOf("*/*")) }
-                        .onFailure { onToast("File picker unavailable on this device") }
+                        .onFailure {
+                            onToast(if (isArabic) "منتقي الملفات غير متاح على هذا الجهاز" else "File picker unavailable on this device")
+                        }
                 },
                 onImportAudioNote = {
                     showAttachSheet = false
                     runCatching {
                         audioNotePicker.launch(com.harmony.qwen4.data.OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
                     }.onFailure {
-                        onToast("Audio picker unavailable on this device")
+                        onToast(if (isArabic) "منتقي الملفات الصوتية غير متاح على هذا الجهاز" else "Audio picker unavailable on this device")
                     }
                 },
                 onSelectAgentMode = { mode ->
@@ -1834,14 +1848,14 @@ fun ChatScreen(
     state.pendingMcpApproval?.let { req ->
         McpToolApprovalDialog(
             request = req,
-            onChoose = { choice -> vm.resolveMcpApproval(choice) },
+            onChoose = { choice -> vm.resolveMcpApproval(choice, expectedRequestId = req.requestId) },
         )
     }
 
     state.pendingMcpElicitation?.let { req ->
         McpElicitationDialog(
             request = req,
-            onRespond = { response -> vm.resolveMcpElicitation(response) },
+            onRespond = { response -> vm.resolveMcpElicitation(response, expectedRequestId = req.requestId) },
         )
     }
 
@@ -2048,19 +2062,21 @@ private fun MinimalChatTopBar(
 
 @Composable
 private fun OptInPerformanceHudPill(state: HarmonyUiState) {
+    val strings = LocalAppStrings.current
     val tel = state.telemetry
     val isNpu = tel.backend.contains("dsp", ignoreCase = true) || tel.backend.contains("hexagon", ignoreCase = true)
     val backendLabel = when {
-        state.endpointMode == EndpointMode.DEMO_REPLAY -> "Preview"
+        state.endpointMode == EndpointMode.DEMO_REPLAY -> if (strings.isArabic) "معاينة" else "Preview"
         state.endpointMode == EndpointMode.CUSTOM_URL -> "HTTPS"
-        !tel.running -> "Standby"
+        !tel.running -> if (strings.isArabic) "استعداد" else "Standby"
         isNpu -> "NPU"
         else -> "CPU"
     }
-    val tpsStr = if (tel.lastWriteTps > 0.05) String.format("%.1f tok/s", tel.lastWriteTps) else "-- tok/s"
+    val tpsStr = if (tel.lastWriteTps > 0.05) String.format(Locale.US, "%.1f tok/s", tel.lastWriteTps) else "-- tok/s"
     val ttftStr = state.lastTtftMs?.let { "${it}ms" } ?: "--"
     val ctxStr = "${ContextMeter.formatCompact(state.contextUsedTokens)}/${ContextMeter.formatCompact(state.contextMaxTokens)}"
     val specSuffix = tel.formatSpecTelemetryCompact().let { if (it.isNotEmpty()) " • $it" else "" }
+    val metricsPart = isolateLtr("$tpsStr • TTFT $ttftStr • Ctx $ctxStr • :${state.port}$specSuffix")
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -2071,8 +2087,8 @@ private fun OptInPerformanceHudPill(state: HarmonyUiState) {
             .padding(top = 4.dp),
     ) {
         Text(
-            text = "$backendLabel • $tpsStr • TTFT $ttftStr • Ctx $ctxStr • :${state.port}$specSuffix",
-            style = MaterialTheme.typography.labelSmall,
+            text = "$backendLabel • $metricsPart",
+            style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Content),
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -4398,6 +4414,7 @@ private fun ChatMessageCard(
                                 fontSize = 13.5.sp,
                                 lineHeight = 20.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textDirection = TextDirection.Content,
                             ),
                         )
                     }
@@ -4638,8 +4655,8 @@ private fun ChatMessageCard(
                 }
                 if (showPerformanceStats && msg.tokPerSec != null) {
                     Text(
-                        text = String.format("%.1f tok/s", msg.tokPerSec),
-                        style = MaterialTheme.typography.labelSmall,
+                        text = isolateLtr(String.format(Locale.US, "%.1f tok/s", msg.tokPerSec)),
+                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                         modifier = Modifier
@@ -5528,7 +5545,43 @@ internal fun formatGentleStatusBanner(banner: String, isArabic: Boolean): String
             if (sanitized.isBlank()) "Could not load selected image." else "Image error: $sanitized"
         }
     }
+    if (isArabic) {
+        if (trimmed.startsWith("Engine failed to start", ignoreCase = true)) {
+            val detail = trimmed.substringAfter(":", "").trim()
+            return if (detail.isBlank()) {
+                "تعذّر تشغيل المحرك المحلي."
+            } else {
+                "تعذّر تشغيل المحرك المحلي: ${isolateLtr(detail)}"
+            }
+        }
+        if (trimmed.startsWith("Not enough free memory", ignoreCase = true)) {
+            val detail = trimmed.substringAfter("—", "").trim()
+            return if (detail.isBlank()) {
+                "لا توجد ذاكرة كافية متاحة لتشغيل النموذج."
+            } else {
+                "لا توجد ذاكرة كافية متاحة: ${isolateLtr(detail)}"
+            }
+        }
+        if (trimmed.startsWith("Stopping engine", ignoreCase = true)) {
+            return "جارٍ إيقاف المحرك وتحرير الذاكرة…"
+        }
+    }
     return trimmed
+}
+
+internal fun formatSelfHealBanner(banner: String, isArabic: Boolean): String {
+    val trimmed = banner.trim()
+    if (!isArabic || trimmed.isBlank()) return trimmed
+    return when {
+        trimmed.contains("CPU fallback", ignoreCase = true) ->
+            "تم اكتشاف ضغط في ذاكرة الجهاز خلال الجلسة السابقة — تم التبديل تلقائياً إلى وضع المعالج الموفّر للذاكرة."
+        trimmed.contains("RAM budget", ignoreCase = true) ||
+            trimmed.contains("memory pressure", ignoreCase = true) ||
+            trimmed.contains("low-memory", ignoreCase = true) ||
+            trimmed.contains("LMK", ignoreCase = true) ->
+            "تعافت الجلسة من ضغط ذاكرة النظام وتم تقليل استهلاك الذاكرة تلقائياً للاستقرار."
+        else -> trimmed
+    }
 }
 
 @Composable

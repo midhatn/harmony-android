@@ -155,7 +155,26 @@ object ConversationCompactor {
         } else {
             allMessages.filter { !it.redacted }
         }
-        for (m in activeMessages) {
+        var idx = 0
+        while (idx < activeMessages.size) {
+            val m = activeMessages[idx]
+            if (m.role == "assistant" && m.content.isBlank() && m.attachments.isEmpty()) {
+                // Never emit empty/cancelled mid-<think> assistant placeholders onto the wire
+                idx++
+                continue
+            }
+            if (m.role == "user" && idx + 1 < activeMessages.size) {
+                val next = activeMessages[idx + 1]
+                val nextIsBlankAssistant = next.role == "assistant" &&
+                    next.content.isBlank() &&
+                    next.attachments.isEmpty()
+                if (nextIsBlankAssistant && idx + 2 < activeMessages.size) {
+                    // Drop superseded aborted [user, blank-assistant] pair whenever a newer turn follows
+                    // so Qwen4 answers the latest user prompt instead of the cancelled earlier prompt!
+                    idx += 2
+                    continue
+                }
+            }
             val wireContent = if (m.role == "user" && m.recalledContext.isNotBlank()) {
                 "${m.recalledContext.trim()}\n\n${m.content}"
             } else {
@@ -166,6 +185,7 @@ object ConversationCompactor {
                 content = wireContent,
                 attachments = m.attachments,
             )
+            idx++
         }
         return out
     }

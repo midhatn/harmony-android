@@ -69,13 +69,30 @@ object LowLatencyAudioTrackPolicy {
     }
 
     /**
-     * Ordered performance modes attempted when constructing a streaming `AudioTrack`:
-     * always tries `PERFORMANCE_MODE_LOW_LATENCY` first before falling back to `PERFORMANCE_MODE_NONE`.
+     * Returns `true` when [speed] requires `AudioTrack.setPlaybackParams(setSpeed)` (`|speed - 1.0| >= 0.02`),
+     * which Android rejects on `AUDIO_OUTPUT_FLAG_FAST` (`PERFORMANCE_MODE_LOW_LATENCY`) tracks.
      */
-    fun performanceModeAttemptOrder(): List<Int> = listOf(
-        PREFERRED_PERFORMANCE_MODE,
-        FALLBACK_PERFORMANCE_MODE,
-    )
+    fun requiresPlaybackRateChange(speed: Float): Boolean =
+        kotlin.math.abs(speed.coerceIn(0.5f, 2.0f) - 1.0f) >= 0.02f
+
+    fun resolveEffectivePlaybackSpeed(requestedSpeed: Float, rateApplied: Boolean): Float =
+        if (rateApplied) requestedSpeed.coerceIn(0.5f, 2.0f) else 1.0f
+
+    /**
+     * Ordered performance modes attempted when constructing a streaming `AudioTrack`:
+     * tries `PERFORMANCE_MODE_LOW_LATENCY` first at unity (`1.0x`) speed, and skips fast-track
+     * mode when [allowPlaybackRateChange] is `true` so `AudioTrack.setPlaybackParams(setSpeed)`
+     * succeeds reliably without `INVALID_OPERATION`.
+     */
+    fun performanceModeAttemptOrder(allowPlaybackRateChange: Boolean = false): List<Int> =
+        if (allowPlaybackRateChange) {
+            listOf(FALLBACK_PERFORMANCE_MODE)
+        } else {
+            listOf(
+                PREFERRED_PERFORMANCE_MODE,
+                FALLBACK_PERFORMANCE_MODE,
+            )
+        }
 
     /**
      * Returns `true` when invoked on the Android UI Main thread (JVM unit-test safe: returns `false`
@@ -96,8 +113,9 @@ object LowLatencyAudioTrackPolicy {
         audioFormat: AudioFormat,
         bufferSizeInBytes: Int,
         sessionId: Int? = null,
+        allowPlaybackRateChange: Boolean = false,
     ): AudioTrack? {
-        for (perfMode in performanceModeAttemptOrder()) {
+        for (perfMode in performanceModeAttemptOrder(allowPlaybackRateChange = allowPlaybackRateChange)) {
             val candidate = runCatching {
                 val builder = AudioTrack.Builder()
                     .setAudioAttributes(audioAttributes)
