@@ -23,10 +23,10 @@
     <string name="hw_gate_try_demo_cta">تجربة المعاينة التفاعلية</string>
     <string name="hw_gate_load_smaller_model_link">تحميل نموذج مخصص أصغر</string>
     <string name="hw_gate_cpu_slow_title">يُنصح بشريحة ذكاء Snapdragon</string>
-    <string name="hw_gate_cpu_slow_body">تتطلب محادثة ‎35B المحلية السريعة شريحة ‎\u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و\u2066Gen 6\u2069 و\u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل الحزمة الأساسية (\u2066~23.4 GiB / 25.1 GB\u2069 + استوديو الصور عند الطلب \u2066~16.1 GiB\u2069).</string>
-    <string name="hw_gate_cpu_slow_dialog_title">تنزيل الحزمة الأساسية \u2066~23.4 GiB\u2069؟</string>
-    <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع ذكاء \u2066Snapdragon\u2069 المدعوم، لن تتسارع محادثة \u206635B\u2069 المحلية على هذا الجهاز (جرّب المعاينة التفاعلية أو ورقة \u2066OCR\u2069 أو خادم \u2066HTTPS\u2069 المخصص). هل تريد المتابعة لتنزيل الحزمة الأساسية \u2066~23.4 GiB (25.1 GB)\u2069 (\u2066~39.4 GiB\u2069 مع استوديو الصور عند الطلب)؟</string>
-    <string name="hw_gate_cpu_slow_confirm_btn">متابعة التنزيل (\u2066~23.4 GiB\u2069)</string>
+    <string name="hw_gate_cpu_slow_body">تتطلب محادثة ‎35B المحلية السريعة شريحة ‎\u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و\u2066Gen 6\u2069 و\u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل الذكاء الأساسي (\u2066~22.4 GiB / 24.0 GB\u2069؛ وتوليد الصور \u2066~16.1 GiB\u2069 والصوت \u2066~1.0 GiB\u2069 اختياريان).</string>
+    <string name="hw_gate_cpu_slow_dialog_title">تنزيل الذكاء الأساسي \u2066~22.4 GiB\u2069؟</string>
+    <string name="hw_gate_cpu_slow_dialog_body">بدون مسرّع ذكاء \u2066Snapdragon\u2069 المدعوم، لن تتسارع محادثة \u206635B\u2069 المحلية على هذا الجهاز (جرّب المعاينة التفاعلية أو ورقة \u2066OCR\u2069 أو خادم \u2066HTTPS\u2069 المخصص). هل تريد المتابعة لتنزيل الذكاء الأساسي \u2066~22.4 GiB (24.0 GB)\u2069؟</string>
+    <string name="hw_gate_cpu_slow_confirm_btn">متابعة التنزيل (\u2066~22.4 GiB\u2069)</string>
     <string name="attach_file_title">إرفاق ملف</string>
     <string name="attach_file_subtitle">\u2066PDF\u2069 و\u2066Markdown\u2069 و\u2066HTML\u2069 و\u2066Word\u2069 و\u2066Excel\u2069 و\u2066PowerPoint\u2069 و\u2066EPUB\u2069 وكود</string>
     <string name="api_hub_title">مركز الواجهة البرمجية</string>

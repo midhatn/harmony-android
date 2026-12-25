@@ -564,9 +564,8 @@ class ForensicAuditP0FixesUnitTest {
         val bundle = ModelCatalog.defaultBundleArtifacts()
         val names = bundle.map { it.filename }.toSet()
 
-        // All 14 built-in Day-1 All-In-One files MUST be included automatically
-        val expectedBuiltIn = setOf(
-            // Brain (7)
+        // Pack #1 (Core AI, 8 primary files): LLM + Tokenizer + W2 LM-Head + DFlash2 + Engram Q4 + Vision + Reflex + Arabic OCR
+        val expectedCoreAi = setOf(
             ModelCatalog.V6B_TRUNK_FILENAME,
             ModelCatalog.TOKENIZER_FILENAME,
             ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
@@ -574,23 +573,30 @@ class ForensicAuditP0FixesUnitTest {
             ModelCatalog.ENGRAM_Q4_FILENAME,
             ModelCatalog.VISION_FILENAME,
             ModelCatalog.REFLEX_QWEN35_FILENAME,
-            // Full-Duplex Bilingual Voice (2)
-            ModelCatalog.AUDIO_COHERE_NANO_FILENAME,
-            ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME,
-            // Arabic OCR Pro (1 + bundled APK Waraqa v1) — Image Studio (4 files, 16.05 GiB) is lazy on-demand in v3.0.1!
             ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME,
         )
-        assertEquals(10, bundle.size)
-        assertEquals(expectedBuiltIn, names)
+        assertEquals(8, bundle.size)
+        assertEquals(expectedCoreAi, names)
         assertTrue(bundle.all { it.sha256.length == 64 && it.sizeBytes > 0L })
 
-        // Legacy & optional overrides remain tucked out of the primary Day-1 bundle
+        // Optional Pack #2 (Image Generation) & Pack #3 (Voice) are cleanly separate 1-click bundles
+        val voiceNames = com.harmony.qwen4.models.HarmonyPackCatalog
+            .resolvePackArtifacts(com.harmony.qwen4.models.HarmonyPackId.VOICE)
+            .map { it.filename }.toSet()
+        assertEquals(
+            setOf(ModelCatalog.AUDIO_COHERE_NANO_FILENAME, ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME),
+            voiceNames,
+        )
+
+        // Legacy & optional overrides remain tucked out of the primary Core AI bundle
         assertFalse(ModelCatalog.V5A_TRUNK_FILENAME in names)
         assertFalse(ModelCatalog.V4_TRUNK_FILENAME in names)
         assertFalse(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME in names)
         assertFalse(ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME in names)
         assertFalse(ModelCatalog.ENGRAM_I8_FILENAME in names)
         assertFalse(ModelCatalog.IMG_MING_DIT_FILENAME in names)
+        assertFalse(ModelCatalog.AUDIO_COHERE_NANO_FILENAME in names)
+        assertFalse(ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME in names)
         assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
         assertTrue(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
         assertFalse(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
@@ -604,6 +610,6 @@ class ForensicAuditP0FixesUnitTest {
         val minimalManifest = ModelCatalog.defaultArtifacts.take(2)
         val merged = ModelCatalog.mergeBuiltInDayOneDefaults(minimalManifest)
         val mergedBundle = ModelCatalog.defaultBundleArtifacts(catalog = merged)
-        assertEquals(expectedBuiltIn, mergedBundle.map { it.filename }.toSet())
+        assertEquals(expectedCoreAi, mergedBundle.map { it.filename }.toSet())
     }
 }

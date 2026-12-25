@@ -296,12 +296,11 @@ class V110SpecUnitTest {
         assertTrue(arXml.contains("name=\"image_studio_ram_transparency_note\""))
 
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
-        assertTrue(modelsSrc.contains("ImageModelCatalog.consumerCatalogPacks"))
-        assertTrue(modelsSrc.contains("ram12Vs16TransparencyNote"))
-        assertTrue(modelsSrc.contains("activeImagePackLicense"))
-        assertTrue(modelsSrc.contains("morePacksExpanderTitle"))
-        assertTrue(modelsSrc.contains("vm.selectImagePackMode("))
-        assertTrue(modelsSrc.contains("vm.removeImagePack("))
+        assertTrue(modelsSrc.contains("HarmonyPackCatalog.USER_VISIBLE_PACKS"))
+        assertTrue(modelsSrc.contains("HarmonyPackId.IMAGE_GENERATION"))
+        assertTrue(modelsSrc.contains("vm.startPackDownload("))
+        assertTrue(modelsSrc.contains("vm.removePack("))
+        assertFalse(modelsSrc.contains("morePacksExpanderTitle"))
 
         val componentsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt").readText()
         assertTrue(componentsSrc.contains("ram12Vs16TransparencyNote"))

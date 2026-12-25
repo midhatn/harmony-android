@@ -378,6 +378,68 @@ class ModelRepository(private val context: Context) {
     }
 
     /**
+     * Safely removes the optional 1-click Voice Pack (`noBackupFilesDir/models/audio/`:
+     * Cohere Transcribe 2.0 Nano ASR + Audar-TTS-V1-Flash + NeuCodec Q8 TTS and any
+     * companion/partial temp files) cleanly in one atomic operation.
+     */
+    fun deleteVoicePackFiles(): Pair<Int, Long> {
+        val audioDir = AudioModelCatalog.audioModelsDir(context)
+        if (!audioDir.isDirectory) return 0 to 0L
+        var removed = 0
+        var freed = 0L
+        val officialNames = AudioModelCatalog.OFFICIAL_PACKS.map { it.filename }
+        for (fname in officialNames) {
+            val f = File(audioDir, fname)
+            if (f.isFile) {
+                val sz = f.length()
+                if (f.delete()) {
+                    removed++
+                    freed += sz
+                }
+            }
+            for (suffix in listOf(".json", ".part", ".part.meta")) {
+                val pf = File(audioDir, "$fname$suffix")
+                if (pf.isFile) {
+                    freed += pf.length()
+                    pf.delete()
+                }
+            }
+        }
+        AudioModelCatalog.clearSha256Cache()
+        return removed to freed
+    }
+
+    /**
+     * Safely removes all Core AI Pack files (Pack #1: LLM trunk, Engram, Vision, Arabic OCR,
+     * DFlash2 drafter, tokenizer & runtime companions) from `noBackupFilesDir/models/`,
+     * leaving optional Image Generation (`models/image/`) and Voice (`models/audio/`) untouched.
+     */
+    fun deleteCorePackFiles(catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts): Pair<Int, Long> {
+        val dir = modelsDir
+        val coreArtifacts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, catalog)
+        var removed = 0
+        var freed = 0L
+        for (art in coreArtifacts) {
+            val target = File(dir, art.filename)
+            if (target.isFile && isContainedPath(dir, target, allowEqualRoot = false)) {
+                val sz = target.length()
+                if (deleteLocalFile(target)) {
+                    removed++
+                    freed += sz
+                }
+            }
+            for (suffix in listOf(".json", ".part", ".part.meta")) {
+                val pf = File(dir, "${art.filename}$suffix")
+                if (pf.isFile && isContainedPath(dir, pf, allowEqualRoot = false)) {
+                    freed += pf.length()
+                    pf.delete()
+                }
+            }
+        }
+        return removed to freed
+    }
+
+    /**
      * Enqueues a user-initiated BYOM custom model download into `filesDir/custom_models/<profileId>/`
      * reusing the 8-stream resumable HTTPS downloader (UIDT primary, WorkManager fallback) and
      * enforcing post-download magic-byte validation (`HarmonyBinaryValidator`).
@@ -1351,6 +1413,7 @@ class ModelRepository(private val context: Context) {
             val complete = files.filter { !it.isPartial }
             val trunks = complete.filter { it.role == ModelRole.TRUNK }
             val trunk = trunks.firstOrNull { it.file.name == selectedTrunkFilename }
+                ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
                 ?: trunks.firstOrNull()
@@ -1366,6 +1429,10 @@ class ModelRepository(private val context: Context) {
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {
+                ModelGeneration.V7 -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
+                    ?: drafters.firstOrNull { it.file.name.equals(ModelCatalog.V6B_DFLASH2_FILENAME, ignoreCase = true) }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
+                    ?: drafters.firstOrNull()
                 ModelGeneration.V6B -> drafters.firstOrNull { it.file.name.equals(ModelCatalog.V6B_DFLASH2_FILENAME, ignoreCase = true) }
                     ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
                     ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
@@ -1378,11 +1445,15 @@ class ModelRepository(private val context: Context) {
 
             val vision = complete.firstOrNull { it.role == ModelRole.VISION }
 
-            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B
+            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B/V7
             // and never conflate lm_head_2bit_fwht128_v6b.q4sc with Swift attention overlays!)
             val overlays = complete.filter { it.role == ModelRole.OVERLAY }
             val swiftOverlays = overlays.filter { !it.file.name.contains("lm_head", ignoreCase = true) }
             val overlay = when (gen) {
+                ModelGeneration.V7 -> swiftOverlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    og == ModelGeneration.V7 || og == ModelGeneration.SHARED
+                }
                 ModelGeneration.V6B -> swiftOverlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     og == ModelGeneration.V6B || og == ModelGeneration.SHARED

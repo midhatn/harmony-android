@@ -37,7 +37,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.GraphicEq
@@ -49,7 +48,6 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
-import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -100,7 +98,10 @@ import com.harmony.qwen4.data.FeatureConsent
 import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.rememberLiveNetworkStatus
-import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.HarmonyPackCatalog
+import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.HarmonyPackStatus
+import com.harmony.qwen4.models.HarmonyPackTransferSnapshot
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRole
@@ -566,24 +567,42 @@ fun FirstTimeModelSetupContent(
     val isInsufficientRam = hwCompat.blocksOfficial35bDownload
     val isCpuOnlySlow = hwCompat.requiresSlowCpuConfirmation
 
-    val bundle = remember(state.catalog) {
-        ModelCatalog.defaultBundleArtifacts(
-            engramChoice = EngramChoice.Q4_FAST,
-            catalog = ModelCatalog.mergeBuiltInDayOneDefaults(state.catalog),
+    val mergedCatalog = remember(state.catalog) {
+        ModelCatalog.mergeBuiltInDayOneDefaults(state.catalog)
+    }
+    // Pack #1 — Core AI (Mandatory, 1 click): LLM + Engram + Vision/ViT + Arabic OCR + DFlash2 + tokenizer/companions.
+    // Pack #2 (Image Generation) and Pack #3 (Voice) are optional 1-click packs in Models & Storage.
+    val dayOneCoreBundle = remember(mergedCatalog) {
+        HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, mergedCatalog)
+    }
+    val installedSizesByName = remember(state.localFiles) {
+        state.localFiles.filter { !it.isPartial }.associate { it.file.name to it.sizeBytes }
+    }
+    val partialSizesByName = remember(state.localFiles) {
+        state.localFiles.filter { it.isPartial }.associate { it.file.name.removeSuffix(".part") to it.sizeBytes }
+    }
+    val activeTransfersByName = remember(state.downloads) {
+        state.downloads.mapValues { (fn, dl) ->
+            HarmonyPackTransferSnapshot(
+                filename = fn,
+                state = dl.state,
+                bytesDone = dl.bytesDone,
+                bytesTotal = dl.bytesTotal,
+                speedBps = dl.speedBps,
+            )
+        }
+    }
+    val coreProgress = remember(dayOneCoreBundle, installedSizesByName, partialSizesByName, activeTransfersByName) {
+        HarmonyPackCatalog.computePackProgress(
+            packId = HarmonyPackId.CORE_AI,
+            artifacts = dayOneCoreBundle,
+            installedSizesByFilename = installedSizesByName,
+            partialSizesByFilename = partialSizesByName,
+            activeTransfersByFilename = activeTransfersByName,
         )
     }
-    // Day-1 Core Suite (Core 35B Brain + Vision + Full-Duplex Voice + Reflex + Arabic OCR = ~23.4 GiB / 25.1 GB);
-    // Image Studio (~16.1 GiB) is cleanly On-Demand in Models & Storage.
-    val dayOneCoreBundle = remember(bundle) {
-        bundle.filter { it.role != ModelRole.IMAGE_PACK }
-    }
-    val installedByName = remember(state.localFiles) {
-        state.localFiles.filter { !it.isPartial }.associateBy { it.file.name }
-    }
-    val totalCoreBytes = remember(dayOneCoreBundle) {
-        dayOneCoreBundle.sumOf { it.sizeBytes }.coerceAtLeast(1L)
-    }
-    val requiredBytes = dayOneCoreBundle.filter { it.filename !in installedByName }.sumOf { it.sizeBytes }
+    val totalCoreBytes = coreProgress.totalBytes.coerceAtLeast(1L)
+    val requiredBytes = coreProgress.remainingBytes
     val totalSizeLabel = remember(requiredBytes, totalCoreBytes, strings.isArabic) {
         formatOnboardingRemainingOrTotalSizeLabel(
             remainingBytes = requiredBytes,
@@ -593,7 +612,7 @@ fun FirstTimeModelSetupContent(
     }
     val ctaSizeLabel = remember(requiredBytes, totalCoreBytes) {
         val displayBytes = if (requiredBytes > 0L) requiredBytes else totalCoreBytes
-        formatOnboardingDualSizeLabel(displayBytes.coerceAtLeast(1L))
+        "~${HarmonyPackCatalog.formatPackGib(displayBytes.coerceAtLeast(1L))}"
     }
     val requiresWifiWarningOnCellular = requiredBytes >= ImageModelCatalog.WIFI_WARNING_THRESHOLD_BYTES
     val freeBytes = state.storageSummary.freeBytes
@@ -602,25 +621,10 @@ fun FirstTimeModelSetupContent(
     val adaptive = LocalHarmonyAdaptiveSpec.current
     val warningColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
 
-    val activeDownloads = state.downloads.values.filter { it.state == "RUNNING" || it.state == "ENQUEUED" }
-    val isDownloading = activeDownloads.isNotEmpty()
-    val totalBundleBytes = dayOneCoreBundle.sumOf { it.sizeBytes }.coerceAtLeast(1L)
-    val doneBundleBytes = dayOneCoreBundle.sumOf { art ->
-        val inst = installedByName[art.filename]
-        val dl = state.downloads[art.filename]
-        when {
-            inst != null -> art.sizeBytes
-            dl != null -> dl.bytesDone
-            else -> 0L
-        }
-    }
-    val aggFraction = (doneBundleBytes.toDouble() / totalBundleBytes.toDouble()).toFloat().coerceIn(0f, 1f)
-    val aggSpeedBps = activeDownloads.sumOf { it.speedBps }
-    val aggEtaSec = if (aggSpeedBps > 0L && totalBundleBytes > doneBundleBytes) {
-        (totalBundleBytes - doneBundleBytes) / aggSpeedBps
-    } else {
-        -1L
-    }
+    val isDownloading = coreProgress.status == HarmonyPackStatus.DOWNLOADING
+    val aggFraction = coreProgress.fraction
+    val aggSpeedBps = coreProgress.speedBps
+    val aggEtaSec = coreProgress.etaSeconds
 
     val freeGib = freeBytes / (1024.0 * 1024.0 * 1024.0)
     val reqGib = requiredBytes / (1024.0 * 1024.0 * 1024.0)
@@ -714,12 +718,13 @@ fun FirstTimeModelSetupContent(
                     val speedMb = aggSpeedBps / (1024.0 * 1024.0)
                     Text(
                         text = if (strings.isArabic) {
-                            "جارٍ التنزيل… \u2066${(aggFraction * 100f).toInt()}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)} · ${formatOnboardingEta(aggEtaSec)}\u2069"
+                            "${strings.packCoreTitle} · \u2066${coreProgress.percent}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)} · ${formatOnboardingEta(aggEtaSec)}\u2069"
                         } else {
                             String.format(
                                 Locale.US,
-                                "Downloading… %.0f%% · %.1f MB/s · %s left",
-                                aggFraction * 100f,
+                                "%s · %d%% · %.1f MB/s · %s left",
+                                strings.packCoreTitle,
+                                coreProgress.percent,
                                 speedMb,
                                 formatOnboardingEta(aggEtaSec),
                             )
@@ -728,52 +733,6 @@ fun FirstTimeModelSetupContent(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        for (art in dayOneCoreBundle) {
-                            val done = art.filename in installedByName
-                            val dl = state.downloads[art.filename]
-                            val roleLabel = when (art.role) {
-                                ModelRole.TRUNK -> strings.includedCoreAiChip
-                                ModelRole.ENGRAM -> if (strings.isArabic) "ذاكرة \u206610 GB\u2069" else "10 GB Memory"
-                                ModelRole.VISION -> strings.includedVisionChip
-                                ModelRole.DFLASH2 -> strings.includedFastBoostChip
-                                ModelRole.OVERLAY -> if (strings.isArabic) "\u2066W2 LM-Head\u2069" else "W2 LM-Head"
-                                ModelRole.REFLEX -> if (strings.isArabic) "\u2066Reflex 0.8B\u2069" else "Reflex 0.8B"
-                                ModelRole.AUDIO_PACK -> strings.includedVoiceChip
-                                ModelRole.IMAGE_PACK -> strings.imageGen.onboardingImagePackTitle
-                                ModelRole.OCR_PACK -> if (strings.isArabic) "ورقة \u2066OCR Pro\u2069" else "Arabic OCR Pro"
-                                else -> if (strings.isArabic) "مقسّم النصوص" else "Tokenizer"
-                            }
-                            val pctText = when {
-                                done -> "✓"
-                                dl != null -> "${dl.percent}%"
-                                else -> "…"
-                            }
-                            Surface(
-                                color = if (done) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    text = "$roleLabel · \u2066$pctText\u2069",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (done) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
                     OutlinedButton(
                         onClick = { vm.pauseOnboardingDownloads() },
                         shape = RoundedCornerShape(24.dp),
@@ -783,7 +742,7 @@ fun FirstTimeModelSetupContent(
                     ) {
                         Icon(Icons.Default.Pause, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
-                        Text(if (strings.isArabic) "إيقاف التنزيل مؤقتاً" else "Pause Download")
+                        Text(strings.packActionPause)
                     }
                 }
             }
@@ -838,12 +797,7 @@ fun FirstTimeModelSetupContent(
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
                 ) {
-                    val primaryCtaLabel = strings.imageGen.onboardingDownloadCta(
-                        isArabic = strings.isArabic,
-                        includeImagePack = true,
-                        totalSizeLabel = isolateLtr(ctaSizeLabel),
-                        default21GbCta = strings.downloadAndStart21GbCta,
-                    )
+                    val primaryCtaLabel = strings.packCoreDownloadCta(ctaSizeLabel)
                     Icon(Icons.Default.CloudDownload, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -861,12 +815,7 @@ fun FirstTimeModelSetupContent(
                         .fillMaxWidth()
                         .heightIn(min = 52.dp),
                 ) {
-                    val primaryCtaLabel = strings.imageGen.onboardingDownloadCta(
-                        isArabic = strings.isArabic,
-                        includeImagePack = true,
-                        totalSizeLabel = isolateLtr(ctaSizeLabel),
-                        default21GbCta = strings.downloadAndStart21GbCta,
-                    )
+                    val primaryCtaLabel = strings.packCoreDownloadCta(ctaSizeLabel)
                     Icon(Icons.Default.CloudDownload, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -876,19 +825,16 @@ fun FirstTimeModelSetupContent(
                     )
                 }
                 if (hwCompat.allowsDirectDownload) {
-                    OutlinedButton(
+                    TextButton(
                         onClick = onPreviewDemo,
-                        shape = RoundedCornerShape(26.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             text = strings.tryPreviewFirstCta,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }
@@ -1018,7 +964,7 @@ fun FirstTimeModelSetupContent(
             }
         }
 
-        // Compact "Day-1 Core + On-Demand Image Studio" capability strip
+        // Clean 3-Pack Overview Card: 1. Core AI (Required), 2. Image Generation (Optional), 3. Voice (Optional)
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(20.dp),
@@ -1030,7 +976,7 @@ fun FirstTimeModelSetupContent(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = strings.includedAutomaticallyLabel,
+                    text = strings.packsOverviewCaption,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1040,16 +986,22 @@ fun FirstTimeModelSetupContent(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    IncludedFeatureBadge(icon = Icons.Default.Psychology, label = strings.includedCoreAiChip)
-                    IncludedFeatureBadge(icon = Icons.Default.GraphicEq, label = strings.includedVoiceChip)
-                    IncludedFeatureBadge(icon = Icons.Outlined.PhotoCamera, label = strings.includedVisionChip)
-                    IncludedFeatureBadge(icon = Icons.Default.Bolt, label = strings.includedFastBoostChip)
-                    val imageStudioChipLabel = if (strings.isArabic) {
-                        "${strings.imageGen.onboardingImagePackTitle} (عند الطلب · \u2066~16.1 GiB\u2069)"
-                    } else {
-                        "${strings.imageGen.onboardingImagePackTitle} (On-Demand · ~16.1 GiB)"
-                    }
-                    IncludedFeatureBadge(icon = Icons.Default.AutoAwesome, label = imageStudioChipLabel)
+                    IncludedFeatureBadge(
+                        icon = Icons.Default.Psychology,
+                        label = "${strings.packCoreTitle} (${strings.packBadgeRequired})",
+                    )
+                    IncludedFeatureBadge(
+                        icon = Icons.Default.AutoAwesome,
+                        label = if (HarmonyPackCatalog.isImageGenerationSupportedForRam(hwCompat.totalRamBytes)) {
+                            "${strings.packImageTitle} (${strings.onboardingOptionalLaterBadge})"
+                        } else {
+                            "${strings.packImageTitle} (${strings.packImageLowRamBadge})"
+                        },
+                    )
+                    IncludedFeatureBadge(
+                        icon = Icons.Default.GraphicEq,
+                        label = "${strings.packVoiceTitle} (${strings.onboardingOptionalLaterBadge})",
+                    )
                 }
             }
         }

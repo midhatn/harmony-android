@@ -287,9 +287,9 @@ class MingPromptEnhancerUnitTest {
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.imageGen.mingPromptEnhanceTitle))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.imageGen.transparentRgbaTitle))
         assertNotEquals(EnglishStrings.imageGen.transparentRgbaTitle, ArabicStrings.imageGen.transparentRgbaTitle)
-        val modelsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
-        assertTrue(modelsSrc.contains("mingPromptEnhanceEnabled"))
-        assertTrue(modelsSrc.contains("imageTransparentRgbaEnabled"))
+        val settingsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
+        assertTrue(settingsSrc.contains("mingPromptEnhanceEnabled"))
+        assertTrue(settingsSrc.contains("imageTransparentRgbaEnabled"))
     }
 
     @Test
@@ -526,12 +526,12 @@ class MingPromptEnhancerUnitTest {
         assertTrue(apiSrc.contains("MarkdownShareDeliveryMode.FILE_OR_CLIPBOARD_FALLBACK"))
         assertFalse(apiSrc.contains("vm.exportActiveConversationMarkdown()"))
 
-        // Ming Rigging & BBox Layer presets exposed in ImageGenComponents, CreativeStudioSheet & ChatScreen
+        // Ming Rigging & BBox Layer presets exposed cleanly in ImageGenComponents & CreativeStudioSheet (zero clutter chips in Chat composer)
         assertTrue(imgCompSrc.contains("MingPromptEnhancer.buildBboxLayerDecompositionPrompt"))
         assertTrue(studioSrc.contains("MingPromptEnhancer.LAYER_RIGGING_SYSTEM_PROMPT"))
         assertTrue(studioSrc.contains("MingPromptEnhancer.buildBboxLayerDecompositionPrompt"))
-        assertTrue(chatSrc.contains("BboxLayerPresetDialog"))
-        assertTrue(chatSrc.contains("vm.armMingCharacterRiggingPreset()"))
+        assertTrue(studioSrc.contains("vm.armMingCharacterRiggingPreset("))
+        assertTrue(studioSrc.contains("vm.applyMingBboxLayerPrompt("))
     }
 
     private fun locateAppFile(rel: String): File {

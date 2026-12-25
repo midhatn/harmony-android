@@ -41,14 +41,18 @@ class OnboardingImagePackV100UnitTest {
         assertTrue(initial.onboardingIncludeDflash2)
 
         val coreDayOneBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals(10, coreDayOneBundle.size)
+        assertEquals(8, coreDayOneBundle.size)
         assertFalse(
-            "Default Day-1 bundle MUST exclude 16.05 GiB Ming Image Studio artifacts until user taps Generate Image",
+            "Default Core AI bundle MUST exclude 16.05 GiB Ming Image Studio artifacts until user taps Image Generation",
             coreDayOneBundle.any { it.role == ModelRole.IMAGE_PACK },
+        )
+        assertFalse(
+            "Default Core AI bundle MUST exclude optional Voice pack artifacts until user taps Voice",
+            coreDayOneBundle.any { it.role == ModelRole.AUDIO_PACK },
         )
 
         val fullWithImageBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST, includeImagePack = true)
-        assertEquals(14, fullWithImageBundle.size)
+        assertEquals(12, fullWithImageBundle.size)
         assertTrue(
             "Opt-in Image Studio bundle MUST include Ming Image Studio artifacts",
             fullWithImageBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME },
@@ -179,17 +183,17 @@ class OnboardingImagePackV100UnitTest {
         assertTrue(arIg.installPackWifiHintFor(true, "7.1 GB").contains("7.1 GB"))
         assertTrue(OfflineTtsController.containsArabicScript(arIg.installPackWifiHintFor(true, "7.1 GB")))
 
-        // Verify live All-In-One wiring across HarmonyApp, ModelsScreen, and ImageGenComponents (zero optional-pack switch on Screen #1!)
+        // Verify live 3-pack wiring across HarmonyApp, ModelsScreen, and ImageGenComponents (zero optional-pack switch on Screen #1!)
         val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
         assertTrue(appSrc.contains("ModelCatalog.mergeBuiltInDayOneDefaults("))
-        assertTrue(appSrc.contains("onboardingImagePackTitle"))
-        assertTrue(appSrc.contains("onboardingDownloadCta("))
+        assertTrue(appSrc.contains("packImageTitle"))
+        assertTrue(appSrc.contains("packCoreDownloadCta("))
         assertFalse("Screen #1 must not expose an optional Image Studio toggle switch", appSrc.contains("setOnboardingIncludeImagePack("))
 
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
-        assertTrue(modelsSrc.contains("modelsImageStudioSectionTitle"))
-        assertTrue(modelsSrc.contains("startOptionalImagePackDownload("))
-        assertTrue(modelsSrc.contains("NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, defaultImagePack.totalDiskBytes)"))
+        assertTrue(modelsSrc.contains("HarmonyPackCatalog.USER_VISIBLE_PACKS"))
+        assertTrue(modelsSrc.contains("vm.startPackDownload("))
+        assertTrue(modelsSrc.contains("NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, neededBytes)"))
 
         val componentsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt").readText()
         assertTrue(componentsSrc.contains("ImageModelCatalog.defaultOfficialPack()"))

@@ -108,13 +108,14 @@ class V301EngineDataPipelineUnitTest {
         assertFalse(HarmonyUiState().onboardingIncludeImagePack)
 
         val dayOne = ModelCatalog.resolveOnboardingBundle(ModelCatalog.defaultArtifacts)
-        assertEquals(10, dayOne.size)
-        assertFalse("Day-1 bundle must NOT include IMAGE_PACK", dayOne.any { it.role == ModelRole.IMAGE_PACK })
+        assertEquals(8, dayOne.size)
+        assertFalse("Core AI bundle must NOT include IMAGE_PACK", dayOne.any { it.role == ModelRole.IMAGE_PACK })
+        assertFalse("Core AI bundle must NOT include AUDIO_PACK (Voice is optional Pack #3)", dayOne.any { it.role == ModelRole.AUDIO_PACK })
         val totalGiB = dayOne.sumOf { it.sizeBytes }.toDouble() / (1024.0 * 1024.0 * 1024.0)
-        assertTrue("Day-1 bundle should be ~23.4 GiB (got $totalGiB)", totalGiB in 20.0..26.5)
+        assertTrue("Core AI bundle should be ~22.4 GiB (got $totalGiB)", totalGiB in 20.0..25.0)
 
         val optIn = ModelCatalog.resolveOnboardingBundle(ModelCatalog.defaultArtifacts, includeImagePack = true)
-        assertEquals(14, optIn.size)
+        assertEquals(12, optIn.size)
         assertEquals(4, optIn.count { it.role == ModelRole.IMAGE_PACK })
         assertEquals(ModelCatalog.FLAGSHIP_IMAGE_MODEL_ID, ModelCatalog.flagshipImagePack().id)
     }

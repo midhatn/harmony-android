@@ -204,6 +204,8 @@ import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.EngramChoice
 import com.harmony.qwen4.models.HarmonyBinaryValidator
+import com.harmony.qwen4.models.HarmonyPackCatalog
+import com.harmony.qwen4.models.HarmonyPackId
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ImageModelPack
 import com.harmony.qwen4.models.LocalModelFile
@@ -6917,14 +6919,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             hasExistingI8OnDisk && cur.onboardingEngram == EngramChoice.I8_MAX -> EngramChoice.I8_MAX
             else -> EngramChoice.Q4_FAST
         }
-        // v3.0.1: Day-1 onboarding downloads the ~23.4 GiB Core + Vision + Voice + Reflex + OCR bundle
-        // by default; the 16.05 GiB Ming-Image-0.2-Design pack is downloaded lazily on demand!
+        // Simplified 3-Pack UX: Pack #1 (Core AI) downloads ONLY Core AI artifacts
+        // (LLM + Engram + Vision/ViT + Arabic OCR + DFlash2 + tokenizer/runtime companions = ~22.4 GiB).
+        // Pack #2 (Image Generation) and Pack #3 (Voice) are optional 1-click packs.
         val effectiveCatalog = ModelCatalog.mergeBuiltInDayOneDefaults(cur.catalog)
         val wantImagePack = includeImagePack ?: cur.onboardingIncludeImagePack
         val bundle = ModelCatalog.defaultBundleArtifacts(
             engramChoice = chosenEngram,
             catalog = effectiveCatalog,
             includeImagePack = wantImagePack,
+            includeVoicePack = false,
         )
         if (bundle.isEmpty()) return
         val chosenEngramFilename = ModelCatalog.engramFilenameFor(chosenEngram)
@@ -7053,6 +7057,114 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             "جارٍ تنزيل ${ig.onboardingImagePackTitle} (+$sizeGb)…"
         } else {
             "Downloading ${ig.onboardingImagePackTitle} (+$sizeGb)…"
+        }
+    }
+
+    /**
+     * Unified 1-click download entrypoint for the APK's ONLY 3 packs:
+     * 1. [HarmonyPackId.CORE_AI] — Mandatory Core AI bundle (LLM + Engram + Vision + Arabic OCR + DFlash2 + tokenizer/companions)
+     * 2. [HarmonyPackId.IMAGE_GENERATION] — Optional Image Generation pack
+     * 3. [HarmonyPackId.VOICE] — Optional Voice pack (ASR + TTS + built-in native VAD)
+     */
+    fun startPackDownload(packId: HarmonyPackId): String {
+        val isAr = resolveIsArabic(_ui.value.appLanguage)
+        return when (packId) {
+            HarmonyPackId.CORE_AI -> {
+                startRecommendedDownload(preferMaxQuality = false, includeImagePack = false)
+                if (isAr) "جارٍ تنزيل الذكاء الأساسي…" else "Downloading Core AI…"
+            }
+            HarmonyPackId.IMAGE_GENERATION -> startOptionalImagePackDownload(ImageModelCatalog.defaultOfficialPack())
+            HarmonyPackId.VOICE -> startOptionalVoicePackDownload()
+        }
+    }
+
+    /**
+     * One-click atomic download for Pack #3 (**Voice**): bundles Cohere Transcribe 2.0 Nano (ASR)
+     * and Audar-TTS-V1-Flash + NeuCodec Q8 (TTS) together under one button (native VAD is built-in).
+     */
+    fun startOptionalVoicePackDownload(): String {
+        val cur = _ui.value
+        val isAr = resolveIsArabic(cur.appLanguage)
+        val strings = stringsForLanguage(isAr)
+        val voiceArtifacts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE, cur.catalog)
+        if (voiceArtifacts.isEmpty()) {
+            return if (isAr) "حزمة الصوت غير متوفرة حالياً" else "Voice pack unavailable right now."
+        }
+        val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
+        val pending = voiceArtifacts.filter { it.filename !in installedNames }
+        if (pending.isEmpty()) {
+            refreshLocalModels()
+            return strings.packBadgeInstalled
+        }
+        val pendingBytes = pending.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val storage = repo.getStorageSummary(cur.downloads.keys)
+        if (!storage.hasRoomFor(pendingBytes, safetyFloorBytes = 256L * 1024L * 1024L)) {
+            return if (isAr) {
+                "لا توجد مساحة تخزين كافية لحزمة الصوت — أفرغ مساحة وحاول مجدداً."
+            } else {
+                "Not enough free storage for Voice pack — free up space and retry."
+            }
+        }
+        pending.forEach { art ->
+            repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
+        }
+        val sizeLabel = HarmonyPackCatalog.formatPackGib(voiceArtifacts.sumOf { it.sizeBytes })
+        return if (isAr) {
+            "جارٍ تنزيل حزمة الصوت (\u2066~$sizeLabel\u2069)…"
+        } else {
+            "Downloading Voice pack (~$sizeLabel)…"
+        }
+    }
+
+    /**
+     * One-click pause for any of the 3 packs (cancels active transfers while keeping resumable `.part` chunks).
+     */
+    fun pausePackDownload(packId: HarmonyPackId) {
+        val cur = _ui.value
+        val targets = HarmonyPackCatalog.resolvePackArtifacts(packId, cur.catalog).map { it.filename }
+        targets.forEach { repo.cancelDownload(it) }
+        _ui.update { state ->
+            state.copy(
+                downloads = state.downloads - targets.toSet(),
+                onboardingAutoStartPending = if (packId == HarmonyPackId.CORE_AI) false else state.onboardingAutoStartPending,
+            )
+        }
+        refreshLocalModels()
+    }
+
+    /**
+     * One-click atomic remove for any of the 3 packs (stops active engine/audio session safely first).
+     */
+    fun removePack(packId: HarmonyPackId) {
+        when (packId) {
+            HarmonyPackId.CORE_AI -> removeCorePack()
+            HarmonyPackId.IMAGE_GENERATION -> removeImagePack(ImageModelCatalog.defaultOfficialPack())
+            HarmonyPackId.VOICE -> removeVoicePack()
+        }
+    }
+
+    fun removeVoicePack() {
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) {
+                stopFullDuplexLiveVoice()
+            }
+            runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+            repo.deleteVoicePackFiles()
+            refreshLocalModels()
+        }
+    }
+
+    fun removeCorePack() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = _ui.value
+            if (cur.telemetry.running && !cur.telemetry.attachedExternal) {
+                withContext(Dispatchers.Main) { stopEngine() }
+                delay(600L)
+            }
+            repo.deleteCorePackFiles(cur.catalog)
+            prefs.selectedModelFile = ""
+            prefs.selectedEngramFile = ""
+            refreshLocalModels()
         }
     }
 

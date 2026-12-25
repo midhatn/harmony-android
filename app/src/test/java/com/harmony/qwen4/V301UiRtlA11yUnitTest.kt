@@ -152,9 +152,9 @@ class V301UiRtlA11yUnitTest {
         assertTrue(EnglishStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.1.0"))
         assertTrue(ArabicStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.1.0"))
 
-        // #36, #40: Day-1 Core ~23.4 GiB (25.1 GB), honest non-Hexagon copy, and no misleading "(Built-In)" on Image Studio Models title
-        assertTrue(EnglishStrings.onboardingSubtitle.contains("23.4 GiB"))
-        assertTrue(ArabicStrings.onboardingSubtitle.contains("23.4 GiB"))
+        // #36, #40: Day-1 Core AI ~22.4 GiB (24.0 GB; optional Image Gen & Voice separate), honest non-Hexagon copy, and no misleading "(Built-In)" on Image Studio Models title
+        assertTrue(EnglishStrings.onboardingSubtitle.contains("22.4 GiB"))
+        assertTrue(ArabicStrings.onboardingSubtitle.contains("22.4 GiB"))
         assertFalse(EnglishStrings.imageGen.modelsImageStudioSectionTitle.contains("(Built-In)"))
         assertFalse(ArabicStrings.imageGen.modelsImageStudioSectionTitle.contains("(مدمج)"))
         assertFalse(EnglishStrings.hwCpuSlowNoticeBody.contains("slowly on CPU"))
@@ -366,8 +366,8 @@ class V301UiRtlA11yUnitTest {
         assertTrue(arXml.contains("api_hub_qr_payload_too_large"))
         assertTrue(enXml.contains("tile_api_starting"))
         assertTrue(arXml.contains("tile_api_starting"))
-        assertTrue(enXml.contains("23.4 GiB"))
-        assertTrue(arXml.contains("23.4 GiB"))
+        assertTrue(enXml.contains("22.4 GiB"))
+        assertTrue(arXml.contains("22.4 GiB"))
 
         val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("ContentScale.Fit"))
@@ -383,7 +383,8 @@ class V301UiRtlA11yUnitTest {
 
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
         assertTrue(modelsSrc.contains("byomImagePackPicker"))
-        assertTrue(modelsSrc.contains("optionalLayerPacks"))
+        assertTrue(modelsSrc.contains("HarmonyPackCatalog.USER_VISIBLE_PACKS"))
+        assertFalse(modelsSrc.contains("optionalLayerPacks"))
         assertTrue(modelsSrc.contains("sanitizeManifestNotice("))
 
         val studioSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/CreativeStudioSheet.kt").readText()

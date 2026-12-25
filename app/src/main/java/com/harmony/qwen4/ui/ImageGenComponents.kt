@@ -604,6 +604,7 @@ fun ArabicTypographyAdjustDialog(
 @Composable
 fun ImagePackInstallPromptCard(
     onOpenModels: () -> Unit,
+    lowRamNotice: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -633,38 +634,44 @@ fun ImagePackInstallPromptCard(
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "${ig.onboardingImagePackTitle} (+$sizeGb)",
+                    text = if (lowRamNotice != null) {
+                        "${strings.packImageTitle} (${strings.packImageLowRamBadge})"
+                    } else {
+                        "${strings.packImageTitle} (${isolateLtr("+$sizeGb")})"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
-            Text(
-                text = ig.installPackCardBody,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = ig.installPackWifiHintFor(strings.isArabic, sizeGb),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                text = ig.ram12Vs16TransparencyNote,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(2.dp))
-            Button(
-                onClick = onOpenModels,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("${ig.modelsImageStudioInstallBtnPrefix} (+$sizeGb)")
-            }
-            OutlinedButton(
-                onClick = onOpenModels,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(ig.importByomImagePackBtn)
+            if (lowRamNotice != null) {
+                Text(
+                    text = lowRamNotice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    text = strings.packImageSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = ig.installPackWifiHintFor(strings.isArabic, sizeGb),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = ig.ram12Vs16TransparencyNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(2.dp))
+                Button(
+                    onClick = onOpenModels,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("${strings.packActionDownload} ${strings.packImageTitle} (${isolateLtr("+$sizeGb")})")
+                }
             }
         }
     }
