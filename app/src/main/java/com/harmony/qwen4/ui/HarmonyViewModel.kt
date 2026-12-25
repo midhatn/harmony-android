@@ -6342,7 +6342,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
                                 withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
                             } else if (ArabicProsodyToolset.isProsodyTool(call.rawName)) {
-                                ArabicProsodyToolset.execute(call)
+                                withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }
                             } else if (mcpSystemPrompt.isNotBlank()) {
                                 val mcpRes = mcpToolBridge.executeToolCall(call, convId = convId) { req ->
                                     requestMcpToolApproval(req)

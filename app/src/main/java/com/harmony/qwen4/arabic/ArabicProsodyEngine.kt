@@ -49,7 +49,7 @@ enum class ClassicalArabicMeter(
             if (raw.isNullOrBlank()) return null
             val cleaned = raw.trim()
                 .replace(Regex("[\u064B-\u065F\u0670\u0640]"), "")
-                .replace("بحر ", "")
+                .replace(Regex("(?:^|\\s)(?:ال)?بحر\\s+"), " ")
                 .trim()
             val lower = cleaned.lowercase()
                 .removePrefix("al-")
@@ -1581,8 +1581,10 @@ object ArabicProsodyEngine {
         }
 
         val dominant = meterCounts.entries
-            .maxWithOrNull(compareBy<Map.Entry<ClassicalArabicMeter, Int>> { it.value }
-                .thenByDescending { -it.key.ordinal })
+            .maxWithOrNull(
+                compareBy<Map.Entry<ClassicalArabicMeter, Int>> { it.value }
+                    .thenBy { -it.key.ordinal },
+            )
             ?.key
 
         return PoemProsodyAnalysis(
@@ -1613,7 +1615,7 @@ object ArabicProsodyEngine {
 
     private val SEP_MULTI_SPACE_RE = Regex("(?: {3,}|\\t+)")
     private val SEP_ELLIPSIS_RE = Regex("\\s*(?:\\.{3,}|\u2026)\\s*")
-    private val SEP_ORNAMENT_RE = Regex("\\s+(?:\\*{2,3}|[❖✦۞٭])\\s+")
+    private val SEP_ORNAMENT_RE = Regex("\\s+(?:\\*{3}|[❖✦۞٭])\\s+")
     private val SEP_SINGLE_STAR_RE = Regex("\\s+\\*\\s+")
     private val SEP_DASH_RE = Regex("\\s+[—–]\\s+")
     private val SEP_FENCE_PIPE_RE = Regex("\\s+(?:\\||//?)\\s+")

@@ -52,13 +52,13 @@ class SentenceSpeechQueue(
             }
 
             val fenceIdx = buf.indexOf("```")
-            val splitIdx = findSplitIndex(buf)
+            val splitIdx = findSplitIndex(buf, inPoetryFence)
             if (fenceIdx >= 0 && (splitIdx < 0 || fenceIdx < splitIdx)) {
                 val newlineAfterFence = buf.indexOf("\n", startIndex = fenceIdx + 3)
                 if (inPoetryFence) {
                     val beforeClose = buf.substring(0, fenceIdx)
                     buf.delete(0, fenceIdx + 3)
-                    val cleanedBefore = OfflineTtsController.stripMarkdownForSpeech(beforeClose)
+                    val cleanedBefore = OfflineTtsController.formatFencedPoetryLineForSpeech(beforeClose)
                     if (cleanedBefore.isNotBlank() && OfflineTtsController.hasSpokenText(cleanedBefore)) {
                         emitted += cleanedBefore
                     }
@@ -102,7 +102,7 @@ class SentenceSpeechQueue(
             val cleaned = if (inPoetryFence) {
                 OfflineTtsController.formatFencedPoetryLineForSpeech(rawChunk)
             } else {
-                OfflineTtsController.stripMarkdownForSpeech(rawChunk)
+                OfflineTtsController.stripMarkdownForSpeech(rawChunk).trim()
             }
             if (cleaned.isNotBlank() && OfflineTtsController.hasSpokenText(cleaned)) {
                 emitted += cleaned
@@ -125,7 +125,7 @@ class SentenceSpeechQueue(
         val cleaned = if (wasPoetry) {
             OfflineTtsController.formatFencedPoetryLineForSpeech(remaining)
         } else {
-            OfflineTtsController.stripMarkdownForSpeech(remaining)
+            OfflineTtsController.stripMarkdownForSpeech(remaining).trim()
         }
         return if (OfflineTtsController.hasSpokenText(cleaned)) cleaned else ""
     }
@@ -136,18 +136,27 @@ class SentenceSpeechQueue(
         inPoetryFence = false
     }
 
-    private fun findSplitIndex(sb: StringBuilder): Int {
+    private fun findSplitIndex(sb: StringBuilder, inPoetryFence: Boolean = false): Int {
         val len = sb.length
         for (i in 0 until len) {
             val ch = sb[i]
             if (ch == '\n') {
                 return i + 1
             }
+            if (inPoetryFence) continue
             if ((ch == '.' || ch == '!' || ch == '?' || ch == '\u061F') && i + 1 < len && sb[i + 1].isWhitespace()) {
+                // Never split on ellipsis `... ` inside unfenced `صدر ... عجز` poetry couplets
+                if (ch == '.' && ((i > 0 && sb[i - 1] == '.') || (i + 1 < len && sb[i + 1] == '.'))) {
+                    continue
+                }
+                // Never split mid-bayt right before a 3+ space classical hemistich gap (`صدر؟   عجز`)
+                if (i + 3 < len && sb[i + 1] == ' ' && sb[i + 2] == ' ' && sb[i + 3] == ' ') {
+                    continue
+                }
                 return i + 2
             }
         }
-        if (len >= clauseSplitThreshold) {
+        if (!inPoetryFence && len >= clauseSplitThreshold) {
             for (i in (len - 1) downTo 40) {
                 val ch = sb[i]
                 if ((ch == ',' || ch == ';' || ch == '\u060C' || ch == '\u061B') && i + 1 < len && sb[i + 1].isWhitespace()) {
@@ -585,7 +594,11 @@ class OfflineTtsController(
                 }
 
                 // 2. Unfenced Classical Arabic poetry couplets (preserve hemistich & bayt cadence before whitespace flattening!)
-                val poetryRun = ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i)
+                val poetryRun = if (containsArabicScript(lines[i])) {
+                    ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i)
+                } else {
+                    null
+                }
                 if (poetryRun != null) {
                     flushProse()
                     val (couplets, endIdx) = poetryRun

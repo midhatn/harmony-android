@@ -263,7 +263,11 @@ object MarkdownParser {
             }
 
             // 6b. Unfenced Classical Arabic Poetry couplets (صدر   عجز / صدر ... عجز / صدر *** عجز)
-            val unfencedPoetry = ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i)
+            val unfencedPoetry = if (containsArabicChar(trimmed)) {
+                ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i)
+            } else {
+                null
+            }
             if (unfencedPoetry != null) {
                 val (couplets, endIdx) = unfencedPoetry
                 val rawPoetry = lines.subList(i, endIdx).joinToString("\n")
@@ -286,7 +290,7 @@ object MarkdownParser {
                     BULLET_RE.matches(ct) ||
                     NUMBERED_RE.matches(ct) ||
                     (ct.contains("|") && i + 1 < n && TABLE_SEP_RE.matches(lines[i + 1].trim())) ||
-                    (pBuf.isNotEmpty() && ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i) != null)
+                    (pBuf.isNotEmpty() && containsArabicChar(ct) && ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i) != null)
                 ) {
                     break
                 }
@@ -372,6 +376,14 @@ object MarkdownParser {
             if (tickCount % 2 == 1) out = out.dropLast(1)
         }
         return out
+    }
+
+    private fun containsArabicChar(text: String): Boolean {
+        for (i in 0 until text.length) {
+            val c = text[i].code
+            if (c in 0x0600..0x06FF) return true
+        }
+        return false
     }
 
     private fun countNonOverlappingPairs(text: String, ch: Char): Int {

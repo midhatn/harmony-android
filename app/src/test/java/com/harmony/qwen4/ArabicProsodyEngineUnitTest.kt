@@ -289,6 +289,22 @@ class ArabicProsodyEngineUnitTest {
         assertEquals(0, poemAnalysis.unverifiedCount)
         assertFalse(poemAnalysis.allSound)
         assertTrue(poemAnalysis.hasBroken)
+
+        // 6. Tie-break in analyzePoem selects canonical lowest-ordinal priority meter (TAWIL over MUTADARIK)
+        val mutadarik = canonical16Witnesses.first { it.meter == ClassicalArabicMeter.MUTADARIK }
+        val tieAnalysis = ArabicProsodyEngine.analyzePoem(
+            listOf(
+                PoetryCouplet(mutadarik.sadr, mutadarik.ajuz),
+                PoetryCouplet(tawil.sadr, tawil.ajuz),
+            ),
+        )
+        assertEquals(ClassicalArabicMeter.TAWIL, tieAnalysis.dominantMeter)
+
+        // 7. Flexible Arabic meter name lookup accepts both "بحر الطويل" and "البحر الطويل" / "البحر الكامل"
+        assertEquals(ClassicalArabicMeter.TAWIL, ClassicalArabicMeter.fromFlexibleName("بحر الطويل"))
+        assertEquals(ClassicalArabicMeter.TAWIL, ClassicalArabicMeter.fromFlexibleName("البحر الطويل"))
+        assertEquals(ClassicalArabicMeter.KAMIL, ClassicalArabicMeter.fromFlexibleName("البحر الكامل"))
+        assertEquals(ClassicalArabicMeter.MUTADARIK, ClassicalArabicMeter.fromFlexibleName("البحر الخبب"))
     }
 
     @Test
@@ -364,6 +380,8 @@ class ArabicProsodyEngineUnitTest {
             ***
 
             الذكاء الاصطناعي   Artificial Intelligence
+
+            شرح البيت الأول من القصيدة ** شرح البيت الثاني من القصيدة
         """.trimIndent()
         val nonPoetryBlocks = MarkdownParser.parse(nonPoetryMd)
         assertFalse(
@@ -443,11 +461,42 @@ class ArabicProsodyEngineUnitTest {
         assertEquals(1, streamed.count { it == "code snippet." })
         assertFalse(streamed.any { it.contains("hidden") })
 
-        // Full-Duplex Audar-TTS ClauseStreamSplitter preserves hemistich pause and full Tashkeel
+        // SentenceSpeechQueue: fenced ellipsis, mid-bayt question mark, and closing fence without preceding newline
+        val qEllipsis = SentenceSpeechQueue()
+        val sEllipsis = qEllipsis.pushDelta("```poetry\n$bayt2Sadr ... $bayt2Ajuz\n```\n")
+        assertEquals(listOf("$bayt2Sadr\u060C $bayt2Ajuz."), sEllipsis)
+
+        val qMarkSadr = "هَلْ غَادَرَ الشُّعَرَاءُ مِنْ مُتَرَدَّمِ؟"
+        val qMarkAjuz = "أَمْ هَلْ عَرَفْتَ الدَّارَ بَعْدَ تَوَهُّمِ"
+        val qMark = SentenceSpeechQueue()
+        val sQMark = qMark.pushDelta("```poetry\n$qMarkSadr   $qMarkAjuz\n```\n")
+        assertEquals(listOf("$qMarkSadr\u060C $qMarkAjuz."), sQMark)
+
+        val qNoNlClose = SentenceSpeechQueue()
+        val sNoNlClose = qNoNlClose.pushDelta("```poetry\n$bayt1Sadr | $bayt1Ajuz```")
+        assertEquals(listOf("$bayt1Sadr\u060C $bayt1Ajuz."), sNoNlClose)
+
+        val qUnfencedEllipsis = SentenceSpeechQueue()
+        val sUnfencedEllipsis = qUnfencedEllipsis.pushDelta("$bayt2Sadr ... $bayt2Ajuz\n")
+        assertEquals(listOf("$bayt2Sadr\u060C $bayt2Ajuz."), sUnfencedEllipsis)
+
+        // Full-Duplex Audar-TTS ClauseStreamSplitter: unfenced spaces, unfenced ellipsis, and fenced ```شعر
         val splitter = ClauseStreamSplitter()
         val clauses = splitter.pushDelta("$bayt1Sadr   $bayt1Ajuz\n")
         assertEquals(1, clauses.size)
         assertEquals("$bayt1Sadr\u060C $bayt1Ajuz.", clauses[0])
+
+        val splitterEllipsis = ClauseStreamSplitter()
+        val ellipsisClauses = splitterEllipsis.pushDelta("$bayt2Sadr ... $bayt2Ajuz\n")
+        assertEquals(listOf("$bayt2Sadr\u060C $bayt2Ajuz."), ellipsisClauses)
+
+        val splitterFenced = ClauseStreamSplitter()
+        val fencedClauses = splitterFenced.pushDelta("```شعر\n$bayt1Sadr   $bayt1Ajuz\n```\n") + splitterFenced.flush()
+        assertEquals(listOf("$bayt1Sadr\u060C $bayt1Ajuz."), fencedClauses)
+
+        val splitterFencedNoNl = ClauseStreamSplitter()
+        val fencedNoNlClauses = splitterFencedNoNl.pushDelta("```poetry\n$bayt1Sadr | $bayt1Ajuz```") + splitterFencedNoNl.flush()
+        assertEquals(listOf("$bayt1Sadr\u060C $bayt1Ajuz."), fencedNoNlClauses)
     }
 
     // ---- 7. Local Deterministic verify_arabic_meter Tool JSON & Turn Gating ----
@@ -583,6 +632,12 @@ class ArabicProsodyEngineUnitTest {
         assertTrue(toolSrc.startsWith("// SPDX-License-Identifier: Apache-2.0"))
         assertFalse(engineSrc.contains("shawared", ignoreCase = true))
         assertFalse(toolSrc.contains("shawared", ignoreCase = true))
+
+        val vmSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText(Charsets.UTF_8)
+        assertTrue(
+            "verify_arabic_meter execution must run off the main thread on Dispatchers.Default",
+            vmSrc.contains("withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }"),
+        )
 
         // Typography & RTL invariants in MarkdownMessage.kt
         assertTrue(mdSrc.contains("FasilaSansArabic"))

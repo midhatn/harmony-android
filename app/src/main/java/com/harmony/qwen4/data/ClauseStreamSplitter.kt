@@ -26,21 +26,61 @@ class ClauseStreamSplitter(
     private val buf = StringBuilder()
     private var insideThinkBlock: Boolean = false
     private var insideCodeFence: Boolean = false
+    private var insidePoetryFence: Boolean = false
 
     fun reset() {
         buf.clear()
         insideThinkBlock = false
         insideCodeFence = false
+        insidePoetryFence = false
     }
 
     fun pushDelta(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
         buf.append(delta)
         val clauses = mutableListOf<String>()
-        stripClosedReasoningAndCodeBlocks(clauses)
-        if (insideThinkBlock || insideCodeFence) return clauses
-
         while (true) {
+            stripClosedReasoningAndCodeBlocks(clauses)
+            if (insideThinkBlock || insideCodeFence) return clauses
+
+            if (insidePoetryFence) {
+                val closeIdx = buf.indexOf("```")
+                val nlIdx = buf.indexOf("\n")
+                if (nlIdx >= 0 && (closeIdx < 0 || nlIdx < closeIdx)) {
+                    val rawLine = buf.substring(0, nlIdx + 1)
+                    buf.delete(0, nlIdx + 1)
+                    val formatted = OfflineTtsController.formatFencedPoetryLineForSpeech(rawLine)
+                    if (formatted.isNotBlank() && hasSpokenText(formatted)) {
+                        clauses += formatted
+                    }
+                    continue
+                }
+                if (closeIdx >= 0) {
+                    val beforeClose = buf.substring(0, closeIdx)
+                    buf.delete(0, closeIdx + 3)
+                    val formatted = OfflineTtsController.formatFencedPoetryLineForSpeech(beforeClose)
+                    if (formatted.isNotBlank() && hasSpokenText(formatted)) {
+                        clauses += formatted
+                    }
+                    insidePoetryFence = false
+                    continue
+                }
+                return clauses
+            }
+
+            // If an opening ``` fence sits in buf without a newline yet, wait for header line
+            val pendingFence = buf.indexOf("```")
+            if (pendingFence >= 0) {
+                val prefixSplit = findNextBoundary(buf, maxEnd = pendingFence)
+                if (prefixSplit > 0) {
+                    val raw = buf.substring(0, prefixSplit)
+                    buf.delete(0, prefixSplit)
+                    emitCleanedChunks(raw, clauses)
+                    continue
+                }
+                return clauses
+            }
+
             val splitAt = findNextBoundary(buf)
             if (splitAt <= 0) break
             val raw = buf.substring(0, splitAt)
@@ -58,9 +98,31 @@ class ClauseStreamSplitter(
             buf.clear()
             insideThinkBlock = false
             insideCodeFence = false
+            insidePoetryFence = false
+            return clauses
+        }
+        if (insidePoetryFence) {
+            insidePoetryFence = false
+            val remaining = buf.toString()
+            buf.clear()
+            for (line in remaining.lines()) {
+                val formatted = OfflineTtsController.formatFencedPoetryLineForSpeech(line)
+                if (formatted.isNotBlank() && hasSpokenText(formatted)) {
+                    clauses += formatted
+                }
+            }
             return clauses
         }
         if (buf.isEmpty()) return clauses
+        val openFenceIdx = buf.indexOf("```")
+        if (openFenceIdx >= 0) {
+            val before = buf.substring(0, openFenceIdx)
+            buf.clear()
+            if (before.isNotBlank()) {
+                emitCleanedChunks(before, clauses)
+            }
+            return clauses
+        }
         val remaining = buf.toString()
         buf.clear()
         emitCleanedChunks(remaining, clauses)
@@ -120,6 +182,9 @@ class ClauseStreamSplitter(
                 }
                 return
             }
+            if (insidePoetryFence) {
+                return
+            }
             val openThink = cur.indexOf("<think>", ignoreCase = true)
             val openFence = cur.indexOf("```")
             if (openThink >= 0 && (openFence < 0 || openThink < openFence)) {
@@ -142,20 +207,40 @@ class ClauseStreamSplitter(
                 }
             }
             if (openFence >= 0) {
-                val closeFence = cur.indexOf("```", startIndex = openFence + 3)
-                if (closeFence >= 0) {
-                    buf.delete(openFence, closeFence + 3)
-                    continue
-                } else {
-                    // Emit any spoken prefix strictly before ```, then retain only the post-fence tail.
-                    val before = cur.substring(0, openFence)
-                    if (before.isNotBlank()) {
-                        emitCleanedChunks(before, outClauses)
+                val newlineAfterFence = cur.indexOf('\n', startIndex = openFence + 3)
+                if (newlineAfterFence >= 0) {
+                    val lang = cur.substring(openFence + 3, newlineAfterFence).trim()
+                    if (ArabicProsodyEngine.isPoetryFenceLanguage(lang)) {
+                        val before = cur.substring(0, openFence)
+                        if (before.isNotBlank()) {
+                            emitCleanedChunks(before, outClauses)
+                        }
+                        buf.delete(0, newlineAfterFence + 1)
+                        insidePoetryFence = true
+                        return
                     }
-                    val afterOpen = cur.substring(openFence + 3)
-                    buf.clear()
-                    buf.append(if (afterOpen.length > 8) afterOpen.takeLast(8) else afterOpen)
-                    insideCodeFence = true
+                    val closeFence = cur.indexOf("```", startIndex = newlineAfterFence + 1)
+                    if (closeFence >= 0) {
+                        buf.delete(openFence, closeFence + 3)
+                        continue
+                    } else {
+                        val before = cur.substring(0, openFence)
+                        if (before.isNotBlank()) {
+                            emitCleanedChunks(before, outClauses)
+                        }
+                        val afterOpen = cur.substring(newlineAfterFence + 1)
+                        buf.clear()
+                        buf.append(if (afterOpen.length > 8) afterOpen.takeLast(8) else afterOpen)
+                        insideCodeFence = true
+                        return
+                    }
+                } else {
+                    val closeFence = cur.indexOf("```", startIndex = openFence + 3)
+                    if (closeFence >= 0) {
+                        buf.delete(openFence, closeFence + 3)
+                        continue
+                    }
+                    // Wait for newline after opening fence header so ```poetry vs ```kotlin is resolved cleanly
                     return
                 }
             }
@@ -163,10 +248,10 @@ class ClauseStreamSplitter(
         }
     }
 
-    private fun findNextBoundary(sb: StringBuilder): Int {
-        val len = sb.length
+    private fun findNextBoundary(sb: StringBuilder, maxEnd: Int = sb.length): Int {
+        val len = minOf(sb.length, maxEnd)
         // Avoid splitting inside an incomplete "<think" or "``" prefix at tail
-        val safeScanEnd = computeSafeScanEnd(sb)
+        val safeScanEnd = minOf(computeSafeScanEnd(sb), len)
         for (i in 0 until safeScanEnd) {
             val ch = sb[i]
             if (ch == '\n') {
@@ -180,6 +265,10 @@ class ClauseStreamSplitter(
                 val prevIsDigit = i > 0 && sb[i - 1].isDigit()
                 val nextIsDigit = i + 1 < len && sb[i + 1].isDigit()
                 if (ch == '.' && prevIsDigit && nextIsDigit) continue
+                // Never split on ellipsis `... ` inside unfenced `صدر ... عجز` classical poetry couplets
+                if (ch == '.' && ((i > 0 && sb[i - 1] == '.') || (i + 1 < len && sb[i + 1] == '.'))) continue
+                // Never split mid-bayt before a 3+ space classical hemistich gap (`صدر؟   عجز`)
+                if (i + 3 < len && sb[i + 1] == ' ' && sb[i + 2] == ' ' && sb[i + 3] == ' ') continue
                 if (i + 1 < len && (sb[i + 1].isWhitespace() || sb[i + 1] == '"' || sb[i + 1] == '”' || sb[i + 1] == '»')) {
                     return i + 1
                 }
@@ -275,6 +364,14 @@ class ClauseStreamSplitter(
             return withoutTags.any { it.isLetterOrDigit() || it in '\u0600'..'\u06FF' }
         }
 
+        private fun hasArabicScript(text: String): Boolean {
+            for (i in 0 until text.length) {
+                val c = text[i].code
+                if (c in 0x0600..0x06FF) return true
+            }
+            return false
+        }
+
         /**
          * Strips Markdown syntax while **strictly preserving Arabic *Tashkeel* diacritics**
          * (`U+064B..U+065F`, `U+0670`), mixed English/Arabic characters, and at most one valid
@@ -282,9 +379,14 @@ class ClauseStreamSplitter(
          */
         fun cleanClausePreservingTashkeel(raw: String): String {
             if (raw.isBlank()) return ""
-            // Preserve rhythmic hemistich pause (صدر، عجز.) for classical Arabic poetry lines before collapsing spaces
-            val poetryMatch = ArabicProsodyEngine.parseUnfencedCoupletLine(raw)
-            if (poetryMatch != null && poetryMatch.strength == ArabicProsodyEngine.SeparatorStrength.STRONG_SINGLE_LINE) {
+            // Preserve rhythmic hemistich pause (صدر، عجز.) for classical Arabic poetry lines before collapsing spaces.
+            // Fast-path skip when no Arabic script is present so English voice deltas stay < 0.1 ms with zero class-init overhead.
+            val poetryMatch = if (hasArabicScript(raw)) ArabicProsodyEngine.parseUnfencedCoupletLine(raw) else null
+            if (poetryMatch != null && (
+                    poetryMatch.strength == ArabicProsodyEngine.SeparatorStrength.STRONG_SINGLE_LINE ||
+                        poetryMatch.strength == ArabicProsodyEngine.SeparatorStrength.STRONG_MULTI_LINE
+                    )
+            ) {
                 val cleanSadr = MULTI_SPACE_RE.replace(MD_INLINE_STYLE_RE.replace(poetryMatch.couplet.sadr, ""), " ")
                     .trim()
                     .trimEnd('\u060C', ',')
