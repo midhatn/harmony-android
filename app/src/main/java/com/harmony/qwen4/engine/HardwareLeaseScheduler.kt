@@ -1218,20 +1218,21 @@ class HardwareLeaseScheduler(
     }
 
     /**
-     * Completes a Voice phase: unconditionally releases voice weights on 8 GB turn-taking (or IDLE),
-     * and optionally requests elastic regrow on `>= 12 GB` ONLY when [regrowChurnGuard] permits.
+     * Completes a Voice phase: unconditionally clears active voice lease telemetry, releases voice
+     * weights on 8 GB turn-taking (or IDLE), and optionally requests elastic regrow on `>= 12 GB`
+     * ONLY when [regrowChurnGuard] permits.
      */
     suspend fun completeVoicePhase(decision: VoiceLeaseDecision): Boolean {
         val nowMs = clockNs() / 1_000_000L
         if (decision.releaseVoiceAfterPhase || decision.phase == VoiceTurnPhase.IDLE) {
             runCatching { executor.releaseVoiceWeightsForTurnTaking("complete_${decision.phase.wire}") }
-            recordCpuVoiceSessionActive(
-                active = false,
-                threads = 0,
-                clockMs = nowMs,
-                voicePhase = VoiceTurnPhase.IDLE,
-            )
         }
+        recordCpuVoiceSessionActive(
+            active = false,
+            threads = 0,
+            clockMs = nowMs,
+            voicePhase = VoiceTurnPhase.IDLE,
+        )
         if (!decision.shrinkLlmBeforeLoad) return false
         val fresh = executor.readLiveMemorySnapshot()
         val canRegrow = regrowChurnGuard.canRegrow(

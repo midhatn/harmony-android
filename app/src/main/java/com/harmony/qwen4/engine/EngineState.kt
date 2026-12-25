@@ -383,9 +383,9 @@ object MemoryGuard {
      * reclaim-exempt `dma40` / `rpcmem` buffers.
      *
      * When [allow8GbElasticMode] is `true` (used by `HarmonyEngineService` for automatic 8 GB
-     * elastic chunk-paged execution), real 8 GB phones (`6.0 GiB .. < 9.5 GiB` physical DRAM)
-     * run automatically under a strict `<= 3.0 GiB` elastic budget cap, while `< 6.0 GiB` phones
-     * remain hard-blocked even with OEM RAM Plus swap.
+     * elastic chunk-paged execution), real 8 GB phones (`6,144..9,999 MiB` physical DRAM, matching
+     * [DeviceMemoryTierPolicy.classifyRamTier]) run automatically under a strict `<= 3.0 GiB`
+     * elastic budget cap, while `< 6.0 GiB` phones remain hard-blocked even with OEM RAM Plus swap.
      */
     fun evaluatePreflight(
         memAvailMb: Long,
@@ -434,7 +434,7 @@ object MemoryGuard {
         }
 
         val is8GbElasticTier = allow8GbElasticMode &&
-            memTotalMb in MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB until MIN_PHYSICAL_RAM_FOR_35B_MB
+            memTotalMb in MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB until DeviceMemoryTierPolicy.TWELVE_GB_MIN_TOTAL_RAM_MB
         val osHeadroomMb = if (is8GbElasticTier) MIN_8GB_OS_HEADROOM_MB else MIN_OS_HEADROOM_MB
         val minWorkingSetMb = when {
             is8GbElasticTier -> EIGHT_GB_MIN_WORKING_SET_MB
@@ -443,10 +443,11 @@ object MemoryGuard {
         }
         val safeAvailBudgetMb = (memAvailMb - osHeadroomMb).coerceAtLeast(0L)
 
-        // Cap 8 GB phones at <= 3.0 GiB elastic budget; 12 GB phones at <= 6.5 GiB; unlock full budget on 16 GB+
+        // Cap 8 GB phones (< 10,000 MiB) at <= 3.0 GiB elastic budget; 12 GB phones at <= 6.5 GiB; unlock full budget on 16 GB+
         val physicalTierCapMb = when {
             is8GbElasticTier -> EIGHT_GB_DMA40_CAP_MB
-            memTotalMb in MIN_PHYSICAL_RAM_FOR_35B_MB..TWELVE_GB_UPPER_MB -> TWELVE_GB_DMA40_CAP_MB
+            memTotalMb in DeviceMemoryTierPolicy.TWELVE_GB_MIN_TOTAL_RAM_MB..TWELVE_GB_UPPER_MB -> TWELVE_GB_DMA40_CAP_MB
+            !allow8GbElasticMode && memTotalMb in MIN_PHYSICAL_RAM_FOR_35B_MB until DeviceMemoryTierPolicy.TWELVE_GB_MIN_TOTAL_RAM_MB -> TWELVE_GB_DMA40_CAP_MB
             else -> Long.MAX_VALUE
         }
         val effectiveCapMb = minOf(safeAvailBudgetMb, physicalTierCapMb)
@@ -487,14 +488,17 @@ object MemoryGuard {
 
     /**
      * Pure deterministic evaluator for `ApplicationExitInfo` `:engine` crashes:
-     * steps down `ramBudgetMb` by `-1024 MiB` on `REASON_LOW_MEMORY` / `SIGKILL`, and caches
-     * CPU fallback if a native driver fault occurred during `phase=PROBE`.
+     * steps down `ramBudgetMb` by `-1024 MiB` on `REASON_LOW_MEMORY` / `SIGKILL` (down to
+     * [MIN_SELF_HEAL_BUDGET_8GB_MB] on `TIER_8GB`/`SUB_8GB` or [MIN_SELF_HEAL_BUDGET_MB] on
+     * `>= 12 GB`, never increasing an already-lower budget), and caches CPU fallback if a native
+     * driver fault occurred during `phase=PROBE`.
      */
     fun evaluateEngineExitHistory(
         exits: List<LmkdExitEvent>,
         lastHandledTs: Long,
         currentBudgetMb: Int,
         defaultStartingBudgetMb: Int = 8192,
+        memTotalMb: Long = 0L,
     ): SelfHealDecision {
         val relevant = exits
             .filter { it.processName.endsWith(":engine") && it.timestampMs > lastHandledTs }
@@ -516,8 +520,16 @@ object MemoryGuard {
         }
 
         if (isLmkd || isNativeCrash) {
-            val baseBudget = if (currentBudgetMb > 0) currentBudgetMb else defaultStartingBudgetMb
-            val stepped = (baseBudget - SELF_HEAL_STEP_DOWN_MB).coerceAtLeast(MIN_SELF_HEAL_BUDGET_MB)
+            val tier = DeviceMemoryTierPolicy.classifyRamTier(memTotalMb)
+            val is8GbOrBelow = tier == DeviceRamTier.TIER_8GB || tier == DeviceRamTier.SUB_8GB
+            val minBudgetMb = if (is8GbOrBelow) MIN_SELF_HEAL_BUDGET_8GB_MB else MIN_SELF_HEAL_BUDGET_MB
+            val effectiveDefaultStartMb = if (is8GbOrBelow) {
+                minOf(defaultStartingBudgetMb, EIGHT_GB_DMA40_CAP_MB.toInt())
+            } else {
+                defaultStartingBudgetMb
+            }
+            val baseBudget = if (currentBudgetMb > 0) currentBudgetMb else effectiveDefaultStartMb
+            val stepped = minOf(baseBudget, (baseBudget - SELF_HEAL_STEP_DOWN_MB).coerceAtLeast(minBudgetMb))
             val cause = if (isLmkd) "Android lmkd low-memory kill" else "native engine termination"
             return SelfHealDecision(
                 detectedCrash = true,

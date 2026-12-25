@@ -163,6 +163,7 @@ import com.harmony.qwen4.engine.MemoryPressureController
 import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.engine.ThermalTelemetryCache
+import com.harmony.qwen4.engine.VoiceLeaseDecision
 import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.image.ArabicPromptTypographyParser
 import com.harmony.qwen4.image.ArabicTypographyHarmonizer
@@ -260,6 +261,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class ChatMessage(
@@ -702,21 +704,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val fullDuplexDriver = AndroidFullDuplexAudioDriver(appContext)
     @Volatile
     private var activeFullDuplexTurnEpoch: Long = 0L
-    @Volatile
-    private var fullDuplexSessionRef: FullDuplexVoiceSession? = null
+    private val activeFullDuplexTtsLease = AtomicReference<Pair<Long, VoiceLeaseDecision>?>(null)
+    private var fullDuplexWarmupJob: Job? = null
+
+    private fun completeActiveFullDuplexTtsLease(expectedEpoch: Long? = null) {
+        val current = activeFullDuplexTtsLease.get() ?: return
+        if (expectedEpoch != null && current.first != expectedEpoch) return
+        if (activeFullDuplexTtsLease.compareAndSet(current, null)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { leaseScheduler.completeVoicePhase(current.second) }
+            }
+        }
+    }
+
     private val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
         playbackSink = fullDuplexDriver,
-        audioEngineHandleProvider = {
-            val phase = when (fullDuplexSessionRef?.snapshot?.value?.state) {
-                FullDuplexState.THINKING_AND_SPEAKING,
-                FullDuplexState.TENTATIVE_BARGE_IN,
-                -> VoiceTurnPhase.TTS_SPEAKING
-                else -> VoiceTurnPhase.ASR_LISTENING
-            }
-            offlineAudioOrchestrator.getOrOpenSessionHandleForPhase(phase)
-        },
+        audioHandleLease = offlineAudioOrchestrator,
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
+                completeActiveFullDuplexTtsLease()
                 viewModelScope.launch(Dispatchers.Main) {
                     ttsController.stop()
                     if (_ui.value.isGenerating) {
@@ -765,9 +771,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     ttsController.enqueueSentence(clauseText)
                 }
             }
+
+            override fun onAssistantPlaybackDrained(epoch: Long) {
+                completeActiveFullDuplexTtsLease(expectedEpoch = epoch)
+            }
         },
     ).apply {
-        fullDuplexSessionRef = this
         setSpeechRate(prefs.ttsSpeechRate)
         setQualityMode(TtsVoiceQualityMode.fromWire(prefs.ttsVoiceQualityModeWire))
         setVoicePreset(NeuralVoicePreset.fromId(prefs.neuralVoicePresetId))
@@ -971,7 +980,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
 
         override suspend fun releaseVoiceWeightsForTurnTaking(reason: String) {
-            runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+            runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
         }
 
         // Actual native suspend/resume & PID-death verification are owned by HarmonyEngineService (`:engine` FGS).
@@ -1532,10 +1541,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun checkLmkdSelfHeal() {
         viewModelScope.launch(Dispatchers.IO) {
             val exits = MemoryGuard.inspectHistoricalEngineExits(appContext)
+            val memInfo = MemoryGuard.readPhysicalMemInfo(appContext)
             val decision = MemoryGuard.evaluateEngineExitHistory(
                 exits = exits,
                 lastHandledTs = prefs.lastHandledCrashTimestampMs,
                 currentBudgetMb = prefs.ramBudgetMb,
+                memTotalMb = memInfo.memTotalMb,
             )
             if (decision.latestTimestampMs > prefs.lastHandledCrashTimestampMs) {
                 prefs.lastHandledCrashTimestampMs = decision.latestTimestampMs
@@ -2400,23 +2411,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexSession.setVoicePreset(_ui.value.neuralVoicePreset)
         val mediaFriendly = _ui.value.mediaFriendlyMicMode
         fullDuplexSession.setMediaFriendlyMicMode(mediaFriendly)
-        // Warm native audio engine strictly off the Main UI thread (zero ANR on 300+ MB .q4aud open!),
-        // applying P0-3 RAM-tier voice leasing (8 GB turn-taking ASR-only / 12 GB elastic shrink / 16 GB+ NONE).
-        viewModelScope.launch(Dispatchers.IO) {
-            val decision = runCatching {
-                leaseScheduler.prepareForVoicePhase(
-                    phase = VoiceTurnPhase.ASR_LISTENING,
-                    threads = offlineAudioOrchestrator.configuredThreads,
-                )
-            }.getOrNull()
-            runCatching {
-                if (decision?.singleComponentOnly == true) {
-                    offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle()
-                } else {
-                    offlineAudioOrchestrator.getOrOpenSessionHandle()
-                }
-            }
-        }
         val started = fullDuplexDriver.startForegroundCapture(mediaFriendlyMode = mediaFriendly) { frame ->
             fullDuplexSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
         }
@@ -2427,6 +2421,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 playbackSampleRateHz = fullDuplexDriver.activeSampleRateHz,
                 isHeadsetRoute = fullDuplexDriver.isHeadsetRoute,
             )
+            // Warm native audio engine strictly off the Main UI thread (zero ANR on 300+ MB .q4aud open!),
+            // applying P0-3 RAM-tier voice leasing (8 GB turn-taking ASR-only / 12 GB elastic shrink / 16 GB+ NONE).
+            fullDuplexWarmupJob?.cancel()
+            fullDuplexWarmupJob = viewModelScope.launch(Dispatchers.IO) {
+                val decision = runCatching {
+                    leaseScheduler.prepareForVoicePhase(
+                        phase = VoiceTurnPhase.ASR_LISTENING,
+                        threads = offlineAudioOrchestrator.configuredThreads,
+                    )
+                }.getOrNull()
+                val stateNow = fullDuplexSession.snapshot.value.state
+                if (stateNow == FullDuplexState.LISTENING || stateNow == FullDuplexState.USER_SPEAKING) {
+                    runCatching {
+                        if (decision?.singleComponentOnly == true) {
+                            offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle()
+                        } else {
+                            offlineAudioOrchestrator.getOrOpenSessionHandle()
+                        }
+                    }
+                }
+            }
         } else {
             fullDuplexSession.markPermissionDeclined()
         }
@@ -2434,9 +2449,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopFullDuplexLiveVoice() {
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
         fullDuplexSession.stop()
         fullDuplexDriver.stopAndRelease()
-        // 12 GB RAM coexistence: munmap audio .q4aud files strictly off the Main UI thread -> 0 MB RAM overhead!
+        completeActiveFullDuplexTtsLease()
+        // 8/12 GB RAM coexistence: munmap audio .q4aud files strictly off the Main UI thread -> 0 MB RAM overhead!
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { offlineAudioOrchestrator.releaseNativeSession() }
         }
@@ -2485,24 +2503,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }.getOrNull()
             val transcript = try {
-                val handle = if (voiceLease?.singleComponentOnly == true) {
-                    offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle()
-                } else {
-                    offlineAudioOrchestrator.getOrOpenSessionHandle()
-                }
-                if (handle == 0L) {
-                    null
-                } else {
-                    val rawJson = com.harmony.qwen4.service.NativeHarmonyAudioBackend
-                        .transcribePcm16(handle, pcm16, sampleRate, hint)
-                    val parsed = com.harmony.qwen4.service.HarmonyAudioNative.parseTranscriptionJson(rawJson)
-                    if (parsed.ok && parsed.text.isNotBlank()) parsed.text.trim() else null
+                offlineAudioOrchestrator.withAsrHandle { handle ->
+                    if (handle == 0L) {
+                        null
+                    } else {
+                        val rawJson = com.harmony.qwen4.service.NativeHarmonyAudioBackend
+                            .transcribePcm16(handle, pcm16, sampleRate, hint)
+                        val parsed = com.harmony.qwen4.service.HarmonyAudioNative.parseTranscriptionJson(rawJson)
+                        if (parsed.ok && parsed.text.isNotBlank()) parsed.text.trim() else null
+                    }
                 }
             } catch (_: Throwable) {
                 null
             } finally {
                 if (!_ui.value.isLiveVoiceActive || voiceLease?.releaseVoiceAfterPhase == true) {
-                    runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+                    runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
                 }
                 if (voiceLease != null) {
                     runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
@@ -2538,8 +2553,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun markFullDuplexPermissionDeclined() {
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
         fullDuplexDriver.stopAndRelease()
         fullDuplexSession.markPermissionDeclined()
+        completeActiveFullDuplexTtsLease()
     }
 
     fun triggerFullDuplexManualOverride() {
@@ -3412,6 +3430,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun sendVoiceMessage(spokenText: String) {
         val trimmed = spokenText.trim()
         if (trimmed.isEmpty()) return
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
+        completeActiveFullDuplexTtsLease()
         if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
             activeFullDuplexTurnEpoch = fullDuplexSession.beginAssistantTurn()
         }
@@ -5266,6 +5287,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         streamJob = viewModelScope.launch {
             var completedPreparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
             var streamEncounteredError = false
+            var voiceTtsTurnLeasePrepared = false
             try {
                 // Serialize any preceding SQLite truncation (editAndResend / regenerateFrom) strictly
                 // BEFORE streaming begins so DB deletes can never race with new assistant writes.
@@ -5569,7 +5591,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (voiceMode && endpoint.mode == EndpointMode.LOCAL_NPU) {
                     leaseScheduler.prepareForVoicePhase(VoiceTurnPhase.LLM_THINKING)
                 }
-                var voiceTtsTurnLeasePrepared = false
                 val hasVisionAttachments = finalWireMsgs.any { it.attachments.isNotEmpty() }
                 val chatVisionLease = if (hasVisionAttachments && endpoint.mode == EndpointMode.LOCAL_NPU) {
                     leaseScheduler.prepareForVisionTurn("chat_vision_turn")
@@ -5632,12 +5653,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 dirty = true
                                 if (_ui.value.isLiveVoiceActive) {
                                     if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
-                                        if (!voiceTtsTurnLeasePrepared && endpoint.mode == EndpointMode.LOCAL_NPU) {
+                                        if (!voiceTtsTurnLeasePrepared &&
+                                            endpoint.mode == EndpointMode.LOCAL_NPU &&
+                                            activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                                        ) {
                                             voiceTtsTurnLeasePrepared = true
-                                            leaseScheduler.prepareForVoicePhase(
+                                            val ttsLease = leaseScheduler.prepareForVoicePhase(
                                                 phase = VoiceTurnPhase.TTS_SPEAKING,
                                                 threads = offlineAudioOrchestrator.configuredThreads,
                                             )
+                                            activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
                                         }
                                         fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, split.contentDelta)
                                     } else if (speechQueue != null) {
@@ -5894,6 +5919,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     contentBuf.append(tail.contentDelta)
                     if (_ui.value.isLiveVoiceActive) {
                         if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                            if (isActive &&
+                                !voiceTtsTurnLeasePrepared &&
+                                endpoint.mode == EndpointMode.LOCAL_NPU &&
+                                activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                            ) {
+                                voiceTtsTurnLeasePrepared = true
+                                runCatching {
+                                    leaseScheduler.prepareForVoicePhase(
+                                        phase = VoiceTurnPhase.TTS_SPEAKING,
+                                        threads = offlineAudioOrchestrator.configuredThreads,
+                                    )
+                                }.getOrNull()?.let { ttsLease ->
+                                    activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
+                                }
+                            }
                             fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, tail.contentDelta)
                         } else if (speechQueue != null) {
                             for (sentence in speechQueue.pushDelta(tail.contentDelta)) {
@@ -5902,8 +5942,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 }
-                if (_ui.value.isLiveVoiceActive && _ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                if (_ui.value.isLiveVoiceActive &&
+                    _ui.value.fullDuplexSnapshot.usingFullDuplex &&
+                    activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                ) {
                     fullDuplexSession.onAssistantStreamDone(activeFullDuplexTurnEpoch)
+                } else {
+                    completeActiveFullDuplexTtsLease(expectedEpoch = activeFullDuplexTurnEpoch)
                 }
                 if (speechQueue != null) {
                     if (_ui.value.isLiveVoiceActive && !_ui.value.fullDuplexSnapshot.usingFullDuplex) {
@@ -8988,6 +9033,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         draftDebounceJob?.cancel()
         ttsController.shutdown()
         neuralTtsJob?.cancel()
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
+        activeFullDuplexTtsLease.set(null)
         fullDuplexSession.stop()
         fullDuplexDriver.stopAndRelease()
         offlineAudioOrchestrator.releaseNativeSession()

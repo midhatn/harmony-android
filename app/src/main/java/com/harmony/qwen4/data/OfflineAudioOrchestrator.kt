@@ -34,6 +34,31 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+
+/**
+ * Ref-counted native audio handle lease preventing cross-thread use-after-free (`SIGSEGV`) when
+ * 8 GB turn-taking swaps between ASR-only and TTS-only handles or releases weights during teardown.
+ */
+interface AudioHandleLease {
+    /** Borrows an ASR-capable handle for [block]; guarantees `backend.close(h)` waits until [block] exits. */
+    fun <T> withAsrHandle(block: (handle: Long) -> T): T
+
+    /** Borrows a TTS-capable handle for [block]; guarantees `backend.close(h)` waits until [block] exits. */
+    fun <T> withTtsHandle(block: (handle: Long) -> T): T
+
+    /**
+     * Non-opening `<= 20 ms` barge-in & teardown abort hook: invokes `backend.abortTts` safely
+     * under a ref-counted borrow of any open/retiring handle without opening `.q4aud` weights.
+     */
+    fun abortActiveTtsSafe()
+
+    /**
+     * Non-opening VAD handle borrow: uses `0L` (native mutex-guarded static fallback VAD) so 20 ms
+     * `processMicFrame` ticks and `stop()` never open, swap, or contend on `.q4aud` weights.
+     */
+    fun <T> withVadHandle(block: (handle: Long) -> T): T = block(0L)
+}
 
 /**
  * Parsed PCM16 RIFF/WAVE payload ready for zero-permission `AudioTrack` streaming playback.
@@ -268,11 +293,24 @@ class OfflineAudioOrchestrator(
     private val pcmPlayer: (ParsedWavPcm16, ByteArray) -> Boolean = { _, _ -> false },
     private val nThreads: Int = defaultAdaptiveAudioThreads(),
     private val memTotalMbProvider: () -> Long = { 0L },
-) {
-    private val lock = Any()
-    private var nativeHandle: Long = 0L
-    private var loadedAsrPath: String = ""
-    private var loadedTtsPath: String = ""
+) : AudioHandleLease {
+    private class HandleEntry(
+        val handle: Long,
+        val asrPath: String,
+        val ttsPath: String,
+        var refCount: Int = 0,
+        var closeRequested: Boolean = false,
+        var closed: Boolean = false,
+        var ttsAborted: Boolean = false,
+    )
+
+    private val lock = ReentrantLock()
+    private val retiredCondition = lock.newCondition()
+    private var activeEntry: HandleEntry? = null
+    private val retiringEntries = mutableListOf<HandleEntry>()
+    private var openingInProgress: Boolean = false
+    private var sessionGeneration: Long = 0L
+    private val threadBorrowDepth = ThreadLocal.withInitial { 0 }
 
     val configuredThreads: Int
         get() = nThreads.coerceIn(1, 8)
@@ -293,15 +331,24 @@ class OfflineAudioOrchestrator(
         get() = backend.isAvailable
 
     val hasActiveNativeSession: Boolean
-        get() = synchronized(lock) { nativeHandle != 0L }
+        get() {
+            lock.lock()
+            return try {
+                activeEntry != null || retiringEntries.isNotEmpty()
+            } finally {
+                lock.unlock()
+            }
+        }
 
     /**
-     * Lazily opens/reuses the native audio session handle for installed ASR/TTS packs so
-     * [FullDuplexVoiceSession] shares zero-duplicate native weights (returns `0L` if not yet staged;
-     * `nativeVadStep(0L, ...)` still runs cleanly via static VAD state).
+     * Lazily opens/reuses the native audio session handle for installed ASR/TTS packs so callers
+     * share zero-duplicate native weights (returns `0L` if not yet staged; `nativeVadStep(0L, ...)`
+     * still runs cleanly via static VAD state).
      *
      * On 8 GB devices ([isTurnTakingSingleComponentMode]), defaults to ASR-only unless TTS is
-     * explicitly requested via [getOrOpenTtsOnlySessionHandle] so ASR + TTS never co-reside.
+     * explicitly requested via [getOrOpenTtsOnlySessionHandle] or [withTtsHandle].
+     * Production callers executing native JNI operations should prefer [withAsrHandle] / [withTtsHandle]
+     * so the borrowed handle is reference-counted against concurrent close/swap.
      */
     fun getOrOpenSessionHandle(): Long {
         if (!backend.isAvailable) return 0L
@@ -313,39 +360,42 @@ class OfflineAudioOrchestrator(
             packs.ttsPackFile?.absolutePath.orEmpty()
         }
         if (asrPath.isEmpty() && ttsPath.isEmpty()) return 0L
-        return synchronized(lock) {
-            ensureSessionLocked(asrPath, ttsPath, VoiceTurnPhase.ASR_LISTENING)
-        }
+        val entry = acquireBorrow(asrPath, ttsPath, VoiceTurnPhase.ASR_LISTENING) ?: return 0L
+        val handle = entry.handle
+        releaseBorrow(entry)
+        return handle
     }
 
     /**
      * Opens an ASR-only native handle (`ttsPath = ""`) for 8 GB turn-taking listening/transcription,
-     * unloading any previously mapped TTS weights first.
+     * retiring and closing any previously mapped TTS weights before mapping ASR.
      */
     fun getOrOpenAsrOnlySessionHandle(): Long {
         if (!backend.isAvailable) return 0L
         val asrPath = inspectPacks().asrPackFile?.absolutePath.orEmpty()
         if (asrPath.isEmpty()) return 0L
-        return synchronized(lock) {
-            ensureSessionLocked(asrPath = asrPath, ttsPath = "", phase = VoiceTurnPhase.ASR_LISTENING)
-        }
+        val entry = acquireBorrow(asrPath = asrPath, ttsPath = "", phase = VoiceTurnPhase.ASR_LISTENING) ?: return 0L
+        val handle = entry.handle
+        releaseBorrow(entry)
+        return handle
     }
 
     /**
      * Opens a TTS-only native handle (`asrPath = ""`) for 8 GB turn-taking speech synthesis,
-     * unloading any previously mapped ASR weights first.
+     * retiring and closing any previously mapped ASR weights before mapping TTS.
      */
     fun getOrOpenTtsOnlySessionHandle(): Long {
         if (!backend.isAvailable) return 0L
         val ttsPath = inspectPacks().ttsPackFile?.absolutePath.orEmpty()
         if (ttsPath.isEmpty()) return 0L
-        return synchronized(lock) {
-            ensureSessionLocked(asrPath = "", ttsPath = ttsPath, phase = VoiceTurnPhase.TTS_SPEAKING)
-        }
+        val entry = acquireBorrow(asrPath = "", ttsPath = ttsPath, phase = VoiceTurnPhase.TTS_SPEAKING) ?: return 0L
+        val handle = entry.handle
+        releaseBorrow(entry)
+        return handle
     }
 
     /**
-     * Phase-aware session handle resolver for [FullDuplexVoiceSession]:
+     * Phase-aware session handle resolver:
      * - On `>= 12 GB` devices: reuses the combined session handle cleanly.
      * - On `8 GB` turn-taking devices: maps ONLY ASR during listening/transcribing, ONLY TTS during
      *   speaking, and `0L` (zero voice weights) during pure LLM thinking / idle.
@@ -361,37 +411,249 @@ class OfflineAudioOrchestrator(
         }
     }
 
-    private fun ensureSessionLocked(
+    override fun <T> withAsrHandle(block: (handle: Long) -> T): T {
+        if (!backend.isAvailable) return block(0L)
+        val packs = inspectPacks()
+        val asrPath = packs.asrPackFile?.absolutePath.orEmpty()
+        if (asrPath.isEmpty()) return block(0L)
+        val ttsPath = if (isTurnTakingSingleComponentMode) "" else packs.ttsPackFile?.absolutePath.orEmpty()
+        return withBorrowedHandle(asrPath, ttsPath, VoiceTurnPhase.ASR_LISTENING, block)
+    }
+
+    override fun <T> withTtsHandle(block: (handle: Long) -> T): T {
+        if (!backend.isAvailable) return block(0L)
+        val packs = inspectPacks()
+        val ttsPath = packs.ttsPackFile?.absolutePath.orEmpty()
+        if (ttsPath.isEmpty()) return block(0L)
+        val asrPath = if (isTurnTakingSingleComponentMode) "" else packs.asrPackFile?.absolutePath.orEmpty()
+        return withBorrowedHandle(asrPath, ttsPath, VoiceTurnPhase.TTS_SPEAKING, block)
+    }
+
+    override fun <T> withVadHandle(block: (handle: Long) -> T): T = block(0L)
+
+    override fun abortActiveTtsSafe() {
+        if (!backend.isAvailable) return
+        val targets = mutableListOf<HandleEntry>()
+        lock.lock()
+        try {
+            activeEntry?.takeIf { !it.closed }?.let { e ->
+                e.refCount++
+                targets += e
+            }
+            for (e in retiringEntries) {
+                if (!e.closed) {
+                    e.refCount++
+                    targets += e
+                }
+            }
+        } finally {
+            lock.unlock()
+        }
+        for (entry in targets) {
+            try {
+                runCatching { backend.abortTts(entry.handle) }
+            } finally {
+                releaseBorrow(entry, decrementThreadDepth = false)
+            }
+        }
+    }
+
+    private fun <T> withBorrowedHandle(
         asrPath: String,
         ttsPath: String,
-        phase: VoiceTurnPhase = VoiceTurnPhase.ASR_LISTENING,
-    ): Long {
-        if (!backend.isAvailable) return 0L
-        if (nativeHandle != 0L && loadedAsrPath == asrPath && loadedTtsPath == ttsPath) {
-            return nativeHandle
+        phase: VoiceTurnPhase,
+        block: (handle: Long) -> T,
+    ): T {
+        val entry = acquireBorrow(asrPath, ttsPath, phase) ?: return block(0L)
+        return try {
+            block(entry.handle)
+        } finally {
+            releaseBorrow(entry)
         }
-        if (nativeHandle != 0L) {
-            runCatching { backend.close(nativeHandle) }
-            nativeHandle = 0L
-            loadedAsrPath = ""
-            loadedTtsPath = ""
+    }
+
+    private fun acquireBorrow(
+        asrPath: String,
+        ttsPath: String,
+        phase: VoiceTurnPhase,
+        waitQuiesceTimeoutMs: Long = DEFAULT_QUIESCE_TIMEOUT_MS,
+    ): HandleEntry? {
+        if (!backend.isAvailable) return null
+        val deadlineNs = System.nanoTime() + waitQuiesceTimeoutMs.coerceAtLeast(1L) * 1_000_000L
+        val myThreadDepth = threadBorrowDepth.get() ?: 0
+
+        // Step 1: Fast-path reuse of matching open handle OR claim exclusive openingInProgress slot.
+        lock.lock()
+        try {
+            while (true) {
+                val cur = activeEntry
+                if (cur != null && !cur.closeRequested && !cur.closed &&
+                    cur.asrPath == asrPath && cur.ttsPath == ttsPath
+                ) {
+                    cur.refCount++
+                    threadBorrowDepth.set(myThreadDepth + 1)
+                    return cur
+                }
+                if (!openingInProgress) {
+                    openingInProgress = true
+                    break
+                }
+                val remNs = deadlineNs - System.nanoTime()
+                if (remNs <= 0L) return null
+                runCatching { retiredCondition.awaitNanos(minOf(remNs, 25_000_000L)) }
+            }
+        } finally {
+            lock.unlock()
         }
-        val effectiveThreads = nThreads.coerceIn(1, 8)
-        val opened = runCatching {
-            backend.open(asrPath, ttsPath, effectiveThreads)
-        }.getOrDefault(0L)
-        if (opened != 0L) {
-            nativeHandle = opened
-            loadedAsrPath = asrPath
-            loadedTtsPath = ttsPath
-            HardwareLeaseScheduler.recordCpuVoiceSessionActive(
-                active = true,
-                threads = effectiveThreads,
-                memTotalMb = memTotalMbProvider(),
-                voicePhase = phase,
-            )
+
+        // Owns openingInProgress = true until finally clears it & signals waiters.
+        try {
+            // Step 2: Retire incompatible activeEntry & request abort on any active/retiring TTS handle.
+            var toCloseNow: HandleEntry? = null
+            val toAbort = mutableListOf<HandleEntry>()
+            lock.lock()
+            try {
+                val cur = activeEntry
+                if (cur != null) {
+                    activeEntry = null
+                    cur.closeRequested = true
+                    if (cur.refCount == 0 && !cur.closed) {
+                        cur.closed = true
+                        toCloseNow = cur
+                    } else if (!cur.closed) {
+                        retiringEntries += cur
+                        if (cur.ttsPath.isNotEmpty() && !cur.ttsAborted) {
+                            cur.ttsAborted = true
+                            cur.refCount++
+                            toAbort += cur
+                        }
+                    }
+                }
+                for (r in retiringEntries) {
+                    if (!r.closed && r.ttsPath.isNotEmpty() && !r.ttsAborted) {
+                        r.ttsAborted = true
+                        r.refCount++
+                        toAbort += r
+                    }
+                }
+            } finally {
+                lock.unlock()
+            }
+
+            for (e in toAbort) {
+                try {
+                    runCatching { backend.abortTts(e.handle) }
+                } finally {
+                    releaseBorrow(e, decrementThreadDepth = false)
+                }
+            }
+            if (toCloseNow != null) {
+                runCatching { backend.close(toCloseNow.handle) }
+            }
+
+            // Step 3: Wait for all retiring handles to complete backend.close() before mapping next .q4aud.
+            val openGen: Long
+            lock.lock()
+            try {
+                if (myThreadDepth == 0) {
+                    while (retiringEntries.isNotEmpty()) {
+                        val remNs = deadlineNs - System.nanoTime()
+                        if (remNs <= 0L) {
+                            if (isTurnTakingSingleComponentMode) return null
+                            break
+                        }
+                        runCatching { retiredCondition.awaitNanos(minOf(remNs, 25_000_000L)) }
+                    }
+                } else if (retiringEntries.isNotEmpty() && isTurnTakingSingleComponentMode) {
+                    // Re-entrant swap on the same thread during 8 GB turn-taking: fail closed (never co-reside).
+                    return null
+                }
+                openGen = sessionGeneration
+            } finally {
+                lock.unlock()
+            }
+
+            // Step 4: Open native handle outside lock so barge-in abortTts & teardown never block.
+            val effectiveThreads = nThreads.coerceIn(1, 8)
+            val opened = runCatching {
+                backend.open(asrPath, ttsPath, effectiveThreads)
+            }.getOrDefault(0L)
+            if (opened == 0L) return null
+
+            // Step 5: Install opened handle unless a concurrent release invalidated openGen.
+            var closeStaleOpened = false
+            var installed: HandleEntry? = null
+            lock.lock()
+            try {
+                if (sessionGeneration != openGen) {
+                    closeStaleOpened = true
+                } else {
+                    val entry = HandleEntry(
+                        handle = opened,
+                        asrPath = asrPath,
+                        ttsPath = ttsPath,
+                        refCount = 1,
+                    )
+                    activeEntry = entry
+                    threadBorrowDepth.set(myThreadDepth + 1)
+                    installed = entry
+                }
+            } finally {
+                lock.unlock()
+            }
+            if (closeStaleOpened) {
+                runCatching { backend.close(opened) }
+                return null
+            }
+            if (installed != null) {
+                HardwareLeaseScheduler.recordCpuVoiceSessionActive(
+                    active = true,
+                    threads = effectiveThreads,
+                    memTotalMb = memTotalMbProvider(),
+                    voicePhase = phase,
+                )
+            }
+            return installed
+        } finally {
+            lock.lock()
+            try {
+                openingInProgress = false
+                retiredCondition.signalAll()
+            } finally {
+                lock.unlock()
+            }
         }
-        return opened
+    }
+
+    private fun releaseBorrow(entry: HandleEntry, decrementThreadDepth: Boolean = true) {
+        if (decrementThreadDepth) {
+            val depth = (threadBorrowDepth.get() ?: 0) - 1
+            threadBorrowDepth.set(depth.coerceAtLeast(0))
+        }
+        var shouldClose = false
+        lock.lock()
+        try {
+            entry.refCount = (entry.refCount - 1).coerceAtLeast(0)
+            if (entry.refCount == 0 && entry.closeRequested && !entry.closed) {
+                entry.closed = true
+                shouldClose = true
+            }
+        } finally {
+            lock.unlock()
+        }
+        if (shouldClose) {
+            try {
+                runCatching { backend.close(entry.handle) }
+            } finally {
+                lock.lock()
+                try {
+                    retiringEntries.remove(entry)
+                    retiredCondition.signalAll()
+                } finally {
+                    lock.unlock()
+                }
+            }
+        }
     }
 
     /**
@@ -468,24 +730,24 @@ class OfflineAudioOrchestrator(
             audioFile
         }
         val rawJson = try {
-            synchronized(lock) {
-                val handle = ensureSessionLocked(asrFile.absolutePath, ttsPath, VoiceTurnPhase.ASR_LISTENING)
+            withBorrowedHandle(asrFile.absolutePath, ttsPath, VoiceTurnPhase.ASR_LISTENING) { handle ->
                 if (handle == 0L) {
-                    return ImportedAudioNoteResult(
-                        ok = false,
-                        displayName = displayName,
-                        engineUnavailable = true,
-                        error = "Failed to initialize offline ASR session.",
-                    )
+                    null
+                } else {
+                    backend.transcribeWav(handle, effectiveAudioFile.absolutePath, langHint)
                 }
-                backend.transcribeWav(handle, effectiveAudioFile.absolutePath, langHint)
             }
         } finally {
             transcodedTempWav?.let { runCatching { it.delete() } }
             if (releaseAfterTranscribe || turnTaking) {
-                releaseNativeSession()
+                releaseNativeWeightsOnly()
             }
-        }
+        } ?: return ImportedAudioNoteResult(
+            ok = false,
+            displayName = displayName,
+            engineUnavailable = true,
+            error = "Failed to initialize offline ASR session.",
+        )
         val parsed: AudioTranscriptionResult = HarmonyAudioNative.parseTranscriptionJson(rawJson)
         return if (parsed.ok && parsed.text.isNotBlank()) {
             val resolvedSegments = parsed.segments.ifEmpty {
@@ -556,8 +818,7 @@ class OfflineAudioOrchestrator(
         val outWav = File(scratchDir, "neural_tts_${UUID.randomUUID().toString().take(8)}.wav")
         val turnTaking = isTurnTakingSingleComponentMode
         val asrPath = if (turnTaking) "" else packs.asrPackFile?.absolutePath.orEmpty()
-        val rc = synchronized(lock) {
-            val handle = ensureSessionLocked(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING)
+        val rc = withBorrowedHandle(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING) { handle ->
             if (handle == 0L) {
                 HarmonyAudioNative.RC_INVALID_HANDLE
             } else {
@@ -626,16 +887,55 @@ class OfflineAudioOrchestrator(
         )
     }
 
-    private fun releaseNativeWeightsOnly() {
-        synchronized(lock) {
-            if (nativeHandle != 0L) {
-                runCatching { backend.close(nativeHandle) }
-                nativeHandle = 0L
-                loadedAsrPath = ""
-                loadedTtsPath = ""
+    /**
+     * Releases native `.q4aud` weight handles safely without tripping [AudioTrack] playback
+     * cancellation flags. If any thread currently holds a ref-counted handle borrow (e.g., mid-TTS
+     * or mid-ASR), `backend.close(handle)` is deferred cleanly until that borrow exits (`0` UAF).
+     */
+    fun releaseNativeWeightsOnly() {
+        var toCloseNow: HandleEntry? = null
+        val toAbort = mutableListOf<HandleEntry>()
+        lock.lock()
+        try {
+            sessionGeneration++
+            val cur = activeEntry
+            if (cur != null) {
+                activeEntry = null
+                cur.closeRequested = true
+                if (cur.refCount == 0 && !cur.closed) {
+                    cur.closed = true
+                    toCloseNow = cur
+                } else if (!cur.closed) {
+                    retiringEntries += cur
+                    if (cur.ttsPath.isNotEmpty() && !cur.ttsAborted) {
+                        cur.ttsAborted = true
+                        cur.refCount++
+                        toAbort += cur
+                    }
+                }
             }
-            HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = false, threads = 0)
+            for (r in retiringEntries) {
+                if (!r.closed && r.ttsPath.isNotEmpty() && !r.ttsAborted) {
+                    r.ttsAborted = true
+                    r.refCount++
+                    toAbort += r
+                }
+            }
+            retiredCondition.signalAll()
+        } finally {
+            lock.unlock()
         }
+        for (entry in toAbort) {
+            try {
+                runCatching { backend.abortTts(entry.handle) }
+            } finally {
+                releaseBorrow(entry, decrementThreadDepth = false)
+            }
+        }
+        if (toCloseNow != null) {
+            runCatching { backend.close(toCloseNow.handle) }
+        }
+        HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = false, threads = 0)
     }
 
     /**
@@ -654,6 +954,7 @@ class OfflineAudioOrchestrator(
 
     companion object {
         const val MAX_AUDIO_IMPORT_BYTES: Long = 50L * 1024L * 1024L
+        const val DEFAULT_QUIESCE_TIMEOUT_MS: Long = 2_000L
 
         /**
          * Adaptive ARM64 CPU voice thread count (`GAP-A02`): reserves 2 cores for UI/AudioRecord/

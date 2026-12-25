@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import android.app.ApplicationExitInfo
 import android.content.ComponentCallbacks2
 import android.os.PowerManager
+import com.harmony.qwen4.data.FullDuplexPlaybackSink
+import com.harmony.qwen4.data.FullDuplexTurnCallbacks
+import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.ImageGenPhase
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
@@ -25,6 +29,7 @@ import com.harmony.qwen4.engine.ImageRenderSlotResult
 import com.harmony.qwen4.engine.LeaseRequirement
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.LlmRole
+import com.harmony.qwen4.engine.LmkdExitEvent
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.MemoryPressureController
 import com.harmony.qwen4.engine.PipelineBlackboard
@@ -35,6 +40,8 @@ import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.service.HarmonyAudioBackend
+import com.harmony.qwen4.service.HarmonyAudioNative
+import com.harmony.qwen4.service.PcmChunkCallback
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,6 +52,15 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class MemoryTierAndLeaseP03UnitTest {
 
@@ -693,5 +709,361 @@ class MemoryTierAndLeaseP03UnitTest {
         assertTrue(src.contains("override fun onTrimMemory(level: Int)"))
         assertTrue(src.contains("allow8GbElasticMode = true"))
         assertTrue(src.contains("DeviceMemoryTierPolicy.evaluateImageGenerationCapability("))
+    }
+
+    // ---- 6. Concurrent Handle Swap/Close UAF Safety & Zero 20 ms VAD Re-Open Storm ----
+
+    @Test
+    fun eightGbVoiceTurnTakingIsUafSafeUnderConcurrentBargeInAndAvoids20MsVadReopenStorm() {
+        val audioDir = tempFolder.newFolder("audio_uaf_stress")
+        val scratchDir = tempFolder.newFolder("scratch_uaf_stress")
+        File(audioDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).apply {
+            writeBytes(buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000))
+        }
+        File(audioDir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME).apply {
+            writeBytes(buildSyntheticQ4auBytes(AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000))
+        }
+
+        val nextHandleId = AtomicLong(200L)
+        val liveHandles = ConcurrentHashMap<Long, Pair<String, String>>()
+        val closedCounts = ConcurrentHashMap<Long, AtomicInteger>()
+        val abortedHandles = ConcurrentHashMap.newKeySet<Long>()
+        val uafViolations = AtomicInteger(0)
+        val coResidenceViolations = AtomicInteger(0)
+        val doubleCloseViolations = AtomicInteger(0)
+        val openCount = AtomicInteger(0)
+        val vadNonZeroHandleCalls = AtomicInteger(0)
+        val abortCalls = AtomicInteger(0)
+
+        val ttsEnteredLatchRef = AtomicReference(CountDownLatch(1))
+        val holdTtsUntilAborted = AtomicBoolean(false)
+
+        val trackingBackend = object : HarmonyAudioBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+
+            override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long {
+                openCount.incrementAndGet()
+                if (asrModelPath.isNotEmpty() && ttsModelPath.isNotEmpty()) {
+                    coResidenceViolations.incrementAndGet()
+                }
+                val h = nextHandleId.incrementAndGet()
+                liveHandles[h] = asrModelPath to ttsModelPath
+                if (liveHandles.size > 1) {
+                    coResidenceViolations.incrementAndGet()
+                }
+                return h
+            }
+
+            override fun close(handle: Long) {
+                val removed = liveHandles.remove(handle)
+                val c = closedCounts.computeIfAbsent(handle) { AtomicInteger(0) }.incrementAndGet()
+                if (removed == null || c > 1) {
+                    doubleCloseViolations.incrementAndGet()
+                }
+            }
+
+            override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String {
+                if (!liveHandles.containsKey(handle)) uafViolations.incrementAndGet()
+                return """{"ok":true,"text":"wav","language":"en"}"""
+            }
+
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int {
+                if (!liveHandles.containsKey(handle)) uafViolations.incrementAndGet()
+                return 0
+            }
+
+            override fun getCapabilities(handle: Long): String = "{}"
+
+            override fun vadStep(handle: Long, pcm16: ShortArray, sampleRate: Int): Float {
+                if (handle != 0L) vadNonZeroHandleCalls.incrementAndGet()
+                return 0.05f
+            }
+
+            override fun vadReset(handle: Long) {
+                if (handle != 0L) vadNonZeroHandleCalls.incrementAndGet()
+            }
+
+            override fun transcribePcm16(handle: Long, pcm16: ShortArray, sampleRate: Int, langHint: String): String {
+                if (!liveHandles.containsKey(handle) || closedCounts.containsKey(handle)) {
+                    uafViolations.incrementAndGet()
+                }
+                Thread.sleep(15L)
+                if (!liveHandles.containsKey(handle) || closedCounts.containsKey(handle)) {
+                    uafViolations.incrementAndGet()
+                }
+                return """{"ok":true,"text":"concurrent asr ok","language":"en"}"""
+            }
+
+            override fun synthesizePcm16Streaming(
+                handle: Long,
+                text: String,
+                langHint: String,
+                speed: Float,
+                odeSteps: Int,
+                useMidpoint: Boolean,
+                outSampleRate: Int,
+                callback: PcmChunkCallback,
+            ): Int {
+                if (!liveHandles.containsKey(handle) || closedCounts.containsKey(handle)) {
+                    uafViolations.incrementAndGet()
+                }
+                ttsEnteredLatchRef.get().countDown()
+                val chunk = ShortArray(320) { 64 }
+                val hold = holdTtsUntilAborted.get()
+                val iterations = if (hold) 80 else 2
+                for (i in 0 until iterations) {
+                    if (!liveHandles.containsKey(handle) || closedCounts.containsKey(handle)) {
+                        uafViolations.incrementAndGet()
+                    }
+                    if (hold) {
+                        if (abortedHandles.contains(handle)) {
+                            return HarmonyAudioNative.RC_OK
+                        }
+                        Thread.sleep(5L)
+                    } else {
+                        if (!callback.onPcmChunk(chunk, outSampleRate, i == iterations - 1)) {
+                            return HarmonyAudioNative.RC_OK
+                        }
+                    }
+                }
+                return HarmonyAudioNative.RC_OK
+            }
+
+            override fun abortTts(handle: Long) {
+                abortCalls.incrementAndGet()
+                if (!liveHandles.containsKey(handle) || closedCounts.containsKey(handle)) {
+                    uafViolations.incrementAndGet()
+                }
+                abortedHandles.add(handle)
+            }
+        }
+
+        val orch8 = OfflineAudioOrchestrator(
+            audioModelsDir = audioDir,
+            scratchDir = scratchDir,
+            backend = trackingBackend,
+            memTotalMbProvider = { 7_600L },
+        )
+        val drainedEpochs = CopyOnWriteArrayList<Long>()
+        val bargeInCount = AtomicInteger(0)
+        val sink = object : FullDuplexPlaybackSink {
+            override fun writePcm16(epoch: Long, pcm: ShortArray): Boolean = true
+            override fun pauseSoft() {}
+            override fun resumeSoft() {}
+            override fun flushImmediately() {}
+            override fun release() {}
+        }
+        val session = FullDuplexVoiceSession(
+            backend = trackingBackend,
+            playbackSink = sink,
+            callbacks = object : FullDuplexTurnCallbacks {
+                override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
+                    bargeInCount.incrementAndGet()
+                }
+                override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {}
+                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {}
+                override fun onAssistantPlaybackDrained(epoch: Long) {
+                    drainedEpochs += epoch
+                }
+            },
+            audioHandleLease = orch8,
+        )
+
+        val micFrame = ShortArray(FullDuplexVoiceSession.FRAME_SAMPLES_20MS) { 100 }
+        session.startFullDuplex(aecActive = true, noiseSuppressorActive = true)
+
+        // Step A: Simulate LLM_THINKING after unloading ASR — 50 consecutive 20 ms mic frames MUST NOT open any .q4aud!
+        orch8.releaseNativeWeightsOnly()
+        val epThink = session.beginAssistantTurn()
+        repeat(50) { session.processMicFrame(micFrame) }
+        assertEquals("20 ms VAD ticks during LLM_THINKING must open 0 .q4aud files", 0, openCount.get())
+        assertEquals("VAD must always use handle 0L static native fallback", 0, vadNonZeroHandleCalls.get())
+        assertFalse("No audio weights may remain mapped during LLM_THINKING", orch8.hasActiveNativeSession)
+
+        // Step B: Multi-threaded barge-in + concurrent release + ASR swap stress (4 cycles, 0 UAF, 0 ASR+TTS overlap!)
+        holdTtsUntilAborted.set(true)
+        repeat(4) { cycle ->
+            val enteredLatch = CountDownLatch(1)
+            ttsEnteredLatchRef.set(enteredLatch)
+            val ep = if (cycle == 0) epThink else session.beginAssistantTurn()
+            session.onAssistantTokenDelta(ep, "Streaming clause number $cycle for UAF concurrency proof. ")
+            assertTrue("TTS worker must enter synthesizePcm16Streaming on cycle $cycle", enteredLatch.await(2_000L, TimeUnit.MILLISECONDS))
+
+            // Concurrently run 20 ms VAD ticks, barge-in, weight release, AND an ASR borrow swap!
+            val asrResult = arrayOf<String?>(null)
+            val asrThread = thread(name = "asr-swap-$cycle") {
+                asrResult[0] = orch8.withAsrHandle { h ->
+                    if (h == 0L) "" else trackingBackend.transcribePcm16(h, micFrame, 16_000, "en")
+                }
+            }
+            repeat(5) { session.processMicFrame(micFrame) }
+            session.triggerManualInterruptOrSend()
+            orch8.releaseNativeWeightsOnly()
+
+            asrThread.join(3_000L)
+            assertFalse("ASR swap thread must not deadlock", asrThread.isAlive)
+            assertTrue("TTS worker must exit promptly after barge-in", session.awaitPendingTtsIdle(2_000L))
+            orch8.releaseNativeWeightsOnly()
+        }
+        assertEquals("Zero native UAF violations permitted across concurrent barge-in/swap/close", 0, uafViolations.get())
+        assertEquals("Zero ASR+TTS co-residence permitted on 8 GB turn-taking", 0, coResidenceViolations.get())
+        assertEquals("Zero double-close violations permitted", 0, doubleCloseViolations.get())
+        assertTrue("Barge-in must invoke abortTts safely under ref-count", abortCalls.get() >= 4)
+        assertTrue("Barge-in callback must fire on each interrupt", bargeInCount.get() >= 4)
+
+        // Step C: Normal StreamDone fires onAssistantPlaybackDrained(epoch), and stop() opens 0 .q4aud files!
+        holdTtsUntilAborted.set(false)
+        val epNormal = session.beginAssistantTurn()
+        session.onAssistantTokenDelta(epNormal, "All done speaking cleanly. ")
+        session.onAssistantStreamDone(epNormal)
+        assertTrue("TTS worker must drain StreamDone cleanly", session.awaitPendingTtsIdle(2_000L))
+        assertTrue("onAssistantPlaybackDrained must fire for drained epoch $epNormal", drainedEpochs.contains(epNormal))
+
+        orch8.releaseNativeWeightsOnly()
+        assertFalse(orch8.hasActiveNativeSession)
+        val opensBeforeStop = openCount.get()
+        session.stop()
+        assertEquals("stop() MUST NOT re-open any .q4aud weights during teardown", opensBeforeStop, openCount.get())
+        assertEquals(0, uafViolations.get())
+        assertEquals(0, coResidenceViolations.get())
+        assertEquals(0, doubleCloseViolations.get())
+        assertEquals(0, vadNonZeroHandleCalls.get())
+    }
+
+    // ---- 7. Preflight 9,728..9,999 MiB Alignment & 8 GB Self-Heal Floor (3072 -> 2048 -> 1536) ----
+
+    @Test
+    fun preflight9800MibBoundaryAndEightGbSelfHealStepDownAreAligned() {
+        val trunkBytes = 10L * 1024L * 1024L * 1024L
+
+        // 9,728 / 9,800 / 9,999 MiB ALL classify as TIER_8GB (< 10,000 MiB) -> MUST receive <= 3,072 MiB cap!
+        for (ramMb in listOf(9_728L, 9_800L, 9_999L)) {
+            val res = MemoryGuard.evaluatePreflight(
+                memAvailMb = 7_500L,
+                modelBytes = trunkBytes,
+                memTotalMb = ramMb,
+                swapTotalMb = 4_096L,
+                allow8GbElasticMode = true,
+            )
+            assertTrue("Expected $ramMb MiB allowed in elastic mode: ${res.reason}", res.allowed)
+            assertEquals(
+                "Expected $ramMb MiB (< 10,000 MiB TIER_8GB) capped at 3,072 MiB, got ${res.recommendedRamBudgetMb}",
+                3_072,
+                res.recommendedRamBudgetMb,
+            )
+            assertTrue("Expected 8 GB elastic tier cap label for $ramMb MiB: ${res.reason}", res.reason.contains("8 GB elastic tier cap"))
+        }
+
+        // 10,000 MiB is the exact TIER_12GB boundary -> upgrades cleanly to 6,656 MiB cap
+        val at10Gb = MemoryGuard.evaluatePreflight(
+            memAvailMb = 8_500L,
+            modelBytes = trunkBytes,
+            memTotalMb = 10_000L,
+            swapTotalMb = 4_096L,
+            allow8GbElasticMode = true,
+        )
+        assertTrue(at10Gb.allowed)
+        assertEquals(6_656, at10Gb.recommendedRamBudgetMb)
+        assertTrue(at10Gb.reason.contains("12 GB tier cap"))
+
+        // 8 GB LMKD self-heal step-down: Auto (0) -> 2048; 3072 -> 2048 -> 1536 -> 1536; never increases!
+        fun lmkdExit(ts: Long) = listOf(
+            LmkdExitEvent(
+                processName = "com.harmony.qwen4:engine",
+                reason = ApplicationExitInfo.REASON_LOW_MEMORY,
+                status = 0,
+                timestampMs = ts,
+                stateSummary = "phase=SERVING",
+            ),
+        )
+        val auto8 = MemoryGuard.evaluateEngineExitHistory(
+            exits = lmkdExit(1_000L),
+            lastHandledTs = 0L,
+            currentBudgetMb = 0,
+            memTotalMb = 7_600L,
+        )
+        assertTrue(auto8.detectedCrash)
+        assertEquals("8 GB Auto (0) must step down from 3072 -> 2048 MiB", 2_048, auto8.newRamBudgetMb)
+
+        val step1 = MemoryGuard.evaluateEngineExitHistory(
+            exits = lmkdExit(2_000L),
+            lastHandledTs = 1_000L,
+            currentBudgetMb = 3_072,
+            memTotalMb = 7_600L,
+        )
+        assertEquals(2_048, step1.newRamBudgetMb)
+
+        val step2 = MemoryGuard.evaluateEngineExitHistory(
+            exits = lmkdExit(3_000L),
+            lastHandledTs = 2_000L,
+            currentBudgetMb = 2_048,
+            memTotalMb = 7_600L,
+        )
+        assertEquals("8 GB self-heal from 2048 MUST drop to 1536 (never rise to 3072!)", 1_536, step2.newRamBudgetMb)
+
+        val floor8 = MemoryGuard.evaluateEngineExitHistory(
+            exits = lmkdExit(4_000L),
+            lastHandledTs = 3_000L,
+            currentBudgetMb = 1_536,
+            memTotalMb = 7_600L,
+        )
+        assertEquals(MemoryGuard.MIN_SELF_HEAL_BUDGET_8GB_MB, floor8.newRamBudgetMb)
+
+        val alreadyBelowFloor = MemoryGuard.evaluateEngineExitHistory(
+            exits = lmkdExit(5_000L),
+            lastHandledTs = 4_000L,
+            currentBudgetMb = 1_280,
+            memTotalMb = 7_600L,
+        )
+        assertEquals("Self-heal must never increase an already-lower budget", 1_280, alreadyBelowFloor.newRamBudgetMb)
+
+        // 12 GB phone preserves 3072 MiB floor cleanly
+        val floor12 = MemoryGuard.evaluateEngineExitHistory(
+            exits = lmkdExit(6_000L),
+            lastHandledTs = 5_000L,
+            currentBudgetMb = 3_584,
+            memTotalMb = 11_400L,
+        )
+        assertEquals(MemoryGuard.MIN_SELF_HEAL_BUDGET_MB, floor12.newRamBudgetMb)
+    }
+
+    // ---- 8. Full-Duplex TTS completeVoicePhase Teardown & HarmonyViewModel Wiring ----
+
+    @Test
+    fun completeVoicePhaseClearsCpuVoiceLeaseTelemetryOn8GbAnd12GbAndViewModelWiringMatches() = runBlocking {
+        // 8 GB: completeVoicePhase releases weights AND clears cpuVoiceLeaseSnapshot to IDLE
+        val exec8 = TieredLeaseFakeExecutor(memTotalMb = 7_600L, memAvailMb = 1_800L)
+        val sched8 = HardwareLeaseScheduler(exec8)
+        val tts8 = sched8.prepareForVoicePhase(VoiceTurnPhase.TTS_SPEAKING, threads = 4)
+        assertTrue(HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.active)
+        assertEquals(VoiceTurnPhase.TTS_SPEAKING, HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.voicePhase)
+        sched8.completeVoicePhase(tts8)
+        assertFalse("8 GB completeVoicePhase must clear active flag", HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.active)
+        assertEquals(VoiceTurnPhase.IDLE, HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.voicePhase)
+        assertEquals(1, exec8.voiceReleaseCalls)
+
+        // 12 GB: completeVoicePhase MUST also clear cpuVoiceLeaseSnapshot to IDLE (even without releasing weights!)
+        val exec12 = TieredLeaseFakeExecutor(memTotalMb = 11_400L, memAvailMb = 3_600L)
+        val sched12 = HardwareLeaseScheduler(exec12)
+        val tts12 = sched12.prepareForVoicePhase(VoiceTurnPhase.TTS_SPEAKING, threads = 6)
+        assertTrue(HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.active)
+        assertEquals(VoiceTurnPhase.TTS_SPEAKING, HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.voicePhase)
+        sched12.completeVoicePhase(tts12)
+        assertFalse("12 GB completeVoicePhase must clear active flag", HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.active)
+        assertEquals(VoiceTurnPhase.IDLE, HardwareLeaseScheduler.cpuVoiceLeaseSnapshot.value.voicePhase)
+        assertEquals("12 GB keeps warm audio handle mapped during Live Voice", 0, exec12.voiceReleaseCalls)
+
+        // Verify HarmonyViewModel production wiring for all 3 P0-3 audit invariants
+        val vmFile = listOf(
+            File("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt"),
+            File("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt"),
+        ).first { it.exists() }
+        val vmSrc = vmFile.readText()
+        assertTrue(vmSrc.contains("audioHandleLease = offlineAudioOrchestrator"))
+        assertTrue(vmSrc.contains("override fun onAssistantPlaybackDrained(epoch: Long)"))
+        assertTrue(vmSrc.contains("completeActiveFullDuplexTtsLease("))
+        assertTrue(vmSrc.contains("offlineAudioOrchestrator.withAsrHandle"))
+        assertTrue(vmSrc.contains("memTotalMb = memInfo.memTotalMb"))
     }
 }
