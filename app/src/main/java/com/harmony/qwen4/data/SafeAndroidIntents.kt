@@ -365,28 +365,27 @@ object SafeAndroidIntents {
 
         val built = when (normalized) {
             TOOL_OPEN_APP -> buildOpenAppSpec(
-                packageName = obj.optString("package_name").ifBlank { obj.optString("packageName") }.ifBlank { null },
-                appLabel = obj.optString("app_name").ifBlank { obj.optString("label") }.ifBlank { null },
+                packageName = obj.optNonNullString("package_name").ifBlank { obj.optNonNullString("packageName") }.ifBlank { null },
+                appLabel = obj.optNonNullString("app_name").ifBlank { obj.optNonNullString("label") }.ifBlank { null },
                 installedApps = installedApps,
             )
             TOOL_SET_TIMER -> {
-                val secs = when {
-                    obj.has("seconds") -> obj.optInt("seconds", -1)
-                    obj.has("duration_seconds") -> obj.optInt("duration_seconds", -1)
-                    else -> -1
-                }
+                val secs = obj.optNonNullInt("seconds")
+                    ?: obj.optNonNullInt("duration_seconds")
+                    ?: -1
                 buildSetTimerSpec(
                     seconds = secs,
-                    label = obj.optString("label").ifBlank { obj.optString("message") }.ifBlank { null },
+                    label = obj.optNonNullString("label").ifBlank { obj.optNonNullString("message") }.ifBlank { null },
                 )
             }
             TOOL_SET_ALARM -> {
-                val hour = if (obj.has("hour")) obj.optInt("hour", -1) else -1
-                val minute = if (obj.has("minute")) obj.optInt("minute", 0) else 0
+                val hour = obj.optNonNullInt("hour") ?: -1
+                val minute = obj.optNonNullInt("minute") ?: 0
                 val daysArr = obj.optJSONArray("days")
                 val days = buildList {
                     if (daysArr != null) {
                         for (i in 0 until daysArr.length()) {
+                            if (daysArr.isNull(i)) continue
                             val v = daysArr.optInt(i, -1)
                             if (v in Calendar.SUNDAY..Calendar.SATURDAY) add(v)
                         }
@@ -395,21 +394,21 @@ object SafeAndroidIntents {
                 buildSetAlarmSpec(
                     hour = hour,
                     minute = minute,
-                    label = obj.optString("label").ifBlank { obj.optString("message") }.ifBlank { null },
+                    label = obj.optNonNullString("label").ifBlank { obj.optNonNullString("message") }.ifBlank { null },
                     days = days,
                 )
             }
             TOOL_ADD_CALENDAR_EVENT -> buildAddCalendarEventSpec(
-                title = obj.optString("title"),
-                description = obj.optString("description").ifBlank { obj.optString("body") }.ifBlank { null },
-                location = obj.optString("location").ifBlank { null },
-                beginTimeMs = if (obj.has("begin_time_ms")) obj.optLong("begin_time_ms") else if (obj.has("start_epoch_ms")) obj.optLong("start_epoch_ms") else null,
-                endTimeMs = if (obj.has("end_time_ms")) obj.optLong("end_time_ms") else if (obj.has("end_epoch_ms")) obj.optLong("end_epoch_ms") else null,
-                allDay = obj.optBoolean("all_day", false),
+                title = obj.optNonNullString("title"),
+                description = obj.optNonNullString("description").ifBlank { obj.optNonNullString("body") }.ifBlank { null },
+                location = obj.optNonNullString("location").ifBlank { null },
+                beginTimeMs = obj.optNonNullLong("begin_time_ms") ?: obj.optNonNullLong("start_epoch_ms"),
+                endTimeMs = obj.optNonNullLong("end_time_ms") ?: obj.optNonNullLong("end_epoch_ms"),
+                allDay = !obj.isNull("all_day") && obj.optBoolean("all_day", false),
             )
             TOOL_DRAFT_SMS -> buildDraftSmsSpec(
-                recipient = obj.optString("recipient").ifBlank { obj.optString("phone_number") },
-                body = obj.optString("body").ifBlank { obj.optString("message") },
+                recipient = obj.optNonNullString("recipient").ifBlank { obj.optNonNullString("phone_number") },
+                body = obj.optNonNullString("body").ifBlank { obj.optNonNullString("message") },
             )
             else -> SafeIntentResult(ok = false, toolName = normalized, message = "Unsupported tool.")
         }
@@ -603,6 +602,29 @@ object SafeAndroidIntents {
                 )
             },
         )
+    }
+
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (!has(key) || isNull(key)) "" else optString(key, "").trim()
+
+    private fun JSONObject.optNonNullLong(key: String): Long? {
+        if (!has(key) || isNull(key)) return null
+        val raw = opt(key) ?: return null
+        return when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+    private fun JSONObject.optNonNullInt(key: String): Int? {
+        if (!has(key) || isNull(key)) return null
+        val raw = opt(key) ?: return null
+        return when (raw) {
+            is Number -> raw.toInt()
+            is String -> raw.trim().toIntOrNull()
+            else -> null
+        }
     }
 
     private fun sanitizeInlineText(raw: String?, maxLen: Int): String =

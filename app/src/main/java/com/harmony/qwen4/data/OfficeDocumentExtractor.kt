@@ -32,6 +32,7 @@ object OfficeDocumentExtractor {
     const val MAX_ENTRIES: Int = 500
     const val MAX_XLSX_ROWS_PER_SHEET: Int = 500
     const val RATIO_CHECK_MIN_BYTES: Long = 64L * 1024L
+    private const val ZIP_PREFETCH_BUFFER_BYTES: Long = 512L
 
     enum class Format(val label: String) {
         DOCX("DOCX"),
@@ -166,6 +167,7 @@ object OfficeDocumentExtractor {
 
         ZipInputStream(bounded).use { zis ->
             while (true) {
+                val compressedBefore = bounded.bytesRead
                 val entry = zis.nextEntry ?: break
                 entryCount++
                 if (entryCount > maxEntries) {
@@ -178,7 +180,6 @@ object OfficeDocumentExtractor {
                 }
                 val keep = shouldRetainEntry(format, safePath)
                 val baos = if (keep) ByteArrayOutputStream() else null
-                val compressedBefore = bounded.bytesRead
                 var entryDecompressed = 0L
 
                 while (true) {
@@ -198,7 +199,8 @@ object OfficeDocumentExtractor {
                             "Decompressed archive content exceeds ${maxTotalScanBytes / (1024 * 1024)} MiB limit",
                         )
                     }
-                    val entryCompressedDelta = (bounded.bytesRead - compressedBefore).coerceAtLeast(1L)
+                    val entryCompressedDelta = ((bounded.bytesRead - compressedBefore).coerceAtLeast(0L) + ZIP_PREFETCH_BUFFER_BYTES)
+                        .coerceAtLeast(1L)
                     if (entryDecompressed >= RATIO_CHECK_MIN_BYTES) {
                         val entryRatio = entryDecompressed.toDouble() / entryCompressedDelta.toDouble()
                         if (entryRatio > maxCompressionRatio) {
@@ -226,16 +228,32 @@ object OfficeDocumentExtractor {
         return kept
     }
 
-    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String {
-        val charset = when {
-            xmlBytes.size >= 2 && xmlBytes[0] == 0xFF.toByte() && xmlBytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
-            xmlBytes.size >= 2 && xmlBytes[0] == 0xFE.toByte() && xmlBytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
-            xmlBytes.size >= 4 && xmlBytes[0] == 0x00.toByte() && xmlBytes[1] == '<'.code.toByte() -> Charsets.UTF_16BE
-            xmlBytes.size >= 4 && xmlBytes[0] == '<'.code.toByte() && xmlBytes[1] == 0x00.toByte() -> Charsets.UTF_16LE
-            else -> Charsets.UTF_8
+    internal fun detectXmlCharset(xmlBytes: ByteArray): java.nio.charset.Charset {
+        if (xmlBytes.size >= 2) {
+            val b0 = xmlBytes[0].toInt() and 0xFF
+            val b1 = xmlBytes[1].toInt() and 0xFF
+            if (b0 == 0xFF && b1 == 0xFE) return Charsets.UTF_16LE
+            if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
         }
-        return String(xmlBytes, charset)
+        if (xmlBytes.size >= 4) {
+            fun isXmlLeadAscii(b: Int): Boolean =
+                b == '<'.code || b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
+            val b0 = xmlBytes[0].toInt() and 0xFF
+            val b1 = xmlBytes[1].toInt() and 0xFF
+            val b2 = xmlBytes[2].toInt() and 0xFF
+            val b3 = xmlBytes[3].toInt() and 0xFF
+            if (b0 == 0x00 && isXmlLeadAscii(b1) && b2 == 0x00 && (isXmlLeadAscii(b3) || b3 in 0x20..0x7E)) {
+                return Charsets.UTF_16BE
+            }
+            if (isXmlLeadAscii(b0) && b1 == 0x00 && (isXmlLeadAscii(b2) || b2 in 0x20..0x7E) && b3 == 0x00) {
+                return Charsets.UTF_16LE
+            }
+        }
+        return Charsets.UTF_8
     }
+
+    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String =
+        String(xmlBytes, detectXmlCharset(xmlBytes))
 
     /**
      * Parses XML bytes strictly safely: detects UTF-8 & UTF-16 BOM/encodings before rejecting

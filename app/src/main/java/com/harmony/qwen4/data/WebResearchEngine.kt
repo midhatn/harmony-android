@@ -348,14 +348,26 @@ object WebResearchEngine {
             return false
         }
 
-        // Reject private/reserved IPv4 literals
-        val ipv4 = IPV4_RE.matchEntire(hostNoBrackets)
-        if (ipv4 != null) {
-            val a = ipv4.groupValues[1].toIntOrNull() ?: return false
-            val b = ipv4.groupValues[2].toIntOrNull() ?: return false
-            val c = ipv4.groupValues[3].toIntOrNull() ?: return false
-            val d = ipv4.groupValues[4].toIntOrNull() ?: return false
-            if (isPrivateOrReservedIpv4(a, b, c, d)) return false
+        // Reject octal (0177.0.0.1, 012.0.0.1, 0144.0100.0.1), hex (0x7f.0.0.1), shorthand (127.1),
+        // out-of-range, and private/reserved IPv4 literals strictly before any outbound SSRF fetch.
+        val labels = hostNoBrackets.split('.')
+        if (labels.any { it.isEmpty() }) return false
+        val isAllNumericLabels = labels.all { lbl ->
+            lbl.all { it in '0'..'9' } ||
+                (lbl.startsWith("0x") && lbl.length > 2 && lbl.substring(2).all { it in '0'..'9' || it in 'a'..'f' })
+        }
+        if (isAllNumericLabels) {
+            if (labels.size != 4) return false
+            val octets = IntArray(4)
+            for (i in 0 until 4) {
+                val lbl = labels[i]
+                if (lbl.startsWith("0x")) return false
+                if (lbl.length > 1 && lbl.startsWith("0")) return false
+                val v = lbl.toIntOrNull() ?: return false
+                if (v !in 0..255) return false
+                octets[i] = v
+            }
+            if (isPrivateOrReservedIpv4(octets[0], octets[1], octets[2], octets[3])) return false
         }
         return true
     }

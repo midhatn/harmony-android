@@ -106,9 +106,84 @@ object StreamingTableSplitter {
     }
 
     /**
+     * Returns `true` if [text] ends inside an unclosed triple-backtick code fence, matching
+     * [MarkdownParser.parse] (including ignoring ` ``` ` inside active GFM table rows).
+     */
+    internal fun hasUnclosedCodeFence(text: String): Boolean {
+        if (text.length < 3 || !text.contains("```")) return false
+        var inCodeFence = false
+        var inGfmTable = false
+        var prevLineHadPipe = false
+        var pos = 0
+        val n = text.length
+        while (pos < n) {
+            val nl = text.indexOf('\n', pos)
+            val rawEnd = if (nl < 0) n else nl
+            var lineEnd = rawEnd
+            if (lineEnd > pos && text[lineEnd - 1] == '\r') lineEnd--
+            var start = pos
+            while (start < lineEnd && text[start].isWhitespace()) start++
+            var trimEnd = lineEnd
+            while (trimEnd > start && text[trimEnd - 1].isWhitespace()) trimEnd--
+            val isBlank = start >= trimEnd
+            val startsWithFence = !isBlank &&
+                (trimEnd - start) >= 3 &&
+                text[start] == '`' &&
+                text[start + 1] == '`' &&
+                text[start + 2] == '`'
+
+            if (inCodeFence) {
+                if (startsWithFence) {
+                    inCodeFence = false
+                    prevLineHadPipe = false
+                }
+            } else {
+                var hasPipe = false
+                if (!isBlank) {
+                    for (k in start until trimEnd) {
+                        if (text[k] == '|') {
+                            hasPipe = true
+                            break
+                        }
+                    }
+                }
+                if (inGfmTable) {
+                    if (isBlank) {
+                        inGfmTable = false
+                        prevLineHadPipe = false
+                        if (nl < 0) break
+                        pos = nl + 1
+                        continue
+                    } else if (hasPipe) {
+                        if (nl < 0) break
+                        pos = nl + 1
+                        continue
+                    } else {
+                        inGfmTable = false
+                    }
+                }
+                if (startsWithFence) {
+                    inCodeFence = true
+                    prevLineHadPipe = false
+                } else if (isBlank) {
+                    prevLineHadPipe = false
+                } else if (prevLineHadPipe && hasPipe && TABLE_SEP_RE.matches(text.substring(start, trimEnd))) {
+                    inGfmTable = true
+                    prevLineHadPipe = false
+                } else {
+                    prevLineHadPipe = hasPipe
+                }
+            }
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        return inCodeFence
+    }
+
+    /**
      * Returns `true` if the final non-empty block of [committedText] is an open GFM table
      * (header + separator row already committed, optionally followed by pipe rows, with no
-     * intervening blank line or non-pipe paragraph line).
+     * intervening blank line, non-pipe paragraph line, or unclosed triple-backtick code fence).
      *
      * Scans backward directly over line offsets (`O(table_tail)` with zero full-string `lines()`
      * allocation on every 120 Hz streaming frame!).
@@ -116,6 +191,7 @@ object StreamingTableSplitter {
     fun isTailInsideGfmTable(committedText: String): Boolean {
         val len = committedText.length
         if (len == 0 || !committedText.contains('|')) return false
+        if (hasUnclosedCodeFence(committedText)) return false
 
         // Strip a single trailing newline (\n or \r\n) produced by committed lines
         var end = len
@@ -171,8 +247,14 @@ object StreamingTableSplitter {
     private fun containsCommittedTable(text: String): Boolean {
         if (!text.contains('|')) return false
         val lines = text.lines()
+        var inCodeFence = false
         for (i in 0 until lines.size - 1) {
-            if (lines[i].trim().contains('|') && TABLE_SEP_RE.matches(lines[i + 1].trim())) {
+            val cur = lines[i].trim()
+            if (cur.startsWith("```")) {
+                inCodeFence = !inCodeFence
+                continue
+            }
+            if (!inCodeFence && cur.contains('|') && TABLE_SEP_RE.matches(lines[i + 1].trim())) {
                 return true
             }
         }

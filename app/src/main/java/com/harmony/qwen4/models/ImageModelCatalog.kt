@@ -36,6 +36,7 @@ data class ImageModelPack(
     val supportsMultiLayerRgba: Boolean = false,
     val maxLayerCount: Int = 1,
     val availableForDownload: Boolean = true,
+    val minStreamingStageRamMb: Long = peakStageRamMb,
 )
 
 data class ResolvedImagePackPaths(
@@ -120,6 +121,7 @@ object ImageModelCatalog {
         legacyTeFilenames = listOf("qwen3_4b_te_w8g64.q4img"),
         legacyVaeFilenames = listOf("flux2_vae_small_bf16.q4img"),
         availableForDownload = false,
+        minStreamingStageRamMb = 2_048L,
     )
 
     /**
@@ -148,6 +150,7 @@ object ImageModelCatalog {
         tokenizerFilename = "mllm_tokenizer.json",
         legacyDitFilenames = listOf("ming_image_02_dit_q8row_fwht64.q4img"),
         legacyTeFilenames = listOf(MING_TE_VISION_FILENAME),
+        minStreamingStageRamMb = 2_048L,
     )
 
     /**
@@ -170,6 +173,7 @@ object ImageModelCatalog {
         description = "Archived BYOM photo-edit pack (Apache-2.0, local BYOM staging only — not hosted on official HF hub).",
         tierBadge = "Archived · BYOM Only",
         availableForDownload = false,
+        minStreamingStageRamMb = 2_048L,
     )
 
     /**
@@ -197,6 +201,7 @@ object ImageModelCatalog {
         recommended = false,
         supportsMultiLayerRgba = true,
         maxLayerCount = 8,
+        minStreamingStageRamMb = 2_048L,
     )
 
     /** Standalone Stage-1 ViT + `linear_proj` (`IMG-02b`, `MIT`, exact verified `887,877,632 B`). */
@@ -248,6 +253,7 @@ object ImageModelCatalog {
         description = "8-step text-to-image model sharing Qwen3-4B text encoder (Apache-2.0, BYOM local staging only — not hosted on official HF hub).",
         tierBadge = "BYOM Only",
         availableForDownload = false,
+        minStreamingStageRamMb = 2_048L,
     )
 
     /**
@@ -516,7 +522,7 @@ object ImageModelCatalog {
                     teFile = te,
                     vaeFile = vae,
                     defaultSteps = pack.defaultSteps,
-                    requiredRamMb = pack.peakStageRamMb,
+                    requiredRamMb = pack.minStreamingStageRamMb,
                     isByom = false,
                     licenseSpdx = pack.licenseSpdx,
                 )

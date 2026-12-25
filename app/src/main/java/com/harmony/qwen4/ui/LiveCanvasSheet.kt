@@ -97,6 +97,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class LiveCanvasBlock(
@@ -259,8 +260,32 @@ object LiveCanvasSandboxPolicy {
     )
 
     /**
+     * HTML5-compliant comment end scanner (WHATWG §13.2.5.42–48): given [commentStart] pointing at
+     * `"<!--"`, returns the exclusive end index after abrupt-closing (`<!-->`, `<!--->`) or
+     * standard/bang-closing (`-->`, `--!>`) terminators, or `doc.length` when unclosed.
+     */
+    internal fun findHtmlCommentEnd(doc: String, commentStart: Int): Int {
+        val len = doc.length
+        val bodyStart = commentStart + 4
+        if (bodyStart >= len) return len
+        if (doc[bodyStart] == '>') return bodyStart + 1
+        if (doc[bodyStart] == '-' && bodyStart + 1 < len && doc[bodyStart + 1] == '>') {
+            return bodyStart + 2
+        }
+        var j = bodyStart
+        while (j + 2 < len) {
+            if (doc[j] == '-' && doc[j + 1] == '-') {
+                if (doc[j + 2] == '>') return j + 3
+                if (doc[j + 2] == '!' && j + 3 < len && doc[j + 3] == '>') return j + 4
+            }
+            j++
+        }
+        return len
+    }
+
+    /**
      * Comment-aware scanner locating the first real `<html ...>` opening tag strictly outside HTML
-     * comments (`<!-- ... -->`) and raw-text `<script>`/`<style>` blocks.
+     * comments (`<!-- ... -->`, `<!-->`, `<!--->`, `--!>`) and raw-text `<script>`/`<style>` blocks.
      */
     internal fun findHtmlOpeningTagOutsideComments(doc: String): IntRange? {
         val len = doc.length
@@ -271,8 +296,7 @@ object LiveCanvasSandboxPolicy {
                 continue
             }
             if (i + 3 < len && doc[i + 1] == '!' && doc[i + 2] == '-' && doc[i + 3] == '-') {
-                val closeIdx = doc.indexOf("-->", i + 4)
-                i = if (closeIdx >= 0) closeIdx + 3 else len
+                i = findHtmlCommentEnd(doc, i)
                 continue
             }
             if (i + 1 < len && doc[i + 1].isLetter()) {
@@ -310,8 +334,7 @@ object LiveCanvasSandboxPolicy {
                 continue
             }
             if (i + 3 < len && doc[i + 1] == '!' && doc[i + 2] == '-' && doc[i + 3] == '-') {
-                val closeIdx = doc.indexOf("-->", i + 4)
-                i = if (closeIdx >= 0) closeIdx + 3 else len
+                i = findHtmlCommentEnd(doc, i)
                 continue
             }
             if (doc.regionMatches(i, "<!doctype", 0, 9, ignoreCase = true)) {
@@ -619,8 +642,6 @@ fun LiveCanvasSheet(
     var blockedCount by remember(block) { mutableIntStateOf(0) }
     var statusNotice by remember(block) { mutableStateOf("") }
     var runtimeError by remember(block) { mutableStateOf<String?>(null) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    val disposedFlag = remember(block, renderGeneration, showCode, isDark) { AtomicBoolean(false) }
 
     val htmlDoc = remember(block, isDark) {
         LiveCanvasSandboxPolicy.buildSandboxedDocument(block = block, isDarkTheme = isDark)
@@ -652,15 +673,6 @@ fun LiveCanvasSheet(
         }
     }
 
-    DisposableEffect(block, renderGeneration, showCode, isDark) {
-        disposedFlag.set(false)
-        onDispose {
-            disposedFlag.set(true)
-            destroyCanvasWebView(webViewRef, isIncognito = isIncognito)
-            webViewRef = null
-        }
-    }
-
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -670,6 +682,7 @@ fun LiveCanvasSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f),
         ) {
+            // Top header keeps ONLY title/subtitle + Close so compact 360dp phones & Arabic RTL subtitles never crush.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -696,9 +709,41 @@ fun LiveCanvasSheet(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = strings.closeLabel,
+                    )
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FilterChip(
+                    selected = !showCode,
+                    onClick = { showCode = false },
+                    leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(strings.previewPillLabel) },
+                )
+                FilterChip(
+                    selected = showCode,
+                    onClick = { showCode = true },
+                    leadingIcon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(if (strings.isArabic) "المصدر" else "Source") },
+                )
                 IconButton(
                     onClick = {
                         clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("canvas_source", block.displaySource))
@@ -754,35 +799,6 @@ fun LiveCanvasSheet(
                         contentDescription = if (strings.isArabic) "إعادة التحميل" else "Reload",
                     )
                 }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = strings.closeLabel,
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = !showCode,
-                    onClick = { showCode = false },
-                    leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(strings.previewPillLabel) },
-                )
-                FilterChip(
-                    selected = showCode,
-                    onClick = { showCode = true },
-                    leadingIcon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(if (strings.isArabic) "المصدر" else "Source") },
-                )
             }
 
             if (statusNotice.isNotBlank()) {
@@ -835,7 +851,15 @@ fun LiveCanvasSheet(
                         }
                     }
                 } else {
-                    key(renderGeneration, isDark) {
+                    key(block, renderGeneration, isDark) {
+                        val localWebViewRef = remember { AtomicReference<WebView?>(null) }
+                        val localDisposed = remember { AtomicBoolean(false) }
+                        DisposableEffect(block, renderGeneration, showCode, isDark) {
+                            onDispose {
+                                localDisposed.set(true)
+                                destroyCanvasWebView(localWebViewRef.getAndSet(null), isIncognito = isIncognito)
+                            }
+                        }
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
@@ -844,30 +868,28 @@ fun LiveCanvasSheet(
                                         webView = this,
                                         isDarkTheme = isDark,
                                         onBlockedRequest = {
-                                            if (!disposedFlag.get()) {
+                                            if (!localDisposed.get()) {
                                                 blockedCount++
                                             }
                                         },
                                         onRuntimeError = { err ->
-                                            if (!disposedFlag.get()) {
+                                            if (!localDisposed.get()) {
                                                 runtimeError = err
                                             }
                                         },
                                         onRenderProcessGoneCallback = {
-                                            destroyCanvasWebView(this, isIncognito = isIncognito)
-                                            if (!disposedFlag.get()) {
+                                            val toDestroy = if (localWebViewRef.compareAndSet(this, null)) this else null
+                                            destroyCanvasWebView(toDestroy, isIncognito = isIncognito)
+                                            if (!localDisposed.get()) {
                                                 statusNotice = if (strings.isArabic) {
                                                     "أعاد النظام تشغيل العارض — اضغط إعادة التحميل"
                                                 } else {
                                                     "Renderer reclaimed by OS — tap Reload"
                                                 }
                                             }
-                                            if (webViewRef === this) {
-                                                webViewRef = null
-                                            }
                                         },
                                     )
-                                    webViewRef = this
+                                    localWebViewRef.set(this)
                                     tag = htmlDoc.hashCode()
                                     loadDataWithBaseURL(
                                         LiveCanvasSandboxPolicy.BASE_URL,
@@ -892,10 +914,9 @@ fun LiveCanvasSheet(
                                 }
                             },
                             onRelease = { wv ->
-                                destroyCanvasWebView(wv, isIncognito = isIncognito)
-                                if (webViewRef === wv) {
-                                    webViewRef = null
-                                }
+                                localDisposed.set(true)
+                                val toDestroy = if (localWebViewRef.compareAndSet(wv, null)) wv else null
+                                destroyCanvasWebView(toDestroy, isIncognito = isIncognito)
                             },
                         )
                     }

@@ -1637,10 +1637,10 @@ val ArabicStrings = AppStrings(
         thermalCooldownNotice = "جهازك دافئ حالياً — اتركه يبرد قليلاً قبل إنشاء صورة أخرى.",
         safetyBlockedOutputNotice = "تم إخفاء الصورة المُولَّدة بواسطة مراجعة الأمان المحلية في هارموني.",
         installPackCardTitle = "يلزم تثبيت حزمة الصور المحلية",
-        installPackCardBody = "ثبّت حزمة استوديو صور هارموني الاختيارية (Ming-Image-0.2-Design · FP8 · MIT) لإنشاء الصور الواقعية وتعديلها محلياً 100% دون رفعها للسحابة.",
-        installPackWifiHint = "يُوصى بالتنزيل عبر Wi-Fi (~16.1 GB مع تحقق SHA-256)",
+        installPackCardBody = "ثبّت حزمة استوديو صور هارموني الاختيارية (\u2066Ming-Image-0.2-Design · FP8 · MIT\u2069) لإنشاء الصور الواقعية وتعديلها محلياً 100% دون رفعها للسحابة.",
+        installPackWifiHint = "يُوصى بالتنزيل عبر \u2066Wi-Fi\u2069 (\u2066~16.1 GB\u2069 مع تحقق \u2066SHA-256\u2069)",
         downloadImagePackBtn = "فتح النماذج للتنزيل",
-        importByomImagePackBtn = "استيراد ملف .q4img محلي",
+        importByomImagePackBtn = "استيراد ملف \u2066.q4img\u2069 محلي",
         editPinnedToast = "تم تثبيت الصورة للتعديل — اكتب التغييرات المطلوبة",
         onboardingImagePackTitle = "استوديو صور هارموني",
         onboardingImagePackBadge = "مدمج",
@@ -1649,20 +1649,20 @@ val ArabicStrings = AppStrings(
         modelsImageStudioSectionTitle = "استوديو صور هارموني",
         modelsImageStudioInstalledBadge = "مثبّت · بدون إنترنت",
         modelsImageStudioInstallBtnPrefix = "تحميل استوديو الصور",
-        modelsImageStudioPendingNotice = "تتوفر أوزان استوديو الصور الرسمية تلقائياً عند نشرها في manifest.json — أو يمكنك استيراد ملف .q4img محلياً بالأسفل.",
-        fastModeTitle = "FLUX.2-klein-4B · توافق سابق",
-        fastModeSubtitle = "FLUX.2-klein-4B · 4 خطوات · توافق مع الملفات السابقة · Apache-2.0",
-        studioMaxModeTitle = "Ming-Image-0.2-Design · الرائد",
-        studioMaxModeSubtitle = "جودة FP8 الكاملة · الأول عالمياً في الواقعية والتعديل · MIT",
+        modelsImageStudioPendingNotice = "تتوفر أوزان استوديو الصور الرسمية تلقائياً عند نشرها في \u2066manifest.json\u2069 — أو يمكنك استيراد ملف \u2066.q4img\u2069 محلياً بالأسفل.",
+        fastModeTitle = "\u2066FLUX.2-klein-4B\u2069 · توافق سابق",
+        fastModeSubtitle = "\u2066FLUX.2-klein-4B\u2069 · 4 خطوات · توافق مع الملفات السابقة · \u2066Apache-2.0\u2069",
+        studioMaxModeTitle = "\u2066Ming-Image-0.2-Design\u2069 · الرائد",
+        studioMaxModeSubtitle = "جودة \u2066FP8\u2069 الكاملة · الأول عالمياً في الواقعية والتعديل · \u2066MIT\u2069",
         packStatusActive = "نشط",
         packActionTapToUse = "انقر للاستخدام",
         packActionRemove = "إزالة",
         morePacksExpanderTitle = "حزم إضافية واستيراد محلي",
         composerModeFast = "سريع (سابق)",
-        composerModeStudioMax = "الرائد · Ming FP8",
+        composerModeStudioMax = "الرائد · \u2066Ming FP8\u2069",
         insufficientStorageForPackNotice = "لا توجد مساحة تخزين كافية لهذه الحزمة — أفرغ مساحة وحاول مجدداً.",
-        thermalDowngradeToFastNotice = "الجهاز دافئ — تتم موازنة السرعة بأمان مع الحفاظ على جودة FP8 الكاملة.",
-        ram12Vs16TransparencyNote = "هواتف 12 GB مقابل 16 GB: نفس نموذج FP8 بالكامل ونفس دقة وجودة المخرجات تماماً على الجهازين. يحتفظ 16 GB بالكتل في الذاكرة لأقصى سرعة، بينما يقرأ 12 GB نفس الكتل بأمان من تخزين UFS (أبطأ قليلاً دون أي خفض للجودة).",
+        thermalDowngradeToFastNotice = "الجهاز دافئ — تتم موازنة السرعة بأمان مع الحفاظ على جودة \u2066FP8\u2069 الكاملة.",
+        ram12Vs16TransparencyNote = "هواتف \u206612 GB\u2069 مقابل \u206616 GB\u2069: نفس نموذج \u2066FP8\u2069 بالكامل ونفس دقة وجودة المخرجات تماماً على الجهازين. يحتفظ \u206616 GB\u2069 بالكتل في الذاكرة لأقصى سرعة، بينما يقرأ \u206612 GB\u2069 نفس الكتل بأمان من تخزين \u2066UFS\u2069 (أبطأ قليلاً دون أي خفض للجودة).",
         arabicTypographyToggleTitle = "حروف وأرقام عربية أصيلة (HarfBuzz)",
         arabicTypographyToggleSubtitle = "يولّد سطحاً نظيفاً تلقائياً ويدمج الخط العربي المتصل والأرقام بدقة 100% مع إضاءة المشهد وتدرج السطح.",
         arabicTypographyChipLabel = "الخط العربي",
@@ -1783,8 +1783,8 @@ val ArabicStrings = AppStrings(
     audioWorkflow = AudioAndWorkflowStrings(
         importAudioNoteTitle = "استيراد ملف صوتي / مذكرة صوتية (عربي/إنجليزي محلي)",
         importAudioNoteSubtitle = "تفريغ المذكرات الصوتية العربية والإنجليزية بدون إنترنت عبر Cohere Transcribe 2.0 Nano (بدون إذن ميكروفون)",
-        neuralVoiceTitle = "الصوت العصبي (Audar-TTS Flash · عربي/إنجليزي)",
-        neuralVoiceSubtitle = "نطق الردود محلياً بصوت Audar-TTS-V1-Flash + NeuCodec 24 kHz (فصحى ولهجات عربية وإنجليزية مع التبديل اللغوي؛ يدعم أيضاً SILMA المدمج أو صوت النظام)",
+        neuralVoiceTitle = "الصوت العصبي (\u2066Audar-TTS Flash\u2069 · عربي/إنجليزي)",
+        neuralVoiceSubtitle = "نطق الردود محلياً بصوت \u2066Audar-TTS-V1-Flash + NeuCodec 24 kHz\u2069 (فصحى ولهجات عربية وإنجليزية مع التبديل اللغوي؛ يدعم أيضاً \u2066SILMA\u2069 المدمج أو صوت النظام)",
         neuralVoicePackReadyBadge = "الصوت العصبي جاهز",
         neuralVoiceFallbackBadge = "صوت النظام الاحتياطي",
         workflowsCardTitle = "مسارات العمل بين الأجهزة (الهاتف ↔ الحاسوب)",
@@ -1810,8 +1810,8 @@ val ArabicStrings = AppStrings(
         voiceQualityStudio = "استوديو (16 خطوة)",
         liveTapToInterruptOrSend = "تحدّث في أي وقت للمقاطعة • اضغط الكرة للإرسال/المقاطعة",
         fullDuplexFallbackNotice = "وضع الضغط للتحدث (دون صلاحية الميكروفون)",
-        voiceBundleSectionTitle = "حزمة الصوت المحلية (~1.01 GiB)",
-        voiceBundleSectionSubtitle = "حزمة الصوت الرائدة الآمنة لذاكرة 12 GB (تُحرَّر فوراً عند إغلاق الصوت ← 0 MB حمل ذاكرة على Qwen4). تقبل أيضاً حزم BYOM وSILMA المدمج (~165 MB).",
+        voiceBundleSectionTitle = "حزمة الصوت المحلية (\u2066~1.01 GiB\u2069)",
+        voiceBundleSectionSubtitle = "حزمة الصوت الرائدة الآمنة لذاكرة \u206612 GB\u2069 (تُحرَّر فوراً عند إغلاق الصوت ← \u20660 MB\u2069 حمل ذاكرة على \u2066Qwen4\u2069). تقبل أيضاً حزم \u2066BYOM\u2069 و\u2066SILMA\u2069 المدمج (\u2066~165 MB\u2069).",
         voiceEarsLabel = "أذن الصوت: Cohere Transcribe 2.0 Nano (281 MiB)",
         voiceEarsDetail = "\u2066Apache-2.0\u2069 · 14 لغة (عربي + إنجليزي) · أسرع بـ \u206610–11×\u2069 من الزمن الحقيقي · معدل خطأ الكلمات (\u2066WER\u2069) على \u2066FLEURS\u2069 العربية \u20666.69%\u2069 · الإنجليزية \u20664.64%\u2069",
         voiceMouthLabel = "صوت النطق: Audar-TTS-V1-Flash + NeuCodec Q8 (752 MiB)",
@@ -2274,4 +2274,51 @@ val AppStrings.devV8NotesDbSubtitle: String get() = if (isArabic) {
     "تُشغّل ذاكرة الملاحظات القابلة للتعديل والمسح النهائي في مجلد التطبيق الخاص (--notes-db)."
 } else {
     "Enables editable zero-scrubbing personal notes inside app-private storage (--notes-db)."
+}
+
+// Localized Session Cache & Download ETA helpers (#160, #163)
+fun AppStrings.clearSessionCacheMbBtn(totalSessionMb: Double): String {
+    val sizeToken = String.format(Locale.US, "%.0f MB", totalSessionMb.coerceAtLeast(0.0))
+    return if (isArabic) {
+        "مسح ذاكرة الجلسة المؤقتة (${isolateLtr(sizeToken)})"
+    } else {
+        "Clear Session Cache ($sizeToken)"
+    }
+}
+
+fun AppStrings.clearSessionCacheFilesBtn(fileCount: Int, sizeLabel: String): String {
+    val safeCount = fileCount.coerceAtLeast(0)
+    return if (isArabic) {
+        val unit = if (safeCount == 1) "ملف" else if (safeCount == 2) "ملفان" else if (safeCount in 3..10) "ملفات" else "ملف"
+        "مسح ذاكرة الجلسة المؤقتة (${isolateLtr(safeCount.toString())} $unit · ${isolateLtr(sizeLabel)})"
+    } else {
+        val unit = if (safeCount == 1) "file" else "files"
+        "Clear Session Cache ($safeCount $unit · $sizeLabel)"
+    }
+}
+
+val AppStrings.clearSessionCacheDoneToast: String get() = if (isArabic) {
+    "تم مسح ذاكرة الجلسة المؤقتة"
+} else {
+    "Session cache cleared"
+}
+
+fun AppStrings.formatDownloadEtaLabel(etaSeconds: Long): String {
+    if (etaSeconds <= 0L) return ""
+    val h = etaSeconds / 3600L
+    val m = (etaSeconds % 3600L) / 60L
+    val s = etaSeconds % 60L
+    return if (isArabic) {
+        when {
+            h > 0L -> "متبقي ${isolateLtr("${h}س ${m}د")}"
+            m > 0L -> "متبقي ${isolateLtr("${m}د ${s}ث")}"
+            else -> "متبقي ${isolateLtr("${s}ث")}"
+        }
+    } else {
+        when {
+            h > 0L -> "${h}h ${m}m left"
+            m > 0L -> "${m}m ${s}s left"
+            else -> "${s}s left"
+        }
+    }
 }

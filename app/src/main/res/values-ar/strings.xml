@@ -18,8 +18,8 @@
     <string name="notif_channel_engine_desc">عرض الحالة وزر الإيقاف السريع أثناء عمل محرك الذكاء الاصطناعي المحلي.</string>
     <string name="notif_channel_download_name">تنزيل النماذج</string>
     <string name="notif_channel_download_desc">إشعارات التقدم لتنزيل أوزان النماذج القابل للاستئناف.</string>
-    <string name="hw_gate_ram_required_title">يتطلب ذاكرة 12 GB RAM</string>
-    <string name="hw_gate_ram_required_body">يحتوي جهازك على ذاكرة %1$s. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 12 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.</string>
+    <string name="hw_gate_ram_required_title">يتطلب ذاكرة \u206612 GB RAM\u2069</string>
+    <string name="hw_gate_ram_required_body">يحتوي جهازك على ذاكرة \u2066%1$s\u2069. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى \u206612 GB RAM\u2069 على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.</string>
     <string name="hw_gate_try_demo_cta">تجربة المعاينة التفاعلية</string>
     <string name="hw_gate_load_smaller_model_link">تحميل نموذج مخصص أصغر</string>
     <string name="hw_gate_cpu_slow_title">يُنصح بشريحة ذكاء Snapdragon</string>
@@ -39,10 +39,10 @@
     <string name="api_hub_stop_engine">إيقاف الخادم</string>
     <string name="api_hub_restart_to_apply">أعد تشغيل الخادم لتطبيق العنوان أو رمز الوصول الجديد.</string>
     <string name="api_hub_base_url_label">رابط OpenAI الأساسي</string>
-    <string name="api_hub_endpoint_meta">الربط %1$s · المنفذ %2$d · النموذج %3$s</string>
+    <string name="api_hub_endpoint_meta">الربط \u2066%1$s\u2069 · المنفذ \u2066%2$d\u2069 · النموذج \u2066%3$s\u2069</string>
     <string name="api_hub_mode_title">وضع الاتصال</string>
-    <string name="api_hub_mode_usb">كابل USB-C (127.0.0.1)</string>
-    <string name="api_hub_mode_lan">شبكة Wi-Fi المحلية</string>
+    <string name="api_hub_mode_usb">كابل \u2066USB-C (127.0.0.1)\u2069</string>
+    <string name="api_hub_mode_lan">شبكة \u2066Wi-Fi\u2069 المحلية</string>
     <string name="api_hub_usb_secure_hint">وضع افتراضي معزول تماماً عن الشبكة. اربط حاسوبك عبر كابل USB-C بالأمر التالي:</string>
     <string name="api_hub_adb_forward_label">توجيه منفذ USB-C</string>
     <string name="api_hub_lan_opt_in_hint">ربط اختياري على الشبكة المحلية. يتطلب رمز Bearer عشوائياً بطول 128 بت في كل طلب.</string>
@@ -76,7 +76,7 @@
     <string name="api_hub_settings_card_cta">فتح مركز الواجهة البرمجية</string>
     <string name="waraqa_ocr_chip_label">استخراج النص العربي (ورقة)</string>
     <string name="waraqa_ocr_running">جاري قراءة النص العربي دون إنترنت (ورقة)…</string>
-    <string name="waraqa_ocr_pdf_progress">ورقة OCR · صفحة %1$d/%2$d…</string>
+    <string name="waraqa_ocr_pdf_progress">ورقة \u2066OCR\u2069 · صفحة \u2066%1$d/%2$d\u2069…</string>
     <string name="waraqa_ocr_result_title">النص العربي المستخرج (ورقة)</string>
     <string name="waraqa_ocr_copy_btn">نسخ</string>
     <string name="waraqa_ocr_share_btn">مشاركة</string>
@@ -87,7 +87,7 @@
     <string name="waraqa_ocr_unavailable_toast">محرك ورقة للتعرف الضوئي غير مضمّن في هذه النسخة</string>
     <string name="hybrid_vision_ocr_title">دمج الرؤية مع ورقة للقراءة العربية</string>
     <string name="hybrid_vision_ocr_subtitle">يعزّز صور النصوص العربية تلقائياً بقراءة ورقة دون إنترنت مع رؤية Qwen4 (يتخطى الصور غير العربية تلقائياً).</string>
-    <string name="hybrid_vision_ocr_pill">رؤية + ورقة OCR (%1$s)</string>
+    <string name="hybrid_vision_ocr_pill">رؤية + ورقة \u2066OCR\u2069 (\u2066%1$s\u2069)</string>
     <string name="api_hub_mcp_title">خادم \u2066MCP\u2069 المحلي (\u2066@me\u2069 · \u2066/mcp\u2069)</string>
     <string name="api_hub_mcp_subtitle">توفير هذا الهاتف (\u2066@me\u2069) عبر بروتوكول \u2066MCP\u2069: محادثة هارموني وقراءة ورقة العربية وتوليد الصور وحالة المحرك.</string>
     <string name="api_hub_mcp_running">خادم MCP يعمل</string>
@@ -113,8 +113,8 @@
     <string name="saf_workspace_saved_toast">تم ربط مجلد مساحة العمل</string>
     <string name="saf_workspace_cleared_toast">تم فصل مجلد مساحة العمل</string>
     <string name="tile_harmony_pin_btn">تثبيت اختصار هارموني</string>
-    <string name="image_studio_flagship_title">Ming-Image-0.2-Design (FP8 · MIT)</string>
-    <string name="image_studio_ram_transparency_note">هواتف 12 GB مقابل 16 GB: نفس نموذج FP8 بالكامل ونفس دقة وجودة المخرجات تماماً على الجهازين. يحتفظ 16 GB بالكتل في الذاكرة لأقصى سرعة، بينما يقرأ 12 GB نفس الكتل بأمان من تخزين UFS (أبطأ قليلاً دون أي خفض للجودة).</string>
+    <string name="image_studio_flagship_title">\u2066Ming-Image-0.2-Design (FP8 · MIT)\u2069</string>
+    <string name="image_studio_ram_transparency_note">هواتف \u206612 GB\u2069 مقابل \u206616 GB\u2069: نفس نموذج \u2066FP8\u2069 بالكامل ونفس دقة وجودة المخرجات تماماً على الجهازين. يحتفظ \u206616 GB\u2069 بالكتل في الذاكرة لأقصى سرعة، بينما يقرأ \u206612 GB\u2069 نفس الكتل بأمان من تخزين \u2066UFS\u2069 (أبطأ قليلاً دون أي خفض للجودة).</string>
     <string name="arabic_typography_harmonizer_title">حروف وأرقام عربية أصيلة (HarfBuzz)</string>
     <string name="arabic_typography_adjust_chip">الخط العربي</string>
     <string name="ming_prompt_enhance_title">تحسين الوصف (Qwen4)</string>
