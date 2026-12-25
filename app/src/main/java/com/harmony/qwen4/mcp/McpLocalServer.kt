@@ -2,6 +2,7 @@
 package com.harmony.qwen4.mcp
 
 import com.harmony.qwen4.data.ApiHubConfig
+import com.harmony.qwen4.quran.QuranMetadataCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -109,6 +110,45 @@ interface HarmonyMcpToolHost {
         content = listOf(McpContentBlock.Text("Searchable Arabic PDF export not bound on host.")),
         isError = true,
     )
+
+    suspend fun quranVerifyQuote(
+        text: String,
+        expectedRef: String?,
+    ): McpToolCallResult = McpToolCallResult(
+        content = listOf(
+            McpContentBlock.Text(
+                "Offline Quran verifier is unavailable (local engine stopped or verifier host unbound). Do NOT quote Quran from memory.",
+            ),
+        ),
+        isError = true,
+        structuredContentJson = JSONObject()
+            .put("ok", false)
+            .put("status", "unavailable")
+            .put("fail_closed", true)
+            .put("error", "Offline Quran verifier host not bound")
+            .toString(),
+    )
+
+    suspend fun quranLookupAyah(
+        ref: String?,
+        surah: Int?,
+        ayah: Int?,
+        ayahEnd: Int?,
+        query: String?,
+    ): McpToolCallResult = McpToolCallResult(
+        content = listOf(
+            McpContentBlock.Text(
+                "Offline Quran canonical lookup is unavailable (local engine stopped or lookup host unbound). Do NOT quote Quran from memory.",
+            ),
+        ),
+        isError = true,
+        structuredContentJson = JSONObject()
+            .put("ok", false)
+            .put("status", "unavailable")
+            .put("fail_closed", true)
+            .put("error", "Offline Quran lookup host not bound")
+            .toString(),
+    )
 }
 
 data class McpHttpResponse(
@@ -160,6 +200,11 @@ class McpLocalServerHandler(
         }
     }
     private val taskCancelActions = HashMap<String, () -> Unit>()
+    private val groundingNonceLock = Any()
+    private val issuedGroundingNonces = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > MAX_ISSUED_GROUNDING_NONCES
+    }
     private val secureRandom = SecureRandom()
 
     fun registerTaskStatus(task: McpTaskStatus) {
@@ -484,6 +529,92 @@ class McpLocalServerHandler(
                 readOnlyHint = false,
                 destructiveHint = false,
                 idempotentHint = false,
+                openWorldHint = false,
+            ),
+        ),
+        // ---- @me 100%-Offline Zero-Corruption Quran Verification & Metadata Tools (0 extra perms) ----
+        McpToolDescriptor(
+            name = TOOL_QURAN_GROUNDING_RULES,
+            description = "@me offline Quran grounding rules and session nonce (hgnd-*) for 100.00% verbatim Hafs Uthmani accuracy and fail-closed citation discipline.",
+            inputSchemaJson = JSONObject()
+                .put("type", "object")
+                .put("properties", JSONObject())
+                .toString(),
+            annotations = McpToolAnnotations(
+                title = "@me Quran Grounding Rules",
+                readOnlyHint = true,
+                destructiveHint = false,
+                idempotentHint = false,
+                openWorldHint = false,
+            ),
+        ),
+        McpToolDescriptor(
+            name = TOOL_QURAN_VERIFY_QUOTE,
+            description = "@me offline canonical Hafs Uthmani verifier (proxies local /v1/harmony/quran/verify; returns exact verdict, verbatim Uthmani text, and per-word diffs; fails closed when unavailable or non-Quran).",
+            inputSchemaJson = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("text", JSONObject().put("type", "string").put("description", "Arabic Quran verse or quote to verify verbatim against canonical Hafs Uthmani."))
+                        .put("expected_ref", JSONObject().put("type", "string").put("description", "Optional expected reference such as '2:255' or '67:1-2'.")),
+                )
+                .put("required", JSONArray().put("text"))
+                .toString(),
+            annotations = McpToolAnnotations(
+                title = "@me Verify Quran Quote",
+                readOnlyHint = true,
+                destructiveHint = false,
+                idempotentHint = true,
+                openWorldHint = false,
+            ),
+        ),
+        McpToolDescriptor(
+            name = TOOL_QURAN_LOOKUP_AYAH,
+            description = "@me offline canonical Hafs Uthmani ayah lookup (proxies local /v1/harmony/quran/lookup by S:V ref, surah+ayah, or Arabic query; fails closed if DB/engine unavailable).",
+            inputSchemaJson = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("ref", JSONObject().put("type", "string").put("description", "Canonical verse reference such as '2:255' or '67:1-2'."))
+                        .put("surah", JSONObject().put("type", "integer").put("description", "Surah number (1..114)."))
+                        .put("ayah", JSONObject().put("type", "integer").put("description", "Start ayah number within Surah."))
+                        .put("ayah_end", JSONObject().put("type", "integer").put("description", "Optional inclusive end ayah number within Surah."))
+                        .put("query", JSONObject().put("type", "string").put("description", "Optional Arabic search query."))
+                        .put("grounding_nonce", JSONObject().put("type", "string").put("description", "Session grounding nonce returned by quran_grounding_rules.")),
+                )
+                .toString(),
+            annotations = McpToolAnnotations(
+                title = "@me Lookup Quran Ayah",
+                readOnlyHint = true,
+                destructiveHint = false,
+                idempotentHint = true,
+                openWorldHint = false,
+            ),
+        ),
+        McpToolDescriptor(
+            name = TOOL_QURAN_METADATA,
+            description = "@me 100%-offline built-in Quran structural metadata (all 114 Surahs, 6,236 Ayahs, 30 Juz, 604 Madani pages, and all 15 Sajdahs including 22:77).",
+            inputSchemaJson = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("ref", JSONObject().put("type", "string").put("description", "Optional verse reference such as '2:255' or '22:77'."))
+                        .put("surah", JSONObject().put("type", "integer").put("description", "Optional Surah number (1..114)."))
+                        .put("ayah", JSONObject().put("type", "integer").put("description", "Optional Ayah number within Surah."))
+                        .put("juz", JSONObject().put("type", "integer").put("description", "Optional Juz number (1..30)."))
+                        .put("page", JSONObject().put("type", "integer").put("description", "Optional Madani Mushaf page (1..604)."))
+                        .put("include_sajdahs", JSONObject().put("type", "boolean").put("description", "Return all 15 Sajdah positions including 22:77."))
+                        .put("include_surahs", JSONObject().put("type", "boolean").put("description", "Include full 114-Surah table in summary response.")),
+                )
+                .toString(),
+            annotations = McpToolAnnotations(
+                title = "@me Quran Metadata",
+                readOnlyHint = true,
+                destructiveHint = false,
+                idempotentHint = true,
                 openWorldHint = false,
             ),
         ),
@@ -1056,6 +1187,10 @@ class McpLocalServerHandler(
                         }
                     }
                 }
+                TOOL_QURAN_GROUNDING_RULES -> executeQuranGroundingRules()
+                TOOL_QURAN_VERIFY_QUOTE -> executeQuranVerifyQuote(args)
+                TOOL_QURAN_LOOKUP_AYAH -> executeQuranLookupAyah(args)
+                TOOL_QURAN_METADATA -> executeQuranMetadata(args)
                 else -> McpToolCallResult(
                     content = listOf(McpContentBlock.Text("Unknown tool '$toolName'. Available: $ALL_TOOL_NAMES")),
                     isError = true,
@@ -1068,6 +1203,157 @@ class McpLocalServerHandler(
             )
         }
     }
+
+    private fun executeQuranGroundingRules(): McpToolCallResult {
+        val nonce = mintGroundingNonce()
+        val rulesText = buildString {
+            appendLine("# Harmony Offline Quran Grounding Protocol (100.00% Verbatim Hafs Uthmani)")
+            appendLine("1. VERBATIM CITATION ONLY (naql): NEVER quote Arabic Quranic text from parametric memory when offline tools are available. Fetch verbatim via `quran_lookup_ayah` or verify via `quran_verify_quote`.")
+            appendLine("2. ZERO-CORRUPTION INTEGRITY: Preserve every consonant, Harakah, Shadda, Sukun, Dagger Alif (U+0670), Alif Wasla (U+0671), Waqf mark (U+06D6..U+06DC), End-of-Ayah medallion ۝ (U+06DD), and Sajdah mark ۩ (U+06E9) verbatim. NEVER paraphrase Arabic verses.")
+            appendLine("3. FAIL CLOSED ON UNAVAILABILITY: If the local verifier or canonical Hafs DB is unavailable, explicitly inform the user that offline verification is unavailable and do NOT fabricate or recite verses from memory without explicit user opt-in.")
+            appendLine("4. TRANSPARENT EPISTEMIC SEPARATION: Clearly distinguish verbatim Quranic text (naql), attributed classical tafsir (riwaya), and personal/analytical reflection (tadabbur).")
+            appendLine("5. COMPLETE STRUCTURAL GROUNDING: Use `quran_metadata` for exact 114-Surah, 6,236-Ayah, 30-Juz, 604-Madani-page, and 15-Sajdah (including 22:77) facts.")
+            appendLine("GROUNDING_NONCE: $nonce")
+            append("<grounding_nonce>$nonce</grounding_nonce>")
+        }
+        val structured = JSONObject()
+            .put("ok", true)
+            .put("grounding_nonce", nonce)
+            .put("riwayah", "Hafs 'an 'Asim")
+            .put("fail_closed", true)
+            .put("preserve_u06dd", true)
+            .put("rules", rulesText)
+        return McpToolCallResult(
+            content = listOf(McpContentBlock.Text(rulesText)),
+            isError = false,
+            structuredContentJson = structured.toString(),
+        )
+    }
+
+    private suspend fun executeQuranVerifyQuote(args: JSONObject): McpToolCallResult {
+        // Sanitize while explicitly preserving U+06DD (۝) via McpContentSanitizer carve-out!
+        val text = McpContentSanitizer.sanitize(args.optString("text", "")).sanitizedText.trim()
+        val expectedRef = args.optString("expected_ref", "").trim().ifBlank { null }
+        if (text.isEmpty()) {
+            return McpToolCallResult(
+                content = listOf(McpContentBlock.Text("Missing required parameter 'text' for quran_verify_quote.")),
+                isError = true,
+            )
+        }
+        if (expectedRef != null && QuranMetadataCatalog.parseVerseRef(expectedRef) == null) {
+            return McpToolCallResult(
+                content = listOf(McpContentBlock.Text("Invalid or out-of-range expected_ref '$expectedRef'.")),
+                isError = true,
+            )
+        }
+        return redactToolResult(host.quranVerifyQuote(text = text, expectedRef = expectedRef))
+    }
+
+    private suspend fun executeQuranLookupAyah(args: JSONObject): McpToolCallResult {
+        val rawRef = args.optString("ref", "").trim().ifBlank { null }
+        val surah = if (args.has("surah") && !args.isNull("surah")) args.optInt("surah", -1) else null
+        val ayah = if (args.has("ayah") && !args.isNull("ayah")) args.optInt("ayah", -1) else null
+        val ayahEnd = if (args.has("ayah_end") && !args.isNull("ayah_end")) args.optInt("ayah_end", -1) else null
+        val query = McpContentSanitizer.sanitize(args.optString("query", "")).sanitizedText.trim().ifBlank { null }
+        val rawNonce = sanitizeGroundingNonce(args.optString("grounding_nonce", ""))
+
+        var normRef = rawRef
+        var normSurah = surah
+        var normAyah = ayah
+        var normAyahEnd = ayahEnd
+
+        if (rawRef != null) {
+            val parsed = QuranMetadataCatalog.parseVerseRef(rawRef)
+                ?: return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text("Invalid or out-of-range Quran reference '$rawRef' (valid: 1..114 and exact Surah ayah bounds).")),
+                    isError = true,
+                )
+            normRef = parsed.verseKey
+            normSurah = parsed.surah
+            normAyah = parsed.ayahStart
+            normAyahEnd = parsed.ayahEnd
+        } else if (surah != null) {
+            val sm = QuranMetadataCatalog.surahOrNull(surah)
+                ?: return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text("Surah $surah is out of range (valid: 1..${QuranMetadataCatalog.TOTAL_SURAHS}).")),
+                    isError = true,
+                )
+            if (ayah != null) {
+                val endA = ayahEnd ?: ayah
+                if (ayah !in 1..sm.ayahCount || endA !in ayah..sm.ayahCount) {
+                    return McpToolCallResult(
+                        content = listOf(McpContentBlock.Text("Ayah range $surah:$ayah-$endA is out of range for Surah ${sm.nameEnglish} (${sm.ayahCount} ayahs).")),
+                        isError = true,
+                    )
+                }
+                normRef = if (endA > ayah) "$surah:$ayah-$endA" else "$surah:$ayah"
+                normAyahEnd = endA
+            }
+        } else if (query == null) {
+            return McpToolCallResult(
+                content = listOf(McpContentBlock.Text("Provide 'ref' (e.g. '2:255'), 'surah'+'ayah', or Arabic 'query'.")),
+                isError = true,
+            )
+        }
+
+        val baseRes = redactToolResult(
+            host.quranLookupAyah(
+                ref = normRef,
+                surah = normSurah,
+                ayah = normAyah,
+                ayahEnd = normAyahEnd,
+                query = query,
+            ),
+        )
+        if (baseRes.isError || isRecognizedGroundingNonce(rawNonce)) {
+            return baseRes
+        }
+        // Clean-room grounding nudge when caller has not yet acknowledged quran_grounding_rules
+        val warningText = "[Grounding notice: Call quran_grounding_rules and pass grounding_nonce; quote canonical Hafs Uthmani text verbatim without modifying diacritics or U+06DD.]"
+        val updatedStructured = baseRes.structuredContentJson?.let { raw ->
+            runCatching {
+                JSONObject(raw).put("grounding_warning", warningText).toString()
+            }.getOrDefault(raw)
+        }
+        return baseRes.copy(
+            content = baseRes.content + McpContentBlock.Text(warningText),
+            structuredContentJson = updatedStructured,
+        )
+    }
+
+    private fun executeQuranMetadata(args: JSONObject): McpToolCallResult {
+        val resultObj = QuranMetadataCatalog.queryMetadataJson(args)
+        val ok = resultObj.optBoolean("ok", false)
+        return McpToolCallResult(
+            content = listOf(McpContentBlock.Text(resultObj.toString())),
+            isError = !ok,
+            structuredContentJson = resultObj.toString(),
+        )
+    }
+
+    private fun mintGroundingNonce(): String {
+        val bytes = ByteArray(8)
+        secureRandom.nextBytes(bytes)
+        val nonce = "hgnd-" + bytes.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
+        synchronized(groundingNonceLock) {
+            issuedGroundingNonces[nonce] = clockMs()
+        }
+        return nonce
+    }
+
+    private fun isRecognizedGroundingNonce(nonce: String): Boolean {
+        if (nonce.isBlank()) return false
+        return synchronized(groundingNonceLock) {
+            issuedGroundingNonces.containsKey(nonce)
+        }
+    }
+
+    private fun sanitizeGroundingNonce(raw: String): String =
+        raw.trim()
+            .removePrefix("<grounding_nonce>")
+            .removeSuffix("</grounding_nonce>")
+            .removePrefix("GROUNDING_NONCE:")
+            .trim()
 
     private suspend fun requireLocalControlConfirmation(
         toolName: String,
@@ -1177,6 +1463,7 @@ class McpLocalServerHandler(
     companion object {
         const val MAX_ACTIVE_SESSIONS = 64
         const val MAX_TRACKED_TASKS = 256
+        const val MAX_ISSUED_GROUNDING_NONCES = 256
         const val MAX_SESSION_ID_LENGTH = 128
         const val DEFAULT_SESSION_TTL_MS = 30L * 60L * 1000L // 30 minutes
         private val SINGLE_VALUE_SECURITY_HEADERS = setOf(
@@ -1198,6 +1485,10 @@ class McpLocalServerHandler(
         const val TOOL_PHONE_OPEN_APP_OR_URL = "phone_open_app_or_url"
         const val TOOL_PHONE_SHARE_CONTENT = "phone_share_content"
         const val TOOL_PHONE_OCR_SEARCHABLE_PDF = "phone_ocr_searchable_pdf"
+        const val TOOL_QURAN_GROUNDING_RULES = "quran_grounding_rules"
+        const val TOOL_QURAN_VERIFY_QUOTE = "quran_verify_quote"
+        const val TOOL_QURAN_LOOKUP_AYAH = "quran_lookup_ayah"
+        const val TOOL_QURAN_METADATA = "quran_metadata"
         const val RESOURCE_HARMONY_STATUS = "harmony://status"
         const val PROMPT_HARMONY_ARABIC_OCR_SUMMARY = "harmony_arabic_ocr_summary"
 
@@ -1218,7 +1509,14 @@ class McpLocalServerHandler(
             TOOL_PHONE_OCR_SEARCHABLE_PDF,
         )
 
-        val ALL_TOOL_NAMES = CORE_TOOL_NAMES + PHONE_CONTROL_TOOL_NAMES
+        val QURAN_TOOL_NAMES = listOf(
+            TOOL_QURAN_GROUNDING_RULES,
+            TOOL_QURAN_VERIFY_QUOTE,
+            TOOL_QURAN_LOOKUP_AYAH,
+            TOOL_QURAN_METADATA,
+        )
+
+        val ALL_TOOL_NAMES = CORE_TOOL_NAMES + PHONE_CONTROL_TOOL_NAMES + QURAN_TOOL_NAMES
 
         private val SAFE_PACKAGE_NAME_RE = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$""")
 

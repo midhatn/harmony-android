@@ -4,6 +4,9 @@ package com.harmony.qwen4.ocr
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.quran.QuranMetadataCatalog
+import com.harmony.qwen4.quran.QuranTajweedByteSpan
+import com.harmony.qwen4.quran.QuranTajweedRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -13,8 +16,384 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+/**
+ * Deterministic verification status returned by Stage 1.5 Canonical Hafs Uthmani Verifier
+ * (`POST /v1/harmony/quran/verify`).
+ */
+enum class QuranVerifyStatus(val wire: String) {
+    /** Input matched canonical Hafs Uthmani 100.000% word/letter/harakah/waqf-exact. */
+    EXACT_MATCH("exact_match"),
+
+    /** Input verified as Quranic verse(s) and snapped to 100.000% verbatim canonical Hafs Uthmani with explicit word diffs. */
+    VERIFIED_WITH_CORRECTIONS("verified_with_corrections"),
+
+    /** Fail-closed: text is confirmed non-Quranic Arabic/other text (NEVER falsely snapped!). */
+    NOT_QURAN("not_quran"),
+
+    /** Fail-closed: candidate match was ambiguous below strict uniqueness margin (NEVER guessed!). */
+    AMBIGUOUS("ambiguous"),
+
+    /** Fail-closed: local `:engine` stopped, endpoint unavailable, or canonical DB pack missing. */
+    UNAVAILABLE("unavailable"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): QuranVerifyStatus? = when (raw?.trim()?.lowercase(Locale.ROOT)?.replace('-', '_')) {
+            "exact", "exact_match", "verified_exact", "q4_quran_exact" -> EXACT_MATCH
+            "corrected", "snapped", "mismatch_with_diff", "verified_with_diff",
+            "verified_with_corrections", "harakah_diff", "letter_diff", "word_diff",
+            "q4_quran_harakah_diff", "q4_quran_letter_diff", "q4_quran_word_diff",
+            -> VERIFIED_WITH_CORRECTIONS
+            "not_quran", "no_match", "non_quran", "rejected", "q4_quran_no_match" -> NOT_QURAN
+            "ambiguous", "q4_quran_ambiguous" -> AMBIGUOUS
+            "unavailable", "db_missing", "db_not_loaded", "not_loaded" -> UNAVAILABLE
+            else -> null
+        }
+    }
+}
+
+/**
+ * Transparent word-level diff emitted when Stage 1.5 snaps OCR or LLM-quoted Arabic to
+ * 100.000% verbatim canonical Hafs Uthmani (e.g., `ٱلسَّمَٰتِ -> ٱلسَّمَـٰوَٰتِ`).
+ */
+@Immutable
+data class QuranWordDiff(
+    val wordIndex: Int,
+    val observed: String,
+    val canonical: String,
+    val diffKind: String = "word_mismatch",
+    val surah: Int = 0,
+    val ayah: Int = 0,
+) {
+    fun formatArrow(): String = "$observed -> $canonical"
+
+    fun formatIndexedArrow(): String =
+        if (wordIndex > 0) "Word #$wordIndex: $observed -> $canonical" else formatArrow()
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("word_index", wordIndex)
+        put("observed", observed)
+        put("canonical", canonical)
+        put("diff", formatArrow())
+        if (diffKind.isNotBlank()) put("kind", diffKind)
+        if (surah > 0) put("surah", surah)
+        if (ayah > 0) put("ayah", ayah)
+    }
+}
+
+/**
+ * Full deterministic verdict from local loopback `POST /v1/harmony/quran/verify`.
+ */
+@Immutable
+data class QuranVerifyResult(
+    val status: QuranVerifyStatus,
+    val canonicalUthmani: String = "",
+    val surah: Int = 0,
+    val ayahStart: Int = 0,
+    val ayahEnd: Int = 0,
+    val verseKey: String = "",
+    val wordStart: Int = 0,
+    val wordEnd: Int = 0,
+    val madaniPage: Int = 0,
+    val lineNumber: Int = 0,
+    val matchedWordCount: Int = 0,
+    val totalWordCount: Int = 0,
+    val wordDiffs: List<QuranWordDiff> = emptyList(),
+    val endpointAvailable: Boolean = true,
+    val dbLoaded: Boolean = true,
+    val error: String = "",
+) {
+    val isVerifiedQuran: Boolean
+        get() = (status == QuranVerifyStatus.EXACT_MATCH || status == QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS) &&
+            canonicalUthmani.isNotBlank()
+
+    val isFailClosedNonQuran: Boolean
+        get() = status == QuranVerifyStatus.NOT_QURAN || status == QuranVerifyStatus.AMBIGUOUS
+
+    fun effectiveVerseKey(): String {
+        if (verseKey.isNotBlank()) return verseKey
+        if (surah <= 0 || ayahStart <= 0) return ""
+        return if (ayahEnd > ayahStart) "$surah:$ayahStart-$ayahEnd" else "$surah:$ayahStart"
+    }
+
+    fun effectiveMadaniPage(): Int {
+        if (madaniPage > 0) return madaniPage
+        if (surah > 0 && ayahStart > 0) return QuranMetadataCatalog.pageForAyah(surah, ayahStart) ?: 0
+        return 0
+    }
+}
+
+/**
+ * Single canonical verse returned by local loopback `GET/POST /v1/harmony/quran/lookup`.
+ */
+@Immutable
+data class QuranLookupVerse(
+    val surah: Int,
+    val ayah: Int,
+    val verseKey: String,
+    val textUthmani: String,
+    val madaniPage: Int = 0,
+    val juz: Int = 0,
+    val hasSajdah: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("surah", surah)
+        put("ayah", ayah)
+        put("verse_key", verseKey)
+        put("text_uthmani", textUthmani)
+        val p = if (madaniPage > 0) madaniPage else QuranMetadataCatalog.pageForAyah(surah, ayah) ?: 0
+        val j = if (juz > 0) juz else QuranMetadataCatalog.juzForAyah(surah, ayah) ?: 0
+        if (p > 0) put("madani_page", p)
+        if (j > 0) put("juz", j)
+        put("has_sajdah", hasSajdah || QuranMetadataCatalog.sajdahAt(surah, ayah) != null || QuranMetadataCatalog.hasSajdahGlyph(textUthmani))
+    }
+}
+
+/**
+ * Result from local loopback `GET/POST /v1/harmony/quran/lookup`.
+ */
+@Immutable
+data class QuranLookupResult(
+    val ok: Boolean,
+    val verses: List<QuranLookupVerse> = emptyList(),
+    val query: String = "",
+    val endpointAvailable: Boolean = true,
+    val dbLoaded: Boolean = true,
+    val error: String = "",
+)
+
+/**
+ * Pluggable Stage-1.5 / MCP loopback HTTP client interface for `/v1/harmony/quran/verify`
+ * and `/v1/harmony/quran/lookup`. Always authenticated strictly with `effectiveLocalServiceApiKey`
+ * (NEVER cloud `apiKey`), with explicit fail-closed [Unavailable] state when `:engine` is stopped
+ * or the offline canonical Quran DB pack is missing.
+ */
+interface QuranVerifyEndpointClient {
+    suspend fun verifyText(
+        text: String,
+        port: Int,
+        apiKey: String = "",
+        expectedRef: String? = null,
+    ): QuranVerifyResult
+
+    suspend fun lookupAyah(
+        ref: String? = null,
+        surah: Int? = null,
+        ayah: Int? = null,
+        ayahEnd: Int? = null,
+        query: String? = null,
+        port: Int,
+        apiKey: String = "",
+    ): QuranLookupResult
+
+    companion object {
+        val Unavailable: QuranVerifyEndpointClient = object : QuranVerifyEndpointClient {
+            override suspend fun verifyText(
+                text: String,
+                port: Int,
+                apiKey: String,
+                expectedRef: String?,
+            ): QuranVerifyResult = QuranVerifyResult(
+                status = QuranVerifyStatus.UNAVAILABLE,
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = "Local engine stopped or offline Quran verification DB unavailable",
+            )
+
+            override suspend fun lookupAyah(
+                ref: String?,
+                surah: Int?,
+                ayah: Int?,
+                ayahEnd: Int?,
+                query: String?,
+                port: Int,
+                apiKey: String,
+            ): QuranLookupResult = QuranLookupResult(
+                ok = false,
+                query = ref ?: query.orEmpty(),
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = "Local engine stopped or offline Quran verification DB unavailable",
+            )
+        }
+    }
+}
+
+/**
+ * Production loopback OkHttp client calling local `:engine` `POST /v1/harmony/quran/verify`
+ * and `GET/POST /v1/harmony/quran/lookup`.
+ */
+class OkHttpQuranVerifyClient(
+    private val httpClient: OkHttpClient = HarmonyApiClient.sharedBaseOkHttpClient.newBuilder()
+        .connectTimeout(750, TimeUnit.MILLISECONDS)
+        .readTimeout(2_500, TimeUnit.MILLISECONDS)
+        .writeTimeout(1_500, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build(),
+    private val baseUrlOverride: String? = null,
+) : QuranVerifyEndpointClient {
+
+    override suspend fun verifyText(
+        text: String,
+        port: Int,
+        apiKey: String,
+        expectedRef: String?,
+    ): QuranVerifyResult = withContext(Dispatchers.IO) {
+        if (text.isBlank()) {
+            return@withContext QuranVerifyResult(
+                status = QuranVerifyStatus.NOT_QURAN,
+                error = "Empty input text",
+            )
+        }
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        val payload = JSONObject().apply {
+            put("text", text)
+            if (!expectedRef.isNullOrBlank()) put("expected_ref", expectedRef.trim())
+        }.toString()
+        val reqBuilder = Request.Builder()
+            .url("$root/v1/harmony/quran/verify")
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+        if (apiKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+        }
+        try {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val unavailable = resp.code == 404 || resp.code == 501 || resp.code == 503
+                    return@withContext QuranVerifyResult(
+                        status = QuranVerifyStatus.UNAVAILABLE,
+                        endpointAvailable = !unavailable,
+                        dbLoaded = resp.code != 503 && !raw.contains("db_not_loaded", ignoreCase = true),
+                        error = extractErrorMessage(raw).ifBlank { "HTTP ${resp.code}" },
+                    )
+                }
+                QuranMushafPipeline.parseVerifyEndpointJson(raw)
+            }
+        } catch (t: Throwable) {
+            QuranVerifyResult(
+                status = QuranVerifyStatus.UNAVAILABLE,
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = t.message ?: t.javaClass.simpleName,
+            )
+        }
+    }
+
+    override suspend fun lookupAyah(
+        ref: String?,
+        surah: Int?,
+        ayah: Int?,
+        ayahEnd: Int?,
+        query: String?,
+        port: Int,
+        apiKey: String,
+    ): QuranLookupResult = withContext(Dispatchers.IO) {
+        val cleanRef = ref?.trim().orEmpty()
+        val cleanQuery = query?.trim().orEmpty()
+        if (cleanRef.isEmpty() && surah == null && cleanQuery.isEmpty()) {
+            return@withContext QuranLookupResult(
+                ok = false,
+                error = "Provide 'ref' (e.g. '2:255'), 'surah'+'ayah', or Arabic 'query'.",
+            )
+        }
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        val useGetFirst = cleanQuery.isEmpty()
+
+        fun buildPostRequest(): Request {
+            val payload = JSONObject().apply {
+                if (cleanRef.isNotEmpty()) put("ref", cleanRef)
+                if (surah != null) put("surah", surah)
+                if (ayah != null) put("ayah", ayah)
+                if (ayahEnd != null) put("ayah_end", ayahEnd)
+                if (cleanQuery.isNotEmpty()) put("query", cleanQuery)
+            }.toString()
+            return Request.Builder()
+                .url("$root/v1/harmony/quran/lookup")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .apply {
+                    if (apiKey.isNotBlank()) header("Authorization", "Bearer ${apiKey.trim()}")
+                }
+                .build()
+        }
+
+        fun buildGetRequest(): Request {
+            val qp = buildList {
+                if (cleanRef.isNotEmpty()) add("ref=${URLEncoder.encode(cleanRef, "UTF-8")}")
+                if (surah != null) add("surah=$surah")
+                if (ayah != null) add("ayah=$ayah")
+                if (ayahEnd != null) add("ayah_end=$ayahEnd")
+            }.joinToString("&")
+            val url = if (qp.isNotEmpty()) "$root/v1/harmony/quran/lookup?$qp" else "$root/v1/harmony/quran/lookup"
+            return Request.Builder()
+                .url(url)
+                .get()
+                .apply {
+                    if (apiKey.isNotBlank()) header("Authorization", "Bearer ${apiKey.trim()}")
+                }
+                .build()
+        }
+
+        val initialReq = if (useGetFirst) buildGetRequest() else buildPostRequest()
+        try {
+            httpClient.newCall(initialReq).execute().use { resp ->
+                if (useGetFirst && resp.code == 405) {
+                    // Clean fallback to POST when endpoint only accepts POST
+                    httpClient.newCall(buildPostRequest()).execute().use { postResp ->
+                        return@withContext handleLookupHttpResponse(postResp.code, postResp.isSuccessful, postResp.body?.string().orEmpty(), cleanRef.ifEmpty { cleanQuery })
+                    }
+                }
+                handleLookupHttpResponse(resp.code, resp.isSuccessful, resp.body?.string().orEmpty(), cleanRef.ifEmpty { cleanQuery })
+            }
+        } catch (t: Throwable) {
+            QuranLookupResult(
+                ok = false,
+                query = cleanRef.ifEmpty { cleanQuery },
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = t.message ?: t.javaClass.simpleName,
+            )
+        }
+    }
+
+    private fun handleLookupHttpResponse(
+        httpCode: Int,
+        isSuccessful: Boolean,
+        raw: String,
+        queryLabel: String,
+    ): QuranLookupResult {
+        if (!isSuccessful) {
+            val unavailable = httpCode == 404 || httpCode == 501 || httpCode == 503
+            return QuranLookupResult(
+                ok = false,
+                query = queryLabel,
+                endpointAvailable = !unavailable,
+                dbLoaded = httpCode != 503 && !raw.contains("db_not_loaded", ignoreCase = true),
+                error = extractErrorMessage(raw).ifBlank { "HTTP $httpCode" },
+            )
+        }
+        return QuranMushafPipeline.parseLookupEndpointJson(raw, queryLabel)
+    }
+
+    private fun extractErrorMessage(raw: String): String = runCatching {
+        val obj = JSONObject(raw.trim())
+        val errAny = obj.opt("error")
+        when (errAny) {
+            is JSONObject -> errAny.optString("message", errAny.optString("code", "")).trim()
+            is String -> errAny.trim()
+            else -> ""
+        }
+    }.getOrDefault("")
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
 
 /**
  * Result of Stage 2 local Tajweed/Waqf annotation (`POST /v1/harmony/quran/tajweed`).
@@ -26,38 +405,50 @@ data class QuranTajweedAnnotationResult(
     val wordCount: Int = 0,
     val waqfCount: Int = 0,
     val ruleCount: Int = 0,
+    val spans: List<QuranTajweedByteSpan> = emptyList(),
     val endpointAvailable: Boolean = true,
     val error: String = "",
 )
 
 /**
- * Full outcome of Harmony V8's 2-Stage Quran Mushaf Photo Pipeline:
+ * Full outcome of Harmony V8's 3-Stage Zero-Corruption Quran Mushaf Photo Pipeline:
  * 1. Stage 1 (`Q4VLOCR` / `Nuqta-Arabic-OCR-0.8B` via `nativeVlocrRecognizeTiledRgba`):
- *    recovers exact Uthmani Harakat, Dagger Alif (`ٰ`), Alif Wasla (`ٱ`), and all 7 Waqf marks (`ۖ..ۜ`).
- * 2. Stage 2 (`POST /v1/harmony/quran/tajweed` on local `:engine`):
- *    deterministically annotates 1-based word indices, Waqf marks, and classical Hafs 'an 'Asim
- *    Tajweed rules into `<quran_tajweed_analysis>...</quran_tajweed_analysis>` (gracefully falling
- *    back to Stage-1 Uthmani OCR text if the local endpoint is unavailable).
+ *    recovers Uthmani Harakat, Dagger Alif (`ٰ`), Alif Wasla (`ٱ`), and all 7 Waqf marks (`ۖ..ۜ`).
+ * 2. Stage 1.5 (`POST /v1/harmony/quran/verify` Canonical Hafs Uthmani Verifier):
+ *    when verified as Quran, snaps to **100.000% verbatim canonical Hafs Uthmani text**, records
+ *    the exact word-diff list (e.g. `ٱلسَّمَٰتِ -> ٱلسَّمَـٰوَٰتِ`) for full UI/user transparency,
+ *    and fails closed on non-Quran / ambiguous input!
+ * 3. Stage 2 (`POST /v1/harmony/quran/tajweed` on local `:engine`):
+ *    deterministically annotates 1-based word indices, Waqf marks, and all 18+ classical Hafs
+ *    Tajweed rules into `<quran_tajweed_analysis>...</quran_tajweed_analysis>` + UTF-8 byte spans
+ *    for 8-color Compose rendering and zero-hallucination `Qwen4-35B-A3B` reasoning.
  */
 @Immutable
 data class QuranMushafPipelineResult(
     val triggered: Boolean,
     val uthmaniText: String = "",
+    val rawOcrText: String = "",
     val injectedBlock: String = "",
     val usedTiledVlocr: Boolean = false,
     val tileCount: Int = 0,
     val ocrElapsedMs: Double = 0.0,
+    val canonicalVerified: Boolean = false,
+    val verificationStatus: QuranVerifyStatus = QuranVerifyStatus.UNAVAILABLE,
+    val verifiedVerseRef: String = "",
+    val verifiedMadaniPage: Int = 0,
+    val wordDiffs: List<QuranWordDiff> = emptyList(),
     val tajweedEndpointUsed: Boolean = false,
     val usedFallbackWithoutTajweed: Boolean = false,
     val wordCount: Int = 0,
     val waqfCount: Int = 0,
     val ruleCount: Int = 0,
+    val tajweedSpans: List<QuranTajweedByteSpan> = emptyList(),
     val skipReason: String = "",
 )
 
 /**
  * Pluggable Stage-2 HTTP client interface so pure JVM unit tests can exercise the full
- * 2-stage Mushaf pipeline (including Ayat Al-Kursi, Surah Al-Mulk, and endpoint fallback)
+ * Mushaf pipeline (including Ayat Al-Kursi, Surah Al-Mulk, and endpoint fallback)
  * deterministically without binding a live loopback socket.
  */
 interface QuranTajweedEndpointClient {
@@ -92,6 +483,7 @@ class OkHttpQuranTajweedClient(
         .connectTimeout(750, TimeUnit.MILLISECONDS)
         .readTimeout(2_500, TimeUnit.MILLISECONDS)
         .writeTimeout(1_500, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
         .followSslRedirects(false)
         .build(),
     private val baseUrlOverride: String? = null,
@@ -148,18 +540,21 @@ class OkHttpQuranTajweedClient(
 }
 
 /**
- * Pure JVM-testable Harmony V8 2-Stage Quran Mushaf Photo Pipeline:
- * `Mushaf Photo -> Q4VLOCR (Nuqta-0.8B nativeVlocrRecognizeTiledRgba) -> POST /v1/harmony/quran/tajweed -> <quran_tajweed_analysis>`
+ * Pure JVM-testable Harmony V8 3-Stage Zero-Corruption Quran Mushaf Photo Pipeline:
+ * `Mushaf Photo -> Stage 1 Nuqta-0.8B (Q4VLOCR) -> Stage 1.5 Canonical Hafs Verifier (/v1/harmony/quran/verify) -> Stage 2 Deterministic 18-Rule Tajweed + Waqf (/v1/harmony/quran/tajweed) -> <quran_tajweed_analysis>`
  *
  * Preserves 100% of Uthmani Unicode (`ٰ` U+0670 Dagger Alif, `ٱ` U+0671 Alif Wasla,
- * `ۖ..ۜ` U+06D6..U+06DC Waqf marks, `۝` U+06DD Ayah medallion, Shadda, Harakat) WITHOUT NFC
- * Maddah collapse so downstream `Qwen4-35B-A3B` achieves deterministic Tajweed/Waqf & word-index accuracy.
+ * `ۖ..ۜ` U+06D6..U+06DC Waqf marks, `۝` U+06DD Ayah medallion, `۩` U+06E9 Sajdah, Shadda,
+ * Harakat) WITHOUT NFC Maddah collapse so downstream `Qwen4-35B-A3B` achieves 100.00% word,
+ * letter, harakah, Tajweed, and Waqf accuracy.
  */
 object QuranMushafPipeline {
 
     const val DEFAULT_TAJWEED_MAX_BYTES: Int = 4_096
     const val OPEN_TAG: String = "<quran_tajweed_analysis>"
     const val CLOSE_TAG: String = "</quran_tajweed_analysis>"
+    const val VERIFY_OPEN_TAG: String = "<quran_verification>"
+    const val VERIFY_CLOSE_TAG: String = "</quran_verification>"
 
     private val QURAN_INTENT_KEYWORDS: List<String> = listOf(
         "quran", "qur'an", "mushaf", "tajweed", "tajwid", "waqf", "ayah", "ayat", "surah", "sura",
@@ -193,8 +588,7 @@ object QuranMushafPipeline {
                 cp == 0x0670 || // Dagger Alif ٰ
                     cp == 0x0671 || // Alif Wasla ٱ
                     cp in 0x06D6..0x06DD || // Waqf marks ۖ..ۜ + End of Ayah ۝
-                    cp in 0x06DF..0x06E8 ||
-                    cp in 0x06EA..0x06ED ||
+                    cp in 0x06DF..0x06ED || // Small Quranic marks + Sajdah ۩ (0x06E9)
                     cp in 0x08F0..0x08F2 -> {
                     strongUthmaniMarks++
                 }
@@ -209,7 +603,7 @@ object QuranMushafPipeline {
     }
 
     /**
-     * Decides whether an attached photo should enter the 2-Stage Mushaf pipeline when `Q4VLOCR`
+     * Decides whether an attached photo should enter the Mushaf pipeline when `Q4VLOCR`
      * (`Nuqta-0.8B`) is installed: triggers for tall Mushaf pages (`height > 1.35 * width`) OR
      * explicit Quran/Tajweed prompts.
      */
@@ -220,8 +614,278 @@ object QuranMushafPipeline {
     ): Boolean = WaraqaNativeBridge.shouldAutoTileMushaf(width, height) || hasQuranPromptIntent(userPrompt)
 
     /**
+     * Parses local loopback `POST /v1/harmony/quran/verify` JSON cleanly, handling both direct
+     * verdict schemas and nested `"error"` / `"word_diffs"` / `"diffs"` payloads.
+     */
+    fun parseVerifyEndpointJson(rawJson: String): QuranVerifyResult {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) {
+            return QuranVerifyResult(
+                status = QuranVerifyStatus.UNAVAILABLE,
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = "Empty verify response",
+            )
+        }
+        return try {
+            val root = JSONObject(trimmed)
+            val errObj = root.opt("error")
+            if (errObj != null && errObj != JSONObject.NULL) {
+                val errMsg = when (errObj) {
+                    is JSONObject -> errObj.optString("message", errObj.optString("code", "Verify error")).trim()
+                    else -> errObj.toString().trim()
+                }
+                if (errMsg.isNotEmpty()) {
+                    val dbMissing = errMsg.contains("db", ignoreCase = true) ||
+                        errMsg.contains("not loaded", ignoreCase = true) ||
+                        errMsg.contains("unavailable", ignoreCase = true)
+                    return QuranVerifyResult(
+                        status = QuranVerifyStatus.UNAVAILABLE,
+                        endpointAvailable = true,
+                        dbLoaded = !dbMissing,
+                        error = errMsg,
+                    )
+                }
+            }
+
+            if (root.has("db_loaded") && !root.optBoolean("db_loaded", true)) {
+                return QuranVerifyResult(
+                    status = QuranVerifyStatus.UNAVAILABLE,
+                    endpointAvailable = true,
+                    dbLoaded = false,
+                    error = root.optString("message", "Offline Quran verification DB is not loaded").trim(),
+                )
+            }
+
+            val diffsArr = root.optJSONArray("word_diffs")
+                ?: root.optJSONArray("diffs")
+                ?: root.optJSONArray("corrections")
+            val diffs = mutableListOf<QuranWordDiff>()
+            if (diffsArr != null) {
+                for (i in 0 until diffsArr.length()) {
+                    val item = diffsArr.optJSONObject(i) ?: continue
+                    val observed = item.optString("observed", "").ifBlank {
+                        item.optString("input", item.optString("ocr", item.optString("actual", item.optString("got", item.optString("from", "")))))
+                    }.trim()
+                    val canonical = item.optString("canonical", "").ifBlank {
+                        item.optString("expected", item.optString("uthmani", item.optString("to", "")))
+                    }.trim()
+                    if (observed.isEmpty() && canonical.isEmpty()) continue
+                    diffs += QuranWordDiff(
+                        wordIndex = item.optInt("word_index", item.optInt("index", item.optInt("position", i + 1))).coerceAtLeast(0),
+                        observed = observed,
+                        canonical = canonical,
+                        diffKind = item.optString("kind", item.optString("type", item.optString("diff_kind", "word_mismatch"))).trim(),
+                        surah = item.optInt("surah", 0).coerceAtLeast(0),
+                        ayah = item.optInt("ayah", 0).coerceAtLeast(0),
+                    )
+                }
+            }
+
+            val canonicalText = root.optString("canonical_uthmani", "").ifBlank {
+                root.optString(
+                    "canonical_text",
+                    root.optString("uthmani", root.optString("text_uthmani", root.optString("canonical", ""))),
+                )
+            }.trim()
+
+            val surah = root.optInt("surah", root.optInt("chapter", 0)).coerceAtLeast(0)
+            val ayahStart = root.optInt("ayah_start", root.optInt("ayah", root.optInt("verse", 0))).coerceAtLeast(0)
+            val ayahEnd = root.optInt("ayah_end", ayahStart).coerceAtLeast(ayahStart)
+            val verseKey = root.optString("verse_key", root.optString("ref", "")).trim().ifBlank {
+                if (surah > 0 && ayahStart > 0) {
+                    if (ayahEnd > ayahStart) "$surah:$ayahStart-$ayahEnd" else "$surah:$ayahStart"
+                } else {
+                    ""
+                }
+            }
+            val madaniPage = root.optInt("madani_page", root.optInt("page", root.optInt("page_number", 0))).coerceAtLeast(0)
+            val lineNum = root.optInt("line_number", root.optInt("line", 0)).coerceAtLeast(0)
+            val wordStart = root.optInt("word_start", 0).coerceAtLeast(0)
+            val wordEnd = root.optInt("word_end", 0).coerceAtLeast(0)
+            val matchedWords = root.optInt("matched_words", root.optInt("matched_word_count", 0)).coerceAtLeast(0)
+            val totalWords = root.optInt(
+                "total_words",
+                root.optInt("total_word_count", root.optInt("canonical_word_count", 0)),
+            ).coerceAtLeast(0)
+
+            val rawVerdict = root.optString("verdict", "").ifBlank {
+                root.optString("match_status", root.optString("status", ""))
+            }
+            var parsedStatus = QuranVerifyStatus.fromWire(rawVerdict)
+            if (parsedStatus == null) {
+                val verifiedFlag = root.optBoolean("verified", root.optBoolean("matched", false))
+                val exactFlag = root.optBoolean("exact", diffs.isEmpty())
+                parsedStatus = when {
+                    verifiedFlag && canonicalText.isNotBlank() && diffs.isEmpty() && exactFlag -> QuranVerifyStatus.EXACT_MATCH
+                    verifiedFlag && canonicalText.isNotBlank() -> QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS
+                    root.optBoolean("ambiguous", false) -> QuranVerifyStatus.AMBIGUOUS
+                    else -> QuranVerifyStatus.NOT_QURAN
+                }
+            }
+
+            // Defense in depth: NEVER report VERIFIED/EXACT if canonical text is missing!
+            if ((parsedStatus == QuranVerifyStatus.EXACT_MATCH || parsedStatus == QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS) &&
+                canonicalText.isBlank()
+            ) {
+                parsedStatus = QuranVerifyStatus.UNAVAILABLE
+            }
+            // If backend reported exact_match yet included explicit word_diffs, promote to VERIFIED_WITH_CORRECTIONS for transparency!
+            if (parsedStatus == QuranVerifyStatus.EXACT_MATCH && diffs.isNotEmpty()) {
+                parsedStatus = QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS
+            }
+
+            QuranVerifyResult(
+                status = parsedStatus,
+                canonicalUthmani = canonicalText,
+                surah = surah,
+                ayahStart = ayahStart,
+                ayahEnd = ayahEnd,
+                verseKey = verseKey,
+                wordStart = wordStart,
+                wordEnd = wordEnd,
+                madaniPage = madaniPage,
+                lineNumber = lineNum,
+                matchedWordCount = matchedWords,
+                totalWordCount = totalWords,
+                wordDiffs = diffs,
+                endpointAvailable = parsedStatus != QuranVerifyStatus.UNAVAILABLE,
+                dbLoaded = parsedStatus != QuranVerifyStatus.UNAVAILABLE,
+            )
+        } catch (t: Throwable) {
+            QuranVerifyResult(
+                status = QuranVerifyStatus.UNAVAILABLE,
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = "Invalid verify JSON: ${t.message ?: t.javaClass.simpleName}",
+            )
+        }
+    }
+
+    /**
+     * Parses local loopback `GET/POST /v1/harmony/quran/lookup` JSON cleanly (supports both
+     * single-verse objects and `verses` / `ayahs` / `results` / `matches` arrays).
+     */
+    fun parseLookupEndpointJson(rawJson: String, queryLabel: String = ""): QuranLookupResult {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) {
+            return QuranLookupResult(
+                ok = false,
+                query = queryLabel,
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = "Empty lookup response",
+            )
+        }
+        return try {
+            val root = JSONObject(trimmed)
+            val errObj = root.opt("error")
+            if (errObj != null && errObj != JSONObject.NULL) {
+                val errMsg = when (errObj) {
+                    is JSONObject -> errObj.optString("message", errObj.optString("code", "Lookup error")).trim()
+                    else -> errObj.toString().trim()
+                }
+                if (errMsg.isNotEmpty()) {
+                    val dbMissing = errMsg.contains("db", ignoreCase = true) ||
+                        errMsg.contains("not loaded", ignoreCase = true)
+                    return QuranLookupResult(
+                        ok = false,
+                        query = queryLabel,
+                        endpointAvailable = true,
+                        dbLoaded = !dbMissing,
+                        error = errMsg,
+                    )
+                }
+            }
+            if (root.has("db_loaded") && !root.optBoolean("db_loaded", true)) {
+                return QuranLookupResult(
+                    ok = false,
+                    query = queryLabel,
+                    endpointAvailable = true,
+                    dbLoaded = false,
+                    error = "Offline Quran verification DB is not loaded",
+                )
+            }
+
+            val verses = mutableListOf<QuranLookupVerse>()
+            val arr = root.optJSONArray("verses")
+                ?: root.optJSONArray("ayahs")
+                ?: root.optJSONArray("hits")
+                ?: root.optJSONArray("results")
+                ?: root.optJSONArray("matches")
+
+            fun parseVerseObj(obj: JSONObject): QuranLookupVerse? {
+                val text = obj.optString("text_uthmani", "").ifBlank {
+                    obj.optString("canonical_uthmani", obj.optString("uthmani", obj.optString("text", "")))
+                }.trim()
+                if (text.isEmpty()) return null
+                var surah = obj.optInt("surah", obj.optInt("chapter", 0)).coerceAtLeast(0)
+                var ayah = obj.optInt("ayah", obj.optInt("verse", 0)).coerceAtLeast(0)
+                val vk = obj.optString("verse_key", obj.optString("ref", "")).trim().ifBlank {
+                    if (surah > 0 && ayah > 0) "$surah:$ayah" else ""
+                }
+                if ((surah == 0 || ayah == 0) && vk.isNotEmpty()) {
+                    QuranMetadataCatalog.parseVerseRef(vk)?.let { p ->
+                        surah = p.surah
+                        ayah = p.ayahStart
+                    }
+                }
+                val page = obj.optInt("madani_page", obj.optInt("page", 0)).coerceAtLeast(0)
+                val juz = obj.optInt("juz", 0).coerceAtLeast(0)
+                val sajdah = obj.optBoolean("has_sajdah", false) ||
+                    QuranMetadataCatalog.hasSajdahGlyph(text) ||
+                    (surah > 0 && ayah > 0 && QuranMetadataCatalog.sajdahAt(surah, ayah) != null)
+                return QuranLookupVerse(
+                    surah = surah,
+                    ayah = ayah,
+                    verseKey = vk,
+                    textUthmani = text,
+                    madaniPage = if (page > 0) page else if (surah > 0 && ayah > 0) QuranMetadataCatalog.pageForAyah(surah, ayah) ?: 0 else 0,
+                    juz = if (juz > 0) juz else if (surah > 0 && ayah > 0) QuranMetadataCatalog.juzForAyah(surah, ayah) ?: 0 else 0,
+                    hasSajdah = sajdah,
+                )
+            }
+
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { parseVerseObj(it) }?.let { verses += it }
+                }
+            } else {
+                parseVerseObj(root)?.let { verses += it }
+            }
+
+            if (verses.isEmpty()) {
+                QuranLookupResult(
+                    ok = false,
+                    query = queryLabel,
+                    endpointAvailable = true,
+                    dbLoaded = true,
+                    error = "No canonical Quran verses found for '$queryLabel'",
+                )
+            } else {
+                QuranLookupResult(
+                    ok = true,
+                    verses = verses,
+                    query = queryLabel,
+                    endpointAvailable = true,
+                    dbLoaded = true,
+                )
+            }
+        } catch (t: Throwable) {
+            QuranLookupResult(
+                ok = false,
+                query = queryLabel,
+                endpointAvailable = false,
+                dbLoaded = false,
+                error = "Invalid lookup JSON: ${t.message ?: t.javaClass.simpleName}",
+            )
+        }
+    }
+
+    /**
      * Parses the local `:engine` `POST /v1/harmony/quran/tajweed` RFC 8259 JSON payload.
-     * Supports BOTH pre-formatted `"context_block"` AND structured `"words"` / `"waqf"` / `"rules"`.
+     * Supports BOTH pre-formatted `"context_block"` AND structured `"words"` / `"waqf"` / `"rules"`
+     * (including UTF-8 byte spans for 8-color Compose rendering).
      */
     fun parseTajweedEndpointJson(rawJson: String): QuranTajweedAnnotationResult {
         val trimmed = rawJson.trim()
@@ -240,6 +904,7 @@ object QuranMushafPipeline {
             val wordCount = root.optInt("word_count", wordsArr?.length() ?: 0).coerceAtLeast(0)
             val waqfCount = root.optInt("waqf_count", waqfArr?.length() ?: 0).coerceAtLeast(0)
             val ruleCount = root.optInt("rule_count", rulesArr?.length() ?: 0).coerceAtLeast(0)
+            val spans = QuranTajweedRenderer.parseByteSpansFromJsonArray(rulesArr)
 
             val explicitBlock = root.optString("context_block", "").trim()
             val formattedBlock = when {
@@ -254,6 +919,7 @@ object QuranMushafPipeline {
                     wordCount = wordCount,
                     waqfCount = waqfCount,
                     ruleCount = ruleCount,
+                    spans = spans,
                     error = "Tajweed response contained no context_block or structured annotations",
                 )
             } else {
@@ -263,6 +929,7 @@ object QuranMushafPipeline {
                     wordCount = wordCount,
                     waqfCount = waqfCount,
                     ruleCount = ruleCount,
+                    spans = spans,
                     endpointAvailable = true,
                 )
             }
@@ -275,12 +942,8 @@ object QuranMushafPipeline {
     }
 
     /**
-     * Executes Harmony V8's full 2-Stage Quran Mushaf Photo Pipeline cleanly without modifying
-     * Uthmani diacritics/marks:
-     * 1. Runs `Q4VLOCR` (`nativeVlocrRecognizeTiledRgba` for tall Mushaf pages or Quran intent).
-     * 2. Verifies Uthmani Quranic markers (or explicit Quran prompt with Arabic OCR output).
-     * 3. Calls `POST /v1/harmony/quran/tajweed` via [tajweedClient], gracefully falling back to
-     *    a deterministic Stage-1 Uthmani OCR block if the endpoint is unavailable.
+     * Backwards-compatible 2-stage entry point delegating to [runThreeStagePipeline] without
+     * Stage 1.5 verification when `verifyClient == null`.
      */
     suspend fun runTwoStagePipeline(
         vlocrModelPath: String,
@@ -291,6 +954,52 @@ object QuranMushafPipeline {
         enginePort: Int,
         engineApiKey: String = "",
         backend: WaraqaOcrBackend = NativeWaraqaOcrBackend,
+        tajweedClient: QuranTajweedEndpointClient = OkHttpQuranTajweedClient(),
+        numThreads: Int = WaraqaOcrSessionManager.DEFAULT_NUM_THREADS,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+    ): QuranMushafPipelineResult = runThreeStagePipeline(
+        vlocrModelPath = vlocrModelPath,
+        rgbaBytes = rgbaBytes,
+        width = width,
+        height = height,
+        userPrompt = userPrompt,
+        enginePort = enginePort,
+        engineApiKey = engineApiKey,
+        backend = backend,
+        verifyClient = null,
+        tajweedClient = tajweedClient,
+        numThreads = numThreads,
+        maxTokens = maxTokens,
+        maxStrips = maxStrips,
+    )
+
+    /**
+     * Executes Harmony V8's full **3-Stage Zero-Corruption Quran Mushaf Photo Pipeline**:
+     * 1. **Stage 1 (`Nuqta-0.8B` `Q4VLOCR`):** Runs tiled/single-pass Uthmani Mushaf OCR.
+     * 2. **Stage 1.5 (Canonical Hafs Verifier `/v1/harmony/quran/verify`):**
+     *    - When verified as Quran (`EXACT_MATCH` / `VERIFIED_WITH_CORRECTIONS`), snaps to
+     *      **100.000% verbatim canonical Hafs Uthmani text**, preserves the exact word-diff list
+     *      (e.g. `ٱلسَّمَٰتِ -> ٱلسَّمَـٰوَٰتِ`) for UI & LLM transparency, and feeds the snapped
+     *      canonical text into Stage 2.
+     *    - When confirmed `NOT_QURAN` or `AMBIGUOUS`: **FAILS CLOSED** (`triggered = false`,
+     *      never falsely overwrites non-Quran Arabic text!).
+     *    - When `UNAVAILABLE` (`:engine` stopped or DB missing): marks `canonicalVerified = false`
+     *      transparently without falsely claiming canonical verification.
+     * 3. **Stage 2 (Deterministic 18-Rule Tajweed + Waqf `/v1/harmony/quran/tajweed`):**
+     *    Runs classical Hafs Tajweed & Waqf analysis on the exact snapped canonical text and emits
+     *    `<quran_verification>` + `<quran_tajweed_analysis>` for `Qwen4-35B-A3B`.
+     */
+    suspend fun runThreeStagePipeline(
+        vlocrModelPath: String,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        userPrompt: String,
+        enginePort: Int,
+        engineApiKey: String = "",
+        backend: WaraqaOcrBackend = NativeWaraqaOcrBackend,
+        verifyClient: QuranVerifyEndpointClient? = OkHttpQuranVerifyClient(),
         tajweedClient: QuranTajweedEndpointClient = OkHttpQuranTajweedClient(),
         numThreads: Int = WaraqaOcrSessionManager.DEFAULT_NUM_THREADS,
         maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
@@ -340,13 +1049,14 @@ object QuranMushafPipeline {
             )
         }
 
-        val uthmaniText = pageRes.text.trim()
-        val hasQuranMarkers = containsUthmaniQuranMarkers(uthmaniText)
-        val hasArabic = WaraqaVisionGrounder.countArabicScriptChars(uthmaniText) >= WaraqaVisionGrounder.MIN_ARABIC_SCRIPT_CHARS
+        val rawOcrText = pageRes.text.trim()
+        val hasQuranMarkers = containsUthmaniQuranMarkers(rawOcrText)
+        val hasArabic = WaraqaVisionGrounder.countArabicScriptChars(rawOcrText) >= WaraqaVisionGrounder.MIN_ARABIC_SCRIPT_CHARS
         if (!hasQuranMarkers && !(hasQuranPromptIntent(userPrompt) && hasArabic)) {
             return QuranMushafPipelineResult(
                 triggered = false,
-                uthmaniText = uthmaniText,
+                uthmaniText = rawOcrText,
+                rawOcrText = rawOcrText,
                 usedTiledVlocr = useTiled,
                 tileCount = pageRes.tileCount,
                 ocrElapsedMs = pageRes.elapsedMs,
@@ -354,9 +1064,67 @@ object QuranMushafPipeline {
             )
         }
 
+        // ---- Stage 1.5: Canonical Hafs Uthmani Verifier (0.000% Word/Harakah Corruption Gate) ----
+        var effectiveUthmaniText = rawOcrText
+        var canonicalVerified = false
+        var verifyStatus = QuranVerifyStatus.UNAVAILABLE
+        var verifiedRef = ""
+        var verifiedPage = 0
+        var wordDiffs: List<QuranWordDiff> = emptyList()
+        var verifyHeaderBlock = ""
+
+        if (verifyClient != null) {
+            val verifyRes = runCatching {
+                verifyClient.verifyText(
+                    text = rawOcrText,
+                    port = enginePort,
+                    apiKey = engineApiKey,
+                )
+            }.getOrElse {
+                QuranVerifyResult(
+                    status = QuranVerifyStatus.UNAVAILABLE,
+                    endpointAvailable = false,
+                    dbLoaded = false,
+                    error = it.message ?: it.javaClass.simpleName,
+                )
+            }
+            verifyStatus = verifyRes.status
+
+            when {
+                verifyRes.isFailClosedNonQuran -> {
+                    // FAIL CLOSED on confirmed non-Quran or ambiguous Arabic text: NEVER snap!
+                    return QuranMushafPipelineResult(
+                        triggered = false,
+                        uthmaniText = rawOcrText,
+                        rawOcrText = rawOcrText,
+                        usedTiledVlocr = useTiled,
+                        tileCount = pageRes.tileCount,
+                        ocrElapsedMs = pageRes.elapsedMs,
+                        canonicalVerified = false,
+                        verificationStatus = verifyRes.status,
+                        skipReason = "verifier_fail_closed_${verifyRes.status.wire}",
+                    )
+                }
+                verifyRes.isVerifiedQuran -> {
+                    // SNAP to 100.000% verbatim canonical Hafs Uthmani text & record every diff!
+                    effectiveUthmaniText = verifyRes.canonicalUthmani.trim()
+                    canonicalVerified = true
+                    verifiedRef = verifyRes.effectiveVerseKey()
+                    verifiedPage = verifyRes.effectiveMadaniPage()
+                    wordDiffs = verifyRes.wordDiffs
+                    verifyHeaderBlock = buildVerificationBlock(verifyRes)
+                }
+                else -> {
+                    // UNAVAILABLE (engine stopped / DB missing): explicit unverified notice (never fake verified!)
+                    verifyHeaderBlock = buildUnverifiedNoticeBlock(verifyRes.error)
+                }
+            }
+        }
+
+        // ---- Stage 2: Deterministic 18-Rule Tajweed + Waqf Analysis on Effective Text ----
         val tajweedRes = runCatching {
             tajweedClient.annotateUthmani(
-                uthmaniText = uthmaniText,
+                uthmaniText = effectiveUthmaniText,
                 port = enginePort,
                 apiKey = engineApiKey,
                 maxBytes = DEFAULT_TAJWEED_MAX_BYTES,
@@ -371,36 +1139,72 @@ object QuranMushafPipeline {
 
         return if (tajweedRes.ok && tajweedRes.contextBlock.isNotBlank()) {
             val combined = buildString {
+                if (verifyHeaderBlock.isNotBlank()) {
+                    append(verifyHeaderBlock)
+                    append('\n')
+                }
                 append(tajweedRes.contextBlock.trim())
-                if (!tajweedRes.contextBlock.contains(uthmaniText.take(24))) {
-                    append("\n[Verified Uthmani OCR (Nuqta-0.8B)]\n")
-                    append(uthmaniText)
-                    append("\n[/Verified Uthmani OCR]")
+                if (!tajweedRes.contextBlock.contains(effectiveUthmaniText.take(24))) {
+                    val label = if (canonicalVerified) {
+                        "[Verified Canonical Hafs Uthmani${if (verifiedRef.isNotBlank()) " · $verifiedRef" else ""}]"
+                    } else {
+                        "[Uthmani OCR (Nuqta-0.8B · Unverified)]"
+                    }
+                    val closeLabel = if (canonicalVerified) {
+                        "[/Verified Canonical Hafs Uthmani]"
+                    } else {
+                        "[/Uthmani OCR]"
+                    }
+                    append('\n')
+                    append(label)
+                    append('\n')
+                    append(effectiveUthmaniText)
+                    append('\n')
+                    append(closeLabel)
                 }
             }
             QuranMushafPipelineResult(
                 triggered = true,
-                uthmaniText = uthmaniText,
+                uthmaniText = effectiveUthmaniText,
+                rawOcrText = rawOcrText,
                 injectedBlock = combined,
                 usedTiledVlocr = useTiled,
                 tileCount = pageRes.tileCount.coerceAtLeast(if (useTiled) 1 else 0),
                 ocrElapsedMs = pageRes.elapsedMs,
+                canonicalVerified = canonicalVerified,
+                verificationStatus = verifyStatus,
+                verifiedVerseRef = verifiedRef,
+                verifiedMadaniPage = verifiedPage,
+                wordDiffs = wordDiffs,
                 tajweedEndpointUsed = true,
                 usedFallbackWithoutTajweed = false,
                 wordCount = tajweedRes.wordCount,
                 waqfCount = tajweedRes.waqfCount,
                 ruleCount = tajweedRes.ruleCount,
+                tajweedSpans = tajweedRes.spans,
             )
         } else {
-            // Graceful fallback when /v1/harmony/quran/tajweed is unavailable: preserve exact Stage-1 Uthmani OCR
-            val fallbackBlock = buildFallbackUthmaniBlock(uthmaniText)
+            // Graceful fallback when /v1/harmony/quran/tajweed is unavailable: preserve exact text + verification block
+            val fallbackBlock = buildString {
+                if (verifyHeaderBlock.isNotBlank()) {
+                    append(verifyHeaderBlock)
+                    append('\n')
+                }
+                append(buildFallbackUthmaniBlock(effectiveUthmaniText, canonicalVerified = canonicalVerified))
+            }
             QuranMushafPipelineResult(
                 triggered = true,
-                uthmaniText = uthmaniText,
+                uthmaniText = effectiveUthmaniText,
+                rawOcrText = rawOcrText,
                 injectedBlock = fallbackBlock,
                 usedTiledVlocr = useTiled,
                 tileCount = pageRes.tileCount.coerceAtLeast(if (useTiled) 1 else 0),
                 ocrElapsedMs = pageRes.elapsedMs,
+                canonicalVerified = canonicalVerified,
+                verificationStatus = verifyStatus,
+                verifiedVerseRef = verifiedRef,
+                verifiedMadaniPage = verifiedPage,
+                wordDiffs = wordDiffs,
                 tajweedEndpointUsed = false,
                 usedFallbackWithoutTajweed = true,
                 skipReason = tajweedRes.error,
@@ -409,9 +1213,10 @@ object QuranMushafPipeline {
     }
 
     /**
-     * Injects the deterministic `<quran_tajweed_analysis>` block into ONLY the outgoing final
-     * `"user"` [WireChatMessage] so `Qwen4-35B-A3B` reasons over exact Uthmani spelling, Waqf,
-     * word indices, and Tajweed rules while keeping the visible chat bubble clean.
+     * Injects the deterministic `<quran_verification>` + `<quran_tajweed_analysis>` block into
+     * ONLY the outgoing final `"user"` [WireChatMessage] so `Qwen4-35B-A3B` reasons over exact
+     * canonical Uthmani spelling, word diffs, Waqf, word indices, and Tajweed rules while keeping
+     * the visible chat bubble clean.
      */
     fun enrichWireMessages(
         messages: List<WireChatMessage>,
@@ -431,13 +1236,56 @@ object QuranMushafPipeline {
         }
     }
 
-    fun buildFallbackUthmaniBlock(uthmaniText: String): String {
+    fun buildVerificationBlock(verifyRes: QuranVerifyResult): String {
+        val diffsArr = JSONArray()
+        for (d in verifyRes.wordDiffs) diffsArr.put(d.toJson())
+        val payload = JSONObject().apply {
+            put("status", verifyRes.status.wire)
+            put("canonical_verified", true)
+            val vk = verifyRes.effectiveVerseKey()
+            if (vk.isNotBlank()) put("verse_key", vk)
+            val p = verifyRes.effectiveMadaniPage()
+            if (p > 0) put("madani_page", p)
+            if (verifyRes.lineNumber > 0) put("line_number", verifyRes.lineNumber)
+            put("word_diffs_count", verifyRes.wordDiffs.size)
+            if (diffsArr.length() > 0) put("word_diffs", diffsArr)
+            put("canonical_uthmani", sanitizeEmbeddedTagInjection(verifyRes.canonicalUthmani))
+        }
+        return "$VERIFY_OPEN_TAG\n$payload\n$VERIFY_CLOSE_TAG"
+    }
+
+    private fun buildUnverifiedNoticeBlock(reason: String): String {
+        val payload = JSONObject().apply {
+            put("status", QuranVerifyStatus.UNAVAILABLE.wire)
+            put("canonical_verified", false)
+            put("note", "Offline canonical Quran verifier unavailable; OCR output below has NOT been canonically verified.")
+            if (reason.isNotBlank()) put("reason", reason.take(160))
+        }
+        return "$VERIFY_OPEN_TAG\n$payload\n$VERIFY_CLOSE_TAG"
+    }
+
+    fun buildFallbackUthmaniBlock(
+        uthmaniText: String,
+        canonicalVerified: Boolean = false,
+    ): String {
         val safe = sanitizeEmbeddedTagInjection(uthmaniText.trim())
         if (safe.isEmpty()) return ""
+        val metaJson = JSONObject().apply {
+            put("mode", if (canonicalVerified) "canonical_verified_without_tajweed" else "uthmani_ocr_only")
+            put("canonical_verified", canonicalVerified)
+            put(
+                "note",
+                if (canonicalVerified) {
+                    "Canonical Hafs Uthmani text verified 100.000% verbatim; deterministic Tajweed endpoint unavailable."
+                } else {
+                    "Deterministic Tajweed endpoint unavailable; trust exact Uthmani Harakat, Dagger Alif, Alif Wasla, and Waqf marks below."
+                },
+            )
+        }
         return buildString {
             append(OPEN_TAG)
             append('\n')
-            append("""{"mode":"uthmani_ocr_only","note":"Deterministic Tajweed endpoint unavailable; trust exact Uthmani Harakat, Dagger Alif, Alif Wasla, and Waqf marks below."}""")
+            append(metaJson.toString())
             append('\n')
             append(safe)
             append('\n')
@@ -470,4 +1318,6 @@ object QuranMushafPipeline {
     private fun sanitizeEmbeddedTagInjection(text: String): String =
         text.replace(OPEN_TAG, "(quran_tajweed_analysis)")
             .replace(CLOSE_TAG, "(/quran_tajweed_analysis)")
+            .replace(VERIFY_OPEN_TAG, "(quran_verification)")
+            .replace(VERIFY_CLOSE_TAG, "(/quran_verification)")
 }

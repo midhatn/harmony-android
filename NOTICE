@@ -47,7 +47,7 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
    - License:  MIT License (derived from Waddah0-0/gemini-pc-mcp)
    - Role:     Zero-CGo Go desktop/server MCP companion (`v1.1.0`) pairing over
                LAN/Tailscale (128-bit Bearer + TLS TOFU `cert_sha256`) with
-               Harmony Android's local `@me` 11-tool MCP server for resumable
+               Harmony Android's local `@me` MCP server for resumable
                cross-device workflows.
 
 3b. Pure-Kotlin OOXML Office Document Engine (`com.harmony.qwen4.office`)
@@ -199,5 +199,20 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
      the effect of discriminating against or harming individuals or groups based on protected
      characteristics; (h) to exploit vulnerabilities of specific groups based on age, social,
      physical, or mental characteristics; (i) for any use intended to discriminate based on legally
+     (i) for any use intended to discriminate based on legally
      protected categories; or (j) to provide medical advice or interpret medical results. Downstream
      redistribution of Supertonic-3 weights or derivatives MUST retain these Attachment A restrictions.
+
+14. Offline Canonical Hafs Uthmani Quran Text Attribution (Tanzil Project)
+   - Source:   Tanzil Project (https://tanzil.net — https://tanzil.net/download/)
+   - License:  Creative Commons Attribution 3.0 Unported (CC BY 3.0,
+               https://creativecommons.org/licenses/by/3.0/)
+   - Role:     Canonical verbatim Hafs 'an 'Asim Uthmani Quran text referenced by
+               Harmony V8's 100%-offline zero-corruption Quran verification pack
+               (`HQUR` / `.q4qr`) and local loopback `/v1/harmony/quran/{verify,lookup}`
+               verification pipeline.
+   - Attribution & Verbatim Preservation Notice:
+     All canonical Quranic text is preserved 100% verbatim without modification.
+     Harmony's Kotlin/C11 verification, metadata, Tajweed rendering, and MCP
+     guardrail code is 100% clean-room Apache-2.0 software with ZERO GPL-3.0,
+     QFGPL-1.0, or CC BY-NC-ND code or databases bundled.

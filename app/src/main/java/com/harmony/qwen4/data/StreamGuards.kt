@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import com.harmony.qwen4.ocr.QuranVerifyEndpointClient
+import com.harmony.qwen4.ocr.QuranVerifyResult
+import com.harmony.qwen4.ocr.QuranVerifyStatus
+import com.harmony.qwen4.ocr.QuranWordDiff
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -442,5 +446,318 @@ object ContextMeter {
         tokens >= 10_000 -> String.format(java.util.Locale.US, "%.0fK", tokens / 1000.0)
         tokens >= 1_000 -> String.format(java.util.Locale.US, "%.1fK", tokens / 1000.0)
         else -> tokens.toString()
+    }
+}
+
+/**
+ * Extracted ornate Quran quote span `﴿...﴾` (`U+FD3F..U+FD3E`) inside an assistant response.
+ */
+data class ExtractedQuranQuote(
+    val startIndex: Int,
+    val endIndexExclusive: Int,
+    val openChar: Char,
+    val closeChar: Char,
+    val innerText: String,
+    val fullMatch: String,
+)
+
+enum class QuranQuoteVerdict(val wire: String) {
+    VERIFIED_EXACT("verified_exact"),
+    REPAIRED_TO_CANONICAL("repaired_to_canonical"),
+    UNVERIFIED_NOT_QURAN("unverified_not_quran"),
+    UNVERIFIED_AMBIGUOUS("unverified_ambiguous"),
+    UNVERIFIED_VERIFIER_UNAVAILABLE("unverified_verifier_unavailable"),
+}
+
+data class QuranGuardedQuote(
+    val originalInnerText: String,
+    val finalInnerText: String,
+    val verdict: QuranQuoteVerdict,
+    val verseKey: String = "",
+    val madaniPage: Int = 0,
+    val wordDiffs: List<QuranWordDiff> = emptyList(),
+    val note: String = "",
+)
+
+data class QuranQuoteGuardResult(
+    val outputText: String,
+    val quoteCount: Int,
+    val verifiedExactCount: Int = 0,
+    val repairedCount: Int = 0,
+    val unverifiedCount: Int = 0,
+    val verifierUnavailable: Boolean = false,
+    val modified: Boolean = false,
+    val quotes: List<QuranGuardedQuote> = emptyList(),
+)
+
+/**
+ * Deterministic post-generation Quran Quote Verification Guard for assistant replies:
+ * extracts every ornate `﴿...﴾` quote (outside fenced code blocks), verifies it against Harmony's
+ * local loopback `/v1/harmony/quran/verify` Canonical Hafs Uthmani verifier, snaps any corrupted
+ * verse to **100.000% verbatim canonical Hafs Uthmani** with a transparent word-diff audit note,
+ * and fails closed with an explicit unverified notice on non-Quran, ambiguous, or offline states
+ * so corrupted verses are NEVER silently displayed.
+ */
+object QuranQuoteGuard {
+
+    const val ORNATE_OPEN: Char = '\uFD3F'  // ﴿
+    const val ORNATE_CLOSE: Char = '\uFD3E' // ﴾
+    private const val CODE_FENCE: String = "```"
+
+    /**
+     * O(N) zero-allocation fast check so non-Quran assistant replies incur 0 overhead.
+     */
+    fun containsOrnateQuranQuotes(text: CharSequence): Boolean {
+        var hasOpen = false
+        var hasClose = false
+        for (i in 0 until text.length) {
+            when (text[i]) {
+                ORNATE_OPEN -> hasOpen = true
+                ORNATE_CLOSE -> hasClose = true
+            }
+            if (hasOpen && hasClose) return true
+        }
+        return false
+    }
+
+    /**
+     * Extracts all `﴿...﴾` Quran quote spans outside triple-backtick fenced code blocks.
+     * Supports standard `U+FD3F ... U+FD3E` (`﴿...﴾`) and defensively handles reversed RTL typing
+     * (`U+FD3E ... U+FD3F`) when encountered cleanly.
+     */
+    fun extractOrnateQuotes(text: String): List<ExtractedQuranQuote> {
+        if (!containsOrnateQuranQuotes(text)) return emptyList()
+        val quotes = mutableListOf<ExtractedQuranQuote>()
+        var insideFence = false
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            if (text.startsWith(CODE_FENCE, startIndex = i)) {
+                insideFence = !insideFence
+                i += CODE_FENCE.length
+                continue
+            }
+            if (insideFence) {
+                i++
+                continue
+            }
+            val ch = text[i]
+            if (ch == ORNATE_OPEN || ch == ORNATE_CLOSE) {
+                val expectedClose = if (ch == ORNATE_OPEN) ORNATE_CLOSE else ORNATE_OPEN
+                var j = i + 1
+                var foundClose = -1
+                while (j < n) {
+                    if (text.startsWith(CODE_FENCE, startIndex = j)) break
+                    val c = text[j]
+                    if (c == expectedClose) {
+                        foundClose = j
+                        break
+                    }
+                    if (c == ch) {
+                        // Nested/unclosed opener; break so inner opener can be matched cleanly
+                        break
+                    }
+                    j++
+                }
+                if (foundClose > i + 1) {
+                    val inner = text.substring(i + 1, foundClose).trim()
+                    if (inner.isNotEmpty()) {
+                        quotes += ExtractedQuranQuote(
+                            startIndex = i,
+                            endIndexExclusive = foundClose + 1,
+                            openChar = ch,
+                            closeChar = expectedClose,
+                            innerText = inner,
+                            fullMatch = text.substring(i, foundClose + 1),
+                        )
+                    }
+                    i = foundClose + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return quotes
+    }
+
+    /**
+     * Convenience overload verifying all `﴿...﴾` quotes via local loopback [verifyClient]
+     * strictly using `effectiveLocalServiceApiKey` (or [QuranVerifyEndpointClient.Unavailable]
+     * when `:engine` is stopped).
+     */
+    suspend fun verifyAndGuardAssistantOutput(
+        assistantOutput: String,
+        verifyClient: QuranVerifyEndpointClient,
+        enginePort: Int,
+        engineApiKey: String = "",
+        annotateExactMatches: Boolean = true,
+    ): QuranQuoteGuardResult = verifyAndGuardAssistantOutput(
+        assistantOutput = assistantOutput,
+        annotateExactMatches = annotateExactMatches,
+    ) { rawQuote ->
+        verifyClient.verifyText(
+            text = rawQuote,
+            port = enginePort,
+            apiKey = engineApiKey,
+        )
+    }
+
+    /**
+     * Pure suspend entry point allowing JVM tests and production callers to verify & guard
+     * every `﴿...﴾` quote deterministically:
+     * - `EXACT_MATCH` -> keeps verbatim text and optionally appends `[✓ S:V]`.
+     * - `VERIFIED_WITH_CORRECTIONS` -> replaces inner text with 100.000% verbatim canonical Hafs
+     *   Uthmani and appends transparent diff summary (`[✓ S:V · corrected: observed -> canonical]`).
+     * - `NOT_QURAN` / `AMBIGUOUS` / `UNAVAILABLE` -> fail-closed explicit `[⚠ Unverified ...]`
+     *   annotation so corrupted or unverified quotes are NEVER silently presented as verified Quran.
+     */
+    suspend fun verifyAndGuardAssistantOutput(
+        assistantOutput: String,
+        annotateExactMatches: Boolean = true,
+        verifyQuote: suspend (String) -> QuranVerifyResult,
+    ): QuranQuoteGuardResult {
+        val extracted = extractOrnateQuotes(assistantOutput)
+        if (extracted.isEmpty()) {
+            return QuranQuoteGuardResult(outputText = assistantOutput, quoteCount = 0)
+        }
+
+        val sb = StringBuilder(assistantOutput.length + extracted.size * 64)
+        var cursor = 0
+        var verifiedExact = 0
+        var repaired = 0
+        var unverified = 0
+        var verifierUnavailable = false
+        var modified = false
+        val guardedQuotes = ArrayList<QuranGuardedQuote>(extracted.size)
+
+        for (q in extracted) {
+            if (q.startIndex > cursor) {
+                sb.append(assistantOutput, cursor, q.startIndex)
+            }
+            val verifyRes = runCatching { verifyQuote(q.innerText) }.getOrElse {
+                QuranVerifyResult(
+                    status = QuranVerifyStatus.UNAVAILABLE,
+                    endpointAvailable = false,
+                    dbLoaded = false,
+                    error = it.message ?: it.javaClass.simpleName,
+                )
+            }
+            val vk = verifyRes.effectiveVerseKey()
+            val page = verifyRes.effectiveMadaniPage()
+            val refLabel = when {
+                vk.isNotBlank() && page > 0 -> "$vk · p.$page"
+                vk.isNotBlank() -> vk
+                else -> "Hafs Uthmani"
+            }
+
+            when {
+                verifyRes.status == QuranVerifyStatus.EXACT_MATCH && verifyRes.canonicalUthmani.isNotBlank() -> {
+                    verifiedExact++
+                    val canonical = verifyRes.canonicalUthmani.trim()
+                    val renderedQuote = "${ORNATE_OPEN}$canonical${ORNATE_CLOSE}"
+                    val alreadyAnnotated = hasAdjacentGuardTag(assistantOutput, q.endIndexExclusive)
+                    if (annotateExactMatches && !alreadyAnnotated) {
+                        sb.append(renderedQuote).append(" [✓ ").append(refLabel).append(']')
+                        modified = true
+                    } else {
+                        sb.append(renderedQuote)
+                        if (renderedQuote != q.fullMatch) modified = true
+                    }
+                    guardedQuotes += QuranGuardedQuote(
+                        originalInnerText = q.innerText,
+                        finalInnerText = canonical,
+                        verdict = QuranQuoteVerdict.VERIFIED_EXACT,
+                        verseKey = vk,
+                        madaniPage = page,
+                    )
+                }
+
+                verifyRes.status == QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS && verifyRes.canonicalUthmani.isNotBlank() -> {
+                    repaired++
+                    val canonical = verifyRes.canonicalUthmani.trim()
+                    val diffSummary = if (verifyRes.wordDiffs.isNotEmpty()) {
+                        verifyRes.wordDiffs.take(4).joinToString("; ") { it.formatArrow() } +
+                            if (verifyRes.wordDiffs.size > 4) "; +${verifyRes.wordDiffs.size - 4} more" else ""
+                    } else {
+                        "diacritic/orthography normalized to canonical Hafs Uthmani"
+                    }
+                    sb.append(ORNATE_OPEN).append(canonical).append(ORNATE_CLOSE)
+                    sb.append(" [✓ ").append(refLabel).append(" · corrected: ").append(diffSummary).append(']')
+                    modified = true
+                    guardedQuotes += QuranGuardedQuote(
+                        originalInnerText = q.innerText,
+                        finalInnerText = canonical,
+                        verdict = QuranQuoteVerdict.REPAIRED_TO_CANONICAL,
+                        verseKey = vk,
+                        madaniPage = page,
+                        wordDiffs = verifyRes.wordDiffs,
+                        note = diffSummary,
+                    )
+                }
+
+                verifyRes.status == QuranVerifyStatus.NOT_QURAN || verifyRes.status == QuranVerifyStatus.AMBIGUOUS -> {
+                    unverified++
+                    val verdict = if (verifyRes.status == QuranVerifyStatus.AMBIGUOUS) {
+                        QuranQuoteVerdict.UNVERIFIED_AMBIGUOUS
+                    } else {
+                        QuranQuoteVerdict.UNVERIFIED_NOT_QURAN
+                    }
+                    val reason = if (verifyRes.status == QuranVerifyStatus.AMBIGUOUS) {
+                        "ambiguous match — verify verse reference"
+                    } else {
+                        "does not match canonical Hafs Uthmani"
+                    }
+                    sb.append(q.fullMatch)
+                    if (!hasAdjacentGuardTag(assistantOutput, q.endIndexExclusive)) {
+                        sb.append(" [⚠ Unverified Quran quote: ").append(reason).append(']')
+                        modified = true
+                    }
+                    guardedQuotes += QuranGuardedQuote(
+                        originalInnerText = q.innerText,
+                        finalInnerText = q.innerText,
+                        verdict = verdict,
+                        note = reason,
+                    )
+                }
+
+                else -> {
+                    unverified++
+                    verifierUnavailable = true
+                    val reason = "offline Quran verifier unavailable"
+                    sb.append(q.fullMatch)
+                    if (!hasAdjacentGuardTag(assistantOutput, q.endIndexExclusive)) {
+                        sb.append(" [⚠ Unverified — ").append(reason).append(']')
+                        modified = true
+                    }
+                    guardedQuotes += QuranGuardedQuote(
+                        originalInnerText = q.innerText,
+                        finalInnerText = q.innerText,
+                        verdict = QuranQuoteVerdict.UNVERIFIED_VERIFIER_UNAVAILABLE,
+                        note = verifyRes.error.ifBlank { reason },
+                    )
+                }
+            }
+            cursor = q.endIndexExclusive
+        }
+        if (cursor < assistantOutput.length) {
+            sb.append(assistantOutput, cursor, assistantOutput.length)
+        }
+
+        return QuranQuoteGuardResult(
+            outputText = sb.toString(),
+            quoteCount = extracted.size,
+            verifiedExactCount = verifiedExact,
+            repairedCount = repaired,
+            unverifiedCount = unverified,
+            verifierUnavailable = verifierUnavailable,
+            modified = modified,
+            quotes = guardedQuotes,
+        )
+    }
+
+    private fun hasAdjacentGuardTag(text: String, afterQuoteIdx: Int): Boolean {
+        var idx = afterQuoteIdx
+        while (idx < text.length && text[idx] == ' ') idx++
+        return text.startsWith("[✓ ", idx) || text.startsWith("[⚠ ", idx)
     }
 }

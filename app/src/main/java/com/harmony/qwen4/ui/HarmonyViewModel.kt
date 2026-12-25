@@ -115,6 +115,7 @@ import com.harmony.qwen4.data.ImportedAudioNoteResult
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.data.Personalization
+import com.harmony.qwen4.data.QuranQuoteGuard
 import com.harmony.qwen4.data.RepetitionLoopBreaker
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
@@ -246,8 +247,11 @@ import com.harmony.qwen4.models.StorageSummary
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import com.harmony.qwen4.ocr.OkHttpQuranTajweedClient
+import com.harmony.qwen4.ocr.OkHttpQuranVerifyClient
 import com.harmony.qwen4.ocr.QuranMushafPipeline
 import com.harmony.qwen4.ocr.QuranTajweedEndpointClient
+import com.harmony.qwen4.ocr.QuranVerifyEndpointClient
+import com.harmony.qwen4.ocr.QuranVerifyStatus
 import com.harmony.qwen4.ocr.WaraqaNativeBridge
 import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
 import com.harmony.qwen4.ocr.WaraqaPageResult
@@ -853,6 +857,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         ),
     )
     private val quranTajweedClient = OkHttpQuranTajweedClient()
+    private val quranVerifyClient = OkHttpQuranVerifyClient()
     private val userNotesMutex = Mutex()
     private var userNotesSearchJob: Job? = null
     private val crossDeviceWorkflowEngine = CrossDeviceWorkflowEngine(parallelOrchestrator)
@@ -6183,7 +6188,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     } else {
                                         QuranTajweedEndpointClient.Unavailable
                                     }
-                                    QuranMushafPipeline.runTwoStagePipeline(
+                                    val localVerifyClient = if (state.telemetry.running) {
+                                        quranVerifyClient
+                                    } else {
+                                        QuranVerifyEndpointClient.Unavailable
+                                    }
+                                    QuranMushafPipeline.runThreeStagePipeline(
                                         vlocrModelPath = vlocrModelFile.absolutePath,
                                         rgbaBytes = rgba,
                                         width = w,
@@ -6191,6 +6201,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         userPrompt = userPromptForMushaf,
                                         enginePort = state.port,
                                         engineApiKey = effectiveLocalServiceApiKey(state),
+                                        verifyClient = localVerifyClient,
                                         tajweedClient = localTajweedClient,
                                     )
                                 } finally {
@@ -6855,6 +6866,33 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                         roundContent = coalescer.currentContentString()
                         roundStreamTools = nextRoundTools
+                    }
+                }
+
+                // Deterministic post-generation QuranQuoteGuard: O(N) zero-overhead skip unless
+                // assistant output contains ornate `﴿...﴾` Quran quotes; verifies/repairs against
+                // local loopback `/v1/harmony/quran/verify` strictly with `effectiveLocalServiceApiKey`.
+                val preGuardContent = coalescer.currentContentString()
+                if (
+                    activeTurnId.get() == turnId &&
+                    !loopTriggered &&
+                    !streamEncounteredError &&
+                    QuranQuoteGuard.containsOrnateQuranQuotes(preGuardContent)
+                ) {
+                    val curState = _ui.value
+                    val activeVerifyClient = if (curState.telemetry.running) {
+                        quranVerifyClient
+                    } else {
+                        QuranVerifyEndpointClient.Unavailable
+                    }
+                    val guardRes = QuranQuoteGuard.verifyAndGuardAssistantOutput(
+                        assistantOutput = preGuardContent,
+                        verifyClient = activeVerifyClient,
+                        enginePort = curState.port,
+                        engineApiKey = effectiveLocalServiceApiKey(curState),
+                    )
+                    if (guardRes.modified) {
+                        coalescer.replaceContent(guardRes.outputText, forceFlush = true)
                     }
                 }
             } finally {
@@ -9628,6 +9666,104 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 McpToolCallResult(listOf(McpContentBlock.Text(res.error.ifBlank { "Searchable PDF export failed." })), isError = true)
             }
+        }
+
+        override suspend fun quranVerifyQuote(
+            text: String,
+            expectedRef: String?,
+        ): McpToolCallResult {
+            val s = _ui.value
+            val client = if (s.telemetry.running) quranVerifyClient else QuranVerifyEndpointClient.Unavailable
+            val res = client.verifyText(
+                text = text,
+                port = s.port,
+                apiKey = effectiveLocalServiceApiKey(s),
+                expectedRef = expectedRef,
+            )
+            if (res.status == QuranVerifyStatus.UNAVAILABLE) {
+                val errObj = JSONObject()
+                    .put("ok", false)
+                    .put("status", res.status.wire)
+                    .put("fail_closed", true)
+                    .put("endpoint_available", res.endpointAvailable)
+                    .put("db_loaded", res.dbLoaded)
+                    .put("error", res.error.ifBlank { "Offline Quran verifier unavailable" })
+                    .put("guidance", "Do NOT quote Quran from memory while the offline verifier is unavailable.")
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text(errObj.toString())),
+                    isError = true,
+                    structuredContentJson = errObj.toString(),
+                )
+            }
+            val diffsArr = JSONArray()
+            for (d in res.wordDiffs) diffsArr.put(d.toJson())
+            val outObj = JSONObject().apply {
+                put("ok", true)
+                put("verified", res.isVerifiedQuran)
+                put("status", res.status.wire)
+                val vk = res.effectiveVerseKey()
+                if (vk.isNotBlank()) put("verse_key", vk)
+                if (res.surah > 0) put("surah", res.surah)
+                if (res.ayahStart > 0) put("ayah_start", res.ayahStart)
+                if (res.ayahEnd > 0) put("ayah_end", res.ayahEnd)
+                val p = res.effectiveMadaniPage()
+                if (p > 0) put("madani_page", p)
+                if (res.canonicalUthmani.isNotBlank()) put("canonical_uthmani", res.canonicalUthmani)
+                put("word_diffs_count", res.wordDiffs.size)
+                put("word_diffs", diffsArr)
+                if (res.isFailClosedNonQuran) put("fail_closed", true)
+            }
+            return McpToolCallResult(
+                content = listOf(McpContentBlock.Text(outObj.toString())),
+                isError = false,
+                structuredContentJson = outObj.toString(),
+            )
+        }
+
+        override suspend fun quranLookupAyah(
+            ref: String?,
+            surah: Int?,
+            ayah: Int?,
+            ayahEnd: Int?,
+            query: String?,
+        ): McpToolCallResult {
+            val s = _ui.value
+            val client = if (s.telemetry.running) quranVerifyClient else QuranVerifyEndpointClient.Unavailable
+            val res = client.lookupAyah(
+                ref = ref,
+                surah = surah,
+                ayah = ayah,
+                ayahEnd = ayahEnd,
+                query = query,
+                port = s.port,
+                apiKey = effectiveLocalServiceApiKey(s),
+            )
+            if (!res.ok) {
+                val errObj = JSONObject()
+                    .put("ok", false)
+                    .put("status", if (!res.endpointAvailable || !res.dbLoaded) "unavailable" else "not_found")
+                    .put("fail_closed", true)
+                    .put("endpoint_available", res.endpointAvailable)
+                    .put("db_loaded", res.dbLoaded)
+                    .put("error", res.error.ifBlank { "Offline Quran canonical lookup unavailable" })
+                    .put("guidance", "Do NOT quote Quran from memory when canonical lookup fails or is unavailable.")
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text(errObj.toString())),
+                    isError = true,
+                    structuredContentJson = errObj.toString(),
+                )
+            }
+            val versesArr = JSONArray()
+            for (v in res.verses) versesArr.put(v.toJson())
+            val outObj = JSONObject()
+                .put("ok", true)
+                .put("count", res.verses.size)
+                .put("verses", versesArr)
+            return McpToolCallResult(
+                content = listOf(McpContentBlock.Text(outObj.toString())),
+                isError = false,
+                structuredContentJson = outObj.toString(),
+            )
         }
     }
 
