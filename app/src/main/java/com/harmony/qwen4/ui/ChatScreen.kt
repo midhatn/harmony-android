@@ -2,6 +2,7 @@
 package com.harmony.qwen4.ui
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
@@ -177,7 +178,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -193,7 +194,6 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -256,7 +256,7 @@ fun ChatScreen(
     onOpenModels: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
 ) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val view = LocalView.current
     val strings = LocalAppStrings.current
@@ -779,7 +779,7 @@ fun ChatScreen(
                                     isSpeaking = state.speakingMessageId == msg.id,
                                     showPerformanceStats = state.showPerformanceStats,
                                     onCopy = { text ->
-                                        clipboard.setText(AnnotatedString(text))
+                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
                                         onToast("Copied to clipboard")
                                     },
                                     onRegenerate = { vm.regenerateFrom(msg.id) },
@@ -1478,7 +1478,7 @@ fun ChatScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(ocrPreview.extractedText))
+                            clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("ocr", ocrPreview.extractedText))
                             onToast(strings.waraqaOcrCopiedToast)
                         },
                     ) {
@@ -1759,7 +1759,7 @@ fun ChatScreen(
                     }
                     Button(
                         onClick = {
-                            clipboard.setText(AnnotatedString(note.transcript))
+                            clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("transcript", note.transcript))
                             onToast(if (isArabic) "تم نسخ النص" else "Transcript copied")
                         },
                     ) {
