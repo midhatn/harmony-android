@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -62,7 +63,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -70,7 +71,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
@@ -108,7 +108,7 @@ fun ApiHubScreen(
     onBack: () -> Unit = {},
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
 
     var selectedPresetId by rememberSaveable { mutableStateOf(AgentPresetKind.PI.id) }
@@ -178,7 +178,7 @@ fun ApiHubScreen(
     val qrPayloadTooLarge = endpoint.lanReady && qrMatrix == null
 
     val copyWithFeedback: (String, String) -> Unit = { label, text ->
-        clipboard.setText(AnnotatedString(text))
+        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
         onToast(context.getString(R.string.api_hub_copied_toast, label))
     }
 
