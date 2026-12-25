@@ -4,7 +4,6 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.harmony.qwen4.agent.AgentRecoverySettings
-import java.security.SecureRandom
 
 enum class ThemeMode {
     SYSTEM,
@@ -58,12 +57,29 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getInt(KEY_PORT, DEFAULT_PORT).coerceIn(1024, 65535)
         set(value) = prefs.edit().putInt(KEY_PORT, value.coerceIn(1024, 65535)).apply()
 
+    var localApiServerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LOCAL_API_SERVER_ENABLED, DEFAULT_LOCAL_API_SERVER_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_LOCAL_API_SERVER_ENABLED, value).apply()
+
     var lanEnabled: Boolean
         get() = prefs.getBoolean(KEY_LAN_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_LAN_ENABLED, value).apply()
 
+    var localApiLanAccess: Boolean
+        get() = lanEnabled
+        set(value) {
+            lanEnabled = value
+        }
+
     val bindHost: String
-        get() = if (lanEnabled) "0.0.0.0" else "127.0.0.1"
+        get() = if (localApiServerEnabled && lanEnabled) {
+            LocalApiServerConfig.LAN_BIND_HOST
+        } else {
+            LocalApiServerConfig.LOOPBACK_HOST
+        }
+
+    val effectiveServiceApiKey: String
+        get() = if (localApiServerEnabled) apiKey.trim() else ""
 
     var apiKey: String
         get() = readProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = KEY_API_KEY)
@@ -433,6 +449,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_PORT = 8080
         const val DEFAULT_MCP_SERVER_PORT = 8081
         const val DEFAULT_MCP_SERVER_ENABLED = false
+        const val DEFAULT_LOCAL_API_SERVER_ENABLED = false
         const val DEFAULT_APP_FUNCTIONS_ENABLED = true
         const val MIN_LAN_KEY_LENGTH = 24
         const val MIN_CONTEXT = 1024
@@ -553,6 +570,7 @@ class HarmonyPreferences(context: Context) {
         fun clampPrefillGpuShare(pct: Int): Int = pct.coerceIn(0, MAX_PREFILL_GPU_SHARE)
 
         private const val KEY_PORT = "port"
+        private const val KEY_LOCAL_API_SERVER_ENABLED = "local_api_server_enabled"
         private const val KEY_LAN_ENABLED = "lan_enabled"
         private const val KEY_API_KEY = "api_key"
         private const val VAULT_KEY_LOCAL_API_KEY = "local_api_key"
@@ -626,15 +644,7 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_MEMORY_ENABLED = "memory_enabled"
         private const val KEY_MEMORY_AUTO_LEARN = "memory_auto_learn"
 
-        fun generateApiKey(): String {
-            val bytes = ByteArray(24)
-            SecureRandom().nextBytes(bytes)
-            val sb = StringBuilder("hrm_")
-            for (b in bytes) {
-                sb.append(String.format(java.util.Locale.US, "%02x", b.toInt() and 0xFF))
-            }
-            return sb.toString()
-        }
+        fun generateApiKey(): String = LocalApiServerConfig.generateBearerToken256()
 
         fun validateBindConfig(bindHost: String, apiKey: String): String? {
             val isLoopback = bindHost == "127.0.0.1" || bindHost == "localhost"

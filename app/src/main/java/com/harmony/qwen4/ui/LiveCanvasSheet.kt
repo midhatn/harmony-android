@@ -1,0 +1,957 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.ui
+
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+@Immutable
+data class LiveCanvasBlock(
+    val kind: Kind,
+    val title: String,
+    val source: String,
+    val isRtl: Boolean = false,
+    val fileName: String = "",
+    val stitchedCss: String = "",
+    val stitchedJs: String = "",
+) {
+    enum class Kind { HTML, SVG }
+
+    val displaySource: String
+        get() = buildString {
+            append(source)
+            if (stitchedCss.isNotBlank()) {
+                append("\n\n/* --- Stitched CSS --- */\n")
+                append(stitchedCss)
+            }
+            if (stitchedJs.isNotBlank()) {
+                append("\n\n// --- Stitched JS ---\n")
+                append(stitchedJs)
+            }
+        }
+}
+
+/**
+ * Pure JVM-testable zero-network HTML/SVG canvas extractor, comment-safe Arabic RTL document
+ * builder, and strict WebView URL perimeter blocker guaranteeing 0 bytes can ever leave the device.
+ */
+object LiveCanvasSandboxPolicy {
+
+    const val BASE_URL: String = ArtifactExtractor.HARMONY_BASE_URL
+    const val STRICT_OFFLINE_CSP: String = ArtifactExtractor.STRICT_OFFLINE_CSP
+    const val ERROR_CONSOLE_PREFIX: String = ArtifactExtractor.ERROR_CONSOLE_PREFIX
+    const val BLOCKED_HTTP_STATUS: Int = 403
+
+    private val HTML_LANGS = setOf("html", "htm")
+    private val SVG_LANGS = setOf("svg")
+    private val META_REFRESH_RE = Regex(
+        """<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh\b[^>]*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val BASE_TAG_RE = Regex(
+        """<base\b[^>]*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val DIR_ATTR_RE = Regex("""\bdir\s*=\s*["']?\s*(rtl|ltr|auto)\b""", RegexOption.IGNORE_CASE)
+    private val LANG_ATTR_RE = Regex("""\blang\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Detects Arabic script characters across standard Arabic, Supplement, Extended-A/B
+     * (Unicode 14.0 `0x0870..0x08FF`), and Presentation Forms A/B blocks.
+     */
+    fun containsArabicScript(text: String): Boolean {
+        for (ch in text) {
+            val cp = ch.code
+            if (cp in 0x0600..0x06FF ||
+                cp in 0x0750..0x077F ||
+                cp in 0x0870..0x08FF ||
+                cp in 0xFB50..0xFDFF ||
+                cp in 0xFE70..0xFEFF
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Detects all fenced `html` / `htm` / `svg` blocks in an assistant Markdown message. */
+    fun detectCanvasBlocks(markdown: String): List<LiveCanvasBlock> {
+        if (markdown.isBlank()) return emptyList()
+        val blocks = MarkdownParser.parseCached(markdown)
+        val out = mutableListOf<LiveCanvasBlock>()
+        for (b in blocks) {
+            val cb = b as? MdBlock.CodeBlock ?: continue
+            val code = cb.code.trim()
+            if (code.isEmpty()) continue
+            val (normLang, fileHint) = ArtifactExtractor.parseFenceHeader(cb.lang)
+            val ext = fileHint.substringAfterLast('.', "").lowercase()
+            val kind = when {
+                normLang in HTML_LANGS || ext == "html" || ext == "htm" -> LiveCanvasBlock.Kind.HTML
+                normLang in SVG_LANGS || ext == "svg" -> LiveCanvasBlock.Kind.SVG
+                else -> continue
+            }
+            val title = ArtifactExtractor.fromSingleCodeBlock(cb.lang, code)?.title
+                ?: if (kind == LiveCanvasBlock.Kind.SVG) "SVG Preview" else "HTML Preview"
+            val explicitDir = findHtmlOpeningTagOutsideComments(code)
+                ?.let { range -> DIR_ATTR_RE.find(code.substring(range))?.groupValues?.getOrNull(1) }
+            val rtl = explicitDir?.equals("rtl", ignoreCase = true) ?: containsArabicScript(code)
+            out += LiveCanvasBlock(
+                kind = kind,
+                title = title,
+                source = code,
+                isRtl = rtl,
+                fileName = fileHint,
+            )
+        }
+        return out
+    }
+
+    /**
+     * Converts a [WebArtifact] to a [LiveCanvasBlock] WITHOUT pre-wrapping HTML fragments in
+     * `<html lang="en">`, preserving accurate Arabic `lang="ar" dir="rtl"` detection and companion
+     * stitched CSS/JS.
+     */
+    fun fromWebArtifact(artifact: WebArtifact): LiveCanvasBlock? {
+        val kind = when (artifact.kind) {
+            WebArtifact.Kind.HTML -> LiveCanvasBlock.Kind.HTML
+            WebArtifact.Kind.SVG -> LiveCanvasBlock.Kind.SVG
+            else -> return null
+        }
+        val rawBody = artifact.htmlBody.trim()
+        val explicitDir = findHtmlOpeningTagOutsideComments(rawBody)
+            ?.let { range -> DIR_ATTR_RE.find(rawBody.substring(range))?.groupValues?.getOrNull(1) }
+        val isRtl = explicitDir?.equals("rtl", ignoreCase = true) ?: containsArabicScript(rawBody)
+        return LiveCanvasBlock(
+            kind = kind,
+            title = artifact.title,
+            source = rawBody,
+            isRtl = isRtl,
+            fileName = artifact.resolvedFileName,
+            stitchedCss = artifact.stitchedCss,
+            stitchedJs = artifact.stitchedJs,
+        )
+    }
+
+    /**
+     * Strips dangerous meta-refresh redirects and `<base href=...>` tags before wrapping in strict
+     * offline CSP.
+     */
+    fun sanitizeHtmlMarkup(rawHtml: String): String {
+        if (rawHtml.isEmpty()) return ""
+        return BASE_TAG_RE.replace(META_REFRESH_RE.replace(rawHtml, ""), "")
+    }
+
+    /**
+     * Strict WebView URL allowlist used by `shouldInterceptRequest`:
+     * allows ONLY the exact sandbox base URL (`https://harmony.local/`), inline `data:` URIs,
+     * and same-origin `blob:https://harmony.local/` URIs.
+     *
+     * HARD-BLOCKS every external `http://`, `https://`, `file://`, `content://`, `intent://`,
+     * `ws://`, `wss://`, `ftp://`, `javascript:`, and `https://harmony.local/...` subpath!
+     */
+    fun isAllowedUrl(url: String?): Boolean {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        return ArtifactExtractor.isAllowedSandboxRequestUrl(raw)
+    }
+
+    /** Empty HTTP 403 response returned by `shouldInterceptRequest` for every blocked request. */
+    fun blockedResponse(): WebResourceResponse = WebResourceResponse(
+        "text/plain",
+        "utf-8",
+        BLOCKED_HTTP_STATUS,
+        "Forbidden",
+        emptyMap(),
+        ByteArrayInputStream(ByteArray(0)),
+    )
+
+    /**
+     * Comment-aware scanner locating the first real `<html ...>` opening tag strictly outside HTML
+     * comments (`<!-- ... -->`) and raw-text `<script>`/`<style>` blocks.
+     */
+    internal fun findHtmlOpeningTagOutsideComments(doc: String): IntRange? {
+        val len = doc.length
+        var i = 0
+        while (i < len) {
+            if (doc[i] != '<') {
+                i++
+                continue
+            }
+            if (i + 3 < len && doc[i + 1] == '!' && doc[i + 2] == '-' && doc[i + 3] == '-') {
+                val closeIdx = doc.indexOf("-->", i + 4)
+                i = if (closeIdx >= 0) closeIdx + 3 else len
+                continue
+            }
+            if (i + 1 < len && doc[i + 1].isLetter()) {
+                var nameEnd = i + 1
+                while (nameEnd < len && (doc[nameEnd].isLetterOrDigit() || doc[nameEnd] == '-')) {
+                    nameEnd++
+                }
+                val tagName = doc.substring(i + 1, nameEnd).lowercase()
+                val tagClose = findTagClose(doc, nameEnd)
+                if (tagClose >= 0) {
+                    if (tagName == "html") return i..tagClose
+                    if (tagName == "script" || tagName == "style") {
+                        val rawClose = doc.indexOf("</$tagName", tagClose + 1, ignoreCase = true)
+                        if (rawClose >= 0) {
+                            val rawEnd = doc.indexOf('>', rawClose + tagName.length + 2)
+                            i = if (rawEnd >= 0) rawEnd + 1 else len
+                            continue
+                        }
+                    }
+                    i = tagClose + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun hasDoctypeOutsideComments(doc: String): Boolean {
+        val len = doc.length
+        var i = 0
+        while (i < len) {
+            if (doc[i] != '<') {
+                i++
+                continue
+            }
+            if (i + 3 < len && doc[i + 1] == '!' && doc[i + 2] == '-' && doc[i + 3] == '-') {
+                val closeIdx = doc.indexOf("-->", i + 4)
+                i = if (closeIdx >= 0) closeIdx + 3 else len
+                continue
+            }
+            if (doc.regionMatches(i, "<!doctype", 0, 9, ignoreCase = true)) {
+                return true
+            }
+            i++
+        }
+        return false
+    }
+
+    private fun findTagClose(doc: String, startIdx: Int): Int {
+        var i = startIdx
+        var quote = '\u0000'
+        while (i < doc.length) {
+            val c = doc[i]
+            if (quote != '\u0000') {
+                if (c == quote) quote = '\u0000'
+            } else if (c == '"' || c == '\'') {
+                quote = c
+            } else if (c == '>') {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    /**
+     * Builds a self-contained zero-network HTML5 document supporting comment-safe Arabic RTL
+     * (`<html lang="ar" dir="rtl">`), dark/light Harmony theming, and inline JS error bridging
+     * (zero `@JavascriptInterface`).
+     */
+    fun buildSandboxedDocument(
+        block: LiveCanvasBlock,
+        isDarkTheme: Boolean = true,
+        forceRtl: Boolean? = null,
+    ): String {
+        val sanitized = sanitizeHtmlMarkup(block.source.trim())
+        val htmlTagRange = findHtmlOpeningTagOutsideComments(sanitized)
+        val explicitDir = htmlTagRange?.let { range ->
+            DIR_ATTR_RE.find(sanitized.substring(range))?.groupValues?.getOrNull(1)?.lowercase()
+        }
+        val hasArabic = containsArabicScript(sanitized)
+        val useRtl = forceRtl ?: when (explicitDir) {
+            "rtl" -> true
+            "ltr" -> false
+            else -> block.isRtl || hasArabic
+        }
+        val dirAttr = if (useRtl) "rtl" else "ltr"
+        val langAttr = if (useRtl) "ar" else "en"
+        val bg = if (isDarkTheme) "#0E1015" else "#FFFFFF"
+        val fg = if (isDarkTheme) "#F1F5F9" else "#0F172A"
+        val colorScheme = if (isDarkTheme) "dark" else "light"
+        val securityHead = """
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+            <meta http-equiv="Content-Security-Policy" content="$STRICT_OFFLINE_CSP">
+            <script>
+            (function(){
+              window.onerror = function(msg, src, line) {
+                console.error("$ERROR_CONSOLE_PREFIX" + msg + (line ? " (line " + line + ")" : ""));
+                return false;
+              };
+              window.addEventListener("unhandledrejection", function(e) {
+                var r = e && e.reason ? (e.reason.message || String(e.reason)) : "Unhandled Promise rejection";
+                console.error("$ERROR_CONSOLE_PREFIX" + r);
+              });
+            })();
+            </script>
+        """.trimIndent()
+        val cssTag = if (block.stitchedCss.isNotBlank()) "\n<style>\n${block.stitchedCss}\n</style>\n" else ""
+        val jsTag = if (block.stitchedJs.isNotBlank()) "\n<script>\n${block.stitchedJs}\n</script>\n" else ""
+
+        if (block.kind == LiveCanvasBlock.Kind.SVG) {
+            return """
+                <!DOCTYPE html>
+                <html lang="$langAttr" dir="$dirAttr">
+                <head>
+                $securityHead
+                <style>
+                  :root { color-scheme: $colorScheme; }
+                  html, body { margin: 0; padding: 16px; min-height: 100vh; box-sizing: border-box; display: flex; align-items: center; justify-content: center; background: $bg; color: $fg; font-family: system-ui, -apple-system, sans-serif; }
+                  svg { max-width: 100%; height: auto; }
+                </style>
+                </head>
+                <body>
+                $sanitized
+                </body>
+                </html>
+            """.trimIndent()
+        }
+
+        val hasFullDoc = htmlTagRange != null || hasDoctypeOutsideComments(sanitized)
+        if (!hasFullDoc) {
+            return """
+                <!DOCTYPE html>
+                <html lang="$langAttr" dir="$dirAttr">
+                <head>
+                $securityHead
+                <style>
+                  :root { color-scheme: $colorScheme; }
+                  html, body { margin: 0; padding: 16px; background: $bg; color: $fg; font-family: system-ui, -apple-system, Roboto, sans-serif; line-height: 1.55; }
+                </style>
+                $cssTag
+                </head>
+                <body>
+                $sanitized
+                $jsTag
+                </body>
+                </html>
+            """.trimIndent()
+        }
+
+        var doc = sanitized
+        if (htmlTagRange != null && useRtl) {
+            var openTag = doc.substring(htmlTagRange)
+            if (explicitDir == null) {
+                openTag = openTag.replaceFirst(Regex("""^<html\b""", RegexOption.IGNORE_CASE), """<html dir="rtl"""")
+            }
+            val langMatch = LANG_ATTR_RE.find(openTag)
+            openTag = when {
+                langMatch == null -> openTag.replaceFirst(
+                    Regex("""^<html\b""", RegexOption.IGNORE_CASE),
+                    """<html lang="ar"""",
+                )
+                langMatch.groupValues[1].equals("en", ignoreCase = true) && hasArabic ->
+                    openTag.replaceRange(langMatch.range, """lang="ar"""")
+                else -> openTag
+            }
+            doc = doc.replaceRange(htmlTagRange, openTag)
+        }
+        val themeFallback = "\n<style>:root { color-scheme: $colorScheme; } :where(html, body) { color: $fg; }</style>"
+        var finalDoc = ArtifactExtractor.injectSecurityHead(doc, "$securityHead$themeFallback$cssTag")
+        if (jsTag.isNotBlank()) {
+            val closeBodyIdx = finalDoc.lowercase().lastIndexOf("</body>")
+            finalDoc = if (closeBodyIdx >= 0) {
+                finalDoc.substring(0, closeBodyIdx) + jsTag + finalDoc.substring(closeBodyIdx)
+            } else {
+                finalDoc + jsTag
+            }
+        }
+        return finalDoc
+    }
+
+    /**
+     * Applies every mandatory zero-exfiltration WebView setting & request blocker.
+     * All UI callbacks are marshalled onto the Android Main [Looper] so IO-thread
+     * `shouldInterceptRequest` calls NEVER mutate Compose state off-thread.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    fun configureWebView(
+        webView: WebView,
+        isDarkTheme: Boolean,
+        onBlockedRequest: (String) -> Unit = {},
+        onRuntimeError: (String) -> Unit = {},
+        onRenderProcessGoneCallback: () -> Unit = {},
+    ) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        runCatching { CookieManager.getInstance().setAcceptCookie(false) }
+        val webBg = if (isDarkTheme) android.graphics.Color.parseColor("#0E1015") else android.graphics.Color.WHITE
+        webView.setBackgroundColor(webBg)
+        webView.settings.apply {
+            javaScriptEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            domStorageEnabled = false
+            @Suppress("DEPRECATION")
+            databaseEnabled = false
+            blockNetworkLoads = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            @Suppress("DEPRECATION")
+            setGeolocationEnabled(false)
+            safeBrowsingEnabled = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+        }
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val blocked = request?.url?.toString().orEmpty()
+                mainHandler.post { onBlockedRequest(blocked) }
+                return true
+            }
+
+            @Deprecated("Deprecated in Android API")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                val blocked = url.orEmpty()
+                mainHandler.post { onBlockedRequest(blocked) }
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                val url = request?.url?.toString().orEmpty()
+                if (isAllowedUrl(url)) {
+                    return super.shouldInterceptRequest(view, request)
+                }
+                mainHandler.post { onBlockedRequest(url) }
+                return blockedResponse()
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                mainHandler.post { onRenderProcessGoneCallback() }
+                return true
+            }
+        }
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                val msg = consoleMessage?.message().orEmpty()
+                if (msg.startsWith(ERROR_CONSOLE_PREFIX)) {
+                    val clean = msg.removePrefix(ERROR_CONSOLE_PREFIX).trim()
+                    if (clean.isNotEmpty()) {
+                        mainHandler.post { onRuntimeError(clean) }
+                    }
+                }
+                return true
+            }
+
+            override fun onJsAlert(v: WebView?, u: String?, m: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsConfirm(v: WebView?, u: String?, m: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsPrompt(v: WebView?, u: String?, m: String?, d: String?, result: JsPromptResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsBeforeUnload(v: WebView?, u: String?, m: String?, result: JsResult?): Boolean {
+                result?.confirm()
+                return true
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                request?.deny()
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?,
+            ) {
+                callback?.invoke(origin, false, false)
+            }
+        }
+    }
+}
+
+private fun destroyCanvasWebView(view: WebView?, isIncognito: Boolean = false) {
+    if (view == null) return
+    runCatching {
+        view.stopLoading()
+        view.loadUrl("about:blank")
+        view.clearHistory()
+        view.clearCache(true)
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+        runCatching { WebStorage.getInstance().deleteAllData() }
+        if (isIncognito) {
+            view.clearFormData()
+        }
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.removeAllViews()
+        view.destroy()
+    }
+}
+
+/**
+ * Strictly offline sandboxed Compose ModalBottomSheet rendering HTML/SVG assistant artifacts with
+ * zero network/file egress, Arabic RTL `<html lang="ar" dir="rtl">`, dark/light theme support,
+ * zero-leak WebView `onRelease` lifecycle teardown, Share/Save export, and 1-tap JS Fix handoff.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun LiveCanvasSheet(
+    block: LiveCanvasBlock,
+    onDismiss: () -> Unit,
+    sourceArtifact: WebArtifact? = null,
+    onAskQwenToFix: ((WebArtifact, String) -> Unit)? = null,
+    isIncognito: Boolean = false,
+    onToast: (String) -> Unit = {},
+) {
+    val isDark = LocalHarmonyDarkTheme.current
+    val strings = LocalAppStrings.current
+    val context = LocalContext.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var showCode by remember(block) { mutableStateOf(false) }
+    var renderGeneration by remember(block) { mutableIntStateOf(0) }
+    var blockedCount by remember(block) { mutableIntStateOf(0) }
+    var statusNotice by remember(block) { mutableStateOf("") }
+    var runtimeError by remember(block) { mutableStateOf<String?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val disposedFlag = remember(block, renderGeneration, showCode, isDark) { AtomicBoolean(false) }
+
+    val htmlDoc = remember(block, isDark) {
+        LiveCanvasSandboxPolicy.buildSandboxedDocument(block = block, isDarkTheme = isDark)
+    }
+    val saveMimeType = sourceArtifact?.mimeType ?: if (block.kind == LiveCanvasBlock.Kind.SVG) "image/svg+xml" else "text/html"
+    val saveDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(saveMimeType),
+    ) { uri ->
+        if (uri != null && sourceArtifact != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val content = ArtifactExtractor.buildExportableContent(sourceArtifact)
+                        context.contentResolver.openOutputStream(uri)?.use { os ->
+                            os.write(content.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        }
+                        true
+                    }.getOrDefault(false)
+                }
+                onToast(
+                    if (ok) {
+                        if (strings.isArabic) "تم حفظ ${sourceArtifact.resolvedFileName}" else "Saved ${sourceArtifact.resolvedFileName}"
+                    } else {
+                        if (strings.isArabic) "تعذّر حفظ الملف" else "Unable to save file"
+                    },
+                )
+            }
+        }
+    }
+
+    DisposableEffect(block, renderGeneration, showCode, isDark) {
+        disposedFlag.set(false)
+        onDispose {
+            disposedFlag.set(true)
+            destroyCanvasWebView(webViewRef, isIncognito = isIncognito)
+            webViewRef = null
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = block.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    val subtitle = buildString {
+                        append(if (strings.isArabic) "معاينة محلية معزولة (0 شبكة)" else "Offline Sandboxed Canvas (0 network)")
+                        if (block.isRtl) append(" · RTL")
+                        if (blockedCount > 0) {
+                            append(if (strings.isArabic) " · محجوب $blockedCount" else " · blocked $blockedCount")
+                        }
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("canvas_source", block.displaySource))
+                        onToast(if (strings.isArabic) "تم نسخ المصدر" else "Copied source")
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        Icons.Default.ContentCopy,
+                        contentDescription = strings.copyLabel,
+                    )
+                }
+                if (sourceArtifact != null) {
+                    IconButton(
+                        onClick = {
+                            shareArtifactExternally(
+                                context = context,
+                                artifact = sourceArtifact,
+                                isIncognito = isIncognito,
+                                onToast = onToast,
+                            )
+                        },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = strings.artifactShareLabel,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            runCatching { saveDocumentLauncher.launch(sourceArtifact.resolvedFileName) }
+                                .onFailure { onToast(if (strings.isArabic) "تعذّر فتح نافذة الحفظ" else "Unable to open Save dialog") }
+                        },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Download,
+                            contentDescription = if (strings.isArabic) "حفظ الملف" else "Save file",
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        statusNotice = ""
+                        runtimeError = null
+                        renderGeneration++
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = if (strings.isArabic) "إعادة التحميل" else "Reload",
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = strings.closeLabel,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = !showCode,
+                    onClick = { showCode = false },
+                    leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(strings.previewPillLabel) },
+                )
+                FilterChip(
+                    selected = showCode,
+                    onClick = { showCode = true },
+                    leadingIcon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(if (strings.isArabic) "المصدر" else "Source") },
+                )
+            }
+
+            if (statusNotice.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = statusNotice,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                if (showCode) {
+                    val codeBg = if (isDark) Color(0xFF060608) else Color(0xFFF1F5F9)
+                    val codeFg = if (isDark) Color(0xFFE2E8F0) else Color(0xFF0F172A)
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(codeBg)
+                                .verticalScroll(rememberScrollState())
+                                .horizontalScroll(rememberScrollState())
+                                .padding(14.dp),
+                        ) {
+                            Text(
+                                text = block.displaySource,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = codeFg,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                } else {
+                    key(renderGeneration, isDark) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    LiveCanvasSandboxPolicy.configureWebView(
+                                        webView = this,
+                                        isDarkTheme = isDark,
+                                        onBlockedRequest = {
+                                            if (!disposedFlag.get()) {
+                                                blockedCount++
+                                            }
+                                        },
+                                        onRuntimeError = { err ->
+                                            if (!disposedFlag.get()) {
+                                                runtimeError = err
+                                            }
+                                        },
+                                        onRenderProcessGoneCallback = {
+                                            destroyCanvasWebView(this, isIncognito = isIncognito)
+                                            if (!disposedFlag.get()) {
+                                                statusNotice = if (strings.isArabic) {
+                                                    "أعاد النظام تشغيل العارض — اضغط إعادة التحميل"
+                                                } else {
+                                                    "Renderer reclaimed by OS — tap Reload"
+                                                }
+                                            }
+                                            if (webViewRef === this) {
+                                                webViewRef = null
+                                            }
+                                        },
+                                    )
+                                    webViewRef = this
+                                    tag = htmlDoc.hashCode()
+                                    loadDataWithBaseURL(
+                                        LiveCanvasSandboxPolicy.BASE_URL,
+                                        htmlDoc,
+                                        "text/html",
+                                        "utf-8",
+                                        null,
+                                    )
+                                }
+                            },
+                            update = { wv ->
+                                if (wv.tag != htmlDoc.hashCode()) {
+                                    wv.tag = htmlDoc.hashCode()
+                                    runtimeError = null
+                                    wv.loadDataWithBaseURL(
+                                        LiveCanvasSandboxPolicy.BASE_URL,
+                                        htmlDoc,
+                                        "text/html",
+                                        "utf-8",
+                                        null,
+                                    )
+                                }
+                            },
+                            onRelease = { wv ->
+                                destroyCanvasWebView(wv, isIncognito = isIncognito)
+                                if (webViewRef === wv) {
+                                    webViewRef = null
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
+            val errText = runtimeError
+            if (errText != null && sourceArtifact != null && onAskQwenToFix != null) {
+                Surface(
+                    color = Color(0xFF2B1216),
+                    border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "${strings.jsErrorPrefix} $errText",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFCA5A5),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                onDismiss()
+                                onAskQwenToFix(sourceArtifact, errText)
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF7F1D1D),
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.AutoFixHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.askQwenToFixLabel)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.width(1.dp))
+        }
+    }
+}

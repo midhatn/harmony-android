@@ -33,6 +33,7 @@ import com.harmony.qwen4.R
 import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.LocalApiServerConfig
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.Q4pcCacheManager
@@ -45,6 +46,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -94,6 +96,9 @@ class HarmonyEngineService : Service() {
 
     @Volatile
     private var activePort: Int = HarmonyPreferences.DEFAULT_PORT
+
+    @Volatile
+    private var activeLocalApiEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED
 
     @Volatile
     private var activeBindHost: String = "127.0.0.1"
@@ -213,10 +218,15 @@ class HarmonyEngineService : Service() {
                 )
                 return START_NOT_STICKY
             }
+            ACTION_RECONFIGURE_LOCAL_API -> {
+                handleReconfigureLocalApi(intent)
+                return START_NOT_STICKY
+            }
             ACTION_START, null -> {
                 val cfg = StartConfig.fromIntent(intent, this)
                 lastStartConfig = cfg
                 activePort = cfg.port
+                activeLocalApiEnabled = cfg.localApiServerEnabled
                 activeBindHost = cfg.bindHost
                 activeApiKey = cfg.apiKey
                 activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
@@ -233,6 +243,91 @@ class HarmonyEngineService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun handleReconfigureLocalApi(intent: Intent) {
+        val enabled = intent.getBooleanExtra(
+            EXTRA_LOCAL_API_ENABLED,
+            HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
+        )
+        val lanAccess = intent.getBooleanExtra(
+            EXTRA_LOCAL_API_LAN_ACCESS,
+            LocalApiServerConfig.DEFAULT_LAN_ACCESS,
+        )
+        val port = intent.getIntExtra(EXTRA_PORT, activePort)
+            .coerceIn(LocalApiServerConfig.MIN_PORT, LocalApiServerConfig.MAX_PORT)
+        val rawKey = intent.getStringExtra(EXTRA_API_KEY) ?: ""
+        val cfg = LocalApiServerConfig(
+            enabled = enabled,
+            lanAccessEnabled = lanAccess,
+            port = port,
+            bearerToken = rawKey,
+        )
+        val err = LocalApiServerConfig.validateForStart(cfg)
+        if (err != null) {
+            broadcastState(
+                running = HarmonyNative.safeIsRunning() || attachedExternal,
+                attached = attachedExternal,
+                error = err,
+            )
+            return
+        }
+        val newBindHost = cfg.effectiveBindHost
+        val newPort = cfg.safePort
+        val newApiKey = cfg.effectiveServiceApiKey
+        val changed = enabled != activeLocalApiEnabled ||
+            newBindHost != activeBindHost ||
+            newPort != activePort ||
+            newApiKey != activeApiKey
+
+        activeLocalApiEnabled = enabled
+        activeBindHost = newBindHost
+        activePort = newPort
+        activeApiKey = newApiKey
+        val updatedStart = lastStartConfig?.copy(
+            bindHost = newBindHost,
+            port = newPort,
+            apiKey = newApiKey,
+            localApiServerEnabled = enabled,
+        )
+        if (updatedStart != null) {
+            lastStartConfig = updatedStart
+        }
+
+        val running = HarmonyNative.safeIsRunning() || attachedExternal
+        syncPowerLocks(
+            busy = if (running) HarmonyNative.safeIsBusy() else false,
+            lanMode = newBindHost != "127.0.0.1",
+            engineRunning = running,
+        )
+        if (!changed || !HarmonyNative.safeIsRunning() || attachedExternal || imageHandoffInProgress || updatedStart == null) {
+            val lanWarn = LocalApiServerConfig.formatLanNotificationWarning(
+                bindHost = newBindHost,
+                lanIpv4 = ApiHubConfig.discoverLocalLanIpv4(),
+                port = newPort,
+            )
+            if (running) {
+                updateNotificationIfChanged(
+                    title = "$activeModelLabel • Reconfigured",
+                    text = if (lanWarn != null) "⚠ $lanWarn" else "$newBindHost:$newPort/v1",
+                )
+            }
+            return
+        }
+
+        val prevStartJob = startJob
+        monitorJob?.cancel()
+        startJob = scope.launch {
+            prevStartJob?.cancelAndJoin()
+            recordProcessBreadcrumb("phase=RECONFIG_API;host=$newBindHost;port=$newPort")
+            updateNotificationIfChanged(
+                title = "$activeModelLabel • Reconfiguring API…",
+                text = "Rebinding $newBindHost:$newPort/v1…",
+            )
+            broadcastState(running = false, loadStage = "Rebinding local API ($newBindHost:$newPort)…")
+            HarmonyNative.safeStopServer()
+            runEngineStartup(updatedStart)
+        }
     }
 
     private fun runIsolatedFastRpcProbe() {
@@ -255,149 +350,154 @@ class HarmonyEngineService : Service() {
     }
 
     private fun launchEngine(cfg: StartConfig) {
-        startJob?.cancel()
+        val prevStartJob = startJob
         startJob = scope.launch {
-            // 1. Validate LAN security invariant
-            val bindErr = HarmonyPreferences.validateBindConfig(cfg.bindHost, cfg.apiKey)
-            if (bindErr != null) {
-                failAndStop("Harmony Engine Blocked", bindErr)
-                return@launch
-            }
+            prevStartJob?.cancelAndJoin()
+            runEngineStartup(cfg)
+        }
+    }
 
-            // 2. 400 ms health probe: attach cleanly if Termux / adb shell server is already live
-            val externalHealth = probeLoopbackHealth(cfg.port)
-            if (externalHealth != null && !HarmonyNative.safeIsRunning()) {
-                attachedExternal = true
-                activeModelLabel = externalHealth.modelProfile.ifBlank { "External Daemon" }
-                recordProcessBreadcrumb("phase=ATTACHED_EXTERNAL;port=${cfg.port}")
-                updateNotificationIfChanged(
-                    title = "Harmony Attached (External) • $activeModelLabel",
-                    text = "127.0.0.1:${cfg.port}/v1 • MemAvail ${externalHealth.memAvailMb.toInt()} MiB",
-                )
-                broadcastState(running = true, attached = true, loadStage = "4/4 Ready (External)")
-                startMonitorLoop()
-                requestTileRefresh()
-                return@launch
-            }
+    private suspend fun runEngineStartup(cfg: StartConfig) {
+        // 1. Validate LAN security invariant
+        val bindErr = HarmonyPreferences.validateBindConfig(cfg.bindHost, cfg.apiKey)
+        if (bindErr != null) {
+            failAndStop("Harmony Engine Blocked", bindErr)
+            return
+        }
 
-            // 3. Stage 1/4: Extract matching Hexagon DSP skeleton atomically (0644)
-            recordProcessBreadcrumb("phase=EXTRACT_SKEL")
-            broadcastState(running = false, loadStage = "1/4 Extracting Hexagon NPU…")
-            val skel = DspSkelExtractor.extractIfNeeded(this@HarmonyEngineService)
-
-            // 4. Verify required model & tokenizer files exist
-            val modelFile = File(cfg.modelPath)
-            val tokFile = File(cfg.tokenizerPath)
-            if (!modelFile.isFile || modelFile.length() <= 0L) {
-                val msg = "Model file missing. Download Qwen4 in Welcome or Models tab first."
-                failAndStop("Harmony Engine Idle", msg)
-                return@launch
-            }
-            if (!tokFile.isFile || tokFile.length() <= 0L) {
-                val msg = "Tokenizer (tokenizer.q4t) missing. Download it in the Models tab."
-                failAndStop("Harmony Engine Idle", msg)
-                return@launch
-            }
-
-            // 5. Stage 2/4: Physical MemTotal + MemAvailable preflight (immune to OEM virtual RAM;
-            // automatically enables 8 GB elastic tier cap <= 3.0 GiB without any extra user buttons!)
-            recordProcessBreadcrumb("phase=PREFLIGHT")
-            broadcastState(running = false, loadStage = "2/4 Mapping DMA-BUF…")
-            serviceMemoryPressureController.advanceEpoch()
-            val memInfo = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
-            val preflight = MemoryGuard.evaluatePreflight(
-                memAvailMb = memInfo.memAvailMb,
-                modelBytes = modelFile.length(),
-                requestedBudgetMb = cfg.ramBudgetMb,
-                memTotalMb = memInfo.memTotalMb,
-                swapTotalMb = memInfo.swapTotalMb,
-                allow8GbElasticMode = true,
-            )
-            if (!preflight.allowed) {
-                failAndStop("Harmony RAM Guard", preflight.reason)
-                return@launch
-            }
-            val effectiveMaxContext = if (
-                DeviceMemoryTierPolicy.classifyRamTier(memInfo.memTotalMb) == DeviceRamTier.TIER_8GB
-            ) {
-                cfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
-            } else {
-                cfg.maxContext
-            }
-
-            // 6. Stage 3/4: Start native C11 Hexagon / ARM64 engine & loopback HTTP server
-            val dspDir = if (!cfg.forceCpuFallback && skel.skelPresent) skel.dspDirPath else ""
-            recordProcessBreadcrumb("phase=LOAD_WEIGHTS;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
+        // 2. 400 ms health probe: attach cleanly if Termux / adb shell server is already live
+        val externalHealth = probeLoopbackHealth(cfg.port)
+        if (externalHealth != null && !HarmonyNative.safeIsRunning()) {
+            attachedExternal = true
+            activeModelLabel = externalHealth.modelProfile.ifBlank { "External Daemon" }
+            recordProcessBreadcrumb("phase=ATTACHED_EXTERNAL;port=${cfg.port}")
             updateNotificationIfChanged(
-                title = "Loading $activeModelLabel…",
-                text = "3/4 Loading Qwen4 weights… (${preflight.recommendedRamBudgetMb} MiB budget)",
-                progress = AgentNotificationProgress(currentStep = 3, totalSteps = 4, stageLabel = "Loading weights"),
+                title = "Harmony Attached (External) • $activeModelLabel",
+                text = "127.0.0.1:${cfg.port}/v1 • MemAvail ${externalHealth.memAvailMb.toInt()} MiB",
             )
-            broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
-
-            attachedExternal = false
-            // Android 16 FGS-only Q4PC maintenance: migrate legacy cacheDir/q4state -> noBackupFilesDir/q4pc_v2,
-            // sweep orphan *.tmp & >14d TTL entries, and enforce StatFs backpressure before engine startup.
-            runCatching { Q4pcCacheManager.migrateAndCleanLegacyCaches(noBackupFilesDir, cacheDir) }
-            val (availBytes, totalBytes) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
-            var effectiveCfg = cfg
-            if (cfg.stateCacheEnabled && cfg.stateCacheDir.isNotBlank()) {
-                val stateDirFile = File(cfg.stateCacheDir)
-                val maint = runCatching {
-                    Q4pcCacheManager.maintainCacheDir(
-                        q4pcDir = stateDirFile,
-                        availableBytes = availBytes,
-                        totalStorageBytes = totalBytes,
-                    )
-                }.getOrNull()
-                if (maint?.pauseDiskWrites == true) {
-                    effectiveCfg = cfg.copy(stateCacheEnabled = false, stateCacheDir = "")
-                } else {
-                    runCatching { stateDirFile.mkdirs() }
-                    val effectiveMaxMb = maint?.let { (it.effectiveCapBytes / (1024L * 1024L)).toInt() }
-                        ?.takeIf { it > 0 } ?: cfg.stateCacheMaxMb
-                    effectiveCfg = cfg.copy(stateCacheMaxMb = minOf(cfg.stateCacheMaxMb, effectiveMaxMb))
-                }
-            }
-            // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
-            applyV11Environment(effectiveCfg, memInfo.memTotalMb)
-            val rc = HarmonyNative.safeStartServer(
-                modelPath = modelFile.absolutePath,
-                engramPath = cfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-                tokenizerPath = tokFile.absolutePath,
-                dflash2Path = cfg.dflash2Path.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-                visionPath = cfg.visionPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-                dspLibDir = dspDir,
-                bindHost = cfg.bindHost,
-                port = cfg.port,
-                apiKey = cfg.apiKey,
-                maxContext = effectiveMaxContext,
-                ramBudgetMb = preflight.recommendedRamBudgetMb,
-                enableShortlist = if (cfg.enableShortlist) 1 else 0,
-                moeTier2Mode = cfg.moeTier2Mode,
-            )
-
-            if (rc != 0) {
-                val nativeErr = HarmonyNative.nativeLoadError
-                val msg = if (!nativeErr.isNullOrBlank()) {
-                    "Native engine unavailable ($nativeErr)"
-                } else {
-                    "Engine failed to start (rc=$rc)"
-                }
-                failAndStop("Harmony Engine Error", msg)
-                return@launch
-            }
-
-            recordProcessBreadcrumb("phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            if (pm != null) {
-                HarmonyNative.safeSetThermalStatus(pm.currentThermalStatus)
-            }
-
-            broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
+            broadcastState(running = true, attached = true, loadStage = "4/4 Ready (External)")
             startMonitorLoop()
             requestTileRefresh()
+            return
         }
+
+        // 3. Stage 1/4: Extract matching Hexagon DSP skeleton atomically (0644)
+        recordProcessBreadcrumb("phase=EXTRACT_SKEL")
+        broadcastState(running = false, loadStage = "1/4 Extracting Hexagon NPU…")
+        val skel = DspSkelExtractor.extractIfNeeded(this@HarmonyEngineService)
+
+        // 4. Verify required model & tokenizer files exist
+        val modelFile = File(cfg.modelPath)
+        val tokFile = File(cfg.tokenizerPath)
+        if (!modelFile.isFile || modelFile.length() <= 0L) {
+            val msg = "Model file missing. Download Qwen4 in Welcome or Models tab first."
+            failAndStop("Harmony Engine Idle", msg)
+            return
+        }
+        if (!tokFile.isFile || tokFile.length() <= 0L) {
+            val msg = "Tokenizer (tokenizer.q4t) missing. Download it in the Models tab."
+            failAndStop("Harmony Engine Idle", msg)
+            return
+        }
+
+        // 5. Stage 2/4: Physical MemTotal + MemAvailable preflight (immune to OEM virtual RAM;
+        // automatically enables 8 GB elastic tier cap <= 3.0 GiB without any extra user buttons!)
+        recordProcessBreadcrumb("phase=PREFLIGHT")
+        broadcastState(running = false, loadStage = "2/4 Mapping DMA-BUF…")
+        serviceMemoryPressureController.advanceEpoch()
+        val memInfo = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
+        val preflight = MemoryGuard.evaluatePreflight(
+            memAvailMb = memInfo.memAvailMb,
+            modelBytes = modelFile.length(),
+            requestedBudgetMb = cfg.ramBudgetMb,
+            memTotalMb = memInfo.memTotalMb,
+            swapTotalMb = memInfo.swapTotalMb,
+            allow8GbElasticMode = true,
+        )
+        if (!preflight.allowed) {
+            failAndStop("Harmony RAM Guard", preflight.reason)
+            return
+        }
+        val effectiveMaxContext = if (
+            DeviceMemoryTierPolicy.classifyRamTier(memInfo.memTotalMb) == DeviceRamTier.TIER_8GB
+        ) {
+            cfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
+        } else {
+            cfg.maxContext
+        }
+
+        // 6. Stage 3/4: Start native C11 Hexagon / ARM64 engine & loopback HTTP server
+        val dspDir = if (!cfg.forceCpuFallback && skel.skelPresent) skel.dspDirPath else ""
+        recordProcessBreadcrumb("phase=LOAD_WEIGHTS;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
+        updateNotificationIfChanged(
+            title = "Loading $activeModelLabel…",
+            text = "3/4 Loading Qwen4 weights… (${preflight.recommendedRamBudgetMb} MiB budget)",
+            progress = AgentNotificationProgress(currentStep = 3, totalSteps = 4, stageLabel = "Loading weights"),
+        )
+        broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
+
+        attachedExternal = false
+        // Android 16 FGS-only Q4PC maintenance: migrate legacy cacheDir/q4state -> noBackupFilesDir/q4pc_v2,
+        // sweep orphan *.tmp & >14d TTL entries, and enforce StatFs backpressure before engine startup.
+        runCatching { Q4pcCacheManager.migrateAndCleanLegacyCaches(noBackupFilesDir, cacheDir) }
+        val (availBytes, totalBytes) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
+        var effectiveCfg = cfg
+        if (cfg.stateCacheEnabled && cfg.stateCacheDir.isNotBlank()) {
+            val stateDirFile = File(cfg.stateCacheDir)
+            val maint = runCatching {
+                Q4pcCacheManager.maintainCacheDir(
+                    q4pcDir = stateDirFile,
+                    availableBytes = availBytes,
+                    totalStorageBytes = totalBytes,
+                )
+            }.getOrNull()
+            if (maint?.pauseDiskWrites == true) {
+                effectiveCfg = cfg.copy(stateCacheEnabled = false, stateCacheDir = "")
+            } else {
+                runCatching { stateDirFile.mkdirs() }
+                val effectiveMaxMb = maint?.let { (it.effectiveCapBytes / (1024L * 1024L)).toInt() }
+                    ?.takeIf { it > 0 } ?: cfg.stateCacheMaxMb
+                effectiveCfg = cfg.copy(stateCacheMaxMb = minOf(cfg.stateCacheMaxMb, effectiveMaxMb))
+            }
+        }
+        // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
+        applyV11Environment(effectiveCfg, memInfo.memTotalMb)
+        val rc = HarmonyNative.safeStartServer(
+            modelPath = modelFile.absolutePath,
+            engramPath = cfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
+            tokenizerPath = tokFile.absolutePath,
+            dflash2Path = cfg.dflash2Path.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
+            visionPath = cfg.visionPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
+            dspLibDir = dspDir,
+            bindHost = cfg.bindHost,
+            port = cfg.port,
+            apiKey = cfg.apiKey,
+            maxContext = effectiveMaxContext,
+            ramBudgetMb = preflight.recommendedRamBudgetMb,
+            enableShortlist = if (cfg.enableShortlist) 1 else 0,
+            moeTier2Mode = cfg.moeTier2Mode,
+        )
+
+        if (rc != 0) {
+            val nativeErr = HarmonyNative.nativeLoadError
+            val msg = if (!nativeErr.isNullOrBlank()) {
+                "Native engine unavailable ($nativeErr)"
+            } else {
+                "Engine failed to start (rc=$rc)"
+            }
+            failAndStop("Harmony Engine Error", msg)
+            return
+        }
+
+        recordProcessBreadcrumb("phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null) {
+            HarmonyNative.safeSetThermalStatus(pm.currentThermalStatus)
+        }
+
+        broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
+        startMonitorLoop()
+        requestTileRefresh()
     }
 
     private fun failAndStop(title: String, message: String) {
@@ -486,9 +586,23 @@ class HarmonyEngineService : Service() {
                     }
                     val label = tel.modelProfile.ifBlank { activeModelLabel }
                     val keepTag = if (keepLoaded) " • Pinned" else ""
+                    val lanWarning = if (activeBindHost != "127.0.0.1") {
+                        LocalApiServerConfig.formatLanNotificationWarning(
+                            bindHost = activeBindHost,
+                            lanIpv4 = ApiHubConfig.discoverLocalLanIpv4(),
+                            port = activePort,
+                        )
+                    } else {
+                        null
+                    }
+                    val notifText = if (lanWarning != null) {
+                        "⚠ $lanWarning • MemAvail $memMb MiB$keepTag"
+                    } else {
+                        "$activeBindHost:$activePort/v1 • MemAvail $memMb MiB$keepTag"
+                    }
                     updateNotificationIfChanged(
                         title = "$label • ${tel.backend}$tpsSuffix",
-                        text = "$activeBindHost:$activePort/v1 • MemAvail $memMb MiB$keepTag",
+                        text = notifText,
                     )
                 }
 
@@ -1244,6 +1358,7 @@ class HarmonyEngineService : Service() {
         val stateCacheMaxMb: Int = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
         val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
         val twoPassKSuper: Int = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
+        val localApiServerEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -1313,6 +1428,10 @@ class HarmonyEngineService : Service() {
                         intent?.getIntExtra(EXTRA_TWO_PASS_K_SUPER, HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
                             ?: HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
                     ),
+                    localApiServerEnabled = intent?.getBooleanExtra(
+                        EXTRA_LOCAL_API_ENABLED,
+                        HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
+                    ) ?: HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
                 )
             }
         }
@@ -1336,12 +1455,25 @@ class HarmonyEngineService : Service() {
         const val ACTION_CANCEL_EPHEMERAL_STAGE = "com.harmony.qwen4.action.CANCEL_EPHEMERAL_STAGE"
         const val ACTION_SET_API_HUB_KEEP_AWAKE = "com.harmony.qwen4.action.SET_API_HUB_KEEP_AWAKE"
         const val EXTRA_API_HUB_KEEP_AWAKE = "extra_api_hub_keep_awake"
+        const val ACTION_RECONFIGURE_LOCAL_API = "com.harmony.qwen4.action.RECONFIGURE_LOCAL_API"
+        const val EXTRA_LOCAL_API_ENABLED = "extra_local_api_enabled"
+        const val EXTRA_LOCAL_API_LAN_ACCESS = "extra_local_api_lan_access"
         const val ACTION_ENGINE_STATE_BROADCAST = "com.harmony.qwen4.action.ENGINE_STATE"
 
         fun buildSetApiHubKeepAwakeIntent(context: Context, enabled: Boolean): Intent =
             Intent(context, HarmonyEngineService::class.java).apply {
                 action = ACTION_SET_API_HUB_KEEP_AWAKE
                 putExtra(EXTRA_API_HUB_KEEP_AWAKE, enabled)
+            }
+
+        fun buildReconfigureLocalApiIntent(context: Context, cfg: LocalApiServerConfig): Intent =
+            Intent(context, HarmonyEngineService::class.java).apply {
+                action = ACTION_RECONFIGURE_LOCAL_API
+                putExtra(EXTRA_LOCAL_API_ENABLED, cfg.enabled)
+                putExtra(EXTRA_LOCAL_API_LAN_ACCESS, cfg.lanAccessEnabled)
+                putExtra(EXTRA_BIND_HOST, cfg.effectiveBindHost)
+                putExtra(EXTRA_PORT, cfg.safePort)
+                putExtra(EXTRA_API_KEY, cfg.effectiveServiceApiKey)
             }
         const val ACTION_PROBE_RESULT_BROADCAST = "com.harmony.qwen4.action.PROBE_RESULT"
         const val ACTION_IMAGE_GEN_PROGRESS_BROADCAST = "com.harmony.qwen4.action.IMAGE_GEN_PROGRESS"
@@ -1577,6 +1709,7 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_STATE_CACHE_MAX_MB, cfg.stateCacheMaxMb)
                 putExtra(EXTRA_TWO_PASS_PREFILL_ENABLED, cfg.twoPassPrefillEnabled)
                 putExtra(EXTRA_TWO_PASS_K_SUPER, cfg.twoPassKSuper)
+                putExtra(EXTRA_LOCAL_API_ENABLED, cfg.localApiServerEnabled)
             }
         }
 

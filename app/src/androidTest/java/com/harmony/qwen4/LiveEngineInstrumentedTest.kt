@@ -61,6 +61,11 @@ class LiveEngineInstrumentedTest {
                 "path=${skel.skelFilePath} sha256=${skel.sha256} err=${skel.error}",
         )
 
+        Assume.assumeTrue(
+            "Skipping DSP skeleton extraction on non-Qualcomm host (tier=${skel.socProfile.tier.wire}, soc=${skel.socProfile.detectedSoc})",
+            skel.socProfile.tier != DspSkelExtractor.SupportTier.UNSUPPORTED,
+        )
+
         val skelFile = File(skel.skelFilePath)
         assertTrue("Expected DSP skel present (${skel.error})", skel.skelPresent)
         assertTrue("Extracted DSP skel file missing: ${skelFile.absolutePath}", skelFile.isFile)

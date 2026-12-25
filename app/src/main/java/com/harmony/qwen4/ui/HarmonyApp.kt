@@ -729,13 +729,15 @@ fun FirstTimeModelSetupContent(
                 .fillMaxWidth()
                 .semantics { heading() },
         )
-        Text(
-            text = strings.onboardingSubtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        if (!(isInsufficientRam && !isDownloading)) {
+            Text(
+                text = strings.onboardingSubtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
 
         // Pre-download hardware compatibility notice (zero friction on TIER1_READY!)
         if (isInsufficientRam && !isDownloading) {

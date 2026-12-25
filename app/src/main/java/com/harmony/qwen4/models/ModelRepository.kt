@@ -864,6 +864,12 @@ class ModelRepository(private val context: Context) {
         val effStateEnabled = cacheBudget.effectiveEnabled
         val effStateDir = if (effStateEnabled) stateCacheDir.absolutePath else ""
         val effStateMaxMb = if (effStateEnabled) cacheBudget.maxMb else HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB
+        val localApiCfg = com.harmony.qwen4.data.LocalApiServerConfig(
+            enabled = prefs.localApiServerEnabled,
+            lanAccessEnabled = prefs.localApiLanAccess,
+            port = prefs.port,
+            bearerToken = prefs.apiKey,
+        )
         val activeCustom = loadActiveCustomProfile(prefs)
         if (activeCustom != null) {
             val resolved = CustomModelProfile.resolveCustomStartPaths(
@@ -878,9 +884,10 @@ class ModelRepository(private val context: Context) {
                 tokenizerPath = resolved.tokenizerPath,
                 dflash2Path = resolved.drafterPath,
                 visionPath = resolved.visionPath,
-                bindHost = prefs.bindHost,
-                port = prefs.port,
-                apiKey = prefs.apiKey,
+                bindHost = localApiCfg.effectiveBindHost,
+                port = localApiCfg.safePort,
+                apiKey = localApiCfg.effectiveServiceApiKey,
+                localApiServerEnabled = localApiCfg.enabled,
                 maxContext = prefs.maxContext,
                 ramBudgetMb = prefs.ramBudgetMb,
                 enableShortlist = prefs.enableShortlist,
@@ -916,9 +923,10 @@ class ModelRepository(private val context: Context) {
             tokenizerPath = paired.tokenizer?.file?.absolutePath ?: File(modelsDir, "tokenizer.q4t").absolutePath,
             dflash2Path = paired.dflash2?.file?.absolutePath ?: "",
             visionPath = paired.vision?.file?.absolutePath ?: "",
-            bindHost = prefs.bindHost,
-            port = prefs.port,
-            apiKey = prefs.apiKey,
+            bindHost = localApiCfg.effectiveBindHost,
+            port = localApiCfg.safePort,
+            apiKey = localApiCfg.effectiveServiceApiKey,
+            localApiServerEnabled = localApiCfg.enabled,
             maxContext = prefs.maxContext,
             ramBudgetMb = prefs.ramBudgetMb,
             enableShortlist = prefs.enableShortlist,
