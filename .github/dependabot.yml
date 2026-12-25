@@ -9,15 +9,24 @@ updates:
     commit-message:
       prefix: "build(deps)"
     ignore:
-      # AGP 9.x requires Gradle >= 9.6.0 (project wrapper is Gradle 8.9)
+      # AGP 9.x removes org.jetbrains.kotlin.android and requires Gradle 9.x (project uses AGP 8.13.2 / Gradle 8.14.9)
       - dependency-name: "com.android.application"
         versions: [">= 9.0.0"]
-      # OkHttp 5.x requires compileSdk >= 37 (app targets android-36 on AGP 8.7.3)
+      # Kotlin 2.4+ requires R8 >= 9.1.29 / AGP 9.1+ (project uses AGP 8.13.2)
+      - dependency-name: "org.jetbrains.kotlin.*"
+        versions: [">= 2.4.0"]
+      # Compose BOM >= 2026.08.00 requires compileSdk 37 and AGP >= 9.1.0 (app targets compileSdk 36)
+      - dependency-name: "androidx.compose:compose-bom"
+        versions: [">= 2026.08.00"]
+      # Core KTX >= 1.19.0 requires compileSdk 37 and AGP >= 9.1.0
+      - dependency-name: "androidx.core:core-ktx"
+        versions: [">= 1.19.0"]
+      # Lifecycle Compose >= 2.11.0 requires compileSdk 37 and AGP >= 9.1.0
+      - dependency-name: "androidx.lifecycle:lifecycle-*"
+        versions: [">= 2.11.0"]
+      # OkHttp 5.x splits JVM/Android artifacts and 5.5+ requires compileSdk 37 (app targets compileSdk 36)
       - dependency-name: "com.squareup.okhttp3:*"
         versions: [">= 5.0.0"]
-      # Coroutines >= 1.10.x are compiled with Kotlin 2.1/2.2 metadata (project uses Kotlin 2.0.21)
-      - dependency-name: "org.jetbrains.kotlinx:kotlinx-coroutines-*"
-        versions: [">= 1.10.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

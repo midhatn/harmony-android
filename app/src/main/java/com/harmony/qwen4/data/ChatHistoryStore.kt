@@ -247,7 +247,7 @@ class ChatHistoryStore(context: Context) :
                 prompt_tokens = excluded.prompt_tokens,
                 completion_tokens = excluded.completion_tokens
             """.trimIndent(),
-            arrayOf(id, title, createdAtMs, updatedAtMs, modelProfile, promptTokens, completionTokens),
+            arrayOf<Any>(id, title, createdAtMs, updatedAtMs, modelProfile, promptTokens, completionTokens),
         )
     }
 
@@ -344,7 +344,7 @@ class ChatHistoryStore(context: Context) :
                 runCatching {
                     db.execSQL(
                         "DELETE FROM messages_fts WHERE msg_id IN (SELECT id FROM messages WHERE conv_id = ? AND seq >= ?)",
-                        arrayOf(convId, fromSeq),
+                        arrayOf<Any>(convId, fromSeq),
                     )
                 }.onFailure { ftsReady = false }
             }
@@ -997,7 +997,7 @@ class ChatHistoryStore(context: Context) :
             for (id in ids) {
                 db.execSQL(
                     "UPDATE memories SET use_count = use_count + 1, last_used_at = ? WHERE id = ? AND active = 1",
-                    arrayOf(nowMs, id),
+                    arrayOf<Any>(nowMs, id),
                 )
             }
             db.setTransactionSuccessful()
