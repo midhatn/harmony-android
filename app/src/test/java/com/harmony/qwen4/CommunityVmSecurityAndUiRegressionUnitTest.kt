@@ -274,8 +274,12 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
     @Test
     fun taskCapabilityEnvelopeRejectsOctalHexShorthandIpv4AndNonCanonicalIpv6() {
         assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("0177.0.0.1"))
+        assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("0177.0.0.09"))
         assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("012.0.0.1"))
         assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("0x7f.0.0.1"))
+        assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("0x7f.0.0.08"))
+        assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("0x7f.09"))
+        assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("00127.0.0.08"))
         assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("127.1"))
         assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("2130706433"))
         assertTrue(TaskCapabilityEnvelope.isPrivateOrLoopbackHost("100.64.0.1"))
@@ -302,6 +306,10 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
             AndroidSandboxedWebViewDriver.parseActionFailureReason("\"{\\\"ok\\\":false,\\\"reason\\\":\\\"element_not_found\\\"}\""),
         )
         assertNull(AndroidSandboxedWebViewDriver.parseActionFailureReason("""{"ok":true}"""))
+        assertEquals(
+            "action_rejected",
+            AndroidSandboxedWebViewDriver.parseActionFailureReason("""{"ok":false,"reason":null}"""),
+        )
 
         val html = StudioWebViewSandbox.buildSafeStandalonePreviewHtml(
             WebUiProjectBundle(
@@ -661,6 +669,18 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
                 telemetryErrorMsg = "W2 lm_head mismatch",
             ),
         )
+
+        // [Round-2 P0] Rapid Stop -> Start must join in-flight process-level native stop before starting
+        val stopCompleted = AtomicBoolean(false)
+        val stopStarted = CountDownLatch(1)
+        HarmonyEngineService.dispatchProcessNativeStopAsync {
+            stopStarted.countDown()
+            Thread.sleep(60L)
+            stopCompleted.set(true)
+        }
+        assertTrue(stopStarted.await(1, TimeUnit.SECONDS))
+        HarmonyEngineService.awaitInFlightNativeStop(timeoutMs = 2_000L)
+        assertTrue("awaitInFlightNativeStop must block until teardown finishes", stopCompleted.get())
     }
 
     @Test
@@ -740,6 +760,16 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
         )
         assertTrue(xml.contains("<tool_call>"))
         assertTrue(xml.contains("office_read"))
+
+        // [Round-2 P0/P1] Cross-chat finalization & MCP first-start reconfigure guards
+        assertTrue(HarmonyViewModel.shouldFinalizeTurnIntoCurrentChat("conv1", "conv1", 5L, 5L))
+        assertFalse(HarmonyViewModel.shouldFinalizeTurnIntoCurrentChat("conv2", "conv1", 6L, 5L))
+        assertFalse(HarmonyViewModel.shouldFinalizeTurnIntoCurrentChat("", "conv1", 6L, 5L))
+        assertFalse(HarmonyViewModel.shouldFinalizeTurnIntoCurrentChat("conv1", "conv1", 6L, 5L))
+        assertTrue(HarmonyViewModel.shouldClearGeneratingFlag(currentTurnId = 10L, turnId = 10L))
+        assertFalse(HarmonyViewModel.shouldClearGeneratingFlag(currentTurnId = 11L, turnId = 10L))
+        assertTrue(HarmonyViewModel.shouldAttemptMcpReconfigure(serverLazyInitialized = false, startOrRunning = true))
+        assertFalse(HarmonyViewModel.shouldAttemptMcpReconfigure(serverLazyInitialized = false, startOrRunning = false))
 
         assertTrue(formatDownloadEta(95L, isArabic = true).contains("متبقي"))
         assertTrue(formatDownloadEta(95L, isArabic = false).contains("1m 35s left"))

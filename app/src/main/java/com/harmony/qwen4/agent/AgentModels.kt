@@ -252,7 +252,7 @@ data class TaskCapabilityEnvelope(
         private val URL_RE = Regex("https?://[^\\s\"'<>\\])]+", RegexOption.IGNORE_CASE)
         private val HANDLE_RE = Regex("(?<![A-Za-z0-9._-])@([a-zA-Z][a-zA-Z0-9_-]{0,19})\\b")
         private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
-        private val NUMERIC_IPV4_LABEL_RE = Regex("^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\\d*)$")
+        private val NUMERIC_IPV4_LABEL_RE = Regex("^(?:0[xX][0-9a-fA-F]+|\\d+)$")
         private val INTEGER_HOST_RE = Regex("^\\d+$")
 
         /**

@@ -965,7 +965,8 @@ class AndroidSandboxedWebViewDriver(
             return if (obj.optBoolean("ok", true)) {
                 null
             } else {
-                obj.optString("reason", "").trim().ifBlank { "action_rejected" }
+                val reason = if (obj.isNull("reason")) "" else obj.optString("reason", "").trim()
+                reason.ifBlank { "action_rejected" }
             }
         }
     }

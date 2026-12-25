@@ -383,6 +383,10 @@ class HarmonyEngineService : Service() {
     private suspend fun runEngineStartup(cfg: StartConfig) {
         currentCoroutineContext().ensureActive()
         if (stopping.get()) return
+        // Serialize behind any in-flight native teardown from a prior Stop/onDestroy in the warm :engine process.
+        awaitInFlightNativeStop()
+        currentCoroutineContext().ensureActive()
+        if (stopping.get()) return
         // 1. Validate LAN security invariant
         val bindErr = HarmonyPreferences.validateBindConfig(cfg.bindHost, cfg.apiKey)
         if (bindErr != null) {
@@ -1270,12 +1274,8 @@ class HarmonyEngineService : Service() {
 
     private fun dispatchNativeStopAsync() {
         if (!nativeStopDispatched.compareAndSet(false, true)) return
-        Thread(
-            { runCatching { HarmonyNative.safeStopServer() } },
-            "harmony-eng-stop",
-        ).apply {
-            isDaemon = true
-            start()
+        dispatchProcessNativeStopAsync {
+            runCatching { HarmonyNative.safeStopServer() }
         }
     }
 
@@ -1768,6 +1768,46 @@ class HarmonyEngineService : Service() {
                 ENV_V8_NOISE_GATE to if (cfg.v8NoiseGateEnabled) "1" else "0",
                 ENV_NOTES_DB to cleanNotesDbPath,
             )
+        }
+
+        private val inFlightNativeStopThread = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
+
+        /**
+         * Tracks process-wide asynchronous native `safeStopServer()` teardown across Service
+         * destroy/recreate in the warm `:engine` process so a subsequent start joins teardown
+         * before probing or calling `safeStartServer()`.
+         */
+        internal fun dispatchProcessNativeStopAsync(
+            stopAction: () -> Unit,
+        ): Thread {
+            val priorRef = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
+            lateinit var threadRef: Thread
+            threadRef = Thread(
+                {
+                    try {
+                        priorRef.get()?.let { prior ->
+                            if (prior !== Thread.currentThread()) {
+                                runCatching { prior.join(10_000L) }
+                            }
+                        }
+                        runCatching { stopAction() }
+                    } finally {
+                        inFlightNativeStopThread.compareAndSet(threadRef, null)
+                    }
+                },
+                "harmony-eng-stop",
+            ).apply {
+                isDaemon = true
+            }
+            priorRef.set(inFlightNativeStopThread.getAndSet(threadRef))
+            threadRef.start()
+            return threadRef
+        }
+
+        internal fun awaitInFlightNativeStop(timeoutMs: Long = 10_000L) {
+            val t = inFlightNativeStopThread.get() ?: return
+            if (t === Thread.currentThread()) return
+            runCatching { t.join(timeoutMs.coerceAtLeast(1L)) }
         }
 
         /**

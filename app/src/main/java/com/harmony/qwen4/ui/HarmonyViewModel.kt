@@ -722,6 +722,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val pendingMcpElicitations = ArrayDeque<PendingMcpElicitationEntry>()
     private val mcpServerReconfigMutex = Mutex()
     private var mcpServerReconfigJob: Job? = null
+    private val mcpServerStartOrRunning = AtomicBoolean(false)
     private val engineStartOrRunning = AtomicBoolean(false)
     private val chatSessionEpoch = AtomicLong(0L)
     private var pendingSendPrepJob: Job? = null
@@ -7178,13 +7179,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         speechQueue.reset()
                     }
                 }
+                val sameActiveChat = shouldFinalizeTurnIntoCurrentChat(
+                    currentConvId = _ui.value.activeConversationId,
+                    turnConvId = convId,
+                    currentSessionEpoch = chatSessionEpoch.get(),
+                    turnSessionEpoch = launchEpoch,
+                )
+                val isCurrentTurn = shouldClearGeneratingFlag(
+                    currentTurnId = activeTurnId.get(),
+                    turnId = turnId,
+                )
                 val finalContentBlank = coalescer.currentContentString().isBlank()
-                if (activeTurnId.get() == turnId) {
+                if (isCurrentTurn) {
                     coalescer.finish(emitIfClean = true)
                 } else {
                     // Synchronously commit any buffered tokens before cancelling on abortGeneration()
                     // so Stop loses 0 ms of trailing text when staying on the same chat (#156 [PR153-4]).
-                    if (_ui.value.activeConversationId == convId && chatSessionEpoch.get() == launchEpoch) {
+                    if (sameActiveChat) {
                         val bufferedReasoning = coalescer.currentReasoningString()
                         val bufferedContent = coalescer.currentContentString()
                         val elapsedThink = thinkTracker.elapsedThinkingMs(SystemClock.elapsedRealtime())
@@ -7204,61 +7215,68 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                     coalescer.cancel()
                 }
-                completedPreparedAgentTurn?.let { prep ->
-                    val finalizedSteps = if (streamEncounteredError || finalContentBlank) {
-                        prep.finalSteps.mapIndexed { idx, step ->
-                            if (idx == prep.finalSteps.lastIndex && step.status == AgentStepStatus.DONE) {
-                                step.copy(status = AgentStepStatus.FAILED, detail = "Stream did not finish")
-                            } else {
-                                step
+                if (sameActiveChat) {
+                    completedPreparedAgentTurn?.let { prep ->
+                        val finalizedSteps = if (streamEncounteredError || finalContentBlank) {
+                            prep.finalSteps.mapIndexed { idx, step ->
+                                if (idx == prep.finalSteps.lastIndex && step.status == AgentStepStatus.DONE) {
+                                    step.copy(status = AgentStepStatus.FAILED, detail = "Stream did not finish")
+                                } else {
+                                    step
+                                }
+                            }
+                        } else {
+                            prep.finalSteps
+                        }
+                        updateAssistantMessage(assistantMsgId) { m ->
+                            m.copy(agentSteps = finalizedSteps)
+                        }
+                    }
+                }
+                val showVisionFreed = sameActiveChat && hadMedia && !_ui.value.telemetry.visionLoaded
+                if (isCurrentTurn || showVisionFreed) {
+                    _ui.update { cur ->
+                        cur.copy(
+                            isGenerating = if (isCurrentTurn) false else cur.isGenerating,
+                            visionFreedNotice = if (showVisionFreed) true else cur.visionFreedNotice,
+                        )
+                    }
+                }
+                if (sameActiveChat) {
+                    val curSnap = _ui.value
+                    val finalAssistant = curSnap.messages.firstOrNull { it.id == assistantMsgId }
+                    if (finalAssistant != null) {
+                        persistIncrementalTurn(
+                            convId = convId,
+                            title = convTitle,
+                            touchedMessages = listOf(finalAssistant),
+                            allLoadedMessages = curSnap.messages,
+                            isIncognitoOverride = isIncognitoTurn,
+                        )
+                        if (!isIncognitoTurn && !curSnap.isIncognito && finalAssistant.content.isNotBlank()) {
+                            viewModelScope.launch(Dispatchers.IO) {
+                                localLscSearch.append(
+                                    id = finalAssistant.id,
+                                    source = LscSourceKind.CHAT_TURN,
+                                    conversationId = convId,
+                                    text = finalAssistant.content,
+                                )
                             }
                         }
-                    } else {
-                        prep.finalSteps
+                    } else if (curSnap.messages.isNotEmpty()) {
+                        persistActiveConversation(
+                            convId = convId,
+                            title = convTitle,
+                            messages = curSnap.messages,
+                            isIncognitoOverride = isIncognitoTurn,
+                        )
                     }
-                    updateAssistantMessage(assistantMsgId) { m ->
-                        m.copy(agentSteps = finalizedSteps)
-                    }
-                }
-                val showVisionFreed = hadMedia && !_ui.value.telemetry.visionLoaded
-                _ui.update { cur ->
-                    cur.copy(
-                        isGenerating = false,
-                        visionFreedNotice = if (showVisionFreed) true else cur.visionFreedNotice,
-                    )
-                }
-                val finalAssistant = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
-                if (finalAssistant != null) {
-                    persistIncrementalTurn(
-                        convId = convId,
-                        title = convTitle,
-                        touchedMessages = listOf(finalAssistant),
-                        allLoadedMessages = _ui.value.messages,
-                        isIncognitoOverride = isIncognitoTurn,
-                    )
-                    if (!isIncognitoTurn && !_ui.value.isIncognito && finalAssistant.content.isNotBlank()) {
-                        viewModelScope.launch(Dispatchers.IO) {
-                            localLscSearch.append(
-                                id = finalAssistant.id,
-                                source = LscSourceKind.CHAT_TURN,
-                                conversationId = convId,
-                                text = finalAssistant.content,
-                            )
-                        }
-                    }
-                } else {
-                    persistActiveConversation(
-                        convId = convId,
-                        title = convTitle,
-                        messages = _ui.value.messages,
-                        isIncognitoOverride = isIncognitoTurn,
-                    )
                 }
                 val finalContent = coalescer.currentContentString()
-                if (!isIncognitoTurn && !uiForeground.value && finalContent.isNotBlank()) {
+                if (sameActiveChat && !isIncognitoTurn && !uiForeground.value && finalContent.isNotBlank()) {
                     postBackgroundReplyReadyNotification(convTitle, finalContent)
                 }
-                if (finalContent.isNotBlank() && !isIncognitoTurn && !_ui.value.isIncognito) {
+                if (sameActiveChat && finalContent.isNotBlank() && !isIncognitoTurn && !_ui.value.isIncognito) {
                     turnsSinceLastReflection++
                     scheduleTier2IdleReflection(
                         convId = convId,
@@ -9157,11 +9175,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
      * changes — preventing stale `0.0.0.0` sockets after LAN/Local API toggle (#165 [PR162-1]).
      */
     private fun reconfigureRunningMcpLocalServer() {
-        if (!mcpLocalServerLazy.isInitialized()) return
+        if (!shouldAttemptMcpReconfigure(
+                serverLazyInitialized = mcpLocalServerLazy.isInitialized(),
+                startOrRunning = mcpServerStartOrRunning.get(),
+            )
+        ) {
+            return
+        }
         mcpServerReconfigJob?.cancel()
         mcpServerReconfigJob = viewModelScope.launch(Dispatchers.IO) {
             mcpServerReconfigMutex.withLock {
-                if (!mcpLocalServer.isRunning) return@withLock
+                if (!mcpLocalServerLazy.isInitialized() || !mcpLocalServer.isRunning) return@withLock
                 val s = _ui.value
                 val bindHost = effectiveLocalBindHost(s)
                 val token = if (s.localApiServerEnabled && s.lanEnabled) {
@@ -9177,6 +9201,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         port = desiredPort,
                         requireValidLanToken = token,
                     )
+                    mcpServerStartOrRunning.set(true)
                     prefs.mcpServerPort = actualPort
                     _ui.update {
                         it.copy(
@@ -9189,6 +9214,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     throw ce
                 } catch (err: Throwable) {
                     runCatching { mcpLocalServer.stop() }
+                    mcpServerStartOrRunning.set(false)
                     prefs.mcpServerEnabled = false
                     _ui.update {
                         it.copy(
@@ -9760,11 +9786,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         running: Boolean,
         onResult: (Boolean, String) -> Unit = { _, _ -> },
     ) {
+        if (running) {
+            mcpServerStartOrRunning.set(true)
+        }
         mcpServerReconfigJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             awaitDeferredStartupHydration()
             mcpServerReconfigMutex.withLock {
                 if (!running) {
+                    mcpServerStartOrRunning.set(false)
                     if (mcpLocalServerLazy.isInitialized()) {
                         mcpLocalServer.stop()
                     }
@@ -9773,23 +9803,44 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     withContext(Dispatchers.Main) { onResult(true, "Local /mcp server stopped") }
                     return@withLock
                 }
-                val s = _ui.value
-                val bindHost = effectiveLocalBindHost(s)
-                if (!McpLocalHttpServer.isLoopbackBindHost(bindHost) && !ApiHubConfig.hasLocalNetworkPermission(appContext)) {
-                    _ui.update { it.copy(mcpLocalServerRunning = false) }
-                    withContext(Dispatchers.Main) {
-                        onResult(false, "Local Network permission required to bind /mcp on LAN.")
-                    }
-                    return@withLock
-                }
-                val token = if (s.localApiServerEnabled && s.lanEnabled) prefs.ensureApiKeyForLan() else effectiveLocalServiceApiKey(s)
-                val desiredPort = s.mcpLocalServerPort.takeIf { it != s.port } ?: (s.port + 1).coerceIn(1024, 65535)
                 try {
-                    val actualPort = mcpLocalServer.start(
+                    var s = _ui.value
+                    var bindHost = effectiveLocalBindHost(s)
+                    if (!McpLocalHttpServer.isLoopbackBindHost(bindHost) && !ApiHubConfig.hasLocalNetworkPermission(appContext)) {
+                        mcpServerStartOrRunning.set(false)
+                        _ui.update { it.copy(mcpLocalServerRunning = false) }
+                        withContext(Dispatchers.Main) {
+                            onResult(false, "Local Network permission required to bind /mcp on LAN.")
+                        }
+                        return@withLock
+                    }
+                    var token = if (s.localApiServerEnabled && s.lanEnabled) prefs.ensureApiKeyForLan() else effectiveLocalServiceApiKey(s)
+                    var desiredPort = s.mcpLocalServerPort.takeIf { it != s.port } ?: (s.port + 1).coerceIn(1024, 65535)
+                    var actualPort = mcpLocalServer.start(
                         bindHost = bindHost,
                         port = desiredPort,
                         requireValidLanToken = token,
                     )
+                    // Re-check latest bindHost/token/port in case user flipped LAN/Local API mid-start.
+                    val latest = _ui.value
+                    val latestBindHost = effectiveLocalBindHost(latest)
+                    val latestToken = if (latest.localApiServerEnabled && latest.lanEnabled) {
+                        prefs.ensureApiKeyForLan()
+                    } else {
+                        effectiveLocalServiceApiKey(latest)
+                    }
+                    val latestDesiredPort = latest.mcpLocalServerPort.takeIf { it != latest.port }
+                        ?: (latest.port + 1).coerceIn(1024, 65535)
+                    if (latestBindHost != bindHost || latestToken != token || latestDesiredPort != desiredPort) {
+                        bindHost = latestBindHost
+                        token = latestToken
+                        desiredPort = latestDesiredPort
+                        actualPort = mcpLocalServer.start(
+                            bindHost = bindHost,
+                            port = desiredPort,
+                            requireValidLanToken = token,
+                        )
+                    }
                     prefs.mcpServerEnabled = true
                     prefs.mcpServerPort = actualPort
                     _ui.update {
@@ -9803,6 +9854,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         onResult(true, "Local /mcp server listening on $bindHost:$actualPort/mcp")
                     }
                 } catch (t: Throwable) {
+                    mcpServerStartOrRunning.set(false)
+                    runCatching { if (mcpLocalServerLazy.isInitialized()) mcpLocalServer.stop() }
                     val msg = t.message ?: t.javaClass.simpleName
                     _ui.update { it.copy(mcpLocalServerRunning = false) }
                     withContext(Dispatchers.Main) { onResult(false, msg) }
@@ -11497,6 +11550,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     .put("arguments", call.arguments)
                 "<tool_call>\n$obj\n</tool_call>"
             }
+
+        internal fun shouldFinalizeTurnIntoCurrentChat(
+            currentConvId: String,
+            turnConvId: String,
+            currentSessionEpoch: Long,
+            turnSessionEpoch: Long,
+        ): Boolean = currentConvId == turnConvId && currentSessionEpoch == turnSessionEpoch
+
+        internal fun shouldClearGeneratingFlag(
+            currentTurnId: Long,
+            turnId: Long,
+        ): Boolean = currentTurnId == turnId
+
+        internal fun shouldAttemptMcpReconfigure(
+            serverLazyInitialized: Boolean,
+            startOrRunning: Boolean,
+        ): Boolean = serverLazyInitialized || startOrRunning
 
         internal fun hasConversationOfficeContext(messages: List<ChatMessage>): Boolean =
             messages.any { msg ->
