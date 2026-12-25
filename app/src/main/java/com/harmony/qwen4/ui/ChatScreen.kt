@@ -679,6 +679,35 @@ fun ChatScreen(
                 }
             }
 
+            if (state.siliconSanityBanner.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = state.siliconSanityBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        TextButton(onClick = { vm.dismissSiliconSanityBanner() }) {
+                            Text(strings.gotItLabel)
+                        }
+                    }
+                }
+            }
+
             // Gentle cold-start pill ONLY while actively warming up (never raw 1/4..4/4 spam!)
             val showWarmingPill = state.engineStatusBanner.isNotBlank() &&
                 state.engineStatusBanner != dismissedStatusBanner &&
@@ -1370,16 +1399,25 @@ fun ChatScreen(
 
     if (!adaptive.useSplitPreview) {
         state.activeArtifact?.let { artifact ->
-            LiveArtifactDialog(
-                artifact = artifact,
-                onDismiss = { vm.closeArtifact() },
-                onAskQwenToFix = { art, err ->
-                    stickToBottom = true
-                    vm.askQwenToFixArtifact(art, err)
-                },
-                isIncognito = state.isIncognito,
-                onToast = onToast,
-            )
+            val canvasBlock = remember(artifact) { LiveCanvasSandboxPolicy.fromWebArtifact(artifact) }
+            if (canvasBlock != null) {
+                LiveCanvasSheet(
+                    block = canvasBlock,
+                    onDismiss = { vm.closeArtifact() },
+                    onToast = onToast,
+                )
+            } else {
+                LiveArtifactDialog(
+                    artifact = artifact,
+                    onDismiss = { vm.closeArtifact() },
+                    onAskQwenToFix = { art, err ->
+                        stickToBottom = true
+                        vm.askQwenToFixArtifact(art, err)
+                    },
+                    isIncognito = state.isIncognito,
+                    onToast = onToast,
+                )
+            }
         }
     }
 

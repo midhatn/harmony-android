@@ -1104,8 +1104,8 @@ internal fun sanitizeManifestNotice(raw: String, isArabic: Boolean): String {
 }
 
 internal fun formatModelsStorageSummary(usedGb: Double, freeGb: Double, isArabic: Boolean): String {
-    val usedStr = isolateLtr(String.format(Locale.US, "%.1f GB", usedGb))
-    val freeStr = isolateLtr(String.format(Locale.US, "%.0f GB", freeGb))
+    val usedStr = isolateLtr(String.format(Locale.US, "%.1f\u00A0GB", usedGb))
+    val freeStr = isolateLtr(String.format(Locale.US, "%.0f\u00A0GB", freeGb))
     return if (isArabic) {
         "$usedStr مستخدم · $freeStr متاح"
     } else {

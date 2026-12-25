@@ -159,10 +159,10 @@ class V301UiRtlA11yUnitTest {
         assertFalse(ArabicStrings.imageGen.modelsImageStudioSectionTitle.contains("(مدمج)"))
         assertFalse(EnglishStrings.hwCpuSlowNoticeBody.contains("slowly on CPU"))
 
-        // #52, #75, #136: Storage formatting isolates LTR values in Arabic
+        // #52, #75, #136: Storage formatting isolates LTR values in Arabic with NBSP to prevent 200% wrap splits
         val arStorage = formatModelsStorageSummary(usedGb = 25.1, freeGb = 128.0, isArabic = true)
-        assertTrue(arStorage.contains("${BIDI_LRI}25.1 GB${BIDI_PDI}"))
-        assertTrue(arStorage.contains("${BIDI_LRI}128 GB${BIDI_PDI}"))
+        assertTrue(arStorage.contains("${BIDI_LRI}25.1\u00A0GB${BIDI_PDI}"))
+        assertTrue(arStorage.contains("${BIDI_LRI}128\u00A0GB${BIDI_PDI}"))
 
         val arOnboardStorage = formatOnboardingStorageLine(
             freeGib = 80.5,

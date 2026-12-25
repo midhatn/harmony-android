@@ -58,6 +58,7 @@ import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.StorageSummary
 import com.harmony.qwen4.ui.ApiIntegrationsScreen
 import com.harmony.qwen4.ui.ArabicStrings
+import com.harmony.qwen4.ui.isolateLtr
 import com.harmony.qwen4.ui.ChatMessage
 import com.harmony.qwen4.ui.ChatScreen
 import com.harmony.qwen4.ui.DeveloperOptionsScreen
@@ -421,7 +422,7 @@ class HarmonyUiInstrumentedTest {
 
         // Top bar accessibility descriptions
         composeRule.onNodeWithContentDescription(EnglishStrings.menuDesc).assertIsDisplayed()
-        composeRule.onNodeWithContentDescription(EnglishStrings.answerStyleTitle).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("${EnglishStrings.previewTag}, ${EnglishStrings.answerStyleTitle}").assertIsDisplayed()
         composeRule.onNodeWithContentDescription(EnglishStrings.tempChatToggleDesc).assertIsDisplayed()
         composeRule.onNodeWithContentDescription(EnglishStrings.newChatDesc).assertIsDisplayed()
 
@@ -530,7 +531,7 @@ class HarmonyUiInstrumentedTest {
             .performScrollTo()
             .assertIsDisplayed()
 
-        composeRule.onNodeWithContentDescription(EnglishStrings.answerStyleTitle).performClick()
+        composeRule.onNodeWithContentDescription("${EnglishStrings.previewTag}, ${EnglishStrings.answerStyleTitle}").performClick()
         composeRule.onNodeWithText(EnglishStrings.styleInstantTitle)
             .performScrollTo()
             .assertIsDisplayed()
@@ -590,7 +591,7 @@ class HarmonyUiInstrumentedTest {
             menuBounds.left > newChatBounds.right,
         )
 
-        composeRule.onNodeWithContentDescription(ArabicStrings.answerStyleTitle).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("${ArabicStrings.previewTag}, ${ArabicStrings.answerStyleTitle}").assertIsDisplayed()
         composeRule.onNodeWithContentDescription(ArabicStrings.tempChatToggleDesc).assertIsDisplayed()
         composeRule.onNodeWithText("مرحباً هارموني").assertIsDisplayed()
         composeRule.onNodeWithText("أهلاً بك! يعمل الذكاء الاصطناعي محلياً على جهازك.").assertIsDisplayed()
@@ -868,14 +869,14 @@ class HarmonyUiInstrumentedTest {
                 }
             }
 
-            composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (+16.1 GB)").assertIsDisplayed()
+            composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (${isolateLtr("+16.1 GB")})").assertIsDisplayed()
             composeRule.onNodeWithText(EnglishStrings.packImageSubtitle).assertIsDisplayed()
             composeRule.onNodeWithText("Recommended over Wi-Fi (~16.1 GB, SHA-256 verified)")
                 .assertIsDisplayed()
             composeRule.onNodeWithText(EnglishStrings.imageGen.ram12Vs16TransparencyNote)
                 .assertIsDisplayed()
 
-            composeRule.onNodeWithText("${EnglishStrings.packActionDownload} ${EnglishStrings.packImageTitle} (+16.1 GB)")
+            composeRule.onNodeWithText("${EnglishStrings.packActionDownload} ${EnglishStrings.packImageTitle} (${isolateLtr("+16.1 GB")})")
                 .performScrollTo()
                 .assertIsDisplayed()
                 .performClick()

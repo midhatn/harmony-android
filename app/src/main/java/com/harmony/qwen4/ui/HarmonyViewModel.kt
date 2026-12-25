@@ -75,6 +75,8 @@ import com.harmony.qwen4.data.ConversationMarkdownExport
 import com.harmony.qwen4.data.ConversationMarkdownExporter
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.DiagnosticReportBuilder
+import com.harmony.qwen4.data.DiagnosticsReportBuilder
+import com.harmony.qwen4.data.DiagnosticsSnapshot
 import com.harmony.qwen4.data.DocumentChunk
 import com.harmony.qwen4.data.DocumentChunker
 import com.harmony.qwen4.data.DocumentContextFit
@@ -120,8 +122,11 @@ import com.harmony.qwen4.data.SafPathSecurity
 import com.harmony.qwen4.data.AttachmentCacheKey
 import com.harmony.qwen4.data.PrewarmResult
 import com.harmony.qwen4.data.PrewarmedAttachmentPayload
+import com.harmony.qwen4.data.LocalApiServerConfig
 import com.harmony.qwen4.data.SafWorkspaceInfo
 import com.harmony.qwen4.data.SafWorkspaceStore
+import com.harmony.qwen4.data.SafeAndroidIntents
+import com.harmony.qwen4.data.SafeIntentResult
 import com.harmony.qwen4.data.SecureKeyVault
 import com.harmony.qwen4.data.SentenceSpeechQueue
 import com.harmony.qwen4.data.SerialAgentRunner
@@ -168,6 +173,9 @@ import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.MemoryPressureController
 import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.engine.PipelineBlackboard
+import com.harmony.qwen4.engine.SiliconSanityCheck
+import com.harmony.qwen4.engine.SiliconSanityResult
+import com.harmony.qwen4.engine.SiliconSanityStore
 import com.harmony.qwen4.engine.ThermalTelemetryCache
 import com.harmony.qwen4.engine.VoiceLeaseDecision
 import com.harmony.qwen4.engine.VoiceTurnPhase
@@ -490,10 +498,15 @@ data class HarmonyUiState(
     val importBanner: String? = null,
     val verifyBanner: String? = null,
     val port: Int = HarmonyPreferences.DEFAULT_PORT,
+    val localApiServerEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
     val lanEnabled: Boolean = false,
     val apiKey: String = "",
     val apiHubKeepAwake: Boolean = HarmonyPreferences.DEFAULT_API_HUB_KEEP_AWAKE,
     val localLanIpv4: String = "",
+    val siliconSanityResult: SiliconSanityResult? = null,
+    val siliconSanityRunning: Boolean = false,
+    val siliconSanityBanner: String = "",
+    val currentThermalStatus: Int = PowerManager.THERMAL_STATUS_NONE,
     val isImageHandoffActive: Boolean = false,
     val keepEngineLoaded: Boolean = false,
     val endpointMode: EndpointMode = EndpointMode.LOCAL_NPU,
@@ -853,6 +866,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 imageTransparentRgbaEnabled = prefs.imageTransparentRgbaEnabled,
                 contextMaxTokens = prefs.maxContext,
                 port = prefs.port,
+                localApiServerEnabled = prefs.localApiServerEnabled,
                 lanEnabled = prefs.lanEnabled,
                 // Deferred to Dispatchers.IO in hydrateDeferredStartupState() so AndroidKeyStore
                 // Binder IPCs and secondary SharedPreferences XML reads NEVER block Frame 1!
@@ -925,6 +939,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private var streamJob: Job? = null
     private var pollJob: Job? = null
     private var startupHydrationJob: Job? = null
+    private var siliconSanityJob: Job? = null
+    private val siliconSanityStore = SiliconSanityStore(appContext)
+    private val engineBuildId: String by lazy { SiliconSanityCheck.readEngineBuildId(appContext) }
+    @Volatile
+    private var autoSanityTriggeredThisSession: Boolean = false
     private val attachmentPrewarmer = SpeculativeAttachmentPrewarmer(
         scope = viewModelScope,
         ioDispatcher = Dispatchers.IO,
@@ -1653,6 +1672,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val loadedMcpServers = runCatching { mcpServerStore.loadServers() }.getOrDefault(emptyList())
             val loadedSafWorkspace = runCatching { safWorkspaceStore.loadWorkspace() }.getOrDefault(SafWorkspaceInfo())
             val loadedBatteryOpt = readBatteryOptIgnored()
+            val loadedSanity = runCatching { siliconSanityStore.load() }.getOrNull()
+            val loadedThermal = readCurrentThermalStatus()
+            val currentKey = currentSiliconFingerprintKey()
+            val sanityBanner = loadedSanity
+                ?.takeIf { it.fingerprintKey == currentKey }
+                ?.let { SiliconSanityCheck.failureBanner(it, resolveIsArabic(_ui.value.appLanguage)) }
+                .orEmpty()
             if (SideloadCuaController.isSupported) {
                 runCatching { SideloadCuaController.refreshDeveloperOptionsState(appContext) }
             }
@@ -1664,6 +1690,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     mcpServers = if (cur.mcpServers.isEmpty()) loadedMcpServers else cur.mcpServers,
                     safWorkspace = if (cur.safWorkspace.isConfigured) cur.safWorkspace else loadedSafWorkspace,
                     ignoringBatteryOpt = loadedBatteryOpt,
+                    siliconSanityResult = cur.siliconSanityResult ?: loadedSanity,
+                    siliconSanityBanner = cur.siliconSanityBanner.ifEmpty { sanityBanner },
+                    currentThermalStatus = loadedThermal,
                 )
             }
         }
@@ -1982,6 +2011,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (cur.endpointMode == EndpointMode.LOCAL_NPU) {
                     val stats = api.fetchStats(cur.port, cur.apiKey)
                     val health = stats ?: api.fetchHealth(cur.port, cur.apiKey)
+                    val liveThermal = readCurrentThermalStatus()
                     if (health != null) {
                         _ui.update { s ->
                             s.copy(
@@ -1995,7 +2025,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 memTotalMb = liveMem.memTotalMb,
                                 memAvailMb = liveMem.effectiveAvailMb,
                                 swapTotalMb = liveMem.swapTotalMb,
+                                currentThermalStatus = liveThermal,
                             )
+                        }
+                        if (health.running && health.modelLoaded && !health.busy && !autoSanityTriggeredThisSession) {
+                            val key = currentSiliconFingerprintKey()
+                            if (SiliconSanityCheck.shouldAutoRun(siliconSanityStore.lastConclusiveKey, key)) {
+                                autoSanityTriggeredThisSession = true
+                                runSiliconSanityCheck(manual = false)
+                            } else {
+                                autoSanityTriggeredThisSession = true
+                            }
                         }
                     } else {
                         _ui.update { s ->
@@ -2008,6 +2048,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 memTotalMb = liveMem.memTotalMb,
                                 memAvailMb = liveMem.effectiveAvailMb,
                                 swapTotalMb = liveMem.swapTotalMb,
+                                currentThermalStatus = liveThermal,
                             )
                         }
                     }
@@ -8254,23 +8295,65 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setLocalApiServerEnabled(enabled: Boolean) {
+        if (enabled) {
+            var key = prefs.apiKey
+            if (!LocalApiServerConfig.isValidBearerToken(key)) {
+                key = LocalApiServerConfig.generateBearerToken256()
+                prefs.apiKey = key
+            }
+            prefs.localApiServerEnabled = true
+            _ui.update { it.copy(localApiServerEnabled = true, apiKey = key) }
+            refreshLanIpAddress()
+        } else {
+            prefs.localApiServerEnabled = false
+            prefs.lanEnabled = false
+            _ui.update { it.copy(localApiServerEnabled = false, lanEnabled = false) }
+        }
+    }
+
     fun setLanEnabled(enabled: Boolean) {
         var key = prefs.apiKey
-        if (enabled && key.length < HarmonyPreferences.MIN_LAN_KEY_LENGTH) {
-            key = prefs.ensureApiKeyForLan()
+        if (enabled && !LocalApiServerConfig.isValidBearerToken(key)) {
+            key = LocalApiServerConfig.generateBearerToken256()
+            prefs.apiKey = key
+        }
+        if (enabled && !prefs.localApiServerEnabled) {
+            prefs.localApiServerEnabled = true
         }
         prefs.lanEnabled = enabled
-        _ui.update { it.copy(lanEnabled = enabled, apiKey = key) }
+        _ui.update {
+            it.copy(
+                localApiServerEnabled = if (enabled) true else it.localApiServerEnabled,
+                lanEnabled = enabled,
+                apiKey = key,
+            )
+        }
+        if (enabled) {
+            refreshLanIpAddress()
+        }
+    }
+
+    fun buildLocalApiServerConfig(): LocalApiServerConfig {
+        val s = _ui.value
+        return LocalApiServerConfig(
+            enabled = s.localApiServerEnabled || s.telemetry.running,
+            lanAccessEnabled = s.lanEnabled,
+            port = s.port,
+            bearerToken = s.apiKey,
+            lanIpv4 = s.localLanIpv4,
+            modelId = s.telemetry.modelProfile.ifBlank { ApiHubConfig.DEFAULT_MODEL_ID },
+        )
     }
 
     fun regenerateApiKey() {
-        val fresh = HarmonyPreferences.generateApiKey()
+        val fresh = LocalApiServerConfig.generateBearerToken256()
         prefs.apiKey = fresh
         _ui.update { it.copy(apiKey = fresh) }
     }
 
     fun regenerateEphemeralLanToken() {
-        val fresh = ApiHubConfig.generateEphemeralBearerToken()
+        val fresh = LocalApiServerConfig.generateBearerToken256()
         prefs.apiKey = fresh
         _ui.update { it.copy(apiKey = fresh) }
     }
@@ -9053,25 +9136,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             minute: Int?,
             label: String?,
         ): McpToolCallResult {
-            val intent = if (kind == "timer") {
-                Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                    putExtra(AlarmClock.EXTRA_LENGTH, (seconds ?: 60).coerceIn(1, 86_400))
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                    if (!label.isNullOrBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
+            val built = if (kind == "timer") {
+                SafeAndroidIntents.buildSetTimerSpec(seconds = seconds ?: 60, label = label)
             } else {
-                Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                    putExtra(AlarmClock.EXTRA_HOUR, (hour ?: 8).coerceIn(0, 23))
-                    putExtra(AlarmClock.EXTRA_MINUTES, (minute ?: 0).coerceIn(0, 59))
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                    if (!label.isNullOrBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
+                SafeAndroidIntents.buildSetAlarmSpec(hour = hour ?: 8, minute = minute ?: 0, label = label)
             }
-            val launched = runCatching { appContext.startActivity(intent); true }.getOrDefault(false)
+            val spec = built.spec
+            val launched = built.ok && spec != null && SafeAndroidIntents.launch(appContext, spec)
             return if (launched) {
-                McpToolCallResult(listOf(McpContentBlock.Text("Opened Android Clock to confirm $kind${label?.let { " ($it)" }.orEmpty()}.")))
+                McpToolCallResult(listOf(McpContentBlock.Text(built.message)))
             } else {
                 McpToolCallResult(listOf(McpContentBlock.Text("No Clock app available to handle $kind intent.")), isError = true)
             }
@@ -9085,17 +9158,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             endEpochMs: Long?,
         ): McpToolCallResult {
             return if (kind == "calendar") {
-                val intent = Intent(Intent.ACTION_INSERT).apply {
-                    data = CalendarContract.Events.CONTENT_URI
-                    putExtra(CalendarContract.Events.TITLE, title)
-                    if (!body.isNullOrBlank()) putExtra(CalendarContract.Events.DESCRIPTION, body)
-                    if (startEpochMs != null) putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startEpochMs)
-                    if (endEpochMs != null) putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endEpochMs)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                val launched = runCatching { appContext.startActivity(intent); true }.getOrDefault(false)
+                val built = SafeAndroidIntents.buildAddCalendarEventSpec(
+                    title = title,
+                    description = body,
+                    beginTimeMs = startEpochMs,
+                    endTimeMs = endEpochMs,
+                )
+                val spec = built.spec
+                val launched = built.ok && spec != null && SafeAndroidIntents.launch(appContext, spec)
                 if (launched) {
-                    McpToolCallResult(listOf(McpContentBlock.Text("Opened Calendar draft for '$title'.")))
+                    McpToolCallResult(listOf(McpContentBlock.Text(built.message)))
                 } else {
                     McpToolCallResult(listOf(McpContentBlock.Text("No Calendar app available to create event.")), isError = true)
                 }
@@ -9113,20 +9185,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
 
         override suspend fun phoneOpenAppOrUrl(url: String?, packageName: String?): McpToolCallResult {
-            val intent = when {
-                !url.isNullOrBlank() -> Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = when {
+                !url.isNullOrBlank() -> {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { appContext.startActivity(intent); true }.getOrDefault(false)
                 }
-                !packageName.isNullOrBlank() -> appContext.packageManager.getLaunchIntentForPackage(packageName)?.apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                !packageName.isNullOrBlank() -> {
+                    val built = SafeAndroidIntents.buildOpenAppSpec(packageName = packageName)
+                    val spec = built.spec
+                    built.ok && spec != null && SafeAndroidIntents.launch(appContext, spec)
                 }
-                else -> null
-            } ?: return McpToolCallResult(listOf(McpContentBlock.Text("Target app or URL could not be resolved.")), isError = true)
-            val ok = runCatching { appContext.startActivity(intent); true }.getOrDefault(false)
+                else -> false
+            }
             return if (ok) {
                 McpToolCallResult(listOf(McpContentBlock.Text("Launched target cleanly.")))
             } else {
-                McpToolCallResult(listOf(McpContentBlock.Text("Could not launch requested target.")), isError = true)
+                McpToolCallResult(listOf(McpContentBlock.Text("Target app or URL could not be resolved.")), isError = true)
             }
         }
 
@@ -9252,23 +9328,108 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         """.trimIndent()
     }
 
+    private fun currentSiliconFingerprintKey(): String {
+        val socModel = runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
+        return SiliconSanityCheck.buildFingerprintKey(
+            buildFingerprint = Build.FINGERPRINT.orEmpty(),
+            socModel = socModel,
+            appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            engineBuildId = engineBuildId,
+        )
+    }
+
+    fun dismissSiliconSanityBanner() {
+        _ui.update { it.copy(siliconSanityBanner = "") }
+    }
+
+    fun runSiliconSanityCheck(manual: Boolean = true) {
+        siliconSanityJob?.cancel()
+        siliconSanityJob = viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(siliconSanityRunning = true) }
+            val key = currentSiliconFingerprintKey()
+            val s = _ui.value
+            val result = SiliconSanityCheck.run(
+                fingerprintKey = key,
+                manual = manual,
+                generate = {
+                    if (!s.telemetry.running) {
+                        throw IllegalStateException("Local engine is not running.")
+                    }
+                    val ep = EndpointConfig(
+                        mode = EndpointMode.LOCAL_NPU,
+                        localPort = s.port,
+                        apiKey = s.apiKey.ifEmpty { prefs.apiKey },
+                    )
+                    val out = StringBuilder()
+                    var streamErr: String? = null
+                    api.streamChatCompletion(
+                        endpoint = ep,
+                        model = s.telemetry.modelProfile.ifBlank { ApiHubConfig.DEFAULT_MODEL_ID },
+                        messages = listOf(
+                            WireChatMessage("system", SiliconSanityCheck.KAT_SYSTEM_PROMPT),
+                            WireChatMessage("user", SiliconSanityCheck.KAT_USER_PROMPT),
+                        ),
+                        reasoningEffort = "off",
+                        maxTokens = SiliconSanityCheck.KAT_MAX_TOKENS,
+                        temperature = 0.0,
+                        thinkingBudget = 0,
+                    ).collect { ev ->
+                        when (ev) {
+                            is ChatStreamEvent.ContentDelta -> out.append(ev.text)
+                            is ChatStreamEvent.Error -> streamErr = ev.message
+                            else -> Unit
+                        }
+                    }
+                    streamErr?.let { throw IllegalStateException(it) }
+                    out.toString()
+                },
+            )
+            runCatching { siliconSanityStore.save(result) }
+            val thermal = readCurrentThermalStatus()
+            _ui.update { cur ->
+                val banner = SiliconSanityCheck.failureBanner(result, resolveIsArabic(cur.appLanguage)).orEmpty()
+                cur.copy(
+                    siliconSanityResult = result,
+                    siliconSanityRunning = false,
+                    siliconSanityBanner = banner,
+                    currentThermalStatus = thermal,
+                )
+            }
+        }
+    }
+
+    fun dispatchSafeAndroidIntent(toolName: String, argsJson: String): SafeIntentResult =
+        SafeAndroidIntents.dispatchOnAndroid(appContext, toolName, argsJson)
+
     fun buildPiiFreeDiagnostics(): String {
         val s = _ui.value
-        return DiagnosticReportBuilder.buildRedactedReport(
-            appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR_LABEL})",
-            androidSdk = Build.VERSION.SDK_INT,
-            supportedAbis = Build.SUPPORTED_ABIS.joinToString(","),
-            probe = s.deviceProbe,
-            telemetry = s.telemetry,
-            memAvailMb = s.memAvailMb,
-            installedCount = s.localFiles.count { !it.isPartial },
-            modelsUsedMb = s.storageSummary.usedBytes / (1024L * 1024L),
-            storageFreeMb = s.storageSummary.freeBytes / (1024L * 1024L),
-            socTier = "${s.socProfile.tier.wire} (${s.socProfile.targetArch ?: "cpu"})",
-            memTotalMb = s.memTotalMb,
-            swapTotalMb = s.swapTotalMb,
-            fastRpcStage = s.fastRpcProbe?.let { "${it.stage}:${it.rcHex}" } ?: "not_run",
-            capabilities = s.engineCapabilities,
+        val thermal = readCurrentThermalStatus()
+        val socModel = runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
+        val ramTier = DeviceMemoryTierPolicy.classifyRamTier(s.memTotalMb)
+        return DiagnosticsReportBuilder.buildMarkdownReport(
+            DiagnosticsSnapshot(
+                appVersionName = BuildConfig.VERSION_NAME,
+                appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                flavorLabel = BuildConfig.FLAVOR_LABEL,
+                androidApi = Build.VERSION.SDK_INT,
+                androidRelease = Build.VERSION.RELEASE.orEmpty(),
+                buildId = Build.ID.orEmpty(),
+                socModel = socModel,
+                hardware = Build.HARDWARE.orEmpty(),
+                supportedAbis = Build.SUPPORTED_ABIS.toList(),
+                socTierLabel = "${s.socProfile.tier.wire} (${s.socProfile.targetArch ?: "cpu"})",
+                totalRamMb = s.memTotalMb,
+                availRamMb = s.memAvailMb,
+                ramTier = ramTier,
+                thermalStatusCode = thermal,
+                engineBuildId = engineBuildId,
+                engineRunning = s.telemetry.running,
+                engineBackend = s.telemetry.backend,
+                siliconSanity = s.siliconSanityResult,
+                extraNotes = listOf(
+                    "PageSize=${s.deviceProbe.pageSize} B, FastRPC=${s.deviceProbe.hasCdsprpc}, i8mm=${s.deviceProbe.hasI8mm}",
+                ),
+            ),
         )
     }
 

@@ -108,6 +108,7 @@ import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.R
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.DiagnosticsReportBuilder
 import com.harmony.qwen4.data.MarkdownShareDeliveryMode
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ContextPreset
@@ -116,6 +117,7 @@ import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsent
 import com.harmony.qwen4.data.FeatureConsentType
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.LocalApiServerConfig
 import com.harmony.qwen4.data.LocalApiSnippetBuilder
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MemoryCategory
@@ -131,6 +133,7 @@ import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.data.VisionPreset
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
+import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
@@ -3345,6 +3348,29 @@ fun DeveloperOptionsScreen(
                 item {
                     val portNum = portInput.toIntOrNull()
                     val portInvalid = portInput.isNotBlank() && (portNum == null || portNum !in 1024..65535)
+                    val localApiCfg = remember(
+                        state.localApiServerEnabled,
+                        state.lanEnabled,
+                        state.port,
+                        state.apiKey,
+                        state.localLanIpv4,
+                        state.telemetry.modelProfile,
+                    ) {
+                        LocalApiServerConfig(
+                            enabled = state.localApiServerEnabled,
+                            lanAccessEnabled = state.lanEnabled,
+                            port = state.port,
+                            bearerToken = state.apiKey,
+                            lanIpv4 = state.localLanIpv4,
+                            modelId = state.telemetry.modelProfile,
+                        )
+                    }
+                    val curlExample = remember(localApiCfg, revealDevApiKeyInSnippets) {
+                        LocalApiServerConfig.buildCurlExample(
+                            config = localApiCfg,
+                            includeLiveToken = revealDevApiKeyInSnippets,
+                        )
+                    }
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),
@@ -3353,11 +3379,44 @@ fun DeveloperOptionsScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "API Security & Network Binding",
+                                text = "Local OpenAI API Server & Network Binding",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.semantics { heading() },
                             )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.localApiServerEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setLocalApiServerEnabled(enabled)
+                                            onToast(
+                                                if (enabled) {
+                                                    "Local OpenAI API enabled on 127.0.0.1:${state.port}/v1 (256-bit Bearer key)"
+                                                } else {
+                                                    "Local OpenAI API disabled"
+                                                },
+                                            )
+                                        },
+                                    ),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Enable Local OpenAI API Server", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        "Off by default • Loopback 127.0.0.1:${state.port}/v1",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.localApiServerEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
                             OutlinedTextField(
                                 value = portInput,
                                 onValueChange = {
@@ -3385,9 +3444,9 @@ fun DeveloperOptionsScreen(
                                     ),
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Expose on LAN (0.0.0.0)", style = MaterialTheme.typography.bodySmall)
+                                    Text("LAN Access (0.0.0.0)", style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        "Requires Bearer API key",
+                                        "Secondary opt-in • Enforces 256-bit constant-time Bearer auth",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -3396,6 +3455,38 @@ fun DeveloperOptionsScreen(
                                     checked = state.lanEnabled,
                                     onCheckedChange = null,
                                 )
+                            }
+                            if (state.lanEnabled) {
+                                val lanEndpointText = if (state.localLanIpv4.isNotBlank()) {
+                                    "http://${state.localLanIpv4}:${state.port}/v1"
+                                } else {
+                                    "Wi-Fi IPv4 unavailable (connect to Wi-Fi)"
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = "⚠ LAN Access active — persistent notification warning shown while serving.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                        )
+                                        Text(
+                                            text = "Endpoint: $lanEndpointText",
+                                            fontFamily = FontFamily.Monospace,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                    }
+                                }
                             }
                             if (portInvalid) {
                                 Text(
@@ -3408,19 +3499,22 @@ fun DeveloperOptionsScreen(
                                 text = if (state.apiKey.isBlank()) {
                                     "Bearer Key: disabled (loopback 127.0.0.1 only)"
                                 } else {
-                                    "Bearer Key: ${state.apiKey.take(12)}••••••••"
+                                    "Bearer Key (256-bit): ${state.apiKey.take(12)}••••••••"
                                 },
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.bodySmall,
                             )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 OutlinedButton(onClick = {
                                     vm.regenerateApiKey()
-                                    onToast("Generated 192-bit Bearer API key")
+                                    onToast("Rotated 256-bit Bearer API key")
                                 }) {
                                     Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Generate Key")
+                                    Text("Rotate Key")
                                 }
                                 if (state.apiKey.isNotBlank()) {
                                     OutlinedButton(onClick = { copyWithToast("Bearer API key", state.apiKey) }) {
@@ -3430,6 +3524,32 @@ fun DeveloperOptionsScreen(
                                         OutlinedButton(onClick = { vm.clearApiKey() }) {
                                             Text("Clear")
                                         }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { copyWithToast("curl example", curlExample) },
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy curl")
+                                }
+                            }
+                            if (state.localApiServerEnabled || state.lanEnabled) {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = curlExample,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                                            modifier = Modifier
+                                                .horizontalScroll(rememberScrollState())
+                                                .padding(10.dp),
+                                        )
                                     }
                                 }
                             }
@@ -3529,10 +3649,28 @@ fun DeveloperOptionsScreen(
                                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                 )
                             }
+                            Text(
+                                text = "RAM Tier: ${DiagnosticsReportBuilder.formatRamTierLabel(DeviceMemoryTierPolicy.classifyRamTier(state.memTotalMb))} • " +
+                                    "Thermal: ${DiagnosticsReportBuilder.formatThermalStatus(state.currentThermalStatus)} • " +
+                                    "Silicon Check: ${DiagnosticsReportBuilder.formatSiliconSanitySummary(state.siliconSanityResult)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (state.siliconSanityResult?.passed == false) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                OutlinedButton(
+                                    onClick = { vm.runSiliconSanityCheck(manual = true) },
+                                    enabled = !state.siliconSanityRunning && state.telemetry.running,
+                                ) {
+                                    Text(if (state.siliconSanityRunning) "Checking Silicon…" else "Re-run Silicon Self-Check")
+                                }
                                 OutlinedButton(
                                     onClick = { vm.runFastRpcSelfTest() },
                                     enabled = !state.isProbingNpu,

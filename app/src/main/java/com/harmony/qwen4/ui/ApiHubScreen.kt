@@ -1274,9 +1274,12 @@ internal fun maskBearerTokenForDisplay(token: String): String {
 
 internal fun computeBearerTokenEntropyBits(token: String): Int {
     val clean = token.trim()
-    val hexPart = clean.removePrefix(ApiHubConfig.BEARER_TOKEN_PREFIX)
-    val isHex = hexPart.isNotEmpty() && hexPart.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-    return if (isHex && hexPart.length >= 32) hexPart.length * 4 else 128
+    val payload = clean.removePrefix(ApiHubConfig.BEARER_TOKEN_PREFIX)
+    val isHex = payload.isNotEmpty() && payload.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    if (isHex && payload.length >= 32) return payload.length * 4
+    val isBase64Url = payload.length == 43 && payload.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+    if (isBase64Url) return 256
+    return 128
 }
 
 internal fun formatBearerTokenBitLengthLabel(baseLabel: String, token: String): String {

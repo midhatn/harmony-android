@@ -33,6 +33,7 @@ import com.harmony.qwen4.R
 import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.LocalApiServerConfig
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.Q4pcCacheManager
@@ -486,9 +487,23 @@ class HarmonyEngineService : Service() {
                     }
                     val label = tel.modelProfile.ifBlank { activeModelLabel }
                     val keepTag = if (keepLoaded) " • Pinned" else ""
+                    val lanWarning = if (activeBindHost != "127.0.0.1") {
+                        LocalApiServerConfig.formatLanNotificationWarning(
+                            bindHost = activeBindHost,
+                            lanIpv4 = ApiHubConfig.discoverLocalLanIpv4(),
+                            port = activePort,
+                        )
+                    } else {
+                        null
+                    }
+                    val notifText = if (lanWarning != null) {
+                        "⚠ $lanWarning • MemAvail $memMb MiB$keepTag"
+                    } else {
+                        "$activeBindHost:$activePort/v1 • MemAvail $memMb MiB$keepTag"
+                    }
                     updateNotificationIfChanged(
                         title = "$label • ${tel.backend}$tpsSuffix",
-                        text = "$activeBindHost:$activePort/v1 • MemAvail $memMb MiB$keepTag",
+                        text = notifText,
                     )
                 }
 

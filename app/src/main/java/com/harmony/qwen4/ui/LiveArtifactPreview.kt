@@ -664,9 +664,13 @@ object ArtifactExtractor {
         val border = if (isDarkTheme) "#242834" else "#E2E8F0"
 
         return when (artifact.kind) {
-            WebArtifact.Kind.SVG -> """
+            WebArtifact.Kind.SVG -> {
+                val svgRtl = LiveCanvasSandboxPolicy.containsArabicScript(artifact.htmlBody)
+                val svgLang = if (svgRtl) "ar" else "en"
+                val svgDir = if (svgRtl) "rtl" else "ltr"
+                """
                 <!DOCTYPE html>
-                <html lang="en">
+                <html lang="$svgLang" dir="$svgDir">
                 <head>
                 $securityHead
                 <style>
@@ -675,10 +679,11 @@ object ArtifactExtractor {
                 </style>
                 </head>
                 <body>
-                ${artifact.htmlBody}
+                ${LiveCanvasSandboxPolicy.sanitizeHtmlMarkup(artifact.htmlBody)}
                 </body>
                 </html>
-            """.trimIndent()
+                """.trimIndent()
+            }
 
             WebArtifact.Kind.CSV -> buildSortableCsvTableHtml(artifact, securityHead, bg, fg, sub, card, border)
 
@@ -844,7 +849,7 @@ object ArtifactExtractor {
         securityHead: String,
         isDarkTheme: Boolean = false,
     ): String {
-        val raw = artifact.htmlBody
+        val raw = LiveCanvasSandboxPolicy.sanitizeHtmlMarkup(artifact.htmlBody)
         val cssTag = if (artifact.stitchedCss.isNotBlank()) {
             "\n<style>\n${artifact.stitchedCss}\n</style>\n"
         } else {
@@ -858,12 +863,15 @@ object ArtifactExtractor {
         val bg = if (isDarkTheme) "#0E1015" else "#FFFFFF"
         val fg = if (isDarkTheme) "#F1F5F9" else "#0F172A"
         val colorScheme = if (isDarkTheme) "dark" else "light"
+        val isArabicHtml = LiveCanvasSandboxPolicy.containsArabicScript(raw)
+        val fragLang = if (isArabicHtml) "ar" else "en"
+        val fragDir = if (isArabicHtml) "rtl" else "ltr"
 
         val scan = scanHtmlInsertionPointsOutsideComments(raw)
         if (!scan.hasFullDoc) {
             return """
                 <!DOCTYPE html>
-                <html lang="en">
+                <html lang="$fragLang" dir="$fragDir">
                 <head>
                 $securityHead
                 <style>
