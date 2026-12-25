@@ -103,6 +103,12 @@ interface FullDuplexTurnCallbacks {
     fun onBargeIn(newEpoch: Long, interruptedSnippet: String)
     fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String)
     fun onFallbackToSystemTts(epoch: Long, clauseText: String)
+
+    /**
+     * Optional additive lifecycle callback invoked once all queued TTS clauses for [epoch] finish
+     * draining hardware playback and the floor returns to [FullDuplexState.LISTENING].
+     */
+    fun onAssistantPlaybackDrained(epoch: Long) {}
 }
 
 /**
@@ -140,6 +146,7 @@ class FullDuplexVoiceSession(
     private val briefSpeechThresholdFrames: Int = DEFAULT_BRIEF_SPEECH_THRESHOLD_FRAMES,
     private val maxUtteranceFrames: Int = DEFAULT_MAX_UTTERANCE_FRAMES,
     private val ttsDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val audioHandleLease: AudioHandleLease? = null,
 ) {
     private sealed interface TtsQueueItem {
         val epoch: Long
@@ -235,7 +242,7 @@ class FullDuplexVoiceSession(
             drainPendingTtsQueueLocked()
             ensureTtsWorkerLocked()
             runCatching { playbackSink.setPlaybackSpeed(speechRate) }
-            backend.vadReset(audioEngineHandleProvider())
+            withVadHandle { h -> backend.vadReset(h) }
             _snapshot.value = _snapshot.value.copy(
                 state = FullDuplexState.LISTENING,
                 epoch = turnEpoch.get(),
@@ -255,7 +262,6 @@ class FullDuplexVoiceSession(
      * `FALLBACK_HALF_DUPLEX` so `LiveVoiceDialog` uses zero-permission `RecognizerIntent` + SAF.
      */
     fun markPermissionDeclined() {
-        val handle = audioEngineHandleProvider()
         synchronized(lock) {
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
@@ -273,7 +279,7 @@ class FullDuplexVoiceSession(
                 permissionDeclinedFallback = true,
             )
         }
-        abortNativeTtsSafe(handle)
+        abortNativeTtsSafe()
     }
 
     fun beginAssistantTurn(): Long = synchronized(lock) {
@@ -302,7 +308,6 @@ class FullDuplexVoiceSession(
     fun triggerManualInterruptOrSend() {
         var bargeInPayload: Pair<Long, String>? = null
         var utteranceToTranscribe: Pair<Long, ShortArray>? = null
-        val handle = audioEngineHandleProvider()
 
         synchronized(lock) {
             when (_snapshot.value.state) {
@@ -320,7 +325,7 @@ class FullDuplexVoiceSession(
                     consecutiveSilenceFrames = 0
                     tentativeSpeechFramesTotal = 0
                     playbackSink.flushImmediately()
-                    backend.vadReset(handle)
+                    withVadHandle { h -> backend.vadReset(h) }
                     _snapshot.value = _snapshot.value.copy(
                         state = FullDuplexState.LISTENING,
                         epoch = newEpoch,
@@ -337,7 +342,7 @@ class FullDuplexVoiceSession(
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
                         val ep = turnEpoch.incrementAndGet()
-                        backend.vadReset(handle)
+                        withVadHandle { h -> backend.vadReset(h) }
                         _snapshot.value = _snapshot.value.copy(
                             state = FullDuplexState.TRANSCRIBING,
                             epoch = ep,
@@ -351,11 +356,11 @@ class FullDuplexVoiceSession(
         }
 
         bargeInPayload?.let { (newEp, interrupted) ->
-            abortNativeTtsSafe(handle)
+            abortNativeTtsSafe()
             callbacks.onBargeIn(newEp, interrupted)
         }
         utteranceToTranscribe?.let { (ep, mergedPcm) ->
-            dispatchTranscription(handle, ep, mergedPcm, CAPTURE_SAMPLE_RATE)
+            dispatchTranscription(ep, mergedPcm, CAPTURE_SAMPLE_RATE)
         }
     }
 
@@ -365,11 +370,11 @@ class FullDuplexVoiceSession(
      */
     fun processMicFrame(pcm16: ShortArray, sampleRate: Int = CAPTURE_SAMPLE_RATE) {
         if (pcm16.isEmpty()) return
-        val handle = audioEngineHandleProvider()
-        val prob = backend.vadStep(handle, pcm16, sampleRate).coerceIn(0f, 1f)
+        val prob = withVadHandle { h -> backend.vadStep(h, pcm16, sampleRate) }.coerceIn(0f, 1f)
 
         var bargeInPayload: Pair<Long, String>? = null
         var utteranceToTranscribe: Pair<Long, ShortArray>? = null
+        var drainedToListeningEpoch: Long? = null
 
         synchronized(lock) {
             val curState = _snapshot.value.state
@@ -453,12 +458,14 @@ class FullDuplexVoiceSession(
                             tentativeSpeechFramesTotal = 0
                             val curEp = turnEpoch.get()
                             playbackSink.resumeSoft()
+                            val nextState = if (streamDoneForEpoch == curEp) {
+                                drainedToListeningEpoch = curEp
+                                FullDuplexState.LISTENING
+                            } else {
+                                FullDuplexState.THINKING_AND_SPEAKING
+                            }
                             _snapshot.value = _snapshot.value.copy(
-                                state = if (streamDoneForEpoch == curEp) {
-                                    FullDuplexState.LISTENING
-                                } else {
-                                    FullDuplexState.THINKING_AND_SPEAKING
-                                },
+                                state = nextState,
                                 vadProbability = prob,
                             )
                         } else {
@@ -512,7 +519,7 @@ class FullDuplexVoiceSession(
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
                         val ep = turnEpoch.incrementAndGet()
-                        backend.vadReset(handle)
+                        withVadHandle { h -> backend.vadReset(h) }
                         _snapshot.value = _snapshot.value.copy(
                             state = FullDuplexState.TRANSCRIBING,
                             epoch = ep,
@@ -533,23 +540,28 @@ class FullDuplexVoiceSession(
             }
         }
 
+        drainedToListeningEpoch?.let { ep ->
+            callbacks.onAssistantPlaybackDrained(ep)
+        }
+
         bargeInPayload?.let { (newEp, interrupted) ->
-            abortNativeTtsSafe(handle)
+            abortNativeTtsSafe()
             callbacks.onBargeIn(newEp, interrupted)
         }
 
         utteranceToTranscribe?.let { (ep, mergedPcm) ->
-            dispatchTranscription(handle, ep, mergedPcm, sampleRate)
+            dispatchTranscription(ep, mergedPcm, sampleRate)
         }
     }
 
     private fun dispatchTranscription(
-        handle: Long,
         ep: Long,
         mergedPcm: ShortArray,
         sampleRate: Int,
     ) {
-        val rawJson = backend.transcribePcm16(handle, mergedPcm, sampleRate, langHint)
+        val rawJson = withAsrHandle { handle ->
+            backend.transcribePcm16(handle, mergedPcm, sampleRate, langHint)
+        }
         val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
         if (turnEpoch.get() == ep) {
             if (parsed.ok && parsed.text.isNotBlank()) {
@@ -609,7 +621,6 @@ class FullDuplexVoiceSession(
      * [HarmonyAudioBackend.abortTts]), drains pending clauses, bumps epoch, and flushes playback.
      */
     fun interruptPlayback() {
-        val handle = audioEngineHandleProvider()
         synchronized(lock) {
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
@@ -617,11 +628,10 @@ class FullDuplexVoiceSession(
             splitter.reset()
             playbackSink.flushImmediately()
         }
-        abortNativeTtsSafe(handle)
+        abortNativeTtsSafe()
     }
 
     fun stop() {
-        val handle = audioEngineHandleProvider()
         var scopeToCancel: CoroutineScope? = null
         synchronized(lock) {
             turnEpoch.incrementAndGet()
@@ -635,7 +645,7 @@ class FullDuplexVoiceSession(
             consecutiveSpeechFrames = 0
             consecutiveSilenceFrames = 0
             tentativeSpeechFramesTotal = 0
-            backend.vadReset(handle)
+            withVadHandle { h -> backend.vadReset(h) }
             scopeToCancel = ttsWorkerScope
             ttsWorkerScope = null
             ttsWorkerJob = null
@@ -648,7 +658,7 @@ class FullDuplexVoiceSession(
                 usingFullDuplex = false,
             )
         }
-        abortNativeTtsSafe(handle)
+        abortNativeTtsSafe()
         scopeToCancel?.cancel()
     }
 
@@ -685,13 +695,18 @@ class FullDuplexVoiceSession(
                                     playbackSink.awaitDrain(item.epoch) { item.epoch != turnEpoch.get() }
                                 }
                             }
+                            var drainedToListening = false
                             synchronized(lock) {
                                 if (item.epoch == turnEpoch.get()) {
                                     streamDoneForEpoch = item.epoch
                                     if (_snapshot.value.state == FullDuplexState.THINKING_AND_SPEAKING) {
                                         _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+                                        drainedToListening = true
                                     }
                                 }
+                            }
+                            if (drainedToListening) {
+                                callbacks.onAssistantPlaybackDrained(item.epoch)
                             }
                         }
                     }
@@ -722,9 +737,30 @@ class FullDuplexVoiceSession(
         }
     }
 
-    private fun abortNativeTtsSafe(handle: Long) {
-        if (handle != 0L) {
-            runCatching { backend.abortTts(handle) }
+    private fun <T> withVadHandle(block: (Long) -> T): T {
+        val lease = audioHandleLease
+        return if (lease != null) lease.withVadHandle(block) else block(0L)
+    }
+
+    private fun <T> withAsrHandle(block: (Long) -> T): T {
+        val lease = audioHandleLease
+        return if (lease != null) lease.withAsrHandle(block) else block(audioEngineHandleProvider())
+    }
+
+    private fun <T> withTtsHandle(block: (Long) -> T): T {
+        val lease = audioHandleLease
+        return if (lease != null) lease.withTtsHandle(block) else block(audioEngineHandleProvider())
+    }
+
+    private fun abortNativeTtsSafe() {
+        val lease = audioHandleLease
+        if (lease != null) {
+            lease.abortActiveTtsSafe()
+        } else {
+            val handle = audioEngineHandleProvider()
+            if (handle != 0L) {
+                runCatching { backend.abortTts(handle) }
+            }
         }
     }
 
@@ -736,42 +772,47 @@ class FullDuplexVoiceSession(
             isArabicUi = langHint == "ar" || langHint.startsWith("auto:ar"),
             voicePreset = voicePreset,
         )
-        val handle = audioEngineHandleProvider()
         val targetRate = playbackSink.activeSampleRateHz
         var emittedAnyChunk = false
         var abortedByBargeIn = false
-        val streamRc = if (backend.isAvailable && handle != 0L) {
-            backend.synthesizePcm16Streaming(
-                handle = handle,
-                text = clause,
-                langHint = ttsLangHint,
-                speed = speechRate,
-                odeSteps = mode.odeSteps,
-                useMidpoint = mode.useMidpoint,
-                outSampleRate = targetRate,
-                callback = PcmChunkCallback { chunk, _, _ ->
-                    // <= 20 ms barge-in stop latency: return false immediately on epoch bump or non-speaking state!
-                    if (epoch != turnEpoch.get()) {
-                        abortedByBargeIn = true
-                        return@PcmChunkCallback false
-                    }
-                    val curState = _snapshot.value.state
-                    if (curState == FullDuplexState.IDLE ||
-                        curState == FullDuplexState.USER_SPEAKING ||
-                        curState == FullDuplexState.FALLBACK_HALF_DUPLEX
-                    ) {
-                        abortedByBargeIn = true
-                        return@PcmChunkCallback false
-                    }
-                    if (chunk.isNotEmpty()) {
-                        val written = playbackSink.writePcm16(epoch, chunk)
-                        if (written) emittedAnyChunk = true
-                    }
-                    val stillActive = epoch == turnEpoch.get()
-                    if (!stillActive) abortedByBargeIn = true
-                    stillActive
-                },
-            )
+        val streamRc = if (backend.isAvailable) {
+            withTtsHandle { handle ->
+                if (handle != 0L) {
+                    backend.synthesizePcm16Streaming(
+                        handle = handle,
+                        text = clause,
+                        langHint = ttsLangHint,
+                        speed = speechRate,
+                        odeSteps = mode.odeSteps,
+                        useMidpoint = mode.useMidpoint,
+                        outSampleRate = targetRate,
+                        callback = PcmChunkCallback { chunk, _, _ ->
+                            // <= 20 ms barge-in stop latency: return false immediately on epoch bump or non-speaking state!
+                            if (epoch != turnEpoch.get()) {
+                                abortedByBargeIn = true
+                                return@PcmChunkCallback false
+                            }
+                            val curState = _snapshot.value.state
+                            if (curState == FullDuplexState.IDLE ||
+                                curState == FullDuplexState.USER_SPEAKING ||
+                                curState == FullDuplexState.FALLBACK_HALF_DUPLEX
+                            ) {
+                                abortedByBargeIn = true
+                                return@PcmChunkCallback false
+                            }
+                            if (chunk.isNotEmpty()) {
+                                val written = playbackSink.writePcm16(epoch, chunk)
+                                if (written) emittedAnyChunk = true
+                            }
+                            val stillActive = epoch == turnEpoch.get()
+                            if (!stillActive) abortedByBargeIn = true
+                            stillActive
+                        },
+                    )
+                } else {
+                    HarmonyAudioNative.RC_NOT_LOADED
+                }
+            }
         } else {
             HarmonyAudioNative.RC_NOT_LOADED
         }

@@ -122,4 +122,11 @@
     <string name="creative_studio_title">Creative Studio</string>
     <string name="creative_studio_slide_to_pptx">Slide → Editable PowerPoint (.pptx)</string>
     <string name="creative_studio_picture_to_code">Picture → Live Code (HTML/CSS/JS)</string>
+    <string name="office_doc_ready_label">Office Document Ready</string>
+    <string name="office_doc_share_btn">Share</string>
+    <string name="office_doc_save_folder_btn">Save to Folder</string>
+    <string name="office_doc_word_label">Word (.docx)</string>
+    <string name="office_doc_excel_label">Excel (.xlsx)</string>
+    <string name="office_doc_powerpoint_label">PowerPoint (.pptx)</string>
+    <string name="office_doc_share_failed_toast">Unable to share Office document</string>
 </resources>
