@@ -7,6 +7,8 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.harmony.qwen4.arabic.ArabicProsodyEngine
+import com.harmony.qwen4.arabic.PoetryCouplet
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -25,6 +27,7 @@ class SentenceSpeechQueue(
 ) {
     private val buf = StringBuilder()
     private var inCodeFence = false
+    private var inPoetryFence = false
 
     fun pushDelta(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
@@ -51,21 +54,56 @@ class SentenceSpeechQueue(
             val fenceIdx = buf.indexOf("```")
             val splitIdx = findSplitIndex(buf)
             if (fenceIdx >= 0 && (splitIdx < 0 || fenceIdx < splitIdx)) {
+                val newlineAfterFence = buf.indexOf("\n", startIndex = fenceIdx + 3)
+                if (inPoetryFence) {
+                    val beforeClose = buf.substring(0, fenceIdx)
+                    buf.delete(0, fenceIdx + 3)
+                    val cleanedBefore = OfflineTtsController.stripMarkdownForSpeech(beforeClose)
+                    if (cleanedBefore.isNotBlank() && OfflineTtsController.hasSpokenText(cleanedBefore)) {
+                        emitted += cleanedBefore
+                    }
+                    inPoetryFence = false
+                    continue
+                }
+                if (newlineAfterFence < 0) {
+                    val inlineClose = buf.indexOf("```", startIndex = fenceIdx + 3)
+                    if (inlineClose >= 0) {
+                        val prefix = buf.substring(0, fenceIdx)
+                        buf.delete(0, inlineClose + 3)
+                        val cleanedPrefix = OfflineTtsController.stripMarkdownForSpeech(prefix)
+                        if (cleanedPrefix.isNotBlank() && OfflineTtsController.hasSpokenText(cleanedPrefix)) {
+                            emitted += cleanedPrefix
+                        }
+                        emitted += "code snippet."
+                        continue
+                    }
+                    // Wait for end of opening fence header line so we know whether it's ```poetry or code
+                    break
+                }
                 val prefix = buf.substring(0, fenceIdx)
-                buf.delete(0, fenceIdx + 3)
+                val lang = buf.substring(fenceIdx + 3, newlineAfterFence).trim()
+                buf.delete(0, newlineAfterFence + 1)
                 val cleanedPrefix = OfflineTtsController.stripMarkdownForSpeech(prefix)
                 if (cleanedPrefix.isNotBlank() && OfflineTtsController.hasSpokenText(cleanedPrefix)) {
                     emitted += cleanedPrefix
                 }
-                emitted += "code snippet."
-                inCodeFence = true
+                if (ArabicProsodyEngine.isPoetryFenceLanguage(lang)) {
+                    inPoetryFence = true
+                } else {
+                    emitted += "code snippet."
+                    inCodeFence = true
+                }
                 continue
             }
 
             if (splitIdx < 0) break
             val rawChunk = buf.substring(0, splitIdx)
             buf.delete(0, splitIdx)
-            val cleaned = OfflineTtsController.stripMarkdownForSpeech(rawChunk)
+            val cleaned = if (inPoetryFence) {
+                OfflineTtsController.formatFencedPoetryLineForSpeech(rawChunk)
+            } else {
+                OfflineTtsController.stripMarkdownForSpeech(rawChunk)
+            }
             if (cleaned.isNotBlank() && OfflineTtsController.hasSpokenText(cleaned)) {
                 emitted += cleaned
             }
@@ -79,16 +117,23 @@ class SentenceSpeechQueue(
             inCodeFence = false
             return ""
         }
+        val wasPoetry = inPoetryFence
+        inPoetryFence = false
         if (buf.isEmpty()) return ""
         val remaining = buf.toString()
         buf.clear()
-        val cleaned = OfflineTtsController.stripMarkdownForSpeech(remaining)
+        val cleaned = if (wasPoetry) {
+            OfflineTtsController.formatFencedPoetryLineForSpeech(remaining)
+        } else {
+            OfflineTtsController.stripMarkdownForSpeech(remaining)
+        }
         return if (OfflineTtsController.hasSpokenText(cleaned)) cleaned else ""
     }
 
     fun reset() {
         buf.clear()
         inCodeFence = false
+        inPoetryFence = false
     }
 
     private fun findSplitIndex(sb: StringBuilder): Int {
@@ -486,16 +531,141 @@ class OfflineTtsController(
 
         /**
          * Normalizes Markdown prose for natural spoken TTS playback:
-         * - Replaces fenced code blocks with `"code snippet."`
+         * - Replaces fenced code blocks with `"code snippet."` (while reciting fenced ` ```poetry ` / ` ```شعر ` blocks!)
+         * - Preserves Classical Arabic poetry `صدر   عجز` hemistich mid-pause and bayt `\n` cadence as
+         *   `sadr + "، " + ajuz + ".\n"` so `Audar-TTS-V1-Flash` & `Supertonic-3` recite naturally!
          * - Unwraps links `[label](url)` -> `label`, simplifies bare URLs to domain, strips emojis,
-         *   inline code, headings, bold/italic, tables
-         * - Preserves `snake_case` identifiers cleanly.
+         *   inline code, headings, bold/italic, tables, and preserves `snake_case` identifiers cleanly.
          */
         fun stripMarkdownForSpeech(markdown: String): String {
             if (markdown.isBlank()) return ""
+            val normalized = markdown.replace("\r\n", "\n")
+            val lines = normalized.lines()
+            val outSegments = ArrayList<Pair<Boolean, String>>()
+            val proseBuf = StringBuilder()
+
+            fun flushProse() {
+                if (proseBuf.isEmpty()) return
+                val cleaned = cleanProseSegmentForSpeech(proseBuf.toString())
+                proseBuf.setLength(0)
+                if (cleaned.isNotEmpty()) {
+                    outSegments += false to cleaned
+                }
+            }
+
+            var i = 0
+            val n = lines.size
+            while (i < n) {
+                val trimmed = lines[i].trim()
+                // 1. Fenced block: poetry fences are recited with rhythmic cadence; code fences become "code snippet."
+                if (trimmed.startsWith("```")) {
+                    val lang = trimmed.removePrefix("```").trim()
+                    val bodyBuf = StringBuilder()
+                    i++
+                    while (i < n && !lines[i].trimStart().startsWith("```")) {
+                        if (bodyBuf.isNotEmpty()) bodyBuf.append('\n')
+                        bodyBuf.append(lines[i])
+                        i++
+                    }
+                    if (i < n && lines[i].trimStart().startsWith("```")) {
+                        i++
+                    }
+                    if (ArabicProsodyEngine.isPoetryFenceLanguage(lang)) {
+                        flushProse()
+                        val couplets = ArabicProsodyEngine.parseFencedPoetryLines(bodyBuf.toString())
+                        val poetryText = formatPoetryCoupletsForSpeech(couplets)
+                        if (poetryText.isNotEmpty()) {
+                            outSegments += true to poetryText
+                        }
+                    } else {
+                        if (proseBuf.isNotEmpty()) proseBuf.append('\n')
+                        proseBuf.append(" code snippet. ")
+                    }
+                    continue
+                }
+
+                // 2. Unfenced Classical Arabic poetry couplets (preserve hemistich & bayt cadence before whitespace flattening!)
+                val poetryRun = ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i)
+                if (poetryRun != null) {
+                    flushProse()
+                    val (couplets, endIdx) = poetryRun
+                    val poetryText = formatPoetryCoupletsForSpeech(couplets)
+                    if (poetryText.isNotEmpty()) {
+                        outSegments += true to poetryText
+                    }
+                    i = endIdx
+                    continue
+                }
+
+                if (proseBuf.isNotEmpty()) proseBuf.append('\n')
+                proseBuf.append(lines[i])
+                i++
+            }
+            flushProse()
+
+            if (outSegments.isEmpty()) return ""
+            if (outSegments.size == 1 && !outSegments[0].first) {
+                return outSegments[0].second
+            }
+            return buildString {
+                outSegments.forEachIndexed { idx, (isPoetry, seg) ->
+                    if (idx > 0 && isNotEmpty() && last() != '\n') {
+                        append('\n')
+                    }
+                    append(seg)
+                    if (!isPoetry && idx < outSegments.lastIndex) {
+                        append('\n')
+                    }
+                }
+            }.trimEnd(' ', '\t')
+        }
+
+        internal fun formatFencedPoetryLineForSpeech(line: String): String {
+            val couplets = ArabicProsodyEngine.parseFencedPoetryLines(line)
+            return formatPoetryCoupletsForSpeech(couplets).trimEnd('\n')
+        }
+
+        private fun formatPoetryCoupletsForSpeech(couplets: List<PoetryCouplet>): String {
+            if (couplets.isEmpty()) return ""
+            return buildString {
+                for (c in couplets) {
+                    val cleanSadr = cleanHemistichForSpeech(c.sadr).trimEnd('\u060C', ',', ' ')
+                    val cleanAjuz = cleanHemistichForSpeech(c.ajuz)
+                    if (cleanSadr.isEmpty() && cleanAjuz.isEmpty()) continue
+                    if (cleanAjuz.isEmpty()) {
+                        append(cleanSadr)
+                        if (!endsWithTerminalPunctuation(cleanSadr)) append('.')
+                        append('\n')
+                    } else {
+                        append(cleanSadr)
+                        append("\u060C ")
+                        append(cleanAjuz)
+                        if (!endsWithTerminalPunctuation(cleanAjuz)) append('.')
+                        append('\n')
+                    }
+                }
+            }
+        }
+
+        private fun cleanHemistichForSpeech(raw: String): String =
+            stripEmojisAndPictographs(
+                raw
+                    .replace(MD_IMAGE_RE, "$1")
+                    .replace(MD_LINK_RE, "$1")
+                    .replace(INLINE_CODE_RE, "$1"),
+            )
+                .replace(BOLD_ITALIC_RE, "")
+                .replace(MULTI_SPACE_RE, " ")
+                .trim()
+
+        private fun endsWithTerminalPunctuation(text: String): Boolean {
+            val last = text.lastOrNull() ?: return false
+            return last == '.' || last == '!' || last == '?' || last == '\u061F'
+        }
+
+        private fun cleanProseSegmentForSpeech(prose: String): String {
             var text = stripEmojisAndPictographs(
-                markdown
-                    .replace("\r\n", "\n")
+                prose
                     .replace(FENCED_CODE_RE, " code snippet. ")
                     .replace(MD_IMAGE_RE, "$1")
                     .replace(MD_LINK_RE, "$1")

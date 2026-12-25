@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -31,14 +32,31 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.em
+import com.harmony.qwen4.arabic.ArabicProsodyEngine
+import com.harmony.qwen4.arabic.BaytProsodyResult
+import com.harmony.qwen4.arabic.BrokenSide
+import com.harmony.qwen4.arabic.PoetryCouplet
+import com.harmony.qwen4.arabic.ProsodyVerdict
+import kotlin.math.PI
+import kotlin.math.sin
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -94,6 +112,12 @@ sealed interface MdBlock {
     data class Quote(val text: String) : MdBlock
     @Immutable
     data class Paragraph(val text: String, val isHorizontalRule: Boolean = false) : MdBlock
+    @Immutable
+    data class PoetryBlock(
+        val couplets: List<PoetryCouplet>,
+        val rawText: String,
+        val closed: Boolean = true,
+    ) : MdBlock
 }
 
 object MarkdownParser {
@@ -161,7 +185,16 @@ object MarkdownParser {
                     codeBuf.append(lines[i])
                     i++
                 }
-                blocks += MdBlock.CodeBlock(lang = lang, code = codeBuf.toString(), closed = closed)
+                val rawFenceBody = codeBuf.toString()
+                if (ArabicProsodyEngine.isPoetryFenceLanguage(lang)) {
+                    blocks += MdBlock.PoetryBlock(
+                        couplets = ArabicProsodyEngine.parseFencedPoetryLines(rawFenceBody),
+                        rawText = rawFenceBody,
+                        closed = closed,
+                    )
+                } else {
+                    blocks += MdBlock.CodeBlock(lang = lang, code = rawFenceBody, closed = closed)
+                }
                 continue
             }
 
@@ -229,6 +262,16 @@ object MarkdownParser {
                 continue
             }
 
+            // 6b. Unfenced Classical Arabic Poetry couplets (صدر   عجز / صدر ... عجز / صدر *** عجز)
+            val unfencedPoetry = ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i)
+            if (unfencedPoetry != null) {
+                val (couplets, endIdx) = unfencedPoetry
+                val rawPoetry = lines.subList(i, endIdx).joinToString("\n")
+                blocks += MdBlock.PoetryBlock(couplets = couplets, rawText = rawPoetry, closed = true)
+                i = endIdx
+                continue
+            }
+
             // 7. Paragraph (coalesce contiguous plain lines until blank or structural block)
             val pBuf = StringBuilder()
             while (i < n) {
@@ -242,7 +285,8 @@ object MarkdownParser {
                     HEADING_RE.matches(ct) ||
                     BULLET_RE.matches(ct) ||
                     NUMBERED_RE.matches(ct) ||
-                    (ct.contains("|") && i + 1 < n && TABLE_SEP_RE.matches(lines[i + 1].trim()))
+                    (ct.contains("|") && i + 1 < n && TABLE_SEP_RE.matches(lines[i + 1].trim())) ||
+                    (pBuf.isNotEmpty() && ArabicProsodyEngine.matchUnfencedPoetryRun(lines, i) != null)
                 ) {
                     break
                 }
@@ -1268,6 +1312,15 @@ fun MarkdownMessageBody(
                             isTail = isTail,
                         )
                     }
+
+                    is MdBlock.PoetryBlock -> {
+                        MdArabicPoetryBlock(
+                            block = block,
+                            isTail = isTail,
+                            isDark = isDark,
+                            onCopyPoem = onCopyCode,
+                        )
+                    }
                 }
             }
         }
@@ -1447,4 +1500,312 @@ private fun MdParagraphBlock(
             )
         }
     }
+}
+
+private val PoetryLineHeightStyle = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.None,
+)
+
+/**
+ * Responsive Classical Arabic Poetry (`صدر وعجز`) renderer backed by [ArabicProsodyEngine]:
+ * - Always lays out RTL (`صدر` right, `عجز` left) using [FasilaSansArabic], `1.75.em` lineHeight,
+ *   and `letterSpacing = TextUnit.Unspecified` so connected Arabic glyphs & stacked Tashkeel never clip.
+ * - Side-by-side RTL two-column `صدر` | `❖` | `عجز` on wide viewports (`>= 460.dp`, `fontScale <= 1.3f`)
+ *   and graceful stepped right/left couplets on narrow phones and `200%` font scale.
+ * - Renders AMOLED-Dark & Light M3 emerald meter pills + crimson wavy underline & `مكسور` pill
+ *   strictly when diacritized (`tashkeelRatio >= 0.25f`), with full TalkBack semantics and clean copy-paste.
+ */
+@Composable
+private fun MdArabicPoetryBlock(
+    block: MdBlock.PoetryBlock,
+    isTail: Boolean,
+    isDark: Boolean,
+    onCopyPoem: (String) -> Unit,
+) {
+    if (block.couplets.isEmpty()) return
+    val strings = LocalAppStrings.current
+    val fontScale = LocalDensity.current.fontScale
+
+    // Avoid flashing transient broken-meter diagnostics on an actively streaming incomplete final bayt.
+    val analyzableCouplets = remember(block.couplets, isTail) {
+        if (isTail) {
+            if (block.couplets.size > 1) block.couplets.dropLast(1) else emptyList()
+        } else {
+            block.couplets
+        }
+    }
+    val analysis = remember(analyzableCouplets) {
+        if (analyzableCouplets.isEmpty()) null else ArabicProsodyEngine.analyzePoem(analyzableCouplets)
+    }
+
+    val dominantMeter = analysis?.dominantMeter
+    val brokenCount = analysis?.brokenCount ?: 0
+    val cardBg = if (isDark) {
+        MaterialTheme.colorScheme.surfaceContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val cardBorder = when {
+        brokenCount > 0 -> MaterialTheme.colorScheme.error.copy(alpha = if (isDark) 0.45f else 0.35f)
+        dominantMeter != null -> MaterialTheme.colorScheme.secondary.copy(alpha = if (isDark) 0.38f else 0.32f)
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    val verseStyle = MaterialTheme.typography.bodyLarge.copy(
+        fontFamily = FasilaSansArabic,
+        lineHeight = 1.75.em,
+        letterSpacing = TextUnit.Unspecified,
+        textDirection = TextDirection.Rtl,
+        lineHeightStyle = PoetryLineHeightStyle,
+    )
+    val errorWaveColor = MaterialTheme.colorScheme.error.copy(alpha = 0.88f)
+    val headerA11y = strings.poetryHeaderContentDescription(
+        arabicMeterName = dominantMeter?.arabicName,
+        englishMeterName = dominantMeter?.englishName,
+        brokenCount = brokenCount,
+        totalCount = block.couplets.size,
+    )
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Surface(
+            color = cardBg,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, cardBorder),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Header: M3 emerald meter pill + optional crimson مكسور pill + clean 48dp Copy action
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = headerA11y
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (dominantMeter != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = strings.poetryMeterPillLabel(
+                                        arabicMeterName = dominantMeter.arabicName,
+                                        englishMeterName = dominantMeter.englishName,
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FasilaSansArabic,
+                                        letterSpacing = TextUnit.Unspecified,
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        } else if (brokenCount == 0) {
+                            Text(
+                                text = strings.poetryCardDefaultTitle,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FasilaSansArabic,
+                                    letterSpacing = TextUnit.Unspecified,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (brokenCount > 0) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = strings.poetryBrokenPillLabel,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FasilaSansArabic,
+                                        letterSpacing = TextUnit.Unspecified,
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { onCopyPoem(block.rawText) },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = strings.poetryCopyPoemDesc,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val useTwoColumn = maxWidth >= 460.dp && fontScale <= 1.3f
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(if (useTwoColumn) 8.dp else 10.dp),
+                    ) {
+                        block.couplets.forEachIndexed { idx, couplet ->
+                            val baytResult: BaytProsodyResult? = analysis?.couplets?.getOrNull(idx)
+                            val isBroken = baytResult?.verdict == ProsodyVerdict.BROKEN
+                            val sadrBroken = isBroken && (
+                                baytResult.brokenSide == BrokenSide.SADR ||
+                                    baytResult.brokenSide == BrokenSide.BOTH ||
+                                    baytResult.brokenSide == BrokenSide.MISMATCH
+                                )
+                            val ajuzBroken = isBroken && (
+                                baytResult.brokenSide == BrokenSide.AJUZ ||
+                                    baytResult.brokenSide == BrokenSide.BOTH ||
+                                    baytResult.brokenSide == BrokenSide.MISMATCH
+                                )
+                            val coupletDesc = strings.poetryCoupletContentDescription(
+                                baytIndex = idx + 1,
+                                sadr = couplet.sadr,
+                                ajuz = couplet.ajuz,
+                                brokenSideWire = if (isBroken) baytResult.brokenSide?.wireValue else null,
+                            )
+
+                            if (useTwoColumn && couplet.ajuz.isNotBlank()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics(mergeDescendants = true) {
+                                            contentDescription = coupletDesc
+                                        },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    PoetryHemistichText(
+                                        text = couplet.sadr,
+                                        style = verseStyle,
+                                        textAlign = TextAlign.Center,
+                                        isBroken = sadrBroken,
+                                        waveColor = errorWaveColor,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "❖",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f),
+                                    )
+                                    PoetryHemistichText(
+                                        text = couplet.ajuz,
+                                        style = verseStyle,
+                                        textAlign = TextAlign.Center,
+                                        isBroken = ajuzBroken,
+                                        waveColor = errorWaveColor,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics(mergeDescendants = true) {
+                                            contentDescription = coupletDesc
+                                        },
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    PoetryHemistichText(
+                                        text = couplet.sadr,
+                                        style = verseStyle,
+                                        textAlign = TextAlign.Start,
+                                        isBroken = sadrBroken,
+                                        waveColor = errorWaveColor,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(end = if (couplet.ajuz.isNotBlank()) 18.dp else 0.dp),
+                                    )
+                                    if (couplet.ajuz.isNotBlank()) {
+                                        PoetryHemistichText(
+                                            text = couplet.ajuz,
+                                            style = verseStyle,
+                                            textAlign = TextAlign.End,
+                                            isBroken = ajuzBroken,
+                                            waveColor = errorWaveColor,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PoetryHemistichText(
+    text: String,
+    style: TextStyle,
+    textAlign: TextAlign,
+    isBroken: Boolean,
+    waveColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        style = style,
+        textAlign = textAlign,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier.then(
+            if (isBroken) {
+                Modifier
+                    .padding(bottom = 3.dp)
+                    .drawBehind {
+                        val amp = 1.6.dp.toPx()
+                        val wavelength = 7.dp.toPx().coerceAtLeast(4f)
+                        val strokeW = 1.4.dp.toPx()
+                        val baseY = size.height - amp - strokeW * 0.5f
+                        val path = Path()
+                        var x = 0f
+                        val step = 2f
+                        var first = true
+                        while (x <= size.width) {
+                            val y = baseY + amp * sin((2.0 * PI * x) / wavelength).toFloat()
+                            if (first) {
+                                path.moveTo(x, y)
+                                first = false
+                            } else {
+                                path.lineTo(x, y)
+                            }
+                            x += step
+                        }
+                        drawPath(
+                            path = path,
+                            color = waveColor,
+                            style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                        )
+                    }
+            } else {
+                Modifier
+            },
+        ),
+    )
 }

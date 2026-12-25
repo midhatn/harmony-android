@@ -141,3 +141,15 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
      * Source:   https://huggingface.co/neuphonic/neucodec
      * Role:     24 kHz RoFormer + Vocos + ISTFT neural audio decoder paired with
                  Audar-TTS-V1-Flash (`model_kind = 4`).
+
+10. Classical Arabic Prosody Engine (`علم العروض`, `com.harmony.qwen4.arabic`)
+   - Ported from `ieasybooks/poetry-kitab` (`scripts/arud_engine.py`, commit `6327c2c`)
+   - Copyright (c) 2026 iEasyBooks (https://ieasybooks.com)
+   - License:  MIT License (Code)
+   - Source:   https://github.com/ieasybooks/poetry-kitab
+   - Role:     Zero-bloat pure-Kotlin 342-state Hopcroft multi-meter DFA across all 16
+               classical Arabic meters (`البحور الستة عشر`, 25 canonical `tam`/`majzu`
+               sub-forms), powering responsive `صدر وعجز` poetry couplet rendering,
+               rhythmic Arabic poetry TTS phrasing, and the local offline
+               `verify_arabic_meter` tool. Zero external poem corpus or noncommercial
+               dataset content is bundled or referenced.

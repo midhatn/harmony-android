@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import com.harmony.qwen4.arabic.ArabicProsodyEngine
+
 /**
  * Pure JVM-testable incremental clause splitter for sub-1.5s Full-Duplex Speech-to-Speech streaming.
  *
@@ -280,6 +282,19 @@ class ClauseStreamSplitter(
          */
         fun cleanClausePreservingTashkeel(raw: String): String {
             if (raw.isBlank()) return ""
+            // Preserve rhythmic hemistich pause (صدر، عجز.) for classical Arabic poetry lines before collapsing spaces
+            val poetryMatch = ArabicProsodyEngine.parseUnfencedCoupletLine(raw)
+            if (poetryMatch != null && poetryMatch.strength == ArabicProsodyEngine.SeparatorStrength.STRONG_SINGLE_LINE) {
+                val cleanSadr = MULTI_SPACE_RE.replace(MD_INLINE_STYLE_RE.replace(poetryMatch.couplet.sadr, ""), " ")
+                    .trim()
+                    .trimEnd('\u060C', ',')
+                val cleanAjuz = MULTI_SPACE_RE.replace(MD_INLINE_STYLE_RE.replace(poetryMatch.couplet.ajuz, ""), " ").trim()
+                if (cleanSadr.isNotEmpty() && cleanAjuz.isNotEmpty()) {
+                    val tailEnd = cleanAjuz.lastOrNull()
+                    val ended = if (tailEnd == '.' || tailEnd == '!' || tailEnd == '?' || tailEnd == '\u061F') cleanAjuz else "$cleanAjuz."
+                    return "$cleanSadr\u060C $ended"
+                }
+            }
             var out = MD_LINK_RE.replace(raw, "$1")
             out = MD_HEADING_BULLET_RE.replace(out, "")
             out = MD_INLINE_STYLE_RE.replace(out, "")

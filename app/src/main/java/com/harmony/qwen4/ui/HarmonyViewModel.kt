@@ -241,6 +241,7 @@ import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.AssetObjectFit
 import com.harmony.qwen4.studio.MaterialRasterRegion
 import com.harmony.qwen4.studio.NativePptxCompiler
+import com.harmony.qwen4.arabic.ArabicProsodyToolset
 import com.harmony.qwen4.office.OfficeDocumentToolset
 import com.harmony.qwen4.office.OfficeFormat
 import com.harmony.qwen4.studio.PictureToCodeEngine
@@ -6052,6 +6053,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     null
                 }
 
+                // Built-in 100% offline deterministic Classical Arabic Prosody (علم العروض) verifier
+                // Scoped strictly to poetry/prosody turns so unrelated chats keep .q4pc L0 prefix caching intact!
+                val conversationHasPoetryContext = hasConversationPoetryContext(promptHistory)
+                val exposeProsodyTool = endpoint.mode != EndpointMode.DEMO_REPLAY &&
+                    ArabicProsodyToolset.shouldExposeToolForTurn(
+                        userPrompt = latestUserPrompt,
+                        conversationHasPoetryContext = conversationHasPoetryContext,
+                    )
+                val prosodySystemPrompt = if (exposeProsodyTool) {
+                    ArabicProsodyToolset.buildQwenToolSystemPrompt()
+                } else {
+                    ""
+                }
+                val prosodyOpenAiTools = if (exposeProsodyTool) {
+                    ArabicProsodyToolset.buildOpenAiToolsJson()
+                } else {
+                    null
+                }
+
                 // Temporary / Incognito Chat NEVER exposes external remote MCP tools!
                 val mcpSystemPrompt = if (!isIncognitoTurn && endpoint.mode != EndpointMode.DEMO_REPLAY) {
                     mcpToolBridge.buildQwenToolSystemPrompt()
@@ -6063,10 +6083,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     null
                 }
-                val combinedToolPrompt = listOf(officeSystemPrompt, mcpSystemPrompt)
+                val combinedToolPrompt = listOf(officeSystemPrompt, prosodySystemPrompt, mcpSystemPrompt)
                     .filter { it.isNotBlank() }
                     .joinToString("\n\n")
-                val combinedOpenAiTools = mergeOpenAiToolsJson(officeOpenAiTools, mcpOpenAiTools)
+                val combinedOpenAiTools = mergeOpenAiToolsJson(officeOpenAiTools, prosodyOpenAiTools, mcpOpenAiTools)
                 val toolHallucinatedResultStops = if (combinedToolPrompt.isNotBlank()) {
                     listOf("<function_results>", "<tool_response>")
                 } else {
@@ -6321,6 +6341,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             if (activeTurnId.get() != turnId) break
                             val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
                                 withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
+                            } else if (ArabicProsodyToolset.isProsodyTool(call.rawName)) {
+                                ArabicProsodyToolset.execute(call)
                             } else if (mcpSystemPrompt.isNotBlank()) {
                                 val mcpRes = mcpToolBridge.executeToolCall(call, convId = convId) { req ->
                                     requestMcpToolApproval(req)
@@ -10172,6 +10194,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 msg.officeArtifactPaths.isNotEmpty() ||
                     msg.attachmentLabels.any { OfficeFormat.fromFileName(it) != null }
             }
+
+        internal fun hasConversationPoetryContext(messages: List<ChatMessage>): Boolean =
+            messages.any { msg -> ArabicProsodyToolset.shouldExposeToolForTurn(msg.content) }
 
         internal fun mergeOpenAiToolsJson(vararg arrays: JSONArray?): JSONArray? {
             val merged = JSONArray()
