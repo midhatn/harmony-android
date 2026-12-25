@@ -642,8 +642,6 @@ fun LiveCanvasSheet(
     var blockedCount by remember(block) { mutableIntStateOf(0) }
     var statusNotice by remember(block) { mutableStateOf("") }
     var runtimeError by remember(block) { mutableStateOf<String?>(null) }
-    val webViewRef = remember { AtomicReference<WebView?>(null) }
-    val disposedFlag = remember(block, renderGeneration, showCode, isDark) { AtomicBoolean(false) }
 
     val htmlDoc = remember(block, isDark) {
         LiveCanvasSandboxPolicy.buildSandboxedDocument(block = block, isDarkTheme = isDark)
@@ -672,14 +670,6 @@ fun LiveCanvasSheet(
                     },
                 )
             }
-        }
-    }
-
-    DisposableEffect(block, renderGeneration, showCode, isDark) {
-        disposedFlag.set(false)
-        onDispose {
-            disposedFlag.set(true)
-            destroyCanvasWebView(webViewRef.getAndSet(null), isIncognito = isIncognito)
         }
     }
 
@@ -862,6 +852,14 @@ fun LiveCanvasSheet(
                     }
                 } else {
                     key(block, renderGeneration, isDark) {
+                        val localWebViewRef = remember { AtomicReference<WebView?>(null) }
+                        val localDisposed = remember { AtomicBoolean(false) }
+                        DisposableEffect(block, renderGeneration, showCode, isDark) {
+                            onDispose {
+                                localDisposed.set(true)
+                                destroyCanvasWebView(localWebViewRef.getAndSet(null), isIncognito = isIncognito)
+                            }
+                        }
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
@@ -870,19 +868,19 @@ fun LiveCanvasSheet(
                                         webView = this,
                                         isDarkTheme = isDark,
                                         onBlockedRequest = {
-                                            if (!disposedFlag.get()) {
+                                            if (!localDisposed.get()) {
                                                 blockedCount++
                                             }
                                         },
                                         onRuntimeError = { err ->
-                                            if (!disposedFlag.get()) {
+                                            if (!localDisposed.get()) {
                                                 runtimeError = err
                                             }
                                         },
                                         onRenderProcessGoneCallback = {
-                                            val toDestroy = if (webViewRef.compareAndSet(this, null)) this else null
+                                            val toDestroy = if (localWebViewRef.compareAndSet(this, null)) this else null
                                             destroyCanvasWebView(toDestroy, isIncognito = isIncognito)
-                                            if (!disposedFlag.get()) {
+                                            if (!localDisposed.get()) {
                                                 statusNotice = if (strings.isArabic) {
                                                     "أعاد النظام تشغيل العارض — اضغط إعادة التحميل"
                                                 } else {
@@ -891,7 +889,7 @@ fun LiveCanvasSheet(
                                             }
                                         },
                                     )
-                                    webViewRef.set(this)
+                                    localWebViewRef.set(this)
                                     tag = htmlDoc.hashCode()
                                     loadDataWithBaseURL(
                                         LiveCanvasSandboxPolicy.BASE_URL,
@@ -916,7 +914,8 @@ fun LiveCanvasSheet(
                                 }
                             },
                             onRelease = { wv ->
-                                val toDestroy = if (webViewRef.compareAndSet(wv, null)) wv else null
+                                localDisposed.set(true)
+                                val toDestroy = if (localWebViewRef.compareAndSet(wv, null)) wv else null
                                 destroyCanvasWebView(toDestroy, isIncognito = isIncognito)
                             },
                         )

@@ -681,25 +681,13 @@ object DocxEngine {
         var matched = 0
         val affected = LinkedHashSet<String>()
         for ((pPath, pEl) in targetPairs) {
-            var paraMatched = 0
-            // 1. Replace text across direct <w:r> children while preserving <w:hyperlink>, bookmarks, and embedded media
-            val directRunText = extractDirectRunsText(pEl)
-            val directCount = countOccurrences(directRunText, find, ignoreCase = !caseSensitive)
-            if (directCount > 0) {
-                paraMatched += directCount
-                val updated = directRunText.replace(find, replace, ignoreCase = !caseSensitive)
-                replaceParagraphTextPreservingStyle(doc, pEl, updated)
-            }
-            // 2. Replace text inside each <w:hyperlink> child in place without stripping the hyperlink wrapper
-            for (hlEl in directChildElements(pEl, W_NS, "hyperlink")) {
-                val hlText = extractDirectRunsText(hlEl)
-                val hlCount = countOccurrences(hlText, find, ignoreCase = !caseSensitive)
-                if (hlCount > 0) {
-                    paraMatched += hlCount
-                    val updatedHl = hlText.replace(find, replace, ignoreCase = !caseSensitive)
-                    replaceParagraphTextPreservingStyle(doc, hlEl, updatedHl)
-                }
-            }
+            val paraMatched = searchReplaceInContainer(
+                doc = doc,
+                container = pEl,
+                find = find,
+                replace = replace,
+                ignoreCase = !caseSensitive,
+            )
             if (paraMatched > 0) {
                 matched += paraMatched
                 affected += pPath
@@ -721,9 +709,60 @@ object DocxEngine {
         return count
     }
 
-    private fun extractDirectRunsText(container: Element): String {
+    /**
+     * Partitions [container]'s direct element children into contiguous plain-text `<w:r>` segments
+     * split at every non-text / preserved node (`<w:hyperlink>`, bookmarks, runs containing
+     * `<w:drawing>`/`<w:pict>`/`<w:object>`/fields, etc.) so search/replace never reorders text
+     * across media/hyperlinks and never matches phantom strings spanning intervening elements.
+     */
+    private fun searchReplaceInContainer(
+        doc: Document,
+        container: Element,
+        find: String,
+        replace: String,
+        ignoreCase: Boolean,
+    ): Int {
+        var totalMatched = 0
+        val children = mutableListOf<Element>()
+        var c = container.firstChild
+        while (c != null) {
+            if (c is Element) children += c
+            c = c.nextSibling
+        }
+
+        val currentPlainRuns = mutableListOf<Element>()
+        fun flushPlainRuns() {
+            if (currentPlainRuns.isEmpty()) return
+            val segText = extractRunsText(currentPlainRuns)
+            val segCount = countOccurrences(segText, find, ignoreCase)
+            if (segCount > 0) {
+                totalMatched += segCount
+                val updated = segText.replace(find, replace, ignoreCase = ignoreCase)
+                replacePlainRunSegmentPreservingStyle(doc, container, currentPlainRuns, updated)
+            }
+            currentPlainRuns.clear()
+        }
+
+        for (child in children) {
+            val isWordEl = child.namespaceURI == W_NS
+            if (isWordEl && child.localName == "r" && !hasPreservedNonTextRunChild(child)) {
+                currentPlainRuns += child
+            } else {
+                flushPlainRuns()
+                if (isWordEl && child.localName == "r") {
+                    totalMatched += searchReplaceInPreservedRun(doc, child, find, replace, ignoreCase)
+                } else if (isWordEl && child.localName == "hyperlink") {
+                    totalMatched += searchReplaceInContainer(doc, child, find, replace, ignoreCase)
+                }
+            }
+        }
+        flushPlainRuns()
+        return totalMatched
+    }
+
+    private fun extractRunsText(runs: List<Element>): String {
         val sb = StringBuilder()
-        for (runEl in directChildElements(container, W_NS, "r")) {
+        for (runEl in runs) {
             var c = runEl.firstChild
             while (c != null) {
                 if (c is Element && c.namespaceURI == W_NS) {
@@ -752,52 +791,93 @@ object DocxEngine {
         return false
     }
 
-    private fun replaceParagraphTextPreservingStyle(doc: Document, pEl: Element, newText: String) {
-        val directRuns = directChildElements(pEl, W_NS, "r")
-        val existingRPr = directRuns
-            .firstOrNull { !hasPreservedNonTextRunChild(it) }
-            ?.let { firstDirectChild(it, W_NS, "rPr")?.cloneNode(true) }
-            ?: directRuns.firstOrNull()?.let { firstDirectChild(it, W_NS, "rPr")?.cloneNode(true) }
-
-        // Preserve non-run children (<w:pPr>, <w:bookmarkStart>/<w:bookmarkEnd>, <w:hyperlink>, etc.)
-        // AND preserve any <w:r> containing embedded media (<w:drawing>, <w:pict>, <w:object>, fields) in place!
-        var insertAnchor: Node? = null
-        val toRemove = mutableListOf<Element>()
-        for (runEl in directRuns) {
-            if (hasPreservedNonTextRunChild(runEl)) {
-                // Keep embedded media/field run intact; remove only text children inside it so text isn't duplicated
-                val textChildren = mutableListOf<Node>()
-                var rc = runEl.firstChild
-                while (rc != null) {
-                    if (rc is Element && rc.namespaceURI == W_NS && rc.localName in setOf("t", "tab", "br", "cr")) {
-                        textChildren += rc
-                    }
-                    rc = rc.nextSibling
-                }
-                if (textChildren.isNotEmpty() && insertAnchor == null) {
-                    insertAnchor = runEl
-                }
-                for (tc in textChildren) runEl.removeChild(tc)
-            } else {
-                if (insertAnchor == null) {
-                    insertAnchor = runEl
-                }
-                toRemove += runEl
+    private fun replacePlainRunSegmentPreservingStyle(
+        doc: Document,
+        container: Element,
+        segmentRuns: List<Element>,
+        newText: String,
+    ) {
+        if (segmentRuns.isEmpty()) return
+        val firstRun = segmentRuns.first()
+        val existingRPr = segmentRuns.firstNotNullOfOrNull { firstDirectChild(it, W_NS, "rPr")?.cloneNode(true) }
+        val newRun = doc.createElementNS(W_NS, "w:r")
+        if (existingRPr != null) {
+            newRun.appendChild(existingRPr)
+        }
+        appendLinesToRun(doc, newRun, newText)
+        container.insertBefore(newRun, firstRun)
+        for (oldRun in segmentRuns) {
+            if (oldRun.parentNode === container) {
+                container.removeChild(oldRun)
             }
         }
+    }
 
-        val runEl = doc.createElementNS(W_NS, "w:r")
-        if (existingRPr != null) {
-            runEl.appendChild(existingRPr)
+    /**
+     * Replaces contiguous `<w:t>`/`<w:tab>`/`<w:br>`/`<w:cr>` child segments inside a mixed run
+     * containing embedded media/fields (`<w:drawing>`, `<w:pict>`, `<w:object>`, etc.) in place
+     * without disturbing non-text children or matching across them.
+     */
+    private fun searchReplaceInPreservedRun(
+        doc: Document,
+        runEl: Element,
+        find: String,
+        replace: String,
+        ignoreCase: Boolean,
+    ): Int {
+        var totalMatched = 0
+        val children = mutableListOf<Element>()
+        var c = runEl.firstChild
+        while (c != null) {
+            if (c is Element) children += c
+            c = c.nextSibling
         }
-        appendLinesToRun(doc, runEl, newText)
-        if (insertAnchor != null && insertAnchor.parentNode === pEl) {
-            pEl.insertBefore(runEl, insertAnchor)
-        } else {
-            pEl.appendChild(runEl)
+
+        val currentTextNodes = mutableListOf<Element>()
+        fun flushTextNodes() {
+            if (currentTextNodes.isEmpty()) return
+            val sb = StringBuilder()
+            for (el in currentTextNodes) {
+                when (el.localName) {
+                    "t" -> sb.append(el.textContent.orEmpty())
+                    "tab" -> sb.append('\t')
+                    "br", "cr" -> sb.append('\n')
+                }
+            }
+            val segText = sb.toString()
+            val segCount = countOccurrences(segText, find, ignoreCase)
+            if (segCount > 0) {
+                totalMatched += segCount
+                val updated = segText.replace(find, replace, ignoreCase = ignoreCase)
+                val anchor = currentTextNodes.first()
+                insertLinesBefore(doc, runEl, anchor, updated)
+                for (oldEl in currentTextNodes) {
+                    if (oldEl.parentNode === runEl) runEl.removeChild(oldEl)
+                }
+            }
+            currentTextNodes.clear()
         }
-        for (n in toRemove) {
-            if (n.parentNode === pEl) pEl.removeChild(n)
+
+        for (child in children) {
+            if (child.namespaceURI == W_NS && child.localName in setOf("t", "tab", "br", "cr")) {
+                currentTextNodes += child
+            } else {
+                flushTextNodes()
+            }
+        }
+        flushTextNodes()
+        return totalMatched
+    }
+
+    private fun insertLinesBefore(doc: Document, parent: Element, anchor: Node, rawText: String) {
+        val clean = OfficePackageSecurity.stripIllegalXmlChars(rawText).replace("\r\n", "\n").replace('\r', '\n')
+        val lines = clean.split('\n')
+        lines.forEachIndexed { idx, line ->
+            if (idx > 0) parent.insertBefore(doc.createElementNS(W_NS, "w:br"), anchor)
+            val tEl = doc.createElementNS(W_NS, "w:t")
+            tEl.setAttributeNS(XML_NS, "xml:space", "preserve")
+            tEl.appendChild(doc.createTextNode(line))
+            parent.insertBefore(tEl, anchor)
         }
     }
 

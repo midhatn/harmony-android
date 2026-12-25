@@ -861,4 +861,151 @@ class CommunitySubsystemsRegressionUnitTest {
         assertTrue(smsRes.ok)
         assertEquals("", smsRes.spec!!.extras[SafeAndroidIntents.EXTRA_SMS_BODY])
     }
+
+    @Test
+    fun round2_docxPreservesTextOrderAroundHyperlinksAndDrawingsWithoutPhantomMatches() {
+        val dir = tempFolder.newFolder("round2_docx")
+        val docx = File(dir, "order.docx")
+        DocxEngine.create(docx, title = "Doc")
+
+        // 1. Text on BOTH sides of <w:hyperlink>
+        val entries = OfficePackageSecurity.readZipSafely(docx)
+        val hlDocXml = OfficePackageSecurity.XML_DECL +
+            """<w:document xmlns:w="${DocxEngine.W_NS}" xmlns:r="${OfficePackageSecurity.DOC_REL_NS}">""" +
+            """<w:body><w:p>""" +
+            """<w:r><w:t xml:space="preserve">Visit </w:t></w:r>""" +
+            """<w:hyperlink r:id="rId1"><w:r><w:t>Harmony</w:t></w:r></w:hyperlink>""" +
+            """<w:r><w:t xml:space="preserve"> for old docs.</w:t></w:r>""" +
+            """</w:p></w:body></w:document>"""
+        entries["word/document.xml"] = hlDocXml.toByteArray(Charsets.UTF_8)
+        OfficePackageSecurity.writeZipAtomically(docx, entries)
+
+        // Must NOT falsely match across the intervening <w:hyperlink>
+        val phantom = DocxEngine.searchReplace(docx, "Visit  for", "X")
+        assertEquals(0, phantom.matchedCount)
+        assertEquals(0, phantom.replacedCount)
+
+        // Replacing text after <w:hyperlink> must keep exact DOM & reading order
+        val replaced = DocxEngine.searchReplace(docx, "old", "new")
+        assertEquals(1, replaced.replacedCount)
+        val readBack = DocxEngine.read(docx)
+        assertEquals("Visit Harmony for new docs.", readBack.getJSONArray("paragraphs").getJSONObject(0).getString("text"))
+        val xmlAfterHl = String(OfficePackageSecurity.readZipSafely(docx).getValue("word/document.xml"), Charsets.UTF_8)
+        assertTrue(xmlAfterHl.indexOf("Visit ") < xmlAfterHl.indexOf("<w:hyperlink"))
+        assertTrue(xmlAfterHl.indexOf("</w:hyperlink>") < xmlAfterHl.indexOf(" for new docs."))
+
+        // 2. Text on BOTH sides of <w:drawing> AND mixed run containing <w:t> + <w:drawing> + <w:t>
+        val drawEntries = OfficePackageSecurity.readZipSafely(docx)
+        val drawDocXml = OfficePackageSecurity.XML_DECL +
+            """<w:document xmlns:w="${DocxEngine.W_NS}" xmlns:r="${OfficePackageSecurity.DOC_REL_NS}">""" +
+            """<w:body>""" +
+            """<w:p>""" +
+            """<w:r><w:t xml:space="preserve">Before old </w:t></w:r>""" +
+            """<w:r><w:drawing><w:t>img</w:t></w:drawing></w:r>""" +
+            """<w:r><w:t xml:space="preserve"> after old.</w:t></w:r>""" +
+            """</w:p>""" +
+            """<w:p>""" +
+            """<w:r><w:t xml:space="preserve">Pre old </w:t><w:drawing/><w:t xml:space="preserve"> post old</w:t></w:r>""" +
+            """</w:p>""" +
+            """</w:body></w:document>"""
+        drawEntries["word/document.xml"] = drawDocXml.toByteArray(Charsets.UTF_8)
+        OfficePackageSecurity.writeZipAtomically(docx, drawEntries)
+
+        // Must NOT match across <w:drawing> in either separate or mixed runs
+        assertEquals(0, DocxEngine.searchReplace(docx, "old  after", "X").matchedCount)
+        assertEquals(0, DocxEngine.searchReplace(docx, "old  post", "X").matchedCount)
+
+        val drawRep = DocxEngine.searchReplace(docx, "old", "new")
+        assertEquals(4, drawRep.replacedCount)
+        val xmlAfterDraw = String(OfficePackageSecurity.readZipSafely(docx).getValue("word/document.xml"), Charsets.UTF_8)
+        assertTrue(xmlAfterDraw.indexOf("Before new ") < xmlAfterDraw.indexOf("<w:drawing>"))
+        assertTrue(xmlAfterDraw.indexOf("</w:drawing>") < xmlAfterDraw.indexOf(" after new."))
+        assertTrue(xmlAfterDraw.indexOf("Pre new ") < xmlAfterDraw.indexOf("<w:drawing/>"))
+        assertTrue(xmlAfterDraw.indexOf("<w:drawing/>") < xmlAfterDraw.indexOf(" post new"))
+    }
+
+    @Test
+    fun round2_pptxUpdateSlidePopulatesEmptyBodyPlaceholderWithoutDuplicatingOrClobberingTitle() {
+        val dir = tempFolder.newFolder("round2_pptx")
+        val pptx = File(dir, "placeholder.pptx")
+        PptxEngine.create(pptx, slides = listOf(PptxSlideInput(title = "Main Title", bullets = emptyList())))
+
+        fun writeSlideWithEmptyBody(leadingEmptyDecor: Boolean) {
+            val entries = OfficePackageSecurity.readZipSafely(pptx)
+            val decorShape = if (leadingEmptyDecor) {
+                """<p:sp><p:nvSpPr><p:cNvPr id="50" name="Decor"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"""
+            } else {
+                ""
+            }
+            val slideXml = OfficePackageSecurity.XML_DECL +
+                """<p:sld xmlns:p="${PptxEngine.P_NS}" xmlns:a="${PptxEngine.A_NS}" xmlns:r="${OfficePackageSecurity.DOC_REL_NS}">""" +
+                """<p:cSld><p:spTree>""" +
+                """<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>""" +
+                decorShape +
+                """<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Main Title</a:t></a:r></a:p></p:txBody></p:sp>""" +
+                """<p:sp><p:nvSpPr><p:cNvPr id="3" name="Content Placeholder 2"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>""" +
+                """</p:spTree></p:cSld></p:sld>"""
+            entries["ppt/slides/slide1.xml"] = slideXml.toByteArray(Charsets.UTF_8)
+            OfficePackageSecurity.writeZipAtomically(pptx, entries)
+        }
+
+        // 1. updateSlide(bullets = ...) reuses empty body placeholder instead of creating a duplicate 3rd shape
+        writeSlideWithEmptyBody(leadingEmptyDecor = false)
+        PptxEngine.updateSlide(pptx, slideNumber = 1, bullets = listOf("Point 1", "Point 2"))
+        val afterBullets = PptxEngine.readSlide(pptx, 1)
+        assertEquals(2, afterBullets.getJSONArray("shapes").length())
+        assertEquals("Main Title", afterBullets.getJSONArray("shapes").getJSONObject(0).getString("text"))
+        assertEquals("• Point 1\n• Point 2", afterBullets.getJSONArray("shapes").getJSONObject(1).getString("text"))
+        val xmlBullets = String(OfficePackageSecurity.readZipSafely(pptx).getValue("ppt/slides/slide1.xml"), Charsets.UTF_8)
+        assertEquals(2, Regex("<p:sp\\b").findAll(xmlBullets).count())
+
+        // 2. updateSlide(text = "Body") with title == null && bullets == null populates empty body, NOT Title!
+        writeSlideWithEmptyBody(leadingEmptyDecor = false)
+        PptxEngine.updateSlide(pptx, slideNumber = 1, text = "Populated Body")
+        val afterText = PptxEngine.readSlide(pptx, 1)
+        assertEquals(2, afterText.getJSONArray("shapes").length())
+        assertEquals("Main Title", afterText.getJSONArray("shapes").getJSONObject(0).getString("text"))
+        assertEquals("Populated Body", afterText.getJSONArray("shapes").getJSONObject(1).getString("text"))
+
+        // 3. Leading empty decorative shape before Title + empty body placeholder after Title does NOT clobber Title
+        writeSlideWithEmptyBody(leadingEmptyDecor = true)
+        PptxEngine.updateSlide(pptx, slideNumber = 1, bullets = listOf("Safe Item"))
+        val afterDecor = PptxEngine.readSlide(pptx, 1)
+        assertEquals(2, afterDecor.getJSONArray("shapes").length())
+        assertEquals("Main Title", afterDecor.getJSONArray("shapes").getJSONObject(0).getString("text"))
+        assertEquals("• Safe Item", afterDecor.getJSONArray("shapes").getJSONObject(1).getString("text"))
+        val xmlDecor = String(OfficePackageSecurity.readZipSafely(pptx).getValue("ppt/slides/slide1.xml"), Charsets.UTF_8)
+        assertEquals(3, Regex("<p:sp\\b").findAll(xmlDecor).count())
+    }
+
+    @Test
+    fun round2_liveCanvasSheetScopesWebViewRefInsideKeyAndModelDownloadWorkerPropagatesByomProfileId() {
+        // 1. LiveCanvasSheet must scope per-generation localWebViewRef, localDisposed, and DisposableEffect(Unit)
+        // INSIDE key(block, renderGeneration, isDark) so a forgotten effect can never destroy the next WebView.
+        val canvasSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/ui/LiveCanvasSheet.kt").readText()
+        val keyIdx = canvasSrc.indexOf("key(block, renderGeneration, isDark)")
+        assertTrue("Expected key(block, renderGeneration, isDark)", keyIdx > 0)
+        val beforeKey = canvasSrc.substring(0, keyIdx)
+        val afterKey = canvasSrc.substring(keyIdx)
+        assertFalse("Must not keep unkeyed outer webViewRef before key(...)", beforeKey.contains("AtomicReference<WebView?>"))
+        assertFalse("Must not keep outer DisposableEffect before key(...)", beforeKey.contains("DisposableEffect("))
+        assertTrue("Expected localWebViewRef inside key(...)", afterKey.contains("val localWebViewRef = remember { AtomicReference<WebView?>(null) }"))
+        assertTrue("Expected localDisposed inside key(...)", afterKey.contains("val localDisposed = remember { AtomicBoolean(false) }"))
+        assertTrue("Expected DisposableEffect inside key(...)", afterKey.contains("DisposableEffect(block, renderGeneration, showCode, isDark)"))
+
+        // 2. Every DownloadProgressBus.update inside ModelDownloadWorker.doWork() must forward profileId = byomProfileId
+        val workerSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt").readText()
+        val doWorkStart = workerSrc.indexOf("override suspend fun doWork(): Result")
+        val companionStart = workerSrc.indexOf("companion object {", startIndex = doWorkStart)
+        assertTrue(doWorkStart > 0 && companionStart > doWorkStart)
+        val doWorkBody = workerSrc.substring(doWorkStart, companionStart)
+        val updateCallCount = Regex("DownloadProgressBus\\.update\\(").findAll(doWorkBody).count()
+        val profileIdCount = Regex("profileId\\s*=\\s*byomProfileId").findAll(doWorkBody).count()
+        assertTrue("Expected >= 7 DownloadProgressBus.update calls in doWork(), found $updateCallCount", updateCallCount >= 7)
+        assertEquals(
+            "Every DownloadProgressBus.update in ModelDownloadWorker.doWork() must propagate profileId = byomProfileId",
+            updateCallCount,
+            profileIdCount,
+        )
+    }
 }

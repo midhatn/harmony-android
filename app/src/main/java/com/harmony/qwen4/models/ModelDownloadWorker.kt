@@ -203,6 +203,7 @@ class ModelDownloadWorker(
                         state = "FAILED",
                         error = check.errorMessage,
                         backend = "workmanager",
+                        profileId = byomProfileId,
                     ),
                 )
                 return@withContext Result.failure(workDataOf(KEY_FILENAME to filename, KEY_ERROR to check.errorMessage))
@@ -215,6 +216,7 @@ class ModelDownloadWorker(
                     bytesDone = destFile.length().coerceAtLeast(expectedSize),
                     bytesTotal = destFile.length().coerceAtLeast(expectedSize),
                     backend = "workmanager",
+                    profileId = byomProfileId,
                 ),
             )
             if (isAutoRemoveSidecarNotification(filename, destFile.length())) {
@@ -234,11 +236,24 @@ class ModelDownloadWorker(
             cancelDownloadNotification(applicationContext, notifId)
             val errData = workDataOf(KEY_FILENAME to filename, KEY_ERROR to result.error)
             if (isStopped) {
-                DownloadProgressBus.update(DownloadTransferStatus(filename, state = "CANCELLED", backend = "workmanager"))
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "CANCELLED",
+                        backend = "workmanager",
+                        profileId = byomProfileId,
+                    ),
+                )
                 Result.retry()
             } else {
                 DownloadProgressBus.update(
-                    DownloadTransferStatus(filename, state = "FAILED", error = result.error, backend = "workmanager"),
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "FAILED",
+                        error = result.error,
+                        backend = "workmanager",
+                        profileId = byomProfileId,
+                    ),
                 )
                 Result.failure(errData)
             }

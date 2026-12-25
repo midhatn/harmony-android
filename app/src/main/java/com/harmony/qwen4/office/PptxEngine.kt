@@ -438,14 +438,25 @@ object PptxEngine {
             replaceShapeParagraphs(slideDoc, spEl, lines, isBullet = false, rtl = rtl)
             slideModified = true
         } else {
+            val resolvedTitleShape = textShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
+            fun resolveBodyShape(): Element? {
+                textShapes.getOrNull(1)?.let { return it }
+                val allTx = fallbackTxShapes
+                val titleIdx = if (resolvedTitleShape != null) allTx.indexOfFirst { it === resolvedTitleShape } else -1
+                if (titleIdx >= 0) {
+                    allTx.getOrNull(titleIdx + 1)?.let { return it }
+                }
+                return allTx.getOrNull(1)?.takeIf { it !== resolvedTitleShape }
+            }
+
             if (title != null) {
-                val titleShape = textShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
+                val titleShape = resolvedTitleShape
                     ?: throw IllegalArgumentException("Slide $slideNumber has no editable text shapes")
                 replaceShapeParagraphs(slideDoc, titleShape, listOf(title), isBullet = false, rtl = rtl)
                 slideModified = true
             }
             if (bullets != null) {
-                val bodyShape = textShapes.getOrNull(1)
+                val bodyShape = resolveBodyShape()
                 if (bodyShape != null) {
                     replaceShapeParagraphs(slideDoc, bodyShape, bullets, isBullet = true, rtl = rtl)
                 } else {
@@ -454,7 +465,7 @@ object PptxEngine {
                     if (spTree != null) {
                         val effectiveRtl = rtl ?: bullets.any { OfficePackageSecurity.containsArabicScript(it) }
                         val bodyFragment = buildBodyShapeXml(
-                            shapeId = textShapes.size + 10,
+                            shapeId = fallbackTxShapes.size.coerceAtLeast(textShapes.size) + 10,
                             lines = bullets,
                             isBullets = true,
                             colorHex = "334155",
@@ -471,7 +482,7 @@ object PptxEngine {
                 slideModified = true
             }
             if (text != null && title == null && bullets == null) {
-                val bodyOrFirst = textShapes.getOrNull(1) ?: textShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
+                val bodyOrFirst = resolveBodyShape() ?: resolvedTitleShape
                     ?: throw IllegalArgumentException("Slide $slideNumber has no editable text shapes")
                 replaceShapeParagraphs(slideDoc, bodyOrFirst, text.split('\n'), isBullet = false, rtl = rtl)
                 slideModified = true
