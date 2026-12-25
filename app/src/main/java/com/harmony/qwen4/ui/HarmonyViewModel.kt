@@ -310,6 +310,7 @@ data class MemoryFeedbackEvent(
     val canUndo: Boolean = true,
 )
 
+@Immutable
 data class DownloadUiState(
     val filename: String,
     val state: String,
@@ -342,6 +343,7 @@ data class WaraqaOcrPreviewState(
     val exportingPdf: Boolean = false,
 )
 
+@Immutable
 data class HarmonyUiState(
     val telemetry: EngineTelemetry = EngineTelemetry(),
     val deviceProbe: DeviceProbe = DeviceProbe(),
@@ -579,8 +581,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val mcpAuditLogger = McpAuditLogger(File(appContext.filesDir, McpAuditLogger.AUDIT_FILENAME))
     private val mcpHttpClient = McpStreamableHttpClient(tofuPinStore = mcpTofuPinStore)
     private val mcpOAuthClient = McpOAuthPkceClient(tofuPinStore = mcpTofuPinStore)
-    private val mcpPcControlClient = McpPcControlClient(tofuPinStore = mcpTofuPinStore)
-    private val mcpLanDiscovery = McpLanMdnsDiscovery(appContext)
+    private val mcpPcControlClient: McpPcControlClient by lazy {
+        McpPcControlClient(tofuPinStore = mcpTofuPinStore)
+    }
+    private val mcpLanDiscoveryLazy = lazy { McpLanMdnsDiscovery(appContext) }
+    private val mcpLanDiscovery: McpLanMdnsDiscovery
+        get() = mcpLanDiscoveryLazy.value
     private val pcControlCalls = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
     private val mcpToolBridge = McpToolBridge(
         store = mcpServerStore,
@@ -605,8 +611,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         runCatching { File(appContext.cacheDir, "exports/incognito_office").deleteRecursively() }
     }
     private val reflexEngine = ReflexNativeEngine()
-    private val modelFingerprintCache = ModelFingerprintCache(File(appContext.filesDir, "model_sha256_cache.json"))
-    private val imageTimingEstimator = ImageTimingEstimator(File(appContext.filesDir, "image_timing_profiles.json"))
+    private val modelFingerprintCache: ModelFingerprintCache by lazy {
+        ModelFingerprintCache(File(appContext.filesDir, "model_sha256_cache.json"))
+    }
+    private val imageTimingEstimator: ImageTimingEstimator by lazy {
+        ImageTimingEstimator(File(appContext.filesDir, "image_timing_profiles.json"))
+    }
     private val memoryPressureController = MemoryPressureController(
         scope = viewModelScope,
         onExecuteElasticTrim = { level, _ ->
@@ -654,7 +664,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         McpLocalHttpServer(
             handler = McpLocalServerHandler(
                 host = buildLocalMcpToolHost(),
-                bearerTokenProvider = { _ui.value.apiKey },
+                bearerTokenProvider = { _ui.value.apiKey.ifEmpty { prefs.apiKey } },
                 requireAuthProvider = { _ui.value.lanEnabled },
                 lanExposureProvider = { _ui.value.lanEnabled },
                 serverVersion = BuildConfig.VERSION_NAME,
@@ -836,14 +846,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 contextMaxTokens = prefs.maxContext,
                 port = prefs.port,
                 lanEnabled = prefs.lanEnabled,
-                apiKey = prefs.apiKey,
+                // Deferred to Dispatchers.IO in hydrateDeferredStartupState() so AndroidKeyStore
+                // Binder IPCs and secondary SharedPreferences XML reads NEVER block Frame 1!
+                apiKey = "",
                 apiHubKeepAwake = prefs.apiHubKeepAwake,
-                mcpServers = mcpServerStore.loadServers(),
+                mcpServers = emptyList(),
                 mcpLocalServerPort = prefs.mcpServerPort,
                 keepEngineLoaded = prefs.keepEngineLoaded,
                 endpointMode = EndpointMode.fromName(prefs.endpointModeName),
                 customEndpointUrl = prefs.customEndpointUrl,
-                customEndpointApiKey = prefs.customEndpointApiKey,
+                customEndpointApiKey = "",
                 selectedModelFile = prefs.selectedModelFile,
                 selectedEngramFile = prefs.selectedEngramFile,
                 onboardingDismissed = prefs.onboardingDismissed,
@@ -885,9 +897,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 wifiOnlyDownloads = prefs.wifiOnlyDownloads,
                 memoryEnabled = prefs.memoryEnabled,
                 memoryAutoLearn = prefs.memoryAutoLearn,
-                ignoringBatteryOpt = readBatteryOptIgnored(),
+                ignoringBatteryOpt = false,
                 oemGuide = OemBackgroundGuidance.forManufacturer(),
-                safWorkspace = safWorkspaceStore.loadWorkspace(),
+                safWorkspace = SafWorkspaceInfo(),
                 reflexEngineReady = reflexEngine.isReady,
                 agentRestartRecoveryEnabled = prefs.agentRestartRecoveryEnabled,
                 neuralVoiceTtsEnabled = prefs.neuralVoiceTtsEnabled,
@@ -904,6 +916,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private var streamJob: Job? = null
     private var pollJob: Job? = null
+    private var startupHydrationJob: Job? = null
     private val prewarmController = TypingPrewarmController(
         scope = viewModelScope,
         debounceMs = HarmonyPreferences.TYPING_PREWARM_DEBOUNCE_MS,
@@ -1463,18 +1476,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         if (SideloadCuaController.isSupported) {
-            SideloadCuaController.refreshDeveloperOptionsState(appContext)
             viewModelScope.launch {
                 SideloadCuaController.uiState.collect { cua ->
                     _ui.update { it.copy(sideloadCuaState = cua) }
                 }
             }
         }
-        // Cold-start Incognito zero-disk sweep: wipe orphaned generated PNGs + any stale suspend .q4state
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { MediaCache.clearIncognitoImageCache(appContext) }
-            runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
-        }
+        // Unblock Frame 1: hydrate KeyStore-encrypted secrets, MCP servers, SAF workspace,
+        // battery opt status, and incognito disk sweeps strictly on Dispatchers.IO.
+        startupHydrationJob = hydrateDeferredStartupState()
         registerEngineReceiver()
         registerBatteryShutdownReceiver()
         checkLmkdSelfHeal()
@@ -1508,6 +1518,36 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         refreshAudioPacksStatus()
     }
+
+    private suspend fun awaitDeferredStartupHydration() {
+        startupHydrationJob?.takeIf { !it.isCompleted }?.join()
+    }
+
+    private fun hydrateDeferredStartupState(): Job =
+        viewModelScope.launch(Dispatchers.IO) {
+            // Cold-start Incognito zero-disk sweep
+            runCatching { MediaCache.clearIncognitoImageCache(appContext) }
+            runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
+
+            val loadedApiKey = runCatching { prefs.apiKey }.getOrDefault("")
+            val loadedCustomKey = runCatching { prefs.customEndpointApiKey }.getOrDefault("")
+            val loadedMcpServers = runCatching { mcpServerStore.loadServers() }.getOrDefault(emptyList())
+            val loadedSafWorkspace = runCatching { safWorkspaceStore.loadWorkspace() }.getOrDefault(SafWorkspaceInfo())
+            val loadedBatteryOpt = readBatteryOptIgnored()
+            if (SideloadCuaController.isSupported) {
+                runCatching { SideloadCuaController.refreshDeveloperOptionsState(appContext) }
+            }
+
+            _ui.update { cur ->
+                cur.copy(
+                    apiKey = cur.apiKey.ifEmpty { loadedApiKey },
+                    customEndpointApiKey = cur.customEndpointApiKey.ifEmpty { loadedCustomKey },
+                    mcpServers = if (cur.mcpServers.isEmpty()) loadedMcpServers else cur.mcpServers,
+                    safWorkspace = if (cur.safWorkspace.isConfigured) cur.safWorkspace else loadedSafWorkspace,
+                    ignoringBatteryOpt = loadedBatteryOpt,
+                )
+            }
+        }
 
     private fun registerEngineReceiver() {
         val filter = IntentFilter().apply {
@@ -1806,6 +1846,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun startTelemetryPolling() {
         pollJob?.cancel()
         pollJob = viewModelScope.launch {
+            awaitDeferredStartupHydration()
             while (isActive && uiForeground.value) {
                 val cur = _ui.value
                 val liveMem = withContext(Dispatchers.IO) { MemoryGuard.readLiveMemorySnapshot(appContext) }
@@ -1895,8 +1936,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private fun observeWorkDownloads() {
         viewModelScope.launch {
-            WorkManager.getInstance(appContext)
-                .getWorkInfosByTagFlow(ModelRepository.WORK_TAG_MODEL_DL)
+            // Initialize WorkManager SQLite store off the Main thread to keep cold-start Frame 1 unblocked.
+            val wm = withContext(Dispatchers.IO) { WorkManager.getInstance(appContext) }
+            wm.getWorkInfosByTagFlow(ModelRepository.WORK_TAG_MODEL_DL)
                 .collect { infos ->
                     var anyFinished = false
                     val wmMap = mutableMapOf<String, DownloadUiState>()
@@ -4134,12 +4176,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 runCatching { historyStore.saveDraft(prevId, prevDraft) }
             }
             if (!isActive || pendingSelectConversationId != convId) return@launch
-            val conv = runCatching { historyStore.getConversation(convId) }.getOrNull()
+            val window = runCatching {
+                historyStore.loadConversationWindow(convId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
+            }.getOrNull()
+            val conv = window?.summary
                 ?: _ui.value.conversations.firstOrNull { it.id == convId }
-            val totalCount = runCatching { historyStore.countMessages(convId) }.getOrDefault(0)
-            val stored = runCatching {
-                historyStore.loadRecentMessages(convId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
-            }.getOrDefault(emptyList())
+            val totalCount = window?.totalMessages ?: 0
+            val stored = window?.recentMessages.orEmpty()
             if (!isActive || pendingSelectConversationId != convId) return@launch
             val loaded = stored.map { it.toChatMessage() }.distinctBy { it.id }
             prefs.activeConversationId = convId
@@ -4542,20 +4585,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val list = runCatching { historyStore.listConversations() }.getOrDefault(emptyList())
             val activeMemories = runCatching { memoryRepo.listActive() }.getOrDefault(emptyList())
             val activeId = prefs.activeConversationId.takeIf { id -> list.any { it.id == id } }.orEmpty()
-            val activeConv = list.firstOrNull { it.id == activeId }
-            val totalCount = if (activeId.isNotBlank()) {
-                runCatching { historyStore.countMessages(activeId) }.getOrDefault(0)
-            } else {
-                0
-            }
-            val msgs = if (activeId.isNotBlank()) {
+            val window = if (activeId.isNotBlank()) {
                 runCatching {
-                    historyStore.loadRecentMessages(activeId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
-                        .map { it.toChatMessage() }
-                }.getOrDefault(emptyList())
+                    historyStore.loadConversationWindow(activeId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
+                }.getOrNull()
             } else {
-                emptyList()
+                null
             }
+            val activeConv = window?.summary ?: list.firstOrNull { it.id == activeId }
+            val totalCount = window?.totalMessages ?: 0
+            val msgs = window?.recentMessages?.map { it.toChatMessage() }.orEmpty()
             val compSummary = activeConv?.compactedSummary.orEmpty()
             val compUpTo = activeConv?.compactedUpToSeq ?: -1
             val used = computeContextTokens(msgs, compSummary, compUpTo)
@@ -5250,13 +5289,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             rsiDirective = composedDirective,
         )
 
-        val endpoint = EndpointConfig(
-            mode = state.endpointMode,
-            localPort = state.port,
-            customBaseUrl = state.customEndpointUrl,
-            apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) state.customEndpointApiKey else state.apiKey,
-        )
-
         val startedMs = SystemClock.elapsedRealtime()
         var firstTokMs: Long? = null
         val thinkTracker = StreamingThinkTracker()
@@ -5264,55 +5296,87 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (voiceMode) {
             ttsController.beginStreamingTurn(assistantMsgId)
         }
-        val reasoningBuf = StringBuilder()
-        val contentBuf = StringBuilder()
         val toolCallsAcc = mutableListOf<ToolCallRecord>()
-        var lastFlushMs = 0L
-        var dirty = false
         var loopTriggered = false
+        val contextTracker = StreamingContextTokenTracker.fromConversation(
+            messages = state.messages,
+            streamingMessageId = assistantMsgId,
+            compactedSummary = state.compactedSummary,
+            compactedUpToSeq = state.compactedUpToSeq,
+        )
 
-        fun flushUiNow(force: Boolean = false) {
-            if (activeTurnId.get() != turnId) return
-            val now = SystemClock.elapsedRealtime()
-            if (!force && (!dirty || now - lastFlushMs < FRAME_COALESCE_MS)) return
-            dirty = false
-            lastFlushMs = now
-            val rSnap = reasoningBuf.toString()
-            val cSnap = contentBuf.toString()
+        val coalescer = StreamingTokenCoalescer(
+            scope = viewModelScope,
+            intervalMs = FRAME_COALESCE_MS,
+            clockMs = { SystemClock.elapsedRealtime() },
+        ) { snap ->
+            if (activeTurnId.get() != turnId) return@StreamingTokenCoalescer
             val tcSnap = toolCallsAcc.toList()
-            val tMs = thinkTracker.elapsedThinkingMs(now)
+            val tMs = thinkTracker.elapsedThinkingMs(snap.timestampMs)
             val ansStarted = thinkTracker.hasFirstAnswerToken
             val fTok = firstTokMs
             val lStopped = loopTriggered
+            val used = contextTracker.estimateTotal(snap.content, snap.reasoning)
             _ui.update { cur ->
-                val updated = cur.messages.map { m ->
-                    if (m.id == assistantMsgId) {
-                        m.copy(
-                            reasoning = rSnap,
-                            content = cSnap,
-                            thinkingMs = tMs,
-                            hasAnswerStarted = ansStarted,
-                            loopStopped = lStopped,
-                            toolCalls = tcSnap,
-                            ttftMs = m.ttftMs ?: fTok,
+                val list = cur.messages
+                val updated = if (list.isNotEmpty() && list[list.lastIndex].id == assistantMsgId) {
+                    val last = list[list.lastIndex]
+                    ArrayList<ChatMessage>(list.size).apply {
+                        addAll(list)
+                        set(
+                            list.lastIndex,
+                            last.copy(
+                                reasoning = snap.reasoning,
+                                content = snap.content,
+                                thinkingMs = tMs,
+                                hasAnswerStarted = ansStarted,
+                                loopStopped = lStopped,
+                                toolCalls = tcSnap,
+                                ttftMs = last.ttftMs ?: fTok,
+                            ),
                         )
-                    } else {
-                        m
+                    }
+                } else {
+                    list.map { m ->
+                        if (m.id == assistantMsgId) {
+                            m.copy(
+                                reasoning = snap.reasoning,
+                                content = snap.content,
+                                thinkingMs = tMs,
+                                hasAnswerStarted = ansStarted,
+                                loopStopped = lStopped,
+                                toolCalls = tcSnap,
+                                ttftMs = m.ttftMs ?: fTok,
+                            )
+                        } else {
+                            m
+                        }
                     }
                 }
-                val used = computeContextTokens(updated, cur.compactedSummary, cur.compactedUpToSeq)
                 cur.copy(
                     messages = updated,
                     lastTtftMs = fTok ?: cur.lastTtftMs,
                     contextUsedTokens = used,
                     showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
-                    liveVoiceCaptionAssistant = if (voiceMode) cSnap else cur.liveVoiceCaptionAssistant,
+                    liveVoiceCaptionAssistant = if (voiceMode) snap.content else cur.liveVoiceCaptionAssistant,
                 )
             }
         }
 
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
+            awaitDeferredStartupHydration()
+            val hydratedState = _ui.value
+            val endpoint = EndpointConfig(
+                mode = state.endpointMode,
+                localPort = state.port,
+                customBaseUrl = state.customEndpointUrl,
+                apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) {
+                    hydratedState.customEndpointApiKey
+                } else {
+                    hydratedState.apiKey
+                },
+            )
             var completedPreparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
             var streamEncounteredError = false
             var voiceTtsTurnLeasePrepared = false
@@ -5329,7 +5393,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         startEngine()
                         val waitEnd = System.currentTimeMillis() + 30_000L
                         while (System.currentTimeMillis() < waitEnd && isActive) {
-                            val h = api.fetchHealth(state.port, state.apiKey)
+                            val h = api.fetchHealth(state.port, endpoint.apiKey)
                             if (h != null && h.running && h.modelLoaded) break
                             delay(500L)
                         }
@@ -5678,79 +5742,77 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             if (firstTokMs == null) firstTokMs = now - startedMs
                             val rAdded = thinkTracker.onExplicitReasoning(ev.text, now)
                             if (rAdded.isNotEmpty()) {
-                                reasoningBuf.append(rAdded)
-                                dirty = true
+                                coalescer.append(reasoningDelta = rAdded)
                             }
-                            val trig = RepetitionLoopBreaker.detect(reasoningBuf.toString())
+                            val trig = coalescer.withReasoningChars { RepetitionLoopBreaker.detect(it) }
                             if (trig != null) {
                                 loopTriggered = true
-                                val trimmed = RepetitionLoopBreaker.stripTrailingLoop(reasoningBuf.toString(), trig)
-                                reasoningBuf.clear()
-                                reasoningBuf.append(trimmed)
-                                contentBuf.append("\n\n_[Auto-stopped: repetition loop detected (${trig.summary}) — tap Regenerate or switch Think mode]_")
-                                flushUiNow(force = true)
+                                val trimmed = RepetitionLoopBreaker.stripTrailingLoop(coalescer.currentReasoningString(), trig)
+                                coalescer.replaceReasoning(trimmed, forceFlush = false)
+                                coalescer.append(
+                                    contentDelta = "\n\n_[Auto-stopped: repetition loop detected (${trig.summary}) — tap Regenerate or switch Think mode]_",
+                                    forceImmediate = true,
+                                )
                                 if (endpoint.mode == EndpointMode.LOCAL_NPU) {
-                                    api.abortGeneration(state.port, state.apiKey)
+                                    api.abortGeneration(state.port, endpoint.apiKey)
                                 }
                                 streamJob?.cancel()
                                 return@collect
                             }
-                            flushUiNow(force = false)
                         }
                         is ChatStreamEvent.ContentDelta -> {
                             if (firstTokMs == null) firstTokMs = now - startedMs
                             val wasAnsStarted = thinkTracker.hasFirstAnswerToken
                             val split = thinkTracker.onContentDelta(ev.text, now)
-                            if (split.reasoningDelta.isNotEmpty()) {
-                                reasoningBuf.append(split.reasoningDelta)
-                                dirty = true
-                            }
-                            if (split.contentDelta.isNotEmpty()) {
-                                contentBuf.append(split.contentDelta)
-                                dirty = true
-                                if (_ui.value.isLiveVoiceActive) {
-                                    if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
-                                        if (!voiceTtsTurnLeasePrepared &&
-                                            endpoint.mode == EndpointMode.LOCAL_NPU &&
-                                            activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
-                                        ) {
-                                            voiceTtsTurnLeasePrepared = true
-                                            val ttsLease = leaseScheduler.prepareForVoicePhase(
-                                                phase = VoiceTurnPhase.TTS_SPEAKING,
-                                                threads = offlineAudioOrchestrator.configuredThreads,
-                                            )
-                                            activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
-                                        }
-                                        fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, split.contentDelta)
-                                    } else if (speechQueue != null) {
-                                        for (sentence in speechQueue.pushDelta(split.contentDelta)) {
-                                            ttsController.enqueueSentence(sentence, assistantMsgId)
-                                        }
+                            if (split.contentDelta.isNotEmpty() && _ui.value.isLiveVoiceActive) {
+                                if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                                    if (!voiceTtsTurnLeasePrepared &&
+                                        endpoint.mode == EndpointMode.LOCAL_NPU &&
+                                        activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
+                                    ) {
+                                        voiceTtsTurnLeasePrepared = true
+                                        val ttsLease = leaseScheduler.prepareForVoicePhase(
+                                            phase = VoiceTurnPhase.TTS_SPEAKING,
+                                            threads = offlineAudioOrchestrator.configuredThreads,
+                                        )
+                                        activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
+                                    }
+                                    fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, split.contentDelta)
+                                } else if (speechQueue != null) {
+                                    for (sentence in speechQueue.pushDelta(split.contentDelta)) {
+                                        ttsController.enqueueSentence(sentence, assistantMsgId)
                                     }
                                 }
                             }
-                            val trig = RepetitionLoopBreaker.detect(contentBuf.toString())
+                            // Force immediate flush when transitioning from thinking -> first answer token (instant auto-collapse!)
+                            val transitionFlush = !wasAnsStarted && thinkTracker.hasFirstAnswerToken
+                            if (split.reasoningDelta.isNotEmpty() || split.contentDelta.isNotEmpty() || transitionFlush) {
+                                coalescer.append(
+                                    reasoningDelta = split.reasoningDelta,
+                                    contentDelta = split.contentDelta,
+                                    forceImmediate = transitionFlush,
+                                )
+                            }
+                            val trig = coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
                             if (trig != null) {
                                 loopTriggered = true
-                                val trimmed = RepetitionLoopBreaker.stripTrailingLoop(contentBuf.toString(), trig)
-                                contentBuf.clear()
-                                contentBuf.append(trimmed)
+                                val trimmedBuf = StringBuilder(
+                                    RepetitionLoopBreaker.stripTrailingLoop(coalescer.currentContentString(), trig),
+                                )
                                 // Close any open Markdown triple-backtick code fence so the auto-stop notice renders outside code!
-                                val fenceCount = Regex("```").findAll(contentBuf).count()
+                                val fenceCount = Regex("```").findAll(trimmedBuf).count()
                                 if (fenceCount % 2 == 1) {
-                                    contentBuf.append("\n```")
+                                    trimmedBuf.append("\n```")
                                 }
-                                if (contentBuf.isNotEmpty()) contentBuf.append("\n\n")
-                                contentBuf.append("_[Auto-stopped: repetition loop detected (${trig.summary}) — tap Regenerate or switch Think mode]_")
-                                flushUiNow(force = true)
+                                if (trimmedBuf.isNotEmpty()) trimmedBuf.append("\n\n")
+                                trimmedBuf.append("_[Auto-stopped: repetition loop detected (${trig.summary}) — tap Regenerate or switch Think mode]_")
+                                coalescer.replaceContent(trimmedBuf.toString(), forceFlush = true)
                                 if (endpoint.mode == EndpointMode.LOCAL_NPU) {
-                                    api.abortGeneration(state.port, state.apiKey)
+                                    api.abortGeneration(state.port, endpoint.apiKey)
                                 }
                                 streamJob?.cancel()
                                 return@collect
                             }
-                            // Force immediate flush when transitioning from thinking -> first answer token (instant auto-collapse!)
-                            flushUiNow(force = !wasAnsStarted && thinkTracker.hasFirstAnswerToken)
                         }
                         is ChatStreamEvent.ToolCallDelta -> {
                             if (firstTokMs == null) firstTokMs = now - startedMs
@@ -5770,8 +5832,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     arguments = ev.argumentsDelta ?: "",
                                 )
                             }
-                            dirty = true
-                            flushUiNow(force = true)
+                            coalescer.flushNow(emitIfClean = true)
                         }
                         is ChatStreamEvent.TelemetryUpdate -> {
                             _ui.update { cur ->
@@ -5802,29 +5863,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         is ChatStreamEvent.Error -> {
                             streamEncounteredError = true
                             val tail = thinkTracker.flushTail(now)
-                            if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
-                            if (tail.contentDelta.isNotEmpty()) contentBuf.append(tail.contentDelta)
-                            if (contentBuf.isBlank()) {
-                                contentBuf.append(
-                                    formatStreamErrorMessage(
-                                        httpCode = ev.httpCode,
-                                        rawMessage = ev.message,
-                                        endpointRootUrl = endpoint.normalizedRootUrl,
-                                    ),
+                            val errExtra = if (coalescer.currentContentString().isBlank() && tail.contentDelta.isBlank()) {
+                                formatStreamErrorMessage(
+                                    httpCode = ev.httpCode,
+                                    rawMessage = ev.message,
+                                    endpointRootUrl = endpoint.normalizedRootUrl,
                                 )
                             } else {
-                                contentBuf.append("\n\n[Stream interrupted: ${ev.message}]")
+                                "\n\n[Stream interrupted: ${ev.message}]"
                             }
-                            dirty = true
-                            flushUiNow(force = true)
+                            coalescer.append(
+                                reasoningDelta = tail.reasoningDelta,
+                                contentDelta = tail.contentDelta + errExtra,
+                                forceImmediate = true,
+                            )
                             _ui.update { it.copy(isGenerating = false) }
                         }
                         ChatStreamEvent.Done -> {
                             val tail = thinkTracker.flushTail(now)
-                            if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
-                            if (tail.contentDelta.isNotEmpty()) contentBuf.append(tail.contentDelta)
-                            dirty = true
-                            flushUiNow(force = true)
+                            coalescer.append(
+                                reasoningDelta = tail.reasoningDelta,
+                                contentDelta = tail.contentDelta,
+                                forceImmediate = true,
+                            )
+                            coalescer.flushNow(emitIfClean = true)
                             _ui.update { it.copy(isGenerating = false) }
                         }
                     }
@@ -5845,7 +5907,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     endpoint.mode != EndpointMode.DEMO_REPLAY
                 ) {
                     var roundWire = finalWireMsgs.toMutableList()
-                    var roundContent = contentBuf.toString()
+                    var roundContent = coalescer.currentContentString()
                     var roundStreamTools = toolCallsAcc.toList()
                     var round = 0
                     while (round < McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN && activeTurnId.get() == turnId) {
@@ -5916,7 +5978,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             attachments = toolAttachments,
                         )
 
-                        contentBuf.clear()
+                        coalescer.clearContent(forceFlush = false)
                         roundStreamTools = emptyList()
                         val nextRoundTools = mutableListOf<ToolCallRecord>()
                         api.streamChatCompletion(
@@ -5937,22 +5999,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 is ChatStreamEvent.ReasoningDelta -> {
                                     val rAdded = thinkTracker.onExplicitReasoning(ev.text, now2)
                                     if (rAdded.isNotEmpty()) {
-                                        reasoningBuf.append(rAdded)
-                                        dirty = true
-                                        flushUiNow(force = false)
+                                        coalescer.append(reasoningDelta = rAdded)
                                     }
                                 }
                                 is ChatStreamEvent.ContentDelta -> {
                                     val split = thinkTracker.onContentDelta(ev.text, now2)
-                                    if (split.reasoningDelta.isNotEmpty()) {
-                                        reasoningBuf.append(split.reasoningDelta)
-                                        dirty = true
+                                    if (split.reasoningDelta.isNotEmpty() || split.contentDelta.isNotEmpty()) {
+                                        coalescer.append(
+                                            reasoningDelta = split.reasoningDelta,
+                                            contentDelta = split.contentDelta,
+                                        )
                                     }
-                                    if (split.contentDelta.isNotEmpty()) {
-                                        contentBuf.append(split.contentDelta)
-                                        dirty = true
-                                    }
-                                    flushUiNow(force = false)
                                 }
                                 is ChatStreamEvent.ToolCallDelta -> {
                                     val idx = nextRoundTools.indexOfFirst { it.index == ev.index }
@@ -5972,30 +6029,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         )
                                     }
                                     toolCallsAcc += nextRoundTools.last()
-                                    dirty = true
-                                    flushUiNow(force = true)
+                                    coalescer.flushNow(emitIfClean = true)
                                 }
                                 is ChatStreamEvent.Error -> {
-                                    contentBuf.append("\n\n[MCP follow-up error: ${ev.message}]")
-                                    dirty = true
-                                    flushUiNow(force = true)
+                                    coalescer.append(
+                                        contentDelta = "\n\n[MCP follow-up error: ${ev.message}]",
+                                        forceImmediate = true,
+                                    )
                                 }
                                 ChatStreamEvent.Done -> {
-                                    dirty = true
-                                    flushUiNow(force = true)
+                                    coalescer.flushNow(emitIfClean = true)
                                 }
                                 else -> Unit
                             }
                         }
-                        roundContent = contentBuf.toString()
+                        roundContent = coalescer.currentContentString()
                         roundStreamTools = nextRoundTools
                     }
                 }
             } finally {
                 val tail = thinkTracker.flushTail(SystemClock.elapsedRealtime())
-                if (tail.reasoningDelta.isNotEmpty()) reasoningBuf.append(tail.reasoningDelta)
+                if (tail.reasoningDelta.isNotEmpty() || tail.contentDelta.isNotEmpty()) {
+                    coalescer.append(
+                        reasoningDelta = tail.reasoningDelta,
+                        contentDelta = tail.contentDelta,
+                        forceImmediate = false,
+                    )
+                }
                 if (tail.contentDelta.isNotEmpty()) {
-                    contentBuf.append(tail.contentDelta)
                     if (_ui.value.isLiveVoiceActive) {
                         if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
                             if (isActive &&
@@ -6040,10 +6101,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         speechQueue.reset()
                     }
                 }
-                dirty = true
-                flushUiNow(force = true)
+                val finalContentBlank = coalescer.currentContentString().isBlank()
+                if (activeTurnId.get() == turnId) {
+                    coalescer.finish(emitIfClean = true)
+                } else {
+                    coalescer.cancel()
+                }
                 completedPreparedAgentTurn?.let { prep ->
-                    val finalizedSteps = if (streamEncounteredError || contentBuf.isBlank()) {
+                    val finalizedSteps = if (streamEncounteredError || finalContentBlank) {
                         prep.finalSteps.mapIndexed { idx, step ->
                             if (idx == prep.finalSteps.lastIndex && step.status == AgentStepStatus.DONE) {
                                 step.copy(status = AgentStepStatus.FAILED, detail = "Stream did not finish")
@@ -6081,10 +6146,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     persistActiveConversation(convId, convTitle, _ui.value.messages)
                 }
-                if (!uiForeground.value && contentBuf.isNotBlank()) {
-                    postBackgroundReplyReadyNotification(convTitle, contentBuf.toString())
+                val finalContent = coalescer.currentContentString()
+                if (!uiForeground.value && finalContent.isNotBlank()) {
+                    postBackgroundReplyReadyNotification(convTitle, finalContent)
                 }
-                if (contentBuf.isNotBlank() && !_ui.value.isIncognito) {
+                if (finalContent.isNotBlank() && !_ui.value.isIncognito) {
                     turnsSinceLastReflection++
                     scheduleTier2IdleReflection(
                         convId = convId,
@@ -9297,7 +9363,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         runCatching { parallelOrchestrator.shutdown() }
         runCatching { reflexEngine.close() }
-        runCatching { mcpLanDiscovery.stop() }
+        if (mcpLanDiscoveryLazy.isInitialized()) {
+            runCatching { mcpLanDiscoveryLazy.value.stop() }
+        }
         for (call in pcControlCalls.values) runCatching { call.cancel() }
         pcControlCalls.clear()
         runCatching { reflexEngine.close() }
@@ -9667,7 +9735,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 enablePromptEnhance = enhanceOverride,
             )
         }
-        const val FRAME_COALESCE_MS = 40L
+        const val FRAME_COALESCE_MS = StreamingTokenCoalescer.DEFAULT_COALESCE_INTERVAL_MS
         const val REPLY_CHANNEL_ID = "harmony_replies"
         const val REPLY_NOTIF_ID = 7020
         const val SHORTCUT_NEW_CHAT = "com.harmony.qwen4.SHORTCUT_NEW_CHAT"

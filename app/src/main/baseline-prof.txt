@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# Harmony ART Baseline Profile for cold start, Compose UI rendering, SQLite WAL, Markdown & MediaCache
+# Harmony ART Baseline Profile: cold start, Compose UI rendering, 120 Hz Markdown/SSE streaming,
+# SQLite WAL/FTS5 history, hardware compatibility & model catalog hot paths (Android 12-16).
+
+# Activity, Theme, Adaptive Layout & Localization (Frame 1)
 Lcom/harmony/qwen4/MainActivity;
 HSPLcom/harmony/qwen4/MainActivity;->**(**)**
 Lcom/harmony/qwen4/ui/HarmonyAppKt;
@@ -8,16 +11,101 @@ Lcom/harmony/qwen4/ui/HarmonyThemeKt;
 HSPLcom/harmony/qwen4/ui/HarmonyThemeKt;->**(**)**
 Lcom/harmony/qwen4/ui/AdaptiveLayoutKt;
 HSPLcom/harmony/qwen4/ui/AdaptiveLayoutKt;->**(**)**
-Lcom/harmony/qwen4/ui/ChatScreenKt;
-HSPLcom/harmony/qwen4/ui/ChatScreenKt;->**(**)**
+Lcom/harmony/qwen4/ui/HarmonyLocalizationKt;
+HSPLcom/harmony/qwen4/ui/HarmonyLocalizationKt;->**(**)**
+Lcom/harmony/qwen4/ui/AppStrings;
+HSPLcom/harmony/qwen4/ui/AppStrings;->**(**)**
+
+# ViewModel & UI State Models
 Lcom/harmony/qwen4/ui/HarmonyViewModel;
 HSPLcom/harmony/qwen4/ui/HarmonyViewModel;->**(**)**
 Lcom/harmony/qwen4/ui/HarmonyUiState;
-Lcom/harmony/qwen4/data/ChatHistoryStore;
-HSPLcom/harmony/qwen4/data/ChatHistoryStore;->**(**)**
-Lcom/harmony/qwen4/data/HarmonyPreferences;
-HSPLcom/harmony/qwen4/data/HarmonyPreferences;->**(**)**
+HSPLcom/harmony/qwen4/ui/HarmonyUiState;->**(**)**
+Lcom/harmony/qwen4/ui/ChatMessage;
+HSPLcom/harmony/qwen4/ui/ChatMessage;->**(**)**
+Lcom/harmony/qwen4/ui/DownloadUiState;
+Lcom/harmony/qwen4/ui/StreamingTokenCoalescer;
+HSPLcom/harmony/qwen4/ui/StreamingTokenCoalescer;->**(**)**
+Lcom/harmony/qwen4/ui/StreamingContextTokenTracker;
+HSPLcom/harmony/qwen4/ui/StreamingContextTokenTracker;->**(**)**
+
+# Chat, 120 Hz Incremental Markdown & Streaming Table Rendering
+Lcom/harmony/qwen4/ui/ChatScreenKt;
+HSPLcom/harmony/qwen4/ui/ChatScreenKt;->**(**)**
+Lcom/harmony/qwen4/ui/ChatComposerImePolicy;
+HSPLcom/harmony/qwen4/ui/ChatComposerImePolicy;->**(**)**
+Lcom/harmony/qwen4/ui/MarkdownMessageKt;
+HSPLcom/harmony/qwen4/ui/MarkdownMessageKt;->**(**)**
 Lcom/harmony/qwen4/ui/MarkdownParser;
 HSPLcom/harmony/qwen4/ui/MarkdownParser;->**(**)**
+Lcom/harmony/qwen4/ui/IncrementalMarkdownParser;
+HSPLcom/harmony/qwen4/ui/IncrementalMarkdownParser;->**(**)**
+Lcom/harmony/qwen4/ui/MdBlock;
+Lcom/harmony/qwen4/ui/MdBlock$**;
+HSPLcom/harmony/qwen4/ui/MdBlock$**;->**(**)**
+Lcom/harmony/qwen4/ui/StreamingTableMarkdownKt;
+HSPLcom/harmony/qwen4/ui/StreamingTableMarkdownKt;->**(**)**
+Lcom/harmony/qwen4/ui/StreamingTableSplitter;
+HSPLcom/harmony/qwen4/ui/StreamingTableSplitter;->**(**)**
+Lcom/harmony/qwen4/ui/StreamingMarkdownSplit;
+
+# Secondary Screens (Models & Settings)
+Lcom/harmony/qwen4/ui/ModelsScreenKt;
+HSPLcom/harmony/qwen4/ui/ModelsScreenKt;->**(**)**
+Lcom/harmony/qwen4/ui/ApiIntegrationsScreenKt;
+HSPLcom/harmony/qwen4/ui/ApiIntegrationsScreenKt;->**(**)**
+
+# Local SSE Streaming, Stream Guards & API Client
+Lcom/harmony/qwen4/data/HarmonyApiClient;
+HSPLcom/harmony/qwen4/data/HarmonyApiClient;->**(**)**
+Lcom/harmony/qwen4/data/HarmonyApiClient$Companion;
+HSPLcom/harmony/qwen4/data/HarmonyApiClient$Companion;->**(**)**
+Lcom/harmony/qwen4/data/ChatStreamEvent;
+Lcom/harmony/qwen4/data/ChatStreamEvent$**;
+Lcom/harmony/qwen4/data/StreamingThinkTracker;
+HSPLcom/harmony/qwen4/data/StreamingThinkTracker;->**(**)**
+Lcom/harmony/qwen4/data/RepetitionLoopBreaker;
+HSPLcom/harmony/qwen4/data/RepetitionLoopBreaker;->**(**)**
+Lcom/harmony/qwen4/data/ContextMeter;
+HSPLcom/harmony/qwen4/data/ContextMeter;->**(**)**
+Lcom/harmony/qwen4/data/TypingPrewarmController;
+HSPLcom/harmony/qwen4/data/TypingPrewarmController;->**(**)**
+
+# Persistence, SQLite WAL/FTS5, Media Cache & Encrypted Key Vault
+Lcom/harmony/qwen4/data/ChatHistoryStore;
+HSPLcom/harmony/qwen4/data/ChatHistoryStore;->**(**)**
+Lcom/harmony/qwen4/data/ConversationSummary;
+Lcom/harmony/qwen4/data/StoredMessage;
+Lcom/harmony/qwen4/data/HarmonyPreferences;
+HSPLcom/harmony/qwen4/data/HarmonyPreferences;->**(**)**
+Lcom/harmony/qwen4/data/SecureKeyVault;
+HSPLcom/harmony/qwen4/data/SecureKeyVault;->**(**)**
+Lcom/harmony/qwen4/data/MemoryRepository;
+HSPLcom/harmony/qwen4/data/MemoryRepository;->**(**)**
 Lcom/harmony/qwen4/data/MediaCache;
 HSPLcom/harmony/qwen4/data/MediaCache;->**(**)**
+Lcom/harmony/qwen4/data/ArabicTextNormalizer;
+HSPLcom/harmony/qwen4/data/ArabicTextNormalizer;->**(**)**
+
+# Models, Hardware Detection & Lease Scheduling
+Lcom/harmony/qwen4/models/ModelRepository;
+HSPLcom/harmony/qwen4/models/ModelRepository;->**(**)**
+Lcom/harmony/qwen4/models/ModelCatalog;
+HSPLcom/harmony/qwen4/models/ModelCatalog;->**(**)**
+Lcom/harmony/qwen4/models/HarmonyPackCatalog;
+HSPLcom/harmony/qwen4/models/HarmonyPackCatalog;->**(**)**
+Lcom/harmony/qwen4/engine/EngineTelemetry;
+HSPLcom/harmony/qwen4/engine/EngineTelemetry;->**(**)**
+Lcom/harmony/qwen4/engine/EngineCapabilities;
+Lcom/harmony/qwen4/engine/HardwareCompatibility;
+HSPLcom/harmony/qwen4/engine/HardwareCompatibility;->**(**)**
+Lcom/harmony/qwen4/engine/DspSkelExtractor;
+HSPLcom/harmony/qwen4/engine/DspSkelExtractor;->**(**)**
+Lcom/harmony/qwen4/engine/DeviceMemoryTierPolicy;
+HSPLcom/harmony/qwen4/engine/DeviceMemoryTierPolicy;->**(**)**
+Lcom/harmony/qwen4/engine/MemoryGuard;
+HSPLcom/harmony/qwen4/engine/MemoryGuard;->**(**)**
+Lcom/harmony/qwen4/engine/HardwareLeaseScheduler;
+HSPLcom/harmony/qwen4/engine/HardwareLeaseScheduler;->**(**)**
+Lcom/harmony/qwen4/engine/HarmonyEngineService;
+HSPLcom/harmony/qwen4/engine/HarmonyEngineService;->**(**)**

@@ -80,22 +80,41 @@ class SecureKeyVault(
         private const val GCM_TAG_LEN_BITS = 128
         private const val KEY_SIZE_BITS = 256
 
-        private fun loadOrCreateAndroidKeystoreKey(): SecretKey? = runCatching {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
-            val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(KEY_SIZE_BITS)
-                .setRandomizedEncryptionRequired(true)
-                .build()
-            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-            gen.init(spec)
-            gen.generateKey()
-        }.getOrNull()
+        private val keystoreLock = Any()
+
+        @Volatile
+        private var cachedKeystoreSecretKey: SecretKey? = null
+
+        private fun loadOrCreateAndroidKeystoreKey(): SecretKey? {
+            cachedKeystoreSecretKey?.let { return it }
+            synchronized(keystoreLock) {
+                cachedKeystoreSecretKey?.let { return it }
+                val loaded = runCatching {
+                    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                    (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
+                    val spec = KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(KEY_SIZE_BITS)
+                        .setRandomizedEncryptionRequired(true)
+                        .build()
+                    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+                    gen.init(spec)
+                    gen.generateKey()
+                }.getOrNull()
+                if (loaded != null) {
+                    cachedKeystoreSecretKey = loaded
+                }
+                return loaded
+            }
+        }
+
+        internal fun invalidateCachedKeystoreKey() {
+            cachedKeystoreSecretKey = null
+        }
 
         /**
          * Pure JVM-testable AES-GCM-256 encryption returning Base64(`12-byte IV || ciphertext+tag`).
@@ -147,6 +166,9 @@ class SecureKeyVault(
                     t is IllegalArgumentException ||
                     t is KeyPermanentlyInvalidatedException ||
                     t is InvalidKeyException
+                if (t is KeyPermanentlyInvalidatedException || t is InvalidKeyException) {
+                    invalidateCachedKeystoreKey()
+                }
                 if (isPermanent) DecryptOutcome.PermanentCorruption else DecryptOutcome.TransientFailure
             }
         }

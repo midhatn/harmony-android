@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.mcp
 
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -84,6 +85,7 @@ data class McpToolAnnotations(
     }
 }
 
+@Immutable
 data class McpToolDescriptor(
     val name: String,
     val description: String = "",
@@ -413,6 +415,7 @@ enum class McpElicitationAction(val wire: String) {
     }
 }
 
+@Immutable
 data class McpElicitationRequest(
     val requestId: String,
     val serverId: String = "",
@@ -723,19 +726,23 @@ class StaticBearerMcpProvider(private val tokenProvider: () -> String) : McpAuth
  * and supports per-server encrypted custom HTTP headers (`X-API-Key`, etc.).
  */
 class McpStreamableHttpClient(
-    private val httpClient: OkHttpClient = McpNetworkSecurityGuard.buildSecureOkHttpClient(
-        tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
-        connectTimeoutSec = 8L,
-        readTimeoutSec = 45L,
-        writeTimeoutSec = 15L,
-    ),
+    httpClient: OkHttpClient? = null,
     private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
     private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
     private val tofuPinStore: McpTofuTlsPinStore? = null,
 ) {
+    private val baseHttpClient: OkHttpClient by lazy {
+        httpClient ?: McpNetworkSecurityGuard.buildSecureOkHttpClient(
+            tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 45L,
+            writeTimeoutSec = 15L,
+        )
+    }
+
     private val publicHttpsClient: OkHttpClient by lazy {
-        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = httpClient.dns)
-        httpClient.newBuilder()
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = baseHttpClient.dns)
+        baseHttpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(publicDns)
@@ -746,12 +753,12 @@ class McpStreamableHttpClient(
     private fun clientForEndpoint(endpointUrl: String): OkHttpClient {
         val tier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(endpointUrl)
         if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
-        val pinStore = tofuPinStore ?: return httpClient
-        val parsed = endpointUrl.trim().toHttpUrlOrNull() ?: return httpClient
+        val pinStore = tofuPinStore ?: return baseHttpClient
+        val parsed = endpointUrl.trim().toHttpUrlOrNull() ?: return baseHttpClient
         return if (parsed.scheme == "https" && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
             pinStore.buildTofuOkHttpClient(endpointUrl = endpointUrl, tier = tier)
         } else {
-            httpClient
+            baseHttpClient
         }
     }
     private class LegacySseChannel(

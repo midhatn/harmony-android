@@ -6,9 +6,11 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.compose.runtime.Immutable
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
+@Immutable
 data class SafWorkspaceInfo(
     val treeUriString: String = "",
     val displayName: String = "",

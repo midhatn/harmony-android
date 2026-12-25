@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.mcp
 
+import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.data.ArabicTextNormalizer
 import com.harmony.qwen4.data.DocumentChunk
 import com.harmony.qwen4.data.DocumentChunkStoreBackend
@@ -26,6 +27,7 @@ data class ParsedMcpToolCall(
     val arguments: JSONObject,
 )
 
+@Immutable
 data class McpToolApprovalRequest(
     val requestId: String,
     val serverId: String,

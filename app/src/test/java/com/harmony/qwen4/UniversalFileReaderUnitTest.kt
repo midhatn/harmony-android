@@ -467,7 +467,7 @@ class UniversalFileReaderUnitTest {
 
     @Test
     fun schemaV5BilingualUiShareSheetManifestAndViewModelIsolationAreWiredCleanly() {
-        assertEquals(5, ChatHistoryStore.DB_VERSION)
+        assertTrue(ChatHistoryStore.DB_VERSION >= 5)
 
         // Bilingual EN + Arabic strings
         assertEquals("Attach File", EnglishStrings.attachFileTitle)

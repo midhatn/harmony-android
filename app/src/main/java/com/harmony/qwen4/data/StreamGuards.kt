@@ -94,19 +94,25 @@ object RepetitionLoopBreaker {
         }
     }
 
-    fun detect(text: String): LoopTrigger? {
-        if (text.length < CHAR_RUN_THRESHOLD) return null
-        val start = (text.length - TAIL_WINDOW).coerceAtLeast(0)
-        val tail = text.substring(start)
-        val n = tail.length
+    fun detect(text: String): LoopTrigger? = detect(text as CharSequence)
+
+    /**
+     * Zero-allocation CharSequence overload (operates directly on `StringBuilder` via index
+     * offsets in `[length - TAIL_WINDOW, length)` without copying the entire streaming response!).
+     */
+    fun detect(text: CharSequence): LoopTrigger? {
+        val totalLen = text.length
+        if (totalLen < CHAR_RUN_THRESHOLD) return null
+        val start = (totalLen - TAIL_WINDOW).coerceAtLeast(0)
+        val n = totalLen - start
 
         // 1. Check trailing repeated single non-whitespace character run
         //    (>= 24x for normal characters; >= 160x for decorative divider/rule glyphs)
-        val lastChar = tail[n - 1]
+        val lastChar = text[totalLen - 1]
         if (!lastChar.isWhitespace()) {
             var run = 1
-            var i = n - 2
-            while (i >= 0 && tail[i] == lastChar) {
+            var i = totalLen - 2
+            while (i >= start && text[i] == lastChar) {
                 run++
                 i--
             }
@@ -124,26 +130,42 @@ object RepetitionLoopBreaker {
         val maxLen = minOf(PHRASE_MAX_LEN, n / PHRASE_REPEAT_THRESHOLD)
         if (maxLen >= PHRASE_MIN_LEN) {
             for (len in PHRASE_MIN_LEN..maxLen) {
-                val p0 = n - len
-                val p1 = n - 2 * len
-                val p2 = n - 3 * len
-                val p3 = n - 4 * len
+                val p0 = totalLen - len
+                val p1 = totalLen - 2 * len
+                val p2 = totalLen - 3 * len
+                val p3 = totalLen - 4 * len
                 if (
-                    tail.regionMatches(p0, tail, p1, len) &&
-                    tail.regionMatches(p0, tail, p2, len) &&
-                    tail.regionMatches(p0, tail, p3, len)
+                    charSeqRegionEquals(text, p0, p1, len) &&
+                    charSeqRegionEquals(text, p0, p2, len) &&
+                    charSeqRegionEquals(text, p0, p3, len)
                 ) {
-                    val sample = tail.substring(p0, n)
-                    val nonWs = sample.filter { !it.isWhitespace() }
+                    var hasNonWs = false
+                    var allDecorative = true
+                    for (k in p0 until totalLen) {
+                        val c = text[k]
+                        if (!c.isWhitespace()) {
+                            hasNonWs = true
+                            if (!isDecorativeDividerChar(c)) {
+                                allDecorative = false
+                                break
+                            }
+                        }
+                    }
                     // Ignore purely decorative divider lines unless genuinely runaway (>= DECORATIVE_DIVIDER_THRESHOLD)
-                    val purelyDecorative = nonWs.isNotEmpty() && nonWs.all { isDecorativeDividerChar(it) }
-                    if (nonWs.isNotEmpty() && (!purelyDecorative || len * PHRASE_REPEAT_THRESHOLD >= DECORATIVE_DIVIDER_THRESHOLD)) {
+                    if (hasNonWs && (!allDecorative || len * PHRASE_REPEAT_THRESHOLD >= DECORATIVE_DIVIDER_THRESHOLD)) {
                         return LoopTrigger.PhraseRepeat(len, PHRASE_REPEAT_THRESHOLD)
                     }
                 }
             }
         }
         return null
+    }
+
+    private fun charSeqRegionEquals(seq: CharSequence, a: Int, b: Int, len: Int): Boolean {
+        for (i in 0 until len) {
+            if (seq[a + i] != seq[b + i]) return false
+        }
+        return true
     }
 
     fun stripTrailingLoop(text: String, trigger: LoopTrigger): String {
@@ -394,12 +416,14 @@ object ContextMeter {
      * Script-aware token estimator (`#132`): ASCII/Latin averages ~4 chars/token, whereas
      * Arabic, CJK, and other non-Latin scripts average ~1.5–2 chars/token under BPE tokenizers.
      */
-    fun estimateTokens(text: String): Int {
+    fun estimateTokens(text: String): Int = estimateTokens(text as CharSequence)
+
+    fun estimateTokens(text: CharSequence): Int {
         if (text.isBlank()) return 0
         var asciiChars = 0L
         var denseScriptChars = 0L
-        for (ch in text) {
-            val code = ch.code
+        for (i in 0 until text.length) {
+            val code = text[i].code
             if (code >= 0x0600) {
                 denseScriptChars++
             } else {

@@ -312,16 +312,14 @@ object MarkdownParser {
 
     /**
      * Suppresses dangling unclosed trailing `**`, `__`, `*`, or `` ` `` markers on the active
-     * streaming tail so bold/code styling never flickers mid-token.
+     * streaming tail so bold/code styling never flickers mid-token (zero per-call Regex allocations).
      */
     fun stripDanglingInlineMarkers(text: String): String {
         var out = text
         if (out.endsWith("**")) {
-            val count = Regex("\\*\\*").findAll(out).count()
-            if (count % 2 == 1) out = out.dropLast(2)
+            if (countNonOverlappingPairs(out, '*') % 2 == 1) out = out.dropLast(2)
         } else if (out.endsWith("__")) {
-            val count = Regex("__").findAll(out).count()
-            if (count % 2 == 1) out = out.dropLast(2)
+            if (countNonOverlappingPairs(out, '_') % 2 == 1) out = out.dropLast(2)
         } else if (out.endsWith("*") && !out.endsWith("**")) {
             val singleCount = out.count { it == '*' }
             if (singleCount % 2 == 1) out = out.dropLast(1)
@@ -330,6 +328,142 @@ object MarkdownParser {
             if (tickCount % 2 == 1) out = out.dropLast(1)
         }
         return out
+    }
+
+    private fun countNonOverlappingPairs(text: String, ch: Char): Int {
+        var count = 0
+        var i = 0
+        val lastPairStart = text.length - 2
+        while (i <= lastPairStart) {
+            if (text[i] == ch && text[i + 1] == ch) {
+                count++
+                i += 2
+            } else {
+                i++
+            }
+        }
+        return count
+    }
+}
+
+/**
+ * Stateful O(tail) incremental Markdown block parser for 120 Hz live streaming:
+ *
+ * - Commits completed Markdown blocks into [stableBlocks] at hermetic block boundaries (blank
+ *   lines outside fenced code blocks and closed ```` ``` ```` fences terminated by `\n`).
+ * - Reuses exact referentially identical (`===`) [MdBlock] instances for all completed blocks so
+ *   Compose skips recomposing and re-parsing completed paragraphs/code blocks/tables/lists above
+ *   the active streaming tail!
+ * - Structurally equivalent to [MarkdownParser.parse] on every prefix; transparently resets if the
+ *   input string is edited or truncated non-monotonically.
+ */
+class IncrementalMarkdownParser {
+    private var lastRaw: String = ""
+    private var lastResult: List<MdBlock> = emptyList()
+    private var stablePrefixEnd: Int = 0
+    private val stableBlocks = ArrayList<MdBlock>()
+
+    val stableBlockCount: Int
+        get() = stableBlocks.size
+
+    val stablePrefixLength: Int
+        get() = stablePrefixEnd
+
+    fun reset() {
+        lastRaw = ""
+        lastResult = emptyList()
+        stablePrefixEnd = 0
+        stableBlocks.clear()
+    }
+
+    fun parseIncremental(raw: String): List<MdBlock> {
+        if (raw.isEmpty()) {
+            reset()
+            return emptyList()
+        }
+        if (raw == lastRaw && lastResult.isNotEmpty()) {
+            return lastResult
+        }
+        if (stablePrefixEnd > 0 && (raw.length < stablePrefixEnd || !raw.regionMatches(0, lastRaw, 0, stablePrefixEnd))) {
+            stablePrefixEnd = 0
+            stableBlocks.clear()
+        }
+
+        val nextStableEnd = findSafeCommitEnd(raw, stablePrefixEnd)
+        if (nextStableEnd > stablePrefixEnd) {
+            val newlyCommitted = MarkdownParser.parse(raw.substring(stablePrefixEnd, nextStableEnd))
+            if (newlyCommitted.isNotEmpty()) {
+                stableBlocks.addAll(newlyCommitted)
+            }
+            stablePrefixEnd = nextStableEnd
+        }
+
+        val tailBlocks = if (stablePrefixEnd < raw.length) {
+            MarkdownParser.parse(raw.substring(stablePrefixEnd))
+        } else {
+            emptyList()
+        }
+
+        val combined = when {
+            stableBlocks.isEmpty() -> tailBlocks
+            tailBlocks.isEmpty() -> ArrayList(stableBlocks)
+            else -> ArrayList<MdBlock>(stableBlocks.size + tailBlocks.size).apply {
+                addAll(stableBlocks)
+                addAll(tailBlocks)
+            }
+        }
+        lastRaw = raw
+        lastResult = combined
+        return combined
+    }
+
+    private fun findSafeCommitEnd(raw: String, fromOffset: Int): Int {
+        var pos = fromOffset
+        val n = raw.length
+        var inCodeFence = false
+        var lastSafeEnd = fromOffset
+
+        while (pos < n) {
+            val nl = raw.indexOf('\n', pos)
+            if (nl < 0) break
+            var lineEnd = nl
+            if (lineEnd > pos && raw[lineEnd - 1] == '\r') {
+                lineEnd--
+            }
+            // Do not commit across standalone '\r' inside a line (let full parser handle rare CR-only splits)
+            var hasBareCr = false
+            for (k in pos until lineEnd) {
+                if (raw[k] == '\r') {
+                    hasBareCr = true
+                    break
+                }
+            }
+            if (hasBareCr) break
+
+            var start = pos
+            while (start < lineEnd && raw[start].isWhitespace()) start++
+            val isBlank = start >= lineEnd
+            val startsWithFence = !isBlank &&
+                (lineEnd - start) >= 3 &&
+                raw[start] == '`' &&
+                raw[start + 1] == '`' &&
+                raw[start + 2] == '`'
+
+            if (inCodeFence) {
+                if (startsWithFence) {
+                    inCodeFence = false
+                    lastSafeEnd = nl + 1
+                }
+            } else {
+                if (startsWithFence) {
+                    inCodeFence = true
+                } else if (isBlank) {
+                    lastSafeEnd = nl + 1
+                }
+            }
+            pos = nl + 1
+        }
+        return lastSafeEnd
     }
 }
 
@@ -631,8 +765,14 @@ fun MarkdownMessageBody(
     val split = remember(text, isStreaming) {
         StreamingTableSplitter.splitForStreaming(text, isStreaming)
     }
+    val incrementalParser = remember { IncrementalMarkdownParser() }
     val blocks = remember(split.committedMarkdown, isStreaming) {
-        if (isStreaming) MarkdownParser.parse(split.committedMarkdown) else MarkdownParser.parseCached(split.committedMarkdown)
+        if (isStreaming) {
+            incrementalParser.parseIncremental(split.committedMarkdown)
+        } else {
+            incrementalParser.reset()
+            MarkdownParser.parseCached(split.committedMarkdown)
+        }
     }
     val blockArtifacts = remember(blocks, isStreaming) {
         if (isStreaming) emptyMap() else ArtifactExtractor.mapBlocksToArtifacts(blocks)
@@ -655,22 +795,12 @@ fun MarkdownMessageBody(
             key(idx) {
                 when (block) {
                     is MdBlock.Heading -> {
-                        val style = when (block.level) {
-                            1 -> MaterialTheme.typography.titleMedium
-                            2 -> MaterialTheme.typography.titleSmall
-                            else -> MaterialTheme.typography.labelLarge
-                        }
-                        val blockDir = if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
-                        CompositionLocalProvider(LocalLayoutDirection provides blockDir) {
-                            Text(
-                                text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                                style = style.copy(textDirection = TextDirection.Content),
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .semantics { heading() },
-                            )
-                        }
+                        MdHeadingBlock(
+                            block = block,
+                            inlineBg = inlineBg,
+                            inlineFg = inlineFg,
+                            isTail = isTail,
+                        )
                     }
 
                     is MdBlock.CodeBlock -> {
@@ -1093,60 +1223,21 @@ fun MarkdownMessageBody(
                     }
 
                     is MdBlock.BulletList -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            block.items.forEachIndexed { itemIdx, item ->
-                                val itemDir = if (isRtlContent(item)) LayoutDirection.Rtl else LayoutDirection.Ltr
-                                CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
-                                    Row(modifier = Modifier.fillMaxWidth()) {
-                                        Text(
-                                            text = "•",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(end = 8.dp),
-                                        )
-                                        Text(
-                                            text = buildInlineMarkdown(
-                                                item,
-                                                inlineBg,
-                                                inlineFg,
-                                                isTail && itemIdx == block.items.lastIndex,
-                                            ),
-                                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        MdBulletListBlock(
+                            block = block,
+                            inlineBg = inlineBg,
+                            inlineFg = inlineFg,
+                            isTail = isTail,
+                        )
                     }
 
                     is MdBlock.NumberedList -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            block.items.forEachIndexed { itemIdx, (num, item) ->
-                                val itemDir = if (isRtlContent(item)) LayoutDirection.Rtl else LayoutDirection.Ltr
-                                CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
-                                    Row(modifier = Modifier.fillMaxWidth()) {
-                                        Text(
-                                            text = num,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(end = 8.dp),
-                                        )
-                                        Text(
-                                            text = buildInlineMarkdown(
-                                                item,
-                                                inlineBg,
-                                                inlineFg,
-                                                isTail && itemIdx == block.items.lastIndex,
-                                            ),
-                                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        MdNumberedListBlock(
+                            block = block,
+                            inlineBg = inlineBg,
+                            inlineFg = inlineFg,
+                            isTail = isTail,
+                        )
                     }
 
                     is MdBlock.Table -> {
@@ -1161,58 +1252,199 @@ fun MarkdownMessageBody(
                     }
 
                     is MdBlock.Quote -> {
-                        val quoteDir = if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
-                        CompositionLocalProvider(LocalLayoutDirection provides quoteDir) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(IntrinsicSize.Min)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(3.dp)
-                                        .fillMaxHeight()
-                                        .heightIn(min = 20.dp)
-                                        .background(MaterialTheme.colorScheme.primary),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
+                        MdQuoteBlock(
+                            block = block,
+                            inlineBg = inlineBg,
+                            inlineFg = inlineFg,
+                            isTail = isTail,
+                        )
                     }
 
                     is MdBlock.Paragraph -> {
-                        if (block.isHorizontalRule) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                            )
-                        } else {
-                            val paraDir = if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
-                            CompositionLocalProvider(LocalLayoutDirection provides paraDir) {
-                                Text(
-                                    text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
-                                    style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                        }
+                        MdParagraphBlock(
+                            block = block,
+                            inlineBg = inlineBg,
+                            inlineFg = inlineFg,
+                            isTail = isTail,
+                        )
                     }
                 }
             }
         }
         if (isStreaming) {
             SlowBlinkCursorDot(modifier = Modifier.padding(top = 2.dp))
+        }
+    }
+}
+
+@Composable
+private fun MdHeadingBlock(
+    block: MdBlock.Heading,
+    inlineBg: Color,
+    inlineFg: Color,
+    isTail: Boolean,
+) {
+    val style = when (block.level) {
+        1 -> MaterialTheme.typography.titleMedium
+        2 -> MaterialTheme.typography.titleSmall
+        else -> MaterialTheme.typography.labelLarge
+    }
+    val blockDir = remember(block.text) {
+        if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
+    }
+    val annotated = remember(block.text, inlineBg, inlineFg, isTail) {
+        buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail)
+    }
+    CompositionLocalProvider(LocalLayoutDirection provides blockDir) {
+        Text(
+            text = annotated,
+            style = style.copy(textDirection = TextDirection.Content),
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { heading() },
+        )
+    }
+}
+
+@Composable
+private fun MdBulletListBlock(
+    block: MdBlock.BulletList,
+    inlineBg: Color,
+    inlineFg: Color,
+    isTail: Boolean,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        block.items.forEachIndexed { itemIdx, item ->
+            val itemTail = isTail && itemIdx == block.items.lastIndex
+            val itemDir = remember(item) {
+                if (isRtlContent(item)) LayoutDirection.Rtl else LayoutDirection.Ltr
+            }
+            val annotated = remember(item, inlineBg, inlineFg, itemTail) {
+                buildInlineMarkdown(item, inlineBg, inlineFg, itemTail)
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "•",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                    Text(
+                        text = annotated,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MdNumberedListBlock(
+    block: MdBlock.NumberedList,
+    inlineBg: Color,
+    inlineFg: Color,
+    isTail: Boolean,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        block.items.forEachIndexed { itemIdx, (num, item) ->
+            val itemTail = isTail && itemIdx == block.items.lastIndex
+            val itemDir = remember(item) {
+                if (isRtlContent(item)) LayoutDirection.Rtl else LayoutDirection.Ltr
+            }
+            val annotated = remember(item, inlineBg, inlineFg, itemTail) {
+                buildInlineMarkdown(item, inlineBg, inlineFg, itemTail)
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = num,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                    Text(
+                        text = annotated,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MdQuoteBlock(
+    block: MdBlock.Quote,
+    inlineBg: Color,
+    inlineFg: Color,
+    isTail: Boolean,
+) {
+    val quoteDir = remember(block.text) {
+        if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
+    }
+    val annotated = remember(block.text, inlineBg, inlineFg, isTail) {
+        buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail)
+    }
+    CompositionLocalProvider(LocalLayoutDirection provides quoteDir) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+                .clip(RoundedCornerShape(6.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .heightIn(min = 20.dp)
+                    .background(MaterialTheme.colorScheme.primary),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = annotated,
+                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MdParagraphBlock(
+    block: MdBlock.Paragraph,
+    inlineBg: Color,
+    inlineFg: Color,
+    isTail: Boolean,
+) {
+    if (block.isHorizontalRule) {
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+        )
+    } else {
+        val paraDir = remember(block.text) {
+            if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
+        }
+        val annotated = remember(block.text, inlineBg, inlineFg, isTail) {
+            buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail)
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides paraDir) {
+            Text(
+                text = annotated,
+                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }

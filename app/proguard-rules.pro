@@ -47,10 +47,24 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
+# Defense-in-depth keep for system-instantiated JobService and Android 16+ AppFunctionService
+-keep class com.harmony.qwen4.models.ModelTransferJobService {
+    public <init>();
+}
+-keep class com.harmony.qwen4.appfunctions.HarmonyAppFunctionsService {
+    public <init>();
+}
+
 # Preserve enum values()/valueOf() for persisted preference/mode enums under R8 Full Mode
 -keepclassmembers enum com.harmony.qwen4.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
+}
+
+# Strip verbose/debug logging from hot release codepaths (preserves Log.i/w/e diagnostics)
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
 }
 
 # Keep OkHttp / Kotlin coroutines diagnostics safe

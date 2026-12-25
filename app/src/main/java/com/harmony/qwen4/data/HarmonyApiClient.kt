@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.engine.EngineTelemetry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -93,6 +94,7 @@ data class EndpointConfig(
     }
 }
 
+@Immutable
 data class ToolCallRecord(
     val index: Int,
     val id: String = "",
@@ -100,6 +102,7 @@ data class ToolCallRecord(
     val arguments: String = "",
 )
 
+@Immutable
 data class MediaAttachment(
     val kind: Kind,
     val label: String,
@@ -185,25 +188,31 @@ data class ElasticShrinkResult(
  */
 class HarmonyApiClient {
 
-    private val shortClient = OkHttpClient.Builder()
-        .connectTimeout(500, TimeUnit.MILLISECONDS)
-        .readTimeout(1500, TimeUnit.MILLISECONDS)
-        .followSslRedirects(false)
-        .build()
+    private val shortClient: OkHttpClient by lazy {
+        sharedBaseOkHttpClient.newBuilder()
+            .connectTimeout(500, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .followSslRedirects(false)
+            .build()
+    }
 
-    private val prewarmClient = OkHttpClient.Builder()
-        .connectTimeout(500, TimeUnit.MILLISECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(5, TimeUnit.SECONDS)
-        .followSslRedirects(false)
-        .build()
+    private val prewarmClient: OkHttpClient by lazy {
+        sharedBaseOkHttpClient.newBuilder()
+            .connectTimeout(500, TimeUnit.MILLISECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .followSslRedirects(false)
+            .build()
+    }
 
-    internal val streamClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS) // Long-running SSE generation stream
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .followSslRedirects(false)
-        .build()
+    internal val streamClient: OkHttpClient by lazy {
+        sharedBaseOkHttpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS) // Long-running SSE generation stream
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .followSslRedirects(false)
+            .build()
+    }
 
     suspend fun fetchHealth(port: Int, apiKey: String = ""): EngineTelemetry? = withContext(Dispatchers.IO) {
         try {
@@ -623,6 +632,15 @@ class HarmonyApiClient {
     }
 
     companion object {
+        /**
+         * Lazily initialized shared OkHttpClient base sharing one `ConnectionPool`, `Dispatcher`,
+         * and TLS platform setup across `HarmonyApiClient` and `ModelRepository` (0 ms cold-start
+         * main-thread cost; eliminates duplicate OkHttp thread pools & SSLContext initialization).
+         */
+        internal val sharedBaseOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder().build()
+        }
+
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun parseElasticShrinkJson(raw: String, fallbackAction: String = "shrink"): ElasticShrinkResult {

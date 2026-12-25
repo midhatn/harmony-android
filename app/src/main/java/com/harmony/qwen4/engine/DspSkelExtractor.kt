@@ -3,6 +3,7 @@ package com.harmony.qwen4.engine
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -59,6 +60,7 @@ object DspSkelExtractor {
     private val FUTURE_ELITE_GEN_RE = Regex("""\b8(?:\s+elite(?:\s+(?:extreme|pro))?)?\s+gen\s+(?:[7-9]|1\d)\b|\b8\s+gen\s+6\b""")
     private val SM8750_NEWER_GEN_EXCLUDE_RE = Regex("""(?:\bgen\s+(?:[5-9]|1\d)\b|\bextreme\b)""")
 
+    @Immutable
     data class SocProfile(
         val tier: SupportTier,
         val targetArch: String?,

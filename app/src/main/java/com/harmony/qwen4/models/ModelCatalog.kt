@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.models
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -71,6 +72,7 @@ enum class EngramChoice(
     ),
 }
 
+@Immutable
 data class ModelArtifact(
     val id: String,
     val name: String,
@@ -519,6 +521,7 @@ object ModelCatalog {
         ),
     )
 
+    @Immutable
     data class V4MigrationState(
         val showBanner: Boolean,
         val installedV4Filename: String = "",

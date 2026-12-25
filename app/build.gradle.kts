@@ -205,6 +205,10 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    // Rewrite ART Baseline Profile rules through R8 minification & pack startup classes into primary classes.dex
+    experimentalProperties["android.experimental.art-profile-r8-rewriting"] = true
+    experimentalProperties["android.experimental.r8.dex-startup-optimization"] = true
 }
 
 kotlin {
@@ -213,10 +217,18 @@ kotlin {
     }
 }
 
+composeCompiler {
+    if (project.findProperty("harmony.composeMetrics")?.toString().equals("true", ignoreCase = true)) {
+        val metricsDir = layout.buildDirectory.dir("compose_compiler")
+        reportsDestination.set(metricsDir)
+        metricsDestination.set(metricsDir)
+    }
+}
+
 val prebuiltNativeDebugSymbolsDir: File = layout.projectDirectory.dir("src/main/nativeDebugSymbols").asFile
 
 tasks.withType<ExtractNativeDebugMetadataTask>().configureEach {
-    inputs.dir(prebuiltNativeDebugSymbolsDir)
+    inputs.files(fileTree(prebuiltNativeDebugSymbolsDir))
         .optional()
         .withPathSensitivity(PathSensitivity.RELATIVE)
     val stagedDir = prebuiltNativeDebugSymbolsDir

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.models
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -15,6 +16,7 @@ import java.util.UUID
  * Security invariant: This model intentionally has ZERO fields for `.so` engine or Hexagon
  * DSP skeleton paths — the runtime engine binary is strictly non-overridable.
  */
+@Immutable
 data class CustomModelProfile(
     val id: String = newProfileId(),
     val displayName: String,

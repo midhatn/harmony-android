@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.engine
 
+import androidx.compose.runtime.Immutable
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
@@ -20,6 +21,7 @@ data class ReleaseProof(
         get() = ownerEpoch > 0L && vtcmReleased && hmxReleased && vulkanDestroyed && dmaBufSlabsFreed
 }
 
+@Immutable
 data class EngineTelemetry(
     val running: Boolean = false,
     val attachedExternal: Boolean = false,
@@ -196,6 +198,7 @@ data class EngineTelemetry(
     }
 }
 
+@Immutable
 data class DeviceProbe(
     val hasCdsprpc: Boolean = false,
     val hasI8mm: Boolean = false,
@@ -228,6 +231,7 @@ data class DeviceProbe(
 /**
  * Result of isolated `:engine` live FastRPC Unsigned PD + Q4_OP_PING + 64 KiB dma40 probe (<1 s).
  */
+@Immutable
 data class FastRpcProbeResult(
     val ok: Boolean = false,
     val stage: String = "untested",
@@ -636,6 +640,7 @@ object MemoryGuard {
  * NEVER declares `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`).
  */
 object OemBackgroundGuidance {
+    @Immutable
     data class Guide(
         val oemName: String,
         val steps: String,
@@ -672,6 +677,7 @@ object OemBackgroundGuidance {
  * Structured `arm30a` / Harmony v0.4.0 engine capability summary surfaced in
  * Diagnostics / About without cluttering the chat screen.
  */
+@Immutable
 data class EngineCapabilities(
     val engineFamily: String,
     val fitqKernelStatus: String,

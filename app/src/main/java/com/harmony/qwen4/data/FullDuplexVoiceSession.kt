@@ -14,6 +14,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
+import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
 import com.harmony.qwen4.service.NativeHarmonyAudioBackend
@@ -67,6 +68,7 @@ enum class FullDuplexState {
     FALLBACK_HALF_DUPLEX,
 }
 
+@Immutable
 data class FullDuplexSnapshot(
     val state: FullDuplexState = FullDuplexState.IDLE,
     val epoch: Long = 0L,

@@ -3,6 +3,7 @@ package com.harmony.app.cua
 
 import android.content.Context
 import android.view.MotionEvent
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +32,7 @@ enum class PearlCursorPhase(val wire: String) {
     ABORTED("aborted"),
 }
 
+@Immutable
 data class PearlCursorOverlayState(
     val visible: Boolean = false,
     val phase: PearlCursorPhase = PearlCursorPhase.HIDDEN,
@@ -41,6 +43,7 @@ data class PearlCursorOverlayState(
     val activeBackend: SideloadCuaBackend = SideloadCuaBackend.ADB_TLS,
 )
 
+@Immutable
 data class SideloadCuaAuditEntry(
     val timestampMs: Long,
     val backend: SideloadCuaBackend,
@@ -48,6 +51,7 @@ data class SideloadCuaAuditEntry(
     val outcome: String,
 )
 
+@Immutable
 data class SideloadCuaUiState(
     val supported: Boolean = false,
     val developerOptionsEnabled: Boolean = false,
