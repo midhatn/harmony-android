@@ -59,6 +59,7 @@ data class AttachedDocument(
     val scannedPageImages: List<MediaAttachment> = emptyList(),
     val isLargeDocument: Boolean = false,
     val warningNote: String = "",
+    val stagedOfficePath: String = "",
 )
 
 /**

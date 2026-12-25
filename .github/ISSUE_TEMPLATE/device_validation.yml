@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Multi-SoC Device Validation Report
+description: Submit a PII-free redacted diagnostic report to help validate Snapdragon 8 / 8s Gen 5, 8 Elite, 8 Elite Gen 6, or other 12+ GB Android devices.
+title: "[Device Validation]: <SoC> / <Device Model> (<RAM>)"
+labels:
+  - device-validation
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping validate **Harmony: Offline Private AI** across Snapdragon and ARM64 Android devices!
+
+        ### How to capture the redacted diagnostic report in-app (PII-Free)
+        1. Open **Settings → Developer & Engine Tools → Hardware Diagnostics & Background Survival**.
+        2. Tap **Run 1s NPU Probe** to test Hexagon FastRPC Unsigned PD, VTCM, and `dma40` (takes `< 1 s` — no model download needed for the probe itself).
+        3. *(Optional)* If you have the Core 35B suite installed, run a short local chat turn first so `Perf`, `VmRSS`, and `DMA-BUF` populate.
+        4. Tap **Copy Diagnostics** and paste the output below. Harmony's built-in `DiagnosticReportBuilder` automatically redacts API keys, tokens, file paths, `content://`/`file://` URIs, and non-loopback IP addresses, and includes **zero** chat prompts or replies.
+
+  - type: dropdown
+    id: soc_family
+    attributes:
+      label: SoC / Chipset Family
+      description: Select the chipset reported by your device (see the `SoC Tier` line in your copied diagnostics).
+      options:
+        - Snapdragon 8 Elite Gen 5 (SM8850 — Hexagon v81, Live-Silicon Verified)
+        - Snapdragon 8 Gen 5 (SM8845 — Hexagon v81, Zero-Day Beta)
+        - Snapdragon 8s Gen 5 (SM8835 — Hexagon v81, Zero-Day Beta)
+        - Snapdragon 8 Elite / Dragonwing Q-8750 (SM8750 — Hexagon v79, Zero-Day Beta)
+        - Snapdragon 8 Elite Gen 6 (SM8950 — Hexagon v85/v81, Zero-Day Beta)
+        - Snapdragon 8 Elite Extreme / Pro Gen 6 (SM8975 — Hexagon v85/v81, Zero-Day Beta)
+        - Future Snapdragon Flagship (SM89xx / SM9xxx — Hexagon v85/v81)
+        - Other Snapdragon / Non-Qualcomm ARM64 (CPU fallback / Demo / Waraqa OCR)
+    validations:
+      required: true
+
+  - type: input
+    id: device_model
+    attributes:
+      label: Device Model & Regional Variant
+      description: Marketing name and model code if known (important for regional Exynos/Dimensity vs Snapdragon variants).
+      placeholder: "e.g., Galaxy S25 Ultra (SM-S938B), OnePlus 15, RedMagic 11 Pro"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: physical_ram
+    attributes:
+      label: Physical RAM (excluding OEM Virtual RAM / RAM Plus)
+      description: Physical DRAM capacity (see `PhysicalMemTotal` in your copied diagnostics).
+      options:
+        - 12 GB
+        - 16 GB
+        - 18 GB
+        - 24 GB
+        - Other (>= 12 GB)
+        - "< 12 GB (Interactive Demo / Waraqa OCR / BYOM / Custom HTTPS only)"
+    validations:
+      required: true
+
+  - type: input
+    id: android_version
+    attributes:
+      label: Android Version & OEM ROM
+      description: Android version / API level (from `Android API:` in diagnostics) and OEM skin version.
+      placeholder: "e.g., Android 16 (API 36) — One UI 8.0 / OxygenOS 16 / HyperOS 3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: app_flavor
+    attributes:
+      label: App Flavor
+      description: Distribution flavor reported on the `App:` line of your diagnostics (`play` vs `sideload`).
+      options:
+        - Google Play (com.harmony.qwen4 — play)
+        - GitHub Direct / Sideload APK (com.harmony.qwen4.direct — sideload)
+        - Local / CI Debug Build
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      description: Version string from Settings or the `App:` line of your diagnostics.
+      placeholder: "e.g., 3.0.1 (play) or 3.0.2-direct (sideload)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: validation_outcome
+    attributes:
+      label: Overall Validation Result
+      options:
+        - Pass — 1s NPU Probe + Local 35B Chat succeeded on Hexagon NPU
+        - Partial Pass — 1s NPU Probe passed (35B Core Suite not downloaded yet)
+        - Partial Pass — Fell back cleanly to ARM64 CPU
+        - Issue — FastRPC / Unsigned PD probe failed or returned an AEE error
+        - Issue — Engine crash, lmkd OOM kill, thermal throttle, or UI issue
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic_output
+    attributes:
+      label: Pasted Redacted Diagnostic Output
+      description: Paste the exact output from **Settings → Developer & Engine Tools → Copy Diagnostics** (no screenshots needed).
+      render: text
+      placeholder: |
+        === Harmony: Chat with Qwen4 — Redacted Diagnostics (PII-Free) ===
+        App: 3.0.1 (play) | Android API: 36 | ABIs: arm64-v8a
+        SoC Tier: BETA_SM8845 (v81) | PageSize: 4096 B | FastRPC libcdsprpc: true (ok:0x0) | i8mm: true
+        Engine: running=true attached_external=false backend=hexagon-v81
+        Model: Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm | Vision: true | Engram O_DIRECT: true
+        Memory: PhysicalMemTotal=15360 MiB | MemAvail=10800 MiB | SwapTotal=4096 MiB | VmRSS=10500 MiB | DMA-BUF=10240 MiB
+        Perf: write=0.00 tok/s | read=0.00 tok/s | zero_miss=0.00 tok/s
+        Storage (F2FS no_backup): files=10 | used=23919 MiB | free=112000 MiB
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_behavior
+    attributes:
+      label: Observed Behavior & Notes
+      description: Summarize what you tested (1s NPU probe, Day-1 Core 35B chat, Vision, Full-Duplex Voice, Waraqa OCR, on-demand Image Studio, API Hub) and any decode speeds, thermal behavior, or errors.
+      placeholder: "e.g., 1s NPU Probe succeeded (8.0 MiB VTCM, dma40 OK). Core 35B chat answered smoothly with zero lmkd kills; Waraqa OCR and Full-Duplex Voice worked offline."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy_redaction_check
+    attributes:
+      label: Privacy & Redaction Checklist
+      options:
+        - label: I used Harmony's built-in **Copy Diagnostics** button (or verified that no personal chat text, API keys, local filesystem paths, or private IP addresses are present).
+          required: true

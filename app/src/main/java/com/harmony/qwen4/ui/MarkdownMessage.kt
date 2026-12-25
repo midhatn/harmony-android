@@ -9,12 +9,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -47,9 +51,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -655,7 +666,9 @@ fun MarkdownMessageBody(
                                 text = buildInlineMarkdown(block.text, inlineBg, inlineFg, isTail),
                                 style = style.copy(textDirection = TextDirection.Content),
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { heading() },
                             )
                         }
                     }
@@ -701,17 +714,20 @@ fun MarkdownMessageBody(
                                                 )
                                             }
                                         }
-                                        Column(modifier = Modifier.weight(1f)) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                        ) {
                                             Text(
                                                 text = "${strings.artifactBuildingPrefix} $buildingLabel…",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
+                                                maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                             )
                                             Text(
-                                                text = "$lineCount lines",
+                                                text = strings.linesCountLabel(lineCount),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
@@ -739,7 +755,7 @@ fun MarkdownMessageBody(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(16.dp))
-                                        .clickable { onPreviewArtifact(resolvedArtifact) },
+                                        .clickable(onClickLabel = strings.openPreviewLabel) { onPreviewArtifact(resolvedArtifact) },
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
@@ -761,7 +777,7 @@ fun MarkdownMessageBody(
                                                         } else {
                                                             Icons.Default.Description
                                                         },
-                                                        contentDescription = strings.previewPillLabel,
+                                                        contentDescription = null,
                                                         tint = MaterialTheme.colorScheme.onPrimary,
                                                         modifier = Modifier.size(18.dp),
                                                     )
@@ -815,9 +831,10 @@ fun MarkdownMessageBody(
                                                 color = MaterialTheme.colorScheme.primary,
                                                 shape = RoundedCornerShape(10.dp),
                                                 onClick = { onPreviewArtifact(resolvedArtifact) },
+                                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                 ) {
@@ -841,15 +858,16 @@ fun MarkdownMessageBody(
                                                     shape = RoundedCornerShape(10.dp),
                                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                                     onClick = { onShareArtifact(resolvedArtifact) },
+                                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                                 ) {
                                                     Row(
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                     ) {
                                                         Icon(
                                                             Icons.Default.Share,
-                                                            contentDescription = strings.artifactShareLabel,
+                                                            contentDescription = null,
                                                             tint = MaterialTheme.colorScheme.onSurface,
                                                             modifier = Modifier.size(13.dp),
                                                         )
@@ -878,15 +896,16 @@ fun MarkdownMessageBody(
                                                     },
                                                 ),
                                                 onClick = { showInlineCode = !showInlineCode },
+                                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                 ) {
                                                     Icon(
                                                         Icons.Default.Code,
-                                                        contentDescription = strings.codeTabLabel,
+                                                        contentDescription = null,
                                                         tint = if (showInlineCode) {
                                                             MaterialTheme.colorScheme.onPrimaryContainer
                                                         } else {
@@ -925,12 +944,14 @@ fun MarkdownMessageBody(
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = codeLangFg,
                                                         fontFamily = FontFamily.Monospace,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                         modifier = Modifier.weight(1f),
                                                     )
                                                     TextButton(onClick = { onCopyCode(block.code) }) {
                                                         Icon(
                                                             Icons.Default.ContentCopy,
-                                                            contentDescription = strings.copyLabel,
+                                                            contentDescription = null,
                                                             modifier = Modifier.size(14.dp),
                                                         )
                                                         Spacer(Modifier.width(4.dp))
@@ -958,14 +979,20 @@ fun MarkdownMessageBody(
                                                     if (inlineScroll.canScrollForward) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .align(Alignment.CenterEnd)
-                                                                .width(24.dp)
-                                                                .height(36.dp)
-                                                                .background(
-                                                                    Brush.horizontalGradient(
-                                                                        listOf(Color.Transparent, codeBg),
-                                                                    ),
-                                                                ),
+                                                                .matchParentSize()
+                                                                .drawBehind {
+                                                                    val fadeW = 24.dp.toPx().coerceAtMost(size.width)
+                                                                    val startX = size.width - fadeW
+                                                                    drawRect(
+                                                                        brush = Brush.horizontalGradient(
+                                                                            colors = listOf(Color.Transparent, codeBg),
+                                                                            startX = startX,
+                                                                            endX = size.width,
+                                                                        ),
+                                                                        topLeft = Offset(startX, 0f),
+                                                                        size = Size(fadeW, size.height),
+                                                                    )
+                                                                },
                                                         )
                                                     }
                                                 }
@@ -997,6 +1024,8 @@ fun MarkdownMessageBody(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = codeLangFg,
                                                 fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f),
                                             )
                                             TextButton(onClick = { wrapCode = !wrapCode }) {
@@ -1012,7 +1041,7 @@ fun MarkdownMessageBody(
                                             TextButton(onClick = { onCopyCode(block.code) }) {
                                                 Icon(
                                                     Icons.Default.ContentCopy,
-                                                    contentDescription = strings.copyLabel,
+                                                    contentDescription = null,
                                                     modifier = Modifier.size(14.dp),
                                                 )
                                                 Spacer(Modifier.width(4.dp))
@@ -1040,14 +1069,20 @@ fun MarkdownMessageBody(
                                             if (!wrapCode && codeScroll.canScrollForward) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .align(Alignment.CenterEnd)
-                                                        .width(28.dp)
-                                                        .height(40.dp)
-                                                        .background(
-                                                            Brush.horizontalGradient(
-                                                                listOf(Color.Transparent, codeBg),
-                                                            ),
-                                                        ),
+                                                        .matchParentSize()
+                                                        .drawBehind {
+                                                            val fadeW = 28.dp.toPx().coerceAtMost(size.width)
+                                                            val startX = size.width - fadeW
+                                                            drawRect(
+                                                                brush = Brush.horizontalGradient(
+                                                                    colors = listOf(Color.Transparent, codeBg),
+                                                                    startX = startX,
+                                                                    endX = size.width,
+                                                                ),
+                                                                topLeft = Offset(startX, 0f),
+                                                                size = Size(fadeW, size.height),
+                                                            )
+                                                        },
                                                 )
                                             }
                                         }
@@ -1131,6 +1166,7 @@ fun MarkdownMessageBody(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .height(IntrinsicSize.Min)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1138,7 +1174,8 @@ fun MarkdownMessageBody(
                                 Box(
                                     modifier = Modifier
                                         .width(3.dp)
-                                        .height(20.dp)
+                                        .fillMaxHeight()
+                                        .heightIn(min = 20.dp)
                                         .background(MaterialTheme.colorScheme.primary),
                                 )
                                 Spacer(Modifier.width(8.dp))

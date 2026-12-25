@@ -68,6 +68,10 @@ data class FileReaderStrings(
     val artifactShareLabel: String,
     val artifactSavedPrefix: String,
     val artifactCopiedToast: String,
+    val officeDocReadyLabel: String,
+    val officeDocShareBtn: String,
+    val officeDocSaveFolderBtn: String,
+    val officeDocShareFailedToast: String,
 )
 
 @Immutable
@@ -1063,6 +1067,10 @@ val EnglishStrings = AppStrings(
         artifactShareLabel = "Share",
         artifactSavedPrefix = "Saved",
         artifactCopiedToast = "Copied to clipboard",
+        officeDocReadyLabel = "Office Document Ready",
+        officeDocShareBtn = "Share",
+        officeDocSaveFolderBtn = "Save to Folder",
+        officeDocShareFailedToast = "Unable to share Office document",
     ),
     voicePrivacy = VoicePrivacyStrings(
         offlinePackNeededTitle = "Offline Speech Pack Needed",
@@ -1581,6 +1589,10 @@ val ArabicStrings = AppStrings(
         artifactShareLabel = "مشاركة",
         artifactSavedPrefix = "تم الحفظ",
         artifactCopiedToast = "تم النسخ إلى الحافظة",
+        officeDocReadyLabel = "مستند أوفيس جاهز",
+        officeDocShareBtn = "مشاركة",
+        officeDocSaveFolderBtn = "حفظ في المجلد",
+        officeDocShareFailedToast = "تعذّرت مشاركة مستند أوفيس",
     ),
     voicePrivacy = VoicePrivacyStrings(
         offlinePackNeededTitle = "يلزم تنزيل حزمة الصوت دون اتصال",
@@ -1919,6 +1931,32 @@ val AppStrings.translateSlashPrefix: String get() = if (isArabic) "ترجم ال
 val AppStrings.thoughtForPrefix: String get() = if (isArabic) "فكّر لمدة" else "Thought for"
 val AppStrings.thinkingElapsedPrefix: String get() = if (isArabic) "جارٍ التفكير…" else "Thinking…"
 val AppStrings.toolCallsTitle: String get() = if (isArabic) "استدعاءات الأدوات" else "Tool Calls"
+val AppStrings.gotItLabel: String get() = if (isArabic) "تم" else "Got it"
+val AppStrings.fullPhotoDesc: String get() = if (isArabic) "صورة كاملة" else "Full photo"
+val AppStrings.sharePhotoDesc: String get() = if (isArabic) "مشاركة الصورة" else "Share photo"
+val AppStrings.expandedStateDesc: String get() = if (isArabic) "مفتوح" else "Expanded"
+val AppStrings.collapsedStateDesc: String get() = if (isArabic) "مطوي" else "Collapsed"
+val AppStrings.openFullPhotoLabel: String get() = if (isArabic) "فتح الصورة بملء الشاشة" else "Open full-screen photo"
+val AppStrings.openPreviewLabel: String get() = if (isArabic) "فتح المعاينة" else "Open preview"
+val AppStrings.importAudioNoteDesc: String get() = if (isArabic) "استيراد ملف أو مذكرة صوتية" else "Import audio or voice note"
+val AppStrings.lockedEngineDesc: String get() = if (isArabic) "محرك هارموني المقفل" else "Locked Harmony Engine"
+val AppStrings.deleteCustomProfileDesc: String get() = if (isArabic) "حذف الملف المخصص" else "Delete custom profile"
+val AppStrings.jsErrorPrefix: String get() = if (isArabic) "خطأ برمجي:" else "JS Error:"
+
+fun AppStrings.turnOffModeDesc(modeLabel: String): String =
+    if (isArabic) "إيقاف $modeLabel" else "Turn off $modeLabel"
+
+fun AppStrings.voicePersonaDesc(label: String): String =
+    if (isArabic) "شخصية الصوت: $label. اضغط للتبديل" else "Voice persona: $label. Tap to switch"
+
+fun AppStrings.speechSpeedDesc(rate: String): String =
+    if (isArabic) "سرعة الكلام: $rate. اضغط للتغيير" else "Speech speed: $rate. Tap to change"
+
+fun AppStrings.voiceQualityStepDesc(stepLabel: String): String =
+    if (isArabic) "جودة الصوت: $stepLabel. اضغط للتغيير" else "Voice quality: $stepLabel. Tap to change"
+
+fun AppStrings.linesCountLabel(count: Int): String =
+    if (isArabic) "${isolateLtr(count.toString())} سطر" else "$count lines"
 
 fun AppStrings.localizeFlagCategory(rawCategory: String): String {
     if (!isArabic) return rawCategory

@@ -2,6 +2,7 @@
 package com.harmony.qwen4.ui
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
@@ -51,6 +52,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -97,6 +100,7 @@ import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Storage
@@ -175,14 +179,22 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -228,12 +240,13 @@ import com.harmony.qwen4.image.ArabicTypographyPreset
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.office.OfficeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     state: HarmonyUiState,
@@ -245,7 +258,7 @@ fun ChatScreen(
     onOpenModels: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
 ) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val view = LocalView.current
     val strings = LocalAppStrings.current
@@ -601,30 +614,38 @@ fun ChatScreen(
                     border = BorderStroke(1.dp, warnBorder),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp),
+                        .padding(top = 8.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text(
                             text = strings.longChatWarning,
                             style = MaterialTheme.typography.labelMedium,
                             color = warnFg,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .align(Alignment.CenterVertically),
                         )
-                        TextButton(
-                            onClick = { vm.compactConversationInPlace() },
-                            enabled = !state.isCompacting && !state.isGenerating,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text(if (state.isCompacting) strings.compactingLabel else strings.compactMemoryAction, fontSize = 12.sp)
-                        }
-                        TextButton(
-                            onClick = { vm.newChat() },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text(strings.newChatShort, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = { vm.compactConversationInPlace() },
+                                enabled = !state.isCompacting && !state.isGenerating,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(if (state.isCompacting) strings.compactingLabel else strings.compactMemoryAction, fontSize = 12.sp)
+                            }
+                            TextButton(
+                                onClick = { vm.newChat() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(strings.newChatShort, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -637,7 +658,8 @@ fun ChatScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 6.dp),
+                        .padding(top = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -650,7 +672,7 @@ fun ChatScreen(
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = { vm.dismissSelfHealBanner() }) {
-                            Text("Got it")
+                            Text(strings.gotItLabel)
                         }
                     }
                 }
@@ -718,13 +740,18 @@ fun ChatScreen(
                                         shape = RoundedCornerShape(50),
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                         onClick = { vm.loadEarlierMessages() },
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                     ) {
-                                        Text(
-                                            text = strings.loadEarlierMessages,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
-                                        )
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = strings.loadEarlierMessages,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -754,7 +781,7 @@ fun ChatScreen(
                                     isSpeaking = state.speakingMessageId == msg.id,
                                     showPerformanceStats = state.showPerformanceStats,
                                     onCopy = { text ->
-                                        clipboard.setText(AnnotatedString(text))
+                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
                                         onToast("Copied to clipboard")
                                     },
                                     onRegenerate = { vm.regenerateFrom(msg.id) },
@@ -829,6 +856,41 @@ fun ChatScreen(
                                             isIncognito = state.isIncognito,
                                             onToast = onToast,
                                         )
+                                    },
+                                    hasSafWorkspace = state.safWorkspace.isConfigured,
+                                    onShareOfficeFile = { path ->
+                                        val file = File(path)
+                                        val fmt = OfficeFormat.fromFileName(file.name)
+                                        if (file.isFile && fmt != null) {
+                                            runCatching {
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    file,
+                                                )
+                                                val send = Intent(Intent.ACTION_SEND).apply {
+                                                    type = fmt.mimeType
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(send, file.name))
+                                            }.onFailure {
+                                                onToast(strings.files.officeDocShareFailedToast)
+                                            }
+                                        } else {
+                                            onToast(strings.files.officeDocShareFailedToast)
+                                        }
+                                    },
+                                    onSaveOfficeFileToWorkspace = { path ->
+                                        val file = File(path)
+                                        val fmt = OfficeFormat.fromFileName(file.name)
+                                        if (file.isFile && fmt != null) {
+                                            vm.saveStudioFileToSafWorkspace(file, fmt.mimeType) { _, message ->
+                                                onToast(message)
+                                            }
+                                        } else {
+                                            onToast(strings.files.officeDocShareFailedToast)
+                                        }
                                     },
                                     onOpenSource = { src -> previewSource = src },
                                     onFollowUpClick = { prompt ->
@@ -1408,6 +1470,7 @@ fun ChatScreen(
                             text = strings.waraqaOcrResultTitle,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { heading() },
                         )
                         Text(
                             text = ocrPreview.badgeLabel,
@@ -1415,8 +1478,11 @@ fun ChatScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(onClick = { vm.dismissWaraqaOcrPreview() }) {
-                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    IconButton(
+                        onClick = { vm.dismissWaraqaOcrPreview() },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = strings.closeLabel)
                     }
                 }
                 Surface(
@@ -1440,18 +1506,18 @@ fun ChatScreen(
                         )
                     }
                 }
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(ocrPreview.extractedText))
+                            clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("ocr", ocrPreview.extractedText))
                             onToast(strings.waraqaOcrCopiedToast)
                         },
-                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
@@ -1459,7 +1525,7 @@ fun ChatScreen(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text(strings.waraqaOcrCopyBtn, maxLines = 1)
+                        Text(strings.waraqaOcrCopyBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -1471,7 +1537,6 @@ fun ChatScreen(
                                 context.startActivity(Intent.createChooser(sendIntent, strings.waraqaOcrResultTitle))
                             }
                         },
-                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(
                             imageVector = Icons.Default.Share,
@@ -1479,16 +1544,15 @@ fun ChatScreen(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text(strings.waraqaOcrShareBtn, maxLines = 1)
+                        Text(strings.waraqaOcrShareBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Button(
                         onClick = {
                             vm.attachWaraqaOcrPreviewToChat()
                             onToast(strings.waraqaOcrAttachedToast)
                         },
-                        modifier = Modifier.weight(1.25f),
                     ) {
-                        Text(strings.waraqaOcrAttachBtn, maxLines = 1)
+                        Text(strings.waraqaOcrAttachBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 if (ocrPreview.sourceImageRef.isNotBlank()) {
@@ -1547,7 +1611,8 @@ fun ChatScreen(
                             } else {
                                 if (strings.isArabic) "تصدير PDF عربي قابل للبحث" else "Export Searchable Arabic PDF"
                             },
-                            maxLines = 1,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1582,6 +1647,7 @@ fun ChatScreen(
                             text = if (isArabic) "بحث الملاحظة الصوتية بالوقت" else "Timestamped Voice Note Search",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
                         )
                         Text(
                             text = "${note.displayName} · ${note.segments.size} ${if (isArabic) "مقطع" else "segments"}",
@@ -1591,8 +1657,11 @@ fun ChatScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    IconButton(onClick = { vm.dismissActiveVoiceNote() }) {
-                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    IconButton(
+                        onClick = { vm.dismissActiveVoiceNote() },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = strings.closeLabel)
                     }
                 }
                 OutlinedTextField(
@@ -1643,6 +1712,11 @@ fun ChatScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        role = Role.Button
+                                        this.selected = selected
+                                    }
                                     .clickable {
                                         vm.jumpVoiceNoteToTimestamp(seg.startMs)
                                         onToast(
@@ -1706,30 +1780,29 @@ fun ChatScreen(
                         }
                     }
                 }
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = { vm.stopVoiceNotePreviewPlayback() },
-                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (isArabic) "إيقاف" else "Stop", maxLines = 1)
+                        Text(if (isArabic) "إيقاف" else "Stop", maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Button(
                         onClick = {
-                            clipboard.setText(AnnotatedString(note.transcript))
+                            clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("transcript", note.transcript))
                             onToast(if (isArabic) "تم نسخ النص" else "Transcript copied")
                         },
-                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (isArabic) "نسخ الكل" else "Copy All", maxLines = 1)
+                        Text(if (isArabic) "نسخ الكل" else "Copy All", maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -1777,13 +1850,15 @@ fun ChatScreen(
                 )
             },
             text = {
-                Text(
-                    if (isArabic) {
-                        "المحادثات المؤقتة لا تُحفظ على الجهاز. هل تريد مسح هذه المحادثة والمتابعة؟"
-                    } else {
-                        "Temporary chats are never saved to history. Clear this conversation and continue?"
-                    },
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        if (isArabic) {
+                            "المحادثات المؤقتة لا تُحفظ على الجهاز. هل تريد مسح هذه المحادثة والمتابعة؟"
+                        } else {
+                            "Temporary chats are never saved to history. Clear this conversation and continue?"
+                        },
+                    )
+                }
             },
             dismissButton = {
                 TextButton(onClick = { pendingIncognitoWipeAction = null }) {
@@ -1808,7 +1883,11 @@ fun ChatScreen(
         AlertDialog(
             onDismissRequest = { pendingConsentRequest = null },
             title = { Text(title) },
-            text = { Text(body) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(body)
+                }
+            },
             dismissButton = {
                 TextButton(onClick = { pendingConsentRequest = null }) {
                     Text(cancel)
@@ -1886,13 +1965,18 @@ private fun MinimalChatTopBar(
                 shape = RoundedCornerShape(50),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(50))
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = "$modelLabel, ${strings.answerStyleTitle}"
+                    }
                     .clickable(onClick = onOpenStyleSheet),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     HarmonyEmblem(
                         modifier = Modifier.size(16.dp),
@@ -1904,10 +1988,11 @@ private fun MinimalChatTopBar(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Icon(
                         imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = strings.answerStyleTitle,
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
@@ -2006,7 +2091,8 @@ private fun GentleStatusPill(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp),
+            .padding(top = 6.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
         Column(
             modifier = Modifier.padding(start = 12.dp, end = if (stageNum in 1..3) 12.dp else 4.dp, top = 6.dp, bottom = 6.dp),
@@ -2117,6 +2203,7 @@ private fun EmptyChatStarterView(
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onBackground,
             textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() },
         )
         Spacer(Modifier.height(6.dp))
         Text(
@@ -2174,6 +2261,7 @@ private fun StarterActionTile(
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
+            .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable(onClick = onClick),
     ) {
         Column(
@@ -2192,20 +2280,21 @@ private fun StarterActionTile(
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnswerStyleSheetContent(
     thinkingMode: ThinkingMode,
@@ -2240,6 +2329,7 @@ private fun AnswerStyleSheetContent(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.semantics { heading() },
         )
 
         options.forEach { (mode, title, subtitle) ->
@@ -2258,7 +2348,11 @@ private fun AnswerStyleSheetContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
-                    .clickable { onSelectMode(mode) },
+                    .selectable(
+                        selected = selected,
+                        role = Role.RadioButton,
+                        onClick = { onSelectMode(mode) },
+                    ),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2280,7 +2374,7 @@ private fun AnswerStyleSheetContent(
                     if (selected) {
                         Icon(
                             imageVector = Icons.Default.Check,
-                            contentDescription = "Selected",
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
                         )
@@ -2297,7 +2391,21 @@ private fun AnswerStyleSheetContent(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .then(
+                        if (overlayReady) {
+                            Modifier.toggleable(
+                                value = swiftOverlayEnabled,
+                                role = Role.Switch,
+                                onValueChange = onToggleSwift,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
                 Icon(
                     imageVector = Icons.Default.Bolt,
@@ -2322,7 +2430,7 @@ private fun AnswerStyleSheetContent(
                 if (overlayReady) {
                     Switch(
                         checked = swiftOverlayEnabled,
-                        onCheckedChange = onToggleSwift,
+                        onCheckedChange = null,
                     )
                 } else {
                     TextButton(onClick = onDownloadSwift) {
@@ -2375,15 +2483,18 @@ private fun AnswerStyleSheetContent(
         }
 
         Spacer(Modifier.height(4.dp))
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = strings.privateOfflineFooter,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .align(Alignment.CenterVertically),
             )
             TextButton(
                 onClick = onOpenEngineSettings,
@@ -2420,6 +2531,7 @@ private fun AttachMediaSheetContent(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.semantics { heading() },
         )
         AttachOptionTile(
             icon = Icons.Default.Description,
@@ -2462,6 +2574,7 @@ private fun AttachMediaSheetContent(
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics { heading() },
         )
         AttachOptionTile(
             icon = Icons.Default.Language,
@@ -2508,7 +2621,9 @@ private fun AttachOptionTile(
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(18.dp))
+            .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable(onClick = onClick),
     ) {
         Row(
@@ -2680,27 +2795,47 @@ private fun UnifiedComposerBar(
                             color = if (isFastSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
                             shape = RoundedCornerShape(999.dp),
                             onClick = { onSelectImagePackMode(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id) },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    role = Role.Tab
+                                    selected = isFastSelected
+                                },
                         ) {
-                            Text(
-                                text = strings.imageGen.composerModeFast,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (isFastSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isFastSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = strings.imageGen.composerModeFast,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (isFastSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isFastSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                         Surface(
                             color = if (!isFastSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
                             shape = RoundedCornerShape(999.dp),
                             onClick = { onSelectImagePackMode(ImageModelCatalog.MING_IMAGE_02_PACK.id) },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    role = Role.Tab
+                                    selected = !isFastSelected
+                                },
                         ) {
-                            Text(
-                                text = strings.imageGen.composerModeStudioMax,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (!isFastSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (!isFastSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = strings.imageGen.composerModeStudioMax,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (!isFastSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (!isFastSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -2729,9 +2864,15 @@ private fun UnifiedComposerBar(
                         if (activeLink) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                     ),
                     onClick = { onToggleReadLink(detectedUrl) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .semantics {
+                            role = Role.Button
+                            selected = activeLink
+                        },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
@@ -2759,9 +2900,14 @@ private fun UnifiedComposerBar(
                 border = BorderStroke(1.dp, composerBorder),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 220.dp)
                     .padding(bottom = 6.dp),
             ) {
-                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp),
+                ) {
                     matchingSlash.forEach { cmd ->
                         val (cmdTitle, cmdSub) = strings.localizeSlashCommand(cmd)
                         Row(
@@ -2769,6 +2915,8 @@ private fun UnifiedComposerBar(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .semantics(mergeDescendants = true) { role = Role.Button }
                                 .clickable { onSlashCommand(cmd) }
                                 .padding(horizontal = 14.dp, vertical = 9.dp),
                         ) {
@@ -2830,14 +2978,21 @@ private fun UnifiedComposerBar(
                         AgentMode.SERIAL_TEAM -> Icons.Default.Psychology
                         AgentMode.OFF -> Icons.Default.Language
                     }
+                    val localizedAgentMode = strings.localizeAgentMode(state.agentMode)
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                         shape = RoundedCornerShape(50),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
                         onClick = onClearAgentMode,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = strings.turnOffModeDesc(localizedAgentMode)
+                            },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
@@ -2848,14 +3003,14 @@ private fun UnifiedComposerBar(
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
-                                text = strings.localizeAgentMode(state.agentMode),
+                                text = localizedAgentMode,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )
                             Icon(
                                 imageVector = Icons.Default.Close,
-                                contentDescription = "Turn off ${state.agentMode.shortLabel}",
+                                contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.size(14.dp),
                             )
@@ -2876,7 +3031,8 @@ private fun UnifiedComposerBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 4.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -2948,18 +3104,25 @@ private fun UnifiedComposerBar(
                                 }
                                 Box(
                                     modifier = Modifier
-                                        .size(22.dp)
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f))
-                                        .clickable { onRemoveDocument(idx) },
+                                        .clickable(role = Role.Button) { onRemoveDocument(idx) },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = strings.removeFileDesc,
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(13.dp),
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = strings.removeFileDesc,
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -3000,51 +3163,64 @@ private fun UnifiedComposerBar(
                 ) {
                     state.pendingAttachments.forEachIndexed { idx, att ->
                         val firstUri = att.dataUris.firstOrNull()
-                        Box(modifier = Modifier.size(64.dp)) {
-                            if (firstUri != null) {
-                                AsyncMediaThumbnail(
-                                    refOrDataUri = firstUri,
-                                    contentDescription = att.label,
-                                    maxDim = 256,
-                                    fallbackLabel = att.label,
-                                    fallbackBg = mutedCircleBg,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .border(1.dp, composerBorder, RoundedCornerShape(14.dp))
-                                        .clickable { onOpenAttachment(firstUri) },
-                                )
-                            } else {
-                                Surface(
-                                    color = mutedCircleBg,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxSize(),
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = att.label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                        Box(modifier = Modifier.size(76.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .align(Alignment.BottomStart),
+                            ) {
+                                if (firstUri != null) {
+                                    AsyncMediaThumbnail(
+                                        refOrDataUri = firstUri,
+                                        contentDescription = att.label,
+                                        maxDim = 256,
+                                        fallbackLabel = att.label,
+                                        fallbackBg = mutedCircleBg,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .border(1.dp, composerBorder, RoundedCornerShape(14.dp))
+                                            .clickable(onClickLabel = strings.openFullPhotoLabel) { onOpenAttachment(firstUri) },
+                                    )
+                                } else {
+                                    Surface(
+                                        color = mutedCircleBg,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxSize(),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = att.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(3.dp)
-                                    .size(20.dp)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xCC0A0C10))
-                                    .clickable { onRemoveAttachment(idx) },
-                                contentAlignment = Alignment.Center,
+                                    .clickable(role = Role.Button) { onRemoveAttachment(idx) },
+                                contentAlignment = Alignment.TopEnd,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = strings.removePhotoDesc,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(13.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .padding(2.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xCC0A0C10)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = strings.removePhotoDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -3345,21 +3521,26 @@ private fun QuickPhotoChip(
     label: String,
     onClick: () -> Unit,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(50),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-        )
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(50),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            )
+        }
     }
 }
 
@@ -3409,19 +3590,23 @@ internal fun ChatHistoryDrawerSheet(
                     text = strings.drawerTitle,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
                 )
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(50),
                     modifier = Modifier
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(50))
+                        .semantics(mergeDescendants = true) { role = Role.Button }
                         .clickable(onClick = onNewChat),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.Add,
@@ -3499,7 +3684,9 @@ internal fun ChatHistoryDrawerSheet(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(start = 10.dp, top = 8.dp, bottom = 4.dp),
+                                modifier = Modifier
+                                    .padding(start = 10.dp, top = 8.dp, bottom = 4.dp)
+                                    .semantics { heading() },
                             )
                         }
                         itemsIndexed(
@@ -3523,8 +3710,10 @@ internal fun ChatHistoryDrawerSheet(
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
                                     .padding(vertical = 2.dp)
                                     .clip(RoundedCornerShape(12.dp))
+                                    .semantics(mergeDescendants = true) {}
                                     .then(
                                         if (canOpenConv) {
                                             Modifier.clickable { onSelectConversation(hit.record.conversationId) }
@@ -3561,7 +3750,9 @@ internal fun ChatHistoryDrawerSheet(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(start = 10.dp, top = 10.dp, bottom = 4.dp),
+                                modifier = Modifier
+                                    .padding(start = 10.dp, top = 10.dp, bottom = 4.dp)
+                                    .semantics { heading() },
                             )
                         }
                         itemsIndexed(convs, key = { _, c -> c.id }) { _, conv ->
@@ -3577,6 +3768,7 @@ internal fun ChatHistoryDrawerSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
+                                    .semantics { selected = isActive }
                                     .clickable { onSelectConversation(conv.id) },
                             ) {
                                 Row(
@@ -3714,7 +3906,9 @@ internal fun ChatHistoryDrawerSheet(
                 Surface(
                     color = MaterialTheme.colorScheme.inverseSurface,
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -3807,7 +4001,9 @@ private fun DrawerFooterNavRow(
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
+            .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable(onClick = onClick),
     ) {
         Row(
@@ -3871,6 +4067,9 @@ private fun ChatMessageCard(
     onAdjustArabicTypography: (ref: String, text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit = { _, _, _, _, _ -> },
     onPreviewArtifact: (WebArtifact) -> Unit,
     onShareArtifact: (WebArtifact) -> Unit,
+    hasSafWorkspace: Boolean = false,
+    onShareOfficeFile: (String) -> Unit = {},
+    onSaveOfficeFileToWorkspace: (String) -> Unit = {},
     onOpenSource: (WebSource) -> Unit,
     onFollowUpClick: (String) -> Unit,
 ) {
@@ -4081,7 +4280,11 @@ private fun ChatMessageCard(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(14.dp))
+                    .semantics {
+                        stateDescription = if (showReasoning) strings.expandedStateDesc else strings.collapsedStateDesc
+                    }
                     .clickable { userPinnedReasoning = !showReasoning },
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
@@ -4137,7 +4340,11 @@ private fun ChatMessageCard(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(14.dp))
+                    .semantics {
+                        stateDescription = if (showTools) strings.expandedStateDesc else strings.collapsedStateDesc
+                    }
                     .clickable { showTools = !showTools },
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
@@ -4225,6 +4432,17 @@ private fun ChatMessageCard(
                             onAdjustArabicTypography(ref, newText, newPreset, dx, dy)
                         },
                         onReportImage = onFlag,
+                    )
+                }
+            }
+
+            if (msg.officeArtifactPaths.isNotEmpty()) {
+                msg.officeArtifactPaths.forEach { filePath ->
+                    OfficeDocumentArtifactCard(
+                        filePath = filePath,
+                        hasSafWorkspace = hasSafWorkspace,
+                        onShare = { onShareOfficeFile(filePath) },
+                        onSaveToWorkspace = { onSaveOfficeFileToWorkspace(filePath) },
                     )
                 }
             }
@@ -4407,14 +4625,16 @@ private fun EditPromptDialog(
         onDismissRequest = onDismiss,
         title = { Text(strings.editMessageTitle) },
         text = {
-            IncognitoKeyboardScope(enabled = isIncognito) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    keyboardOptions = keyboardOptions,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                IncognitoKeyboardScope(enabled = isIncognito) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        keyboardOptions = keyboardOptions,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         },
         confirmButton = {
@@ -4502,7 +4722,16 @@ private fun ResearchStepsCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
+            .semantics {
+                if (steps.isNotEmpty()) {
+                    stateDescription = if (expanded) strings.expandedStateDesc else strings.collapsedStateDesc
+                }
+                if (isRunningBeforeAnswer) {
+                    liveRegion = LiveRegionMode.Polite
+                }
+            }
             .clickable(enabled = steps.isNotEmpty()) { userToggled = !expanded },
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
@@ -4611,8 +4840,10 @@ private fun SourceCardsRow(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
-                    .width(205.dp)
+                    .widthIn(min = 205.dp, max = 280.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(14.dp))
+                    .semantics(mergeDescendants = true) { role = Role.Button }
                     .clickable { onOpenSource(src) },
             ) {
                 Column(
@@ -4653,6 +4884,7 @@ private fun SourceCardsRow(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                 )
                             }
@@ -4674,7 +4906,6 @@ private fun SourceCardsRow(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            lineHeight = 15.sp,
                         )
                     }
                 }
@@ -4740,6 +4971,7 @@ private fun SourcePreviewSheetContent(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.semantics { heading() },
         )
         Text(
             text = source.url,
@@ -4760,7 +4992,6 @@ private fun SourcePreviewSheetContent(
                     text = body,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
-                    lineHeight = 19.sp,
                     modifier = Modifier.padding(12.dp),
                 )
             }
@@ -4798,13 +5029,18 @@ private fun CompactedMemoryDividerPill(
             shape = RoundedCornerShape(50),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             onClick = onClick,
+            modifier = Modifier.heightIn(min = 48.dp),
         ) {
-            Text(
-                text = strings.earlierCompactedDivider,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = strings.earlierCompactedDivider,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         HorizontalDivider(
             modifier = Modifier.weight(1f),
@@ -4825,13 +5061,15 @@ internal fun RenameConversationDialog(
         onDismissRequest = onDismiss,
         title = { Text(strings.renameDialogTitle) },
         text = {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                singleLine = true,
-                placeholder = { Text(strings.renameDialogTitle) },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    placeholder = { Text(strings.renameDialogTitle) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         },
         confirmButton = {
             TextButton(
@@ -4916,7 +5154,7 @@ private fun PhotoLightboxDialog(
             if (bmp != null) {
                 Image(
                     bitmap = bmp,
-                    contentDescription = "Full photo",
+                    contentDescription = strings.fullPhotoDesc,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
@@ -4998,7 +5236,7 @@ private fun PhotoLightboxDialog(
                     shape = CircleShape,
                 ) {
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                        Icon(Icons.Default.Close, contentDescription = strings.closeLabel, tint = Color.White)
                     }
                 }
                 Spacer(Modifier.weight(1f))
@@ -5076,7 +5314,7 @@ private fun PhotoLightboxDialog(
                                 }
                             },
                         ) {
-                            Icon(Icons.Default.Share, contentDescription = "Share photo", tint = Color.White)
+                            Icon(Icons.Default.Share, contentDescription = strings.sharePhotoDesc, tint = Color.White)
                         }
                     }
                 }
@@ -5118,12 +5356,18 @@ private fun FlagOutputDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { selectedCategory = cat },
+                            .heightIn(min = 48.dp)
+                            .selectable(
+                                selected = selectedCategory == cat,
+                                role = Role.RadioButton,
+                                onClick = { selectedCategory = cat },
+                            ),
                     ) {
                         RadioButton(
                             selected = selectedCategory == cat,
-                            onClick = { selectedCategory = cat },
+                            onClick = null,
                         )
+                        Spacer(Modifier.width(8.dp))
                         Text(strings.localizeFlagCategory(cat), style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -5136,9 +5380,17 @@ private fun FlagOutputDialog(
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { redactLocally = !redactLocally },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = redactLocally,
+                            role = Role.Checkbox,
+                            onValueChange = { redactLocally = it },
+                        ),
                 ) {
-                    Checkbox(checked = redactLocally, onCheckedChange = { redactLocally = it })
+                    Checkbox(checked = redactLocally, onCheckedChange = null)
+                    Spacer(Modifier.width(8.dp))
                     Text(strings.hideResponseLocallyLabel, style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -5231,5 +5483,86 @@ private fun WelcomeOnboardingCard(
                 .fillMaxWidth()
                 .widthIn(max = 560.dp),
         )
+    }
+}
+
+@Composable
+private fun OfficeDocumentArtifactCard(
+    filePath: String,
+    hasSafWorkspace: Boolean,
+    onShare: () -> Unit,
+    onSaveToWorkspace: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val file = remember(filePath) { File(filePath) }
+    val fmt = remember(filePath) { OfficeFormat.fromFileName(file.name) }
+    val sizeKb = remember(filePath) { (file.length().coerceAtLeast(1L) + 1023L) / 1024L }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Description,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = file.name,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${fmt?.label ?: "OFFICE"} · ${sizeKb} KB · ${strings.files.officeDocReadyLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (hasSafWorkspace) {
+                IconButton(
+                    onClick = onSaveToWorkspace,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = strings.files.officeDocSaveFolderBtn,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onShare,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Share,
+                    contentDescription = strings.files.officeDocShareBtn,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
     }
 }

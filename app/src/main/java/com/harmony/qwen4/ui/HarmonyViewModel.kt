@@ -233,6 +233,8 @@ import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.AssetObjectFit
 import com.harmony.qwen4.studio.MaterialRasterRegion
 import com.harmony.qwen4.studio.NativePptxCompiler
+import com.harmony.qwen4.office.OfficeDocumentToolset
+import com.harmony.qwen4.office.OfficeFormat
 import com.harmony.qwen4.studio.PictureToCodeEngine
 import com.harmony.qwen4.studio.PictureToCodePath
 import com.harmony.qwen4.studio.PixelRect
@@ -295,6 +297,7 @@ data class ChatMessage(
     val harmonizedArabicText: String = "",
     val harmonizedArabicPresetWire: String = "",
     val harmonizedImageRevision: Int = 0,
+    val officeArtifactPaths: List<String> = emptyList(),
 )
 
 @Immutable
@@ -594,6 +597,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         recoveryCheckpointFile = recoveryCheckpointFile,
     )
     private val safWorkspaceStore = SafWorkspaceStore(appContext)
+    private fun officeWorkspaceDir(isIncognito: Boolean): File =
+        File(appContext.cacheDir, if (isIncognito) "exports/incognito_office" else "exports/office").apply { mkdirs() }
+    private fun clearIncognitoOfficeWorkspace() {
+        runCatching { File(appContext.cacheDir, "exports/incognito_office").deleteRecursively() }
+    }
     private val reflexEngine = ReflexNativeEngine()
     private val modelFingerprintCache = ModelFingerprintCache(File(appContext.filesDir, "model_sha256_cache.json"))
     private val imageTimingEstimator = ImageTimingEstimator(File(appContext.filesDir, "image_timing_profiles.json"))
@@ -3117,6 +3125,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             incognitoDocIndex.clearAllDocumentChunks()
             pinnedEditImageRef = null
             runCatching { MediaCache.clearExportCache(appContext) }
+            clearIncognitoOfficeWorkspace()
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
             runCatching { Q4pcCacheManager.clearAllSnapshots(repo.stateCacheDir) }
@@ -3183,6 +3192,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         pinnedEditImageRef = null
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { MediaCache.clearExportCache(appContext) }
+            clearIncognitoOfficeWorkspace()
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
         }
@@ -3795,7 +3805,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 },
             )
-            res.onSuccess { doc ->
+            res.onSuccess { rawDoc ->
+                val doc = if (rawDoc.kind in setOf(DocumentKind.DOCX, DocumentKind.XLSX, DocumentKind.PPTX)) {
+                    val staged = withContext(Dispatchers.IO) {
+                        runCatching {
+                            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                                OfficeDocumentToolset.stageInputStreamIntoWorkspace(
+                                    workspaceDir = officeWorkspaceDir(_ui.value.isIncognito),
+                                    displayName = rawDoc.displayName,
+                                    input = stream,
+                                )
+                            }
+                        }.getOrNull()
+                    }
+                    if (staged != null) rawDoc.copy(stagedOfficePath = staged.absolutePath) else rawDoc
+                } else {
+                    rawDoc
+                }
                 for (img in doc.scannedPageImages) {
                     cacheAttachmentAsync(img)
                 }
@@ -5536,6 +5562,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
                 if (activeTurnId.get() != turnId) return@launch
 
+                // Built-in 100% offline pure-Kotlin Office document tools (.docx / .xlsx / .pptx)
+                // Scoped strictly to the current conversation so unrelated chats preserve .q4pc L0 prefix caching!
+                val touchedOfficePaths = LinkedHashSet<String>()
+                val turnOfficeToolset = OfficeDocumentToolset(
+                    workspaceDirProvider = { officeWorkspaceDir(isIncognitoTurn) },
+                    onFileTouched = { touched -> touchedOfficePaths += touched.file.absolutePath },
+                )
+                val conversationHasOfficeContext = hasConversationOfficeContext(promptHistory)
+                val exposeOfficeTools = endpoint.mode != EndpointMode.DEMO_REPLAY &&
+                    OfficeDocumentToolset.shouldExposeToolsForTurn(
+                        userPrompt = latestUserPrompt,
+                        attachedOfficeFileNames = latestUserMsg?.attachmentLabels.orEmpty(),
+                        workspaceHasOfficeFiles = conversationHasOfficeContext,
+                    )
+                val officeSystemPrompt = if (exposeOfficeTools) {
+                    withContext(Dispatchers.IO) { turnOfficeToolset.buildQwenToolSystemPrompt() }
+                } else {
+                    ""
+                }
+                val officeOpenAiTools = if (exposeOfficeTools) {
+                    turnOfficeToolset.buildOpenAiToolsJson()
+                } else {
+                    null
+                }
+
                 // Temporary / Incognito Chat NEVER exposes external remote MCP tools!
                 val mcpSystemPrompt = if (!isIncognitoTurn && endpoint.mode != EndpointMode.DEMO_REPLAY) {
                     mcpToolBridge.buildQwenToolSystemPrompt()
@@ -5547,19 +5598,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     null
                 }
-                val mcpHallucinatedResultStops = if (mcpSystemPrompt.isNotBlank()) {
+                val combinedToolPrompt = listOf(officeSystemPrompt, mcpSystemPrompt)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
+                val combinedOpenAiTools = mergeOpenAiToolsJson(officeOpenAiTools, mcpOpenAiTools)
+                val toolHallucinatedResultStops = if (combinedToolPrompt.isNotBlank()) {
                     listOf("<function_results>", "<tool_response>")
                 } else {
                     emptyList()
                 }
-                if (mcpSystemPrompt.isNotBlank()) {
+                if (combinedToolPrompt.isNotBlank()) {
                     val mutableWire = finalWireMsgs.toMutableList()
                     val sysIdx = mutableWire.indexOfFirst { it.role == "system" }
                     if (sysIdx >= 0) {
                         val existingSys = mutableWire[sysIdx]
-                        mutableWire[sysIdx] = existingSys.copy(content = "${existingSys.content}\n\n$mcpSystemPrompt")
+                        mutableWire[sysIdx] = existingSys.copy(content = "${existingSys.content}\n\n$combinedToolPrompt")
                     } else {
-                        mutableWire.add(0, WireChatMessage(role = "system", content = mcpSystemPrompt))
+                        mutableWire.add(0, WireChatMessage(role = "system", content = combinedToolPrompt))
                     }
                     finalWireMsgs = mutableWire
                 }
@@ -5612,8 +5667,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     includeLogprobs = state.rsiPreset.enableLogprobs,
                     draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                     draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
-                    toolsJson = mcpOpenAiTools,
-                    stopSequences = mcpHallucinatedResultStops,
+                    toolsJson = combinedOpenAiTools,
+                    stopSequences = toolHallucinatedResultStops,
                 ).collect { ev ->
                     val now = SystemClock.elapsedRealtime()
                     when (ev) {
@@ -5780,9 +5835,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                // Bidirectional MCP Client Tool-Call Execution Loop (with Risk-Tier Approval Firewall + Multimodal Vision/OCR)
+                // Unified Built-in Office + Bidirectional MCP Tool-Call Execution Loop
                 if (
-                    mcpSystemPrompt.isNotBlank() &&
+                    combinedToolPrompt.isNotBlank() &&
                     activeTurnId.get() == turnId &&
                     !loopTriggered &&
                     endpoint.mode != EndpointMode.DEMO_REPLAY
@@ -5801,12 +5856,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         val toolAttachments = mutableListOf<MediaAttachment>()
                         for (call in parsedCalls) {
                             if (activeTurnId.get() != turnId) break
-                            val outcome = mcpToolBridge.executeToolCall(call, convId = convId) { req ->
-                                requestMcpToolApproval(req)
+                            val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
+                                withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
+                            } else if (mcpSystemPrompt.isNotBlank()) {
+                                val mcpRes = mcpToolBridge.executeToolCall(call, convId = convId) { req ->
+                                    requestMcpToolApproval(req)
+                                }
+                                _ui.update { it.copy(mcpServers = mcpServerStore.loadServers()) }
+                                mcpRes
+                            } else {
+                                com.harmony.qwen4.mcp.McpToolExecutionOutcome(
+                                    callId = call.id,
+                                    serverId = "",
+                                    serverName = "unknown",
+                                    toolName = call.rawName,
+                                    allowed = false,
+                                    decisionLabel = "UNKNOWN_TOOL",
+                                    isError = true,
+                                    textSummary = "Tool '${call.rawName}' is not available in this chat session.",
+                                )
                             }
-                            _ui.update { it.copy(mcpServers = mcpServerStore.loadServers()) }
                             responseBlocks += outcome.toQwenToolResponseBlock()
                             toolAttachments += outcome.mediaAttachments
+                        }
+                        if (touchedOfficePaths.isNotEmpty()) {
+                            val snapshotPaths = touchedOfficePaths.toList()
+                            updateAssistantMessage(assistantMsgId) { m ->
+                                m.copy(officeArtifactPaths = snapshotPaths)
+                            }
                         }
                         if (activeTurnId.get() != turnId) break
 
@@ -5850,8 +5927,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             includeLogprobs = false,
                             draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                             draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
-                            toolsJson = mcpOpenAiTools,
-                            stopSequences = mcpHallucinatedResultStops,
+                            toolsJson = combinedOpenAiTools,
+                            stopSequences = toolHallucinatedResultStops,
                         ).collect { ev ->
                             val now2 = SystemClock.elapsedRealtime()
                             when (ev) {
@@ -9047,6 +9124,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         mcpElicitationDeferred = null
         voiceNotePlaybackJob?.cancel()
         voiceNotePlaybackJob = null
+        clearIncognitoOfficeWorkspace()
         _ui.value.activeVoiceNoteTranscript?.audioFilePath?.takeIf { it.isNotBlank() }?.let { path ->
             runCatching { File(path).delete() }
         }
@@ -9443,6 +9521,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             "List the most important key points and takeaways from this file."
         const val QUICK_DOC_TRANSLATE_PROMPT =
             "Translate the key content of this file clearly."
+
+        internal fun hasConversationOfficeContext(messages: List<ChatMessage>): Boolean =
+            messages.any { msg ->
+                msg.officeArtifactPaths.isNotEmpty() ||
+                    msg.attachmentLabels.any { OfficeFormat.fromFileName(it) != null }
+            }
+
+        internal fun mergeOpenAiToolsJson(vararg arrays: JSONArray?): JSONArray? {
+            val merged = JSONArray()
+            for (arr in arrays) {
+                if (arr == null) continue
+                for (i in 0 until arr.length()) {
+                    merged.put(arr.get(i))
+                }
+            }
+            return merged.takeIf { it.length() > 0 }
+        }
 
         fun resolveEffectivePrompt(
             rawPrompt: String,

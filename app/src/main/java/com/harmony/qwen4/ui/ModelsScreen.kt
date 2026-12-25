@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.content.ClipData
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,13 +16,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -65,11 +69,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.BuildConfig
@@ -98,6 +108,7 @@ private data class PendingModelDeletion(
     val onConfirm: () -> Unit,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelsScreen(
     state: HarmonyUiState,
@@ -120,7 +131,7 @@ fun ModelsScreen(
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val networkStatus = rememberLiveNetworkStatus()
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -321,7 +332,8 @@ fun ModelsScreen(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 4.dp)
+                    .semantics { heading() },
             )
             IconButton(
                 onClick = {
@@ -365,6 +377,7 @@ fun ModelsScreen(
                                 text = if (hasTrunk) strings.modelsReadyHeadline else strings.modelsSetupHeadline,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                         }
                         Text(
@@ -412,7 +425,20 @@ fun ModelsScreen(
                             }
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.wifiOnlyDownloads,
+                                    role = Role.Switch,
+                                    onValueChange = { checked ->
+                                        if (!checked) {
+                                            showCellularConfirm = true
+                                        } else {
+                                            vm.setWifiOnlyDownloads(true)
+                                        }
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -429,13 +455,7 @@ fun ModelsScreen(
                             }
                             Switch(
                                 checked = state.wifiOnlyDownloads,
-                                onCheckedChange = { checked ->
-                                    if (!checked) {
-                                        showCellularConfirm = true
-                                    } else {
-                                        vm.setWifiOnlyDownloads(true)
-                                    }
-                                },
+                                onCheckedChange = null,
                             )
                         }
                         if (!hasTrunk) {
@@ -461,13 +481,24 @@ fun ModelsScreen(
                                 text = sanitizeManifestNotice(notice, strings.isArabic),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                         }
                         state.importBanner?.let { banner ->
-                            Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                            Text(
+                                text = banner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
                         }
                         state.verifyBanner?.let { banner ->
-                            Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = banner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
                         }
                     }
                 }
@@ -543,23 +574,29 @@ fun ModelsScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Text(
-                                text = ig.modelsImageStudioSectionTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.weight(1f),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = ig.modelsImageStudioSectionTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                            }
                             val defaultPackDownloading = installedName == null && listOf(
                                 defaultImagePack.ditFilename,
                                 defaultImagePack.teFilename,
@@ -679,33 +716,38 @@ fun ModelsScreen(
                                     modifier = Modifier.padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        if (isActive) {
-                                            Icon(
-                                                imageVector = Icons.Default.CheckCircle,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f, fill = false),
                                         ) {
-                                            Text(
-                                                text = "$tileTitle · $packGb",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                            Text(
-                                                text = tileSubtitle,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
+                                            if (isActive) {
+                                                Icon(
+                                                    imageVector = Icons.Default.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    text = "$tileTitle · $packGb",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Text(
+                                                    text = tileSubtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                         if (isActive) {
                                             Surface(
@@ -773,12 +815,17 @@ fun ModelsScreen(
                                         val etaText = formatDownloadEta(packEtaSec)
                                         val etaSuffix = if (etaText.isNotEmpty()) " · $etaText" else ""
                                         Text(
-                                            text = String.format(
-                                                "Downloading… %.0f%% · %.1f MB/s%s",
-                                                packFraction * 100f,
-                                                speedMb,
-                                                etaSuffix,
-                                            ),
+                                            text = if (strings.isArabic) {
+                                                "جارٍ التنزيل… ${isolateLtr(String.format(Locale.US, "%.0f%% · %.1f MB/s%s", packFraction * 100f, speedMb, etaSuffix))}"
+                                            } else {
+                                                String.format(
+                                                    Locale.US,
+                                                    "Downloading… %.0f%% · %.1f MB/s%s",
+                                                    packFraction * 100f,
+                                                    speedMb,
+                                                    etaSuffix,
+                                                )
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                         )
@@ -832,7 +879,14 @@ fun ModelsScreen(
                         // Image Studio Intelligence Toggles: Prompt Enhance (Qwen4), Transparent PNG (RGBA), True Arabic Typography (HarfBuzz)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.mingPromptEnhanceEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setMingPromptEnhanceEnabled(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -849,11 +903,18 @@ fun ModelsScreen(
                             }
                             Switch(
                                 checked = state.mingPromptEnhanceEnabled,
-                                onCheckedChange = { vm.setMingPromptEnhanceEnabled(it) },
+                                onCheckedChange = null,
                             )
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.imageTransparentRgbaEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setImageTransparentRgbaEnabled(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -870,11 +931,18 @@ fun ModelsScreen(
                             }
                             Switch(
                                 checked = state.imageTransparentRgbaEnabled,
-                                onCheckedChange = { vm.setImageTransparentRgbaEnabled(it) },
+                                onCheckedChange = null,
                             )
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.arabicTypographyHarmonizerEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -891,7 +959,7 @@ fun ModelsScreen(
                             }
                             Switch(
                                 checked = state.arabicTypographyHarmonizerEnabled,
-                                onCheckedChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -900,6 +968,10 @@ fun ModelsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    stateDescription = if (showMoreImagePacks) strings.expandedStateDesc else strings.collapsedStateDesc
+                                }
                                 .clickable { showMoreImagePacks = !showMoreImagePacks }
                                 .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -922,13 +994,13 @@ fun ModelsScreen(
                             ImageModelCatalog.legacyCompatPacks.filter { it.id in installedIds }.forEach { pack ->
                                 val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
                                 val isLegacyActive = pack.id == activePackId
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Column(
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.weight(1f, fill = false),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
                                         Text(
@@ -973,13 +1045,13 @@ fun ModelsScreen(
                                 val packGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
                                 val isExtraInstalled = pack.id in installedIds
                                 val isExtraActive = isExtraInstalled && pack.id == activePackId
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Column(
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.weight(1f, fill = false),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
                                         Text(
@@ -1038,13 +1110,13 @@ fun ModelsScreen(
                                 }
                                 val isLayerInstalled = pack.id in installedIds
                                 val isLayerActive = isLayerInstalled && pack.id == activePackId
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Column(
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.weight(1f, fill = false),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
                                         Text(
@@ -1137,14 +1209,15 @@ fun ModelsScreen(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f, fill = false),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.GraphicEq,
@@ -1156,6 +1229,7 @@ fun ModelsScreen(
                                     text = aw.voiceBundleSectionTitle,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                             }
                             Surface(
@@ -1215,13 +1289,13 @@ fun ModelsScreen(
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Row(
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         Column(
-                                            modifier = Modifier.weight(1f),
+                                            modifier = Modifier.weight(1f, fill = false),
                                             verticalArrangement = Arrangement.spacedBy(2.dp),
                                         ) {
                                             Text(
@@ -1275,6 +1349,7 @@ fun ModelsScreen(
                                                                 },
                                                             )
                                                         },
+                                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                                     ) {
                                                         Icon(
                                                             Icons.Default.Delete,
@@ -1355,7 +1430,10 @@ fun ModelsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 if (state.v4Migration.v5aLiveDownloadable) {
                                     Button(
                                         onClick = {
@@ -1393,7 +1471,9 @@ fun ModelsScreen(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                    modifier = Modifier
+                        .padding(start = 4.dp, top = 4.dp)
+                        .semantics { heading() },
                 )
             }
 
@@ -1494,6 +1574,10 @@ fun ModelsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    stateDescription = if (showAdvanced) strings.expandedStateDesc else strings.collapsedStateDesc
+                                }
                                 .clickable { showAdvanced = !showAdvanced },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1502,6 +1586,7 @@ fun ModelsScreen(
                                     text = strings.advancedByomTitle,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 Text(
                                     text = strings.advancedByomSubtitle,
@@ -1525,10 +1610,13 @@ fun ModelsScreen(
                                 color = socTierColor(state.socProfile.tier, isDark = isDark),
                             )
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
                                 OutlinedButton(
                                     onClick = { safPicker.launch(arrayOf("*/*")) },
-                                    modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
@@ -1636,7 +1724,7 @@ fun ModelsScreen(
             vm = vm,
             onRequestNotifications = onRequestNotifications,
             onCopyText = { label, text ->
-                clipboard.setText(AnnotatedString(text))
+                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
                 onToast("Copied $label")
             },
             onToast = onToast,
@@ -1694,14 +1782,16 @@ fun ModelsScreen(
                 )
             },
             text = {
-                Text(
-                    text = if (strings.isArabic) {
-                        "سيؤدي هذا إلى حذف \"${target.title}\" (${target.sizeLabel}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
-                    } else {
-                        "Permanently delete \"${target.title}\" (${target.sizeLabel}) from this device? You will need to re-download it to use it again."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = if (strings.isArabic) {
+                            "سيؤدي هذا إلى حذف \"${target.title}\" (${target.sizeLabel}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
+                        } else {
+                            "Permanently delete \"${target.title}\" (${target.sizeLabel}) from this device? You will need to re-download it to use it again."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -1731,13 +1821,15 @@ fun ModelsScreen(
                 )
             },
             text = {
-                Text(
-                    if (strings.isArabic) {
-                        "تبلغ الحزمة الأساسية لـ Qwen4 نحو \u2066~23.4 GiB (25.1 GB)\u2069 (وتصل الحزمة الكاملة مع استوديو الصور عند الطلب إلى \u2066~39.4 GiB\u2069). هل تسمح بالتنزيل عبر بيانات الجوال؟"
-                    } else {
-                        "Offline Day-1 Core packs are ~23.4 GiB (25.1 GB) (up to ~39.4 GiB with optional Image Studio). Allow downloads on metered cellular networks?"
-                    },
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        if (strings.isArabic) {
+                            "تبلغ الحزمة الأساسية لـ Qwen4 نحو \u2066~23.4 GiB (25.1 GB)\u2069 (وتصل الحزمة الكاملة مع استوديو الصور عند الطلب إلى \u2066~39.4 GiB\u2069). هل تسمح بالتنزيل عبر بيانات الجوال؟"
+                        } else {
+                            "Offline Day-1 Core packs are ~23.4 GiB (25.1 GB) (up to ~39.4 GiB with optional Image Studio). Allow downloads on metered cellular networks?"
+                        },
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -1893,6 +1985,7 @@ private fun KnowledgeMemorySwitcherCard(
                     text = strings.knowledgeMemoryTitle,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
                     text = activeSummary,
@@ -2023,18 +2116,19 @@ private fun KnowledgeMemoryTierRow(
                     progress = { (downloadState.percent / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val tierIsArabic = LocalAppStrings.current.isArabic
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = String.format("%d%% · %.1f MB/s", downloadState.percent, downloadState.speedBps / (1024.0 * 1024.0)),
+                        text = isolateLtr(String.format(Locale.US, "%d%% · %.1f MB/s", downloadState.percent, downloadState.speedBps / (1024.0 * 1024.0))),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     OutlinedButton(onClick = onCancel) {
-                        Text("Pause")
+                        Text(if (tierIsArabic) "إيقاف مؤقت" else "Pause")
                     }
                 }
             } else if (installed != null) {
@@ -2069,6 +2163,7 @@ private fun KnowledgeMemoryTierRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ModelArtifactCard(
     artifact: ModelArtifact,
@@ -2135,7 +2230,15 @@ private fun ModelArtifactCard(
 
             if (artifact.role == ModelRole.OVERLAY && installedFile != null) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = swiftOverlayEnabled && isOverlayReady,
+                            enabled = isOverlayReady,
+                            role = Role.Switch,
+                            onValueChange = onToggleSwiftOverlay,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -2162,7 +2265,7 @@ private fun ModelArtifactCard(
                     Switch(
                         checked = swiftOverlayEnabled && isOverlayReady,
                         enabled = isOverlayReady,
-                        onCheckedChange = onToggleSwiftOverlay,
+                        onCheckedChange = null,
                     )
                 }
             }
@@ -2185,6 +2288,7 @@ private fun ModelArtifactCard(
                     text = downloadState.error,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             } else if (partialBytes != null && installedFile == null) {
                 Surface(
@@ -2204,10 +2308,10 @@ private fun ModelArtifactCard(
             }
 
             Spacer(Modifier.height(2.dp))
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (downloadState != null && (downloadState.state == "RUNNING" || downloadState.state == "ENQUEUED")) {
                     OutlinedButton(onClick = onCancel) {
@@ -2262,8 +2366,10 @@ private fun ModelArtifactCard(
                             Text(if (isArabic) "تحقق" else "Verify")
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    IconButton(onClick = onDelete) {
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
                         Icon(
                             Icons.Default.Delete,
                             contentDescription = if (isArabic) "حذف المكون" else "Remove component",
@@ -2298,6 +2404,7 @@ private fun formatBytes(bytes: Long, isArabic: Boolean = false): String {
     return isolateLtr("${bytes / 1024L} KB")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomModelsSectionCard(
     profiles: List<CustomModelProfile>,
@@ -2308,6 +2415,7 @@ private fun CustomModelsSectionCard(
     onSwitchToOfficial: () -> Unit,
     onDeleteProfile: (CustomModelProfile) -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     val activeCustom = profiles.firstOrNull { it.id == activeCustomProfileId }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -2321,6 +2429,7 @@ private fun CustomModelsSectionCard(
                         text = "Custom Model (BYOM)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc (e.g. GSQ-RCO IQ2_S + IQ4_NL Engram)",
@@ -2330,7 +2439,7 @@ private fun CustomModelsSectionCard(
                 }
                 Icon(
                     imageVector = Icons.Default.Lock,
-                    contentDescription = "Locked Harmony Engine",
+                    contentDescription = strings.lockedEngineDesc,
                     tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.size(18.dp),
                 )
@@ -2353,7 +2462,10 @@ private fun CustomModelsSectionCard(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Button(onClick = onOpenLoadDialog) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -2390,8 +2502,12 @@ private fun CustomModelsSectionCard(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
                                     Text(
                                         text = profile.displayName,
                                         style = MaterialTheme.typography.titleSmall,
@@ -2409,21 +2525,26 @@ private fun CustomModelsSectionCard(
                                         color = MaterialTheme.colorScheme.primary,
                                     )
                                 }
-                                if (isActive) {
-                                    OutlinedButton(onClick = {}, enabled = false) {
-                                        Text("Active")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (isActive) {
+                                        OutlinedButton(onClick = {}, enabled = false) {
+                                            Text("Active")
+                                        }
+                                    } else {
+                                        Button(onClick = { onActivateProfile(profile) }) {
+                                            Text("Use")
+                                        }
                                     }
-                                } else {
-                                    Button(onClick = { onActivateProfile(profile) }) {
-                                        Text("Use")
+                                    IconButton(
+                                        onClick = { onDeleteProfile(profile) },
+                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = strings.deleteCustomProfileDesc,
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
                                     }
-                                }
-                                IconButton(onClick = { onDeleteProfile(profile) }) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Delete custom profile",
-                                        tint = MaterialTheme.colorScheme.error,
-                                    )
                                 }
                             }
                             if (isActive && engineRunning) {
@@ -2564,7 +2685,11 @@ private fun LoadCustomModelDialog(
             ) {
                 state.customImportProgress?.let { prog ->
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text(prog, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = prog,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
 
                 engineLockError?.let { err ->
@@ -2690,7 +2815,14 @@ private fun LoadCustomModelDialog(
 
                 // 2. Engram (.q4e / .q4e2)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = useOfficialEngram,
+                            role = Role.Switch,
+                            onValueChange = { useOfficialEngram = it },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -2701,7 +2833,7 @@ private fun LoadCustomModelDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = useOfficialEngram, onCheckedChange = { useOfficialEngram = it })
+                    Switch(checked = useOfficialEngram, onCheckedChange = null)
                 }
                 if (!useOfficialEngram) {
                     CustomSlotSection(
@@ -2743,7 +2875,14 @@ private fun LoadCustomModelDialog(
 
                 // 3. Tokenizer (.q4t)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = useOfficialTokenizer,
+                            role = Role.Switch,
+                            onValueChange = { useOfficialTokenizer = it },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -2754,7 +2893,7 @@ private fun LoadCustomModelDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = useOfficialTokenizer, onCheckedChange = { useOfficialTokenizer = it })
+                    Switch(checked = useOfficialTokenizer, onCheckedChange = null)
                 }
                 if (!useOfficialTokenizer) {
                     CustomSlotSection(
@@ -2885,6 +3024,7 @@ private fun LoadCustomModelDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomSlotSection(
     title: String,
@@ -2899,7 +3039,10 @@ private fun CustomSlotSection(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             OutlinedButton(onClick = onPickSaf) {
                 Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
