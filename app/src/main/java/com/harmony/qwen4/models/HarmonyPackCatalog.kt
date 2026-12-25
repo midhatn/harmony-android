@@ -81,15 +81,27 @@ data class HarmonyCorePackSpec(
             val presentRoles = artifacts.map { it.role.lowercase(Locale.ROOT) }.toSet()
             if (!HarmonyPackCatalog.REQUIRED_CORE_MANIFEST_ROLES.all { it in presentRoles }) return false
             return artifacts.all { entry ->
-                entry.filename.isNotBlank() &&
+                val cleanRel = entry.relativePath.trim().trimStart('/')
+                val primaryOk = entry.filename.isNotBlank() &&
+                    cleanRel.isNotBlank() &&
                     entry.bytes > 0L &&
                     HarmonyPackCatalog.isValidSha256Hex(entry.sha256) &&
-                    ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}${entry.relativePath.trimStart('/')}")
+                    ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}$cleanRel")
+                if (!primaryOk) return@all false
+                if (entry.companionFilename.isBlank()) {
+                    true
+                } else {
+                    val compRel = HarmonyPackCatalog.resolveCompanionRelativePath(cleanRel, entry.companionFilename)
+                    entry.companionSizeBytes > 0L &&
+                        HarmonyPackCatalog.isValidSha256Hex(entry.companionSha256) &&
+                        ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}$compRel")
+                }
             }
         }
 
     fun toModelArtifacts(): List<ModelArtifact> = artifacts.map { entry ->
         val safeName = ModelCatalog.sanitizeFilename(entry.filename)
+        val cleanRel = entry.relativePath.trim().trimStart('/')
         val modelRole = HarmonyPackCatalog.mapCoreManifestRole(entry.role, safeName)
         ModelArtifact(
             id = entry.id.ifBlank { safeName.substringBeforeLast('.') },
@@ -104,6 +116,7 @@ data class HarmonyCorePackSpec(
             companionFilename = entry.companionFilename,
             companionSizeBytes = entry.companionSizeBytes,
             companionSha256 = entry.companionSha256,
+            remoteRelativePath = cleanRel,
         )
     }
 }
@@ -349,6 +362,30 @@ object HarmonyPackCatalog {
 
     fun isValidSha256Hex(raw: String): Boolean = SHA256_HEX_64.matches(raw.trim().lowercase(Locale.ROOT))
 
+    fun resolveCompanionRelativePath(primaryRelativePath: String, companionFilename: String): String {
+        val cleanComp = companionFilename.trim().trimStart('/')
+        val cleanPrimary = primaryRelativePath.trim().trimStart('/')
+        val parent = if ('/' in cleanPrimary) cleanPrimary.substringBeforeLast('/') else ""
+        return if (parent.isNotBlank()) "$parent/$cleanComp" else cleanComp
+    }
+
+    /**
+     * Returns every transfer filename (primary artifact + non-blank companion manifest) for a pack
+     * so pausing or removing a pack cancels/cleans companion `.json` transfers too.
+     */
+    fun packTransferFilenames(
+        packId: HarmonyPackId,
+        catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts,
+        v7CorePackOverride: HarmonyCorePackSpec? = null,
+    ): List<String> = resolvePackArtifacts(packId, catalog, v7CorePackOverride)
+        .flatMap { art ->
+            buildList {
+                add(art.filename)
+                if (art.companionFilename.isNotBlank()) add(art.companionFilename)
+            }
+        }
+        .distinct()
+
     fun mapCoreManifestRole(roleWire: String, filename: String): ModelRole = when (roleWire.trim().lowercase(Locale.ROOT)) {
         "llm_trunk", "trunk" -> ModelRole.TRUNK
         "engram_table", "engram" -> ModelRole.ENGRAM
@@ -362,6 +399,9 @@ object HarmonyPackCatalog {
         else -> ModelRole.fromWire(roleWire, filename)
     }
 
+    private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+        if (isNull(key)) fallback else optString(key, fallback).trim()
+
     /**
      * Parses `harmony_v7_core_pack.json` (`schema = "harmony_core_pack_manifest_v1"`).
      * Fail-closed: returns `null` on malformed JSON, wrong schema, or unsafe/unallowlisted URLs.
@@ -370,26 +410,27 @@ object HarmonyPackCatalog {
     fun parseCorePackManifestJson(json: String): HarmonyCorePackSpec? {
         return runCatching {
             val root = JSONObject(json)
-            val schema = root.optString("schema", "").trim()
+            val schema = root.optNonNullString("schema", "")
             if (schema != CORE_PACK_MANIFEST_SCHEMA) return null
-            val packId = root.optString("pack_id", "").trim()
+            val packId = root.optNonNullString("pack_id", "")
             if (packId.isBlank()) return null
-            val packTier = root.optString("pack_tier", MANDATORY_CORE_TIER).trim()
-            val displayName = root.optString("display_name", "Core AI (Harmony V7)").trim()
-            val version = root.optString("version", "").trim()
-            val fitqVersion = root.optString("fitq_version", "").trim()
-            val hfRepo = root.optString("hf_repo", ModelCatalog.HF_REPO_ID).trim()
-            val hfRevision = root.optString("hf_revision", "main").trim()
+            val packTier = root.optNonNullString("pack_tier", MANDATORY_CORE_TIER)
+            val displayName = root.optNonNullString("display_name", "Core AI (Harmony V7)")
+            val version = root.optNonNullString("version", "")
+            val fitqVersion = root.optNonNullString("fitq_version", "")
+            val hfRepo = root.optNonNullString("hf_repo", ModelCatalog.HF_REPO_ID)
+            val hfRevision = root.optNonNullString("hf_revision", "main")
             if (hfRepo != ModelCatalog.HF_REPO_ID || hfRevision != "main") {
                 return null
             }
             val maxTrunk = root.optLong("max_trunk_q4rm_bytes", ModelCatalog.V5A_TRUNK_SIZE_BYTES).coerceAtLeast(0L)
             val totalBytes = root.optLong("total_bytes", 0L).coerceAtLeast(0L)
-            val fitq2WeightsSha = root.optString("fitq2_weights_sha256", "").trim().lowercase(Locale.ROOT)
+            val fitq2WeightsSha = root.optNonNullString("fitq2_weights_sha256", "").lowercase(Locale.ROOT)
             val missingArr: JSONArray? = root.optJSONArray("missing_required_roles")
             val missingRoles = buildList {
                 if (missingArr != null) {
                     for (i in 0 until missingArr.length()) {
+                        if (missingArr.isNull(i)) continue
                         val r = missingArr.optString(i, "").trim()
                         if (r.isNotBlank()) add(r)
                     }
@@ -401,23 +442,34 @@ object HarmonyPackCatalog {
             val seen = HashSet<String>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val rawRel = obj.optString("relative_path", obj.optString("filename", "")).trim().trimStart('/')
-                val rawFilename = obj.optString("filename", rawRel).trim()
+                val fallbackFile = obj.optNonNullString("filename", "")
+                val rawRel = obj.optNonNullString("relative_path", fallbackFile).trimStart('/')
+                val rawFilename = fallbackFile.ifBlank { rawRel }
                 if (rawFilename.isBlank() || rawRel.isBlank()) continue
                 val url = "${ModelCatalog.HF_BASE_URL}$rawRel"
                 if (!ModelCatalog.isAllowedDownloadUrl(url)) return null
                 val safeFilename = ModelCatalog.sanitizeFilename(rawFilename)
                 if (!seen.add(safeFilename.lowercase(Locale.ROOT))) continue
                 val bytes = obj.optLong("bytes", obj.optLong("size_bytes", 0L)).coerceAtLeast(0L)
-                val sha = obj.optString("sha256", "").trim().lowercase(Locale.ROOT)
-                val role = obj.optString("role", "").trim()
-                val id = obj.optString("id", safeFilename.substringBeforeLast('.')).trim()
+                val sha = obj.optNonNullString("sha256", "").lowercase(Locale.ROOT)
+                val role = obj.optNonNullString("role", "")
+                val id = obj.optNonNullString("id", safeFilename.substringBeforeLast('.'))
                 val required = obj.optBoolean("required", true)
-                val compName = obj.optString("companion_filename", "").trim().let {
-                    if (it.isBlank()) "" else ModelCatalog.sanitizeFilename(it)
+                val rawCompName = obj.optNonNullString("companion_filename", "")
+                val compName = if (rawCompName.isBlank()) {
+                    ""
+                } else {
+                    if (rawCompName.contains("..") || rawCompName.contains("/") || rawCompName.contains("\\")) {
+                        return null
+                    }
+                    ModelCatalog.sanitizeFilename(rawCompName)
+                }
+                if (compName.isNotBlank()) {
+                    val compUrl = "${ModelCatalog.HF_BASE_URL}${resolveCompanionRelativePath(rawRel, compName)}"
+                    if (!ModelCatalog.isAllowedDownloadUrl(compUrl)) return null
                 }
                 val compBytes = obj.optLong("companion_size_bytes", 0L).coerceAtLeast(0L)
-                val compSha = obj.optString("companion_sha256", "").trim().lowercase(Locale.ROOT)
+                val compSha = obj.optNonNullString("companion_sha256", "").lowercase(Locale.ROOT)
                 parsedArtifacts += HarmonyCorePackArtifactEntry(
                     id = id,
                     role = role,

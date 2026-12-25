@@ -86,15 +86,23 @@ data class ModelArtifact(
     val companionSizeBytes: Long = 0L,
     val companionSha256: String = "",
     val generation: ModelGeneration = ModelCatalog.detectGeneration(filename),
+    val remoteRelativePath: String = "",
 ) {
     val downloadUrl: String
-        get() = "${ModelCatalog.HF_BASE_URL}$filename"
+        get() {
+            val cleanRel = remoteRelativePath.trim().trimStart('/')
+            return "${ModelCatalog.HF_BASE_URL}${cleanRel.ifBlank { filename }}"
+        }
 
     val candidateUrls: List<String>
         get() = (listOf(downloadUrl) + mirrors.filter { ModelCatalog.isAllowedDownloadUrl(it) }).distinct()
 
     val companionArtifact: ModelArtifact?
         get() = companionFilename.takeIf { it.isNotBlank() }?.let { cf ->
+            val parentRel = remoteRelativePath.trim().trimStart('/').let { rel ->
+                if ('/' in rel) rel.substringBeforeLast('/') else ""
+            }
+            val compRel = if (parentRel.isNotBlank()) "$parentRel/$cf" else ""
             ModelArtifact(
                 id = "${id}_manifest",
                 name = "$name (Manifest)",
@@ -110,6 +118,7 @@ data class ModelArtifact(
                     val cand = "$base/$cf"
                     cand.takeIf { ModelCatalog.isAllowedDownloadUrl(it) }
                 },
+                remoteRelativePath = compRel,
             )
         }
 }
@@ -215,7 +224,9 @@ object ModelCatalog {
     fun detectGeneration(filename: String): ModelGeneration {
         val f = filename.lowercase()
         return when {
-            f.contains("v7") || f.contains("harmony_v7") || f.contains("harmony-v7") -> ModelGeneration.V7
+            f.contains("_v7") || f.contains("-v7") || f.startsWith("v7_") || f.startsWith("v7-") ||
+                f.contains(".v7") || f.contains("v7.") || f.contains("harmony_v7") || f.contains("harmony-v7") ->
+                ModelGeneration.V7
             f.contains("v6b") || f.contains("harmony_v6") || f.contains("harmony-v6") -> ModelGeneration.V6B
             f.contains("v5a") || f.contains("harmony_v5") || f.contains("harmony-v5") -> ModelGeneration.V5A
             f.contains("_v4") || f.contains("-v4") || f.startsWith("v4_") || f.contains("oceanz") -> ModelGeneration.V4
@@ -528,8 +539,11 @@ object ModelCatalog {
         if (dismissed) return V4MigrationState(showBanner = false)
         val installedTrunks = localFiles.filter { !it.isPartial && it.role == ModelRole.TRUNK }
         if (installedTrunks.isEmpty()) return V4MigrationState(showBanner = false)
-        val hasV6b = installedTrunks.any { detectGeneration(it.file.name) == ModelGeneration.V6B }
-        if (hasV6b) return V4MigrationState(showBanner = false)
+        val hasModernTrunk = installedTrunks.any {
+            val g = detectGeneration(it.file.name)
+            g == ModelGeneration.V7 || g == ModelGeneration.V6B
+        }
+        if (hasModernTrunk) return V4MigrationState(showBanner = false)
         val legacyTrunk = installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V5A }
             ?: installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V4 }
             ?: return V4MigrationState(showBanner = false)
@@ -567,6 +581,9 @@ object ModelCatalog {
             it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true)
         }
         return when (gen) {
+            ModelGeneration.V7 -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
+                ?: overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B }
+                ?: overlays.firstOrNull()
             ModelGeneration.V6B -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B }
                 ?: overlays.firstOrNull()
             ModelGeneration.V5A -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V5A }
@@ -577,16 +594,23 @@ object ModelCatalog {
     }
 
     /**
-     * Resolves the paired 2-bit FWHT-128 `W2_LMHEAD` overlay (`lm_head_2bit_fwht128_v6b.q4sc`) for
-     * Harmony V6-B trunks (`GAP-A03`), returning `null` for non-V6-B legacy trunks.
+     * Resolves the paired 2-bit FWHT-128 `W2_LMHEAD` overlay for Harmony V7 / V6-B trunks,
+     * returning `null` for non-matching legacy trunks so mismatched generation overlays never load.
      */
     fun resolveLmHeadW2OverlayForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
         val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V6B
-        if (gen != ModelGeneration.V6B) return null
-        return catalog.firstOrNull {
-            it.role == ModelRole.OVERLAY &&
-                it.filename.contains("lm_head", ignoreCase = true) &&
-                (detectGeneration(it.filename) == ModelGeneration.V6B || detectGeneration(it.filename) == ModelGeneration.SHARED)
+        return when (gen) {
+            ModelGeneration.V7 -> catalog.firstOrNull {
+                it.role == ModelRole.OVERLAY &&
+                    it.filename.contains("lm_head", ignoreCase = true) &&
+                    (detectGeneration(it.filename) == ModelGeneration.V7 || detectGeneration(it.filename) == ModelGeneration.SHARED)
+            }
+            ModelGeneration.V6B -> catalog.firstOrNull {
+                it.role == ModelRole.OVERLAY &&
+                    it.filename.contains("lm_head", ignoreCase = true) &&
+                    (detectGeneration(it.filename) == ModelGeneration.V6B || detectGeneration(it.filename) == ModelGeneration.SHARED)
+            }
+            else -> null
         }
     }
 

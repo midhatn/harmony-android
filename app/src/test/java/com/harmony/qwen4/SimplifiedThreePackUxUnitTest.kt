@@ -323,6 +323,127 @@ class SimplifiedThreePackUxUnitTest {
     }
 
     @Test
+    fun v7SubdirectoryRelativePathCompanionValidationPauseAndGenerationTokensAreHardened() {
+        val sha = "b".repeat(64)
+        // 1. Subdirectory relative_path preserves remote path in downloadUrl while keeping flat local filename
+        val subdirV7Json = """
+            {
+              "schema": "harmony_core_pack_manifest_v1",
+              "pack_id": "core_ai_v7",
+              "pack_tier": "mandatory_core",
+              "display_name": "Core AI (Harmony V7)",
+              "version": "v7.0-fitq2",
+              "fitq_version": "2.0.0",
+              "hf_repo": "MidhatN/Qwen4-35B-A3B-HexagonV81",
+              "hf_revision": "main",
+              "total_bytes": 23500000000,
+              "missing_required_roles": [],
+              "ready_for_1click_download": true,
+              "artifacts": [
+                {"id": "v7_trunk", "role": "llm_trunk", "required": true, "filename": "Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", "bytes": 11800000000, "sha256": "$sha", "relative_path": "v7/Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm"},
+                {"id": "v7_overlay", "role": "lm_head_overlay", "required": true, "filename": "lm_head_v7.q4sc", "bytes": 128000000, "sha256": "$sha", "relative_path": "v7/lm_head_v7.q4sc", "companion_filename": "lm_head_v7.q4sc.json", "companion_size_bytes": 1024, "companion_sha256": "$sha"},
+                {"id": "v7_engram", "role": "engram_table", "required": true, "filename": "engram_page4k_q4.q4e2", "bytes": 10570530816, "sha256": "$sha", "relative_path": "engram_page4k_q4.q4e2"},
+                {"id": "v7_vision", "role": "vision_vit", "required": true, "filename": "qwen4_vision_q8.q4v", "bytes": 480382976, "sha256": "$sha", "relative_path": "qwen4_vision_q8.q4v"},
+                {"id": "v7_ocr", "role": "arabic_ocr", "required": true, "filename": "waraqa_turath_h96_q8.q4ocr", "bytes": 35021728, "sha256": "$sha", "relative_path": "waraqa_turath_h96_q8.q4ocr"},
+                {"id": "v7_drafter", "role": "speculative_drafter", "required": true, "filename": "dflash2_harmony_v7_fitq2.q4d", "bytes": 270000000, "sha256": "$sha", "relative_path": "v7/dflash2_harmony_v7_fitq2.q4d"},
+                {"id": "v7_tok", "role": "tokenizer", "required": true, "filename": "tokenizer.q4t", "bytes": 6074368, "sha256": "$sha", "relative_path": "tokenizer.q4t"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = HarmonyPackCatalog.parseCorePackManifestJson(subdirV7Json)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isLiveDownloadable)
+        val arts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, v7CorePackOverride = parsed)
+        val trunk = arts.first { it.role == ModelRole.TRUNK }
+        assertEquals("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", trunk.filename)
+        assertEquals(
+            "${ModelCatalog.HF_BASE_URL}v7/Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm",
+            trunk.downloadUrl,
+        )
+        val overlay = arts.first { it.role == ModelRole.OVERLAY }
+        assertEquals("lm_head_v7.q4sc", overlay.filename)
+        assertEquals("${ModelCatalog.HF_BASE_URL}v7/lm_head_v7.q4sc", overlay.downloadUrl)
+        assertEquals("lm_head_v7.q4sc.json", overlay.companionArtifact?.filename)
+        assertEquals("${ModelCatalog.HF_BASE_URL}v7/lm_head_v7.q4sc.json", overlay.companionArtifact?.downloadUrl)
+
+        // 2. Fail-closed companion validation: missing/invalid companion sha256 or size=0 or traversal fails closed
+        val badCompSha = subdirV7Json.replace("\"companion_sha256\": \"$sha\"", "\"companion_sha256\": \"not_a_sha\"")
+        val parsedBadCompSha = HarmonyPackCatalog.parseCorePackManifestJson(badCompSha)
+        assertNotNull(parsedBadCompSha)
+        assertFalse("Invalid companion sha256 must fail closed", parsedBadCompSha!!.isLiveDownloadable)
+
+        val badCompSize = subdirV7Json.replace("\"companion_size_bytes\": 1024", "\"companion_size_bytes\": 0")
+        val parsedBadCompSize = HarmonyPackCatalog.parseCorePackManifestJson(badCompSize)
+        assertNotNull(parsedBadCompSize)
+        assertFalse("Zero companion size must fail closed", parsedBadCompSize!!.isLiveDownloadable)
+
+        val badCompTraversal = subdirV7Json.replace("\"companion_filename\": \"lm_head_v7.q4sc.json\"", "\"companion_filename\": \"../evil.json\"")
+        assertNull("Path traversal in companion_filename must be rejected", HarmonyPackCatalog.parseCorePackManifestJson(badCompTraversal))
+
+        // 3. packTransferFilenames includes companion .json so pausePackDownload cancels companions too
+        val coreTransferNames = HarmonyPackCatalog.packTransferFilenames(HarmonyPackId.CORE_AI)
+        assertTrue(coreTransferNames.contains(ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME))
+        assertTrue(coreTransferNames.contains("${ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME}.json"))
+
+        // 4. Delimited V7 generation detection avoids false positives like armv7 / rev7
+        assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm"))
+        assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration("dflash2_harmony_v7_fitq2.q4d"))
+        assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration("v7_trunk.q4rm"))
+        assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration("model.v7.q4rm"))
+        assertEquals(ModelGeneration.SHARED, ModelCatalog.detectGeneration("armv7_custom_model.q4rm"))
+        assertEquals(ModelGeneration.SHARED, ModelCatalog.detectGeneration("rev7_experiment.q4rm"))
+
+        // 5. ViewModel wires CORE_AI download via HarmonyPackCatalog + storage guard + companion pause + <10GB RAM guard
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, effectiveCatalog)"))
+        assertTrue(vmSrc.contains("HarmonyPackCatalog.packTransferFilenames(packId, cur.catalog)"))
+        assertTrue(vmSrc.contains("HarmonyPackCatalog.isImageGenerationSupportedForRam(cur.hardwareCompatibility.totalRamBytes)"))
+        assertTrue(vmSrc.contains("!storage.hasRoomFor(pendingBytes)"))
+
+        // 6. JSON null fields never turn into literal "null" strings in parseCorePackManifestJson (#1923)
+        val nullFieldsJson = subdirV7Json
+            .replace("\"fitq_version\": \"2.0.0\",", "\"fitq_version\": \"2.0.0\", \"fitq2_weights_sha256\": null,")
+            .replace("\"companion_filename\": \"lm_head_v7.q4sc.json\", \"companion_size_bytes\": 1024, \"companion_sha256\": \"$sha\"", "\"companion_filename\": null, \"companion_size_bytes\": 0, \"companion_sha256\": null")
+        val parsedNulls = HarmonyPackCatalog.parseCorePackManifestJson(nullFieldsJson)
+        assertNotNull(parsedNulls)
+        assertEquals("", parsedNulls!!.fitq2WeightsSha256)
+        assertEquals("", parsedNulls.artifacts.first { it.id == "v7_overlay" }.companionFilename)
+        assertEquals("", parsedNulls.artifacts.first { it.id == "v7_overlay" }.companionSha256)
+        assertTrue("Manifest with null optional fields should remain live downloadable", parsedNulls.isLiveDownloadable)
+
+        // 7. V7 trunk helpers in ModelCatalog never fall through to V4 (#1923)
+        val v4Overlay = com.harmony.qwen4.models.ModelArtifact(
+            id = "ov_v4", name = "V4 Overlay", filename = "swift_overlay_v4.q4sc",
+            role = ModelRole.OVERLAY, sizeBytes = 100L, sha256 = sha, description = "V4",
+        )
+        val v7Overlay = com.harmony.qwen4.models.ModelArtifact(
+            id = "ov_v7", name = "V7 Overlay", filename = "swift_overlay_v7.q4sc",
+            role = ModelRole.OVERLAY, sizeBytes = 100L, sha256 = sha, description = "V7",
+        )
+        val v6LmHead = com.harmony.qwen4.models.ModelArtifact(
+            id = "lm_v6b", name = "V6B LM Head", filename = "lm_head_2bit_fwht128_v6b.q4sc",
+            role = ModelRole.OVERLAY, sizeBytes = 100L, sha256 = sha, description = "V6B",
+        )
+        val v7LmHead = com.harmony.qwen4.models.ModelArtifact(
+            id = "lm_v7", name = "V7 LM Head", filename = "lm_head_2bit_fwht128_v7.q4sc",
+            role = ModelRole.OVERLAY, sizeBytes = 100L, sha256 = sha, description = "V7",
+        )
+        val syntheticCat = listOf(v4Overlay, v7Overlay, v6LmHead, v7LmHead)
+        assertEquals(
+            "swift_overlay_v7.q4sc",
+            ModelCatalog.resolveOverlayForTrunk("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", syntheticCat)?.filename,
+        )
+        assertEquals(
+            "lm_head_2bit_fwht128_v7.q4sc",
+            ModelCatalog.resolveLmHeadW2OverlayForTrunk("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", syntheticCat)?.filename,
+        )
+        // V7 trunk must NOT silently pair an incompatible V6-B lm_head overlay
+        assertNull(
+            ModelCatalog.resolveLmHeadW2OverlayForTrunk("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", listOf(v6LmHead)),
+        )
+    }
+
+    @Test
     fun bilingualEnglishAndArabicThreePackCopyIsCompleteAndDistinct() {
         val pairs = listOf(
             EnglishStrings.packCoreTitle to ArabicStrings.packCoreTitle,

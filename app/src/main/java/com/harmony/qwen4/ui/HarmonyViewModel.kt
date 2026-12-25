@@ -6909,7 +6909,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         preferMaxQuality: Boolean? = null,
         includeImagePack: Boolean? = null,
     ) {
+        startOneTapOnboardingDownloadWithStatus(
+            preferMaxQuality = preferMaxQuality,
+            includeImagePack = includeImagePack,
+        )
+    }
+
+    private fun startOneTapOnboardingDownloadWithStatus(
+        preferMaxQuality: Boolean? = null,
+        includeImagePack: Boolean? = null,
+    ): String {
         val cur = _ui.value
+        val isAr = resolveIsArabic(cur.appLanguage)
+        val strings = stringsForLanguage(isAr)
         val hasExistingI8OnDisk = cur.localFiles.any {
             !it.isPartial && it.file.name.equals(ModelCatalog.ENGRAM_I8_FILENAME, ignoreCase = true)
         }
@@ -6919,22 +6931,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             hasExistingI8OnDisk && cur.onboardingEngram == EngramChoice.I8_MAX -> EngramChoice.I8_MAX
             else -> EngramChoice.Q4_FAST
         }
-        // Simplified 3-Pack UX: Pack #1 (Core AI) downloads ONLY Core AI artifacts
-        // (LLM + Engram + Vision/ViT + Arabic OCR + DFlash2 + tokenizer/runtime companions = ~22.4 GiB).
+        // Simplified 3-Pack UX: Pack #1 (Core AI) resolves directly from HarmonyPackCatalog.CORE_PACK
+        // so swapping CORE_PACK for Harmony V7 drives UI, download, pause, and delete consistently.
         // Pack #2 (Image Generation) and Pack #3 (Voice) are optional 1-click packs.
         val effectiveCatalog = ModelCatalog.mergeBuiltInDayOneDefaults(cur.catalog)
         val wantImagePack = includeImagePack ?: cur.onboardingIncludeImagePack
-        val bundle = ModelCatalog.defaultBundleArtifacts(
-            engramChoice = chosenEngram,
-            catalog = effectiveCatalog,
-            includeImagePack = wantImagePack,
-            includeVoicePack = false,
-        )
-        if (bundle.isEmpty()) return
-        val chosenEngramFilename = ModelCatalog.engramFilenameFor(chosenEngram)
+        val bundle = if (chosenEngram == EngramChoice.Q4_FAST && !wantImagePack) {
+            HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, effectiveCatalog)
+        } else {
+            ModelCatalog.defaultBundleArtifacts(
+                engramChoice = chosenEngram,
+                catalog = effectiveCatalog,
+                includeImagePack = wantImagePack,
+                includeVoicePack = false,
+            )
+        }
+        if (bundle.isEmpty()) {
+            return if (isAr) "حزمة الذكاء الأساسي غير متوفرة حالياً." else "Core AI pack unavailable right now."
+        }
+        val chosenEngramFilename = bundle.firstOrNull { it.role == ModelRole.ENGRAM }?.filename
+            ?: ModelCatalog.engramFilenameFor(chosenEngram)
         prefs.selectedEngramFile = chosenEngramFilename
         prefs.disclaimerAccepted = true
         val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
+        val partialSizesByName = cur.localFiles.filter { it.isPartial }
+            .associate { it.file.name.removeSuffix(".part") to it.sizeBytes.coerceAtLeast(0L) }
         val pending = bundle.filter { it.filename !in installedNames }
         if (pending.isEmpty()) {
             _ui.update {
@@ -6948,11 +6969,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             startEngine()
-            return
+            return strings.packBadgeInstalled
+        }
+        val pendingBytes = pending.sumOf { art ->
+            val alreadyPartial = partialSizesByName[art.filename] ?: 0L
+            (art.sizeBytes.coerceAtLeast(0L) - alreadyPartial).coerceAtLeast(0L) +
+                art.companionSizeBytes.coerceAtLeast(0L)
+        }
+        val storage = repo.getStorageSummary(cur.downloads.keys)
+        if (!storage.hasRoomFor(pendingBytes)) {
+            val needLabel = HarmonyPackCatalog.formatPackGib(pendingBytes)
+            val freeLabel = HarmonyPackCatalog.formatPackGib(storage.freeBytes)
+            val msg = if (isAr) {
+                "لا توجد مساحة تخزين كافية للذكاء الأساسي (المطلوب ${isolateLtr("~$needLabel")} · المتاح ${isolateLtr(freeLabel)}) — أفرغ مساحة وحاول مجدداً."
+            } else {
+                "Not enough free storage for Core AI (need ~$needLabel, $freeLabel free) — free up space and retry."
+            }
+            _ui.update { it.copy(engineStatusBanner = msg) }
+            return msg
         }
         for (art in pending) {
             repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
         }
+        val trackedFilenames = bundle.flatMap { art ->
+            buildList {
+                add(art.filename)
+                if (art.companionFilename.isNotBlank()) add(art.companionFilename)
+            }
+        }.distinct()
         _ui.update {
             it.copy(
                 onboardingEngram = chosenEngram,
@@ -6961,10 +7005,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 onboardingIncludeImagePack = wantImagePack,
                 selectedEngramFile = chosenEngramFilename,
                 disclaimerAccepted = true,
-                onboardingBundleFiles = bundle.map { b -> b.filename },
+                onboardingBundleFiles = trackedFilenames,
                 onboardingAutoStartPending = true,
                 engineStatusBanner = "Setting up Harmony (${pending.size} core files via 8-stream HTTPS)…",
             )
+        }
+        val sizeLabel = HarmonyPackCatalog.formatPackGib(pendingBytes.takeIf { it > 0L } ?: bundle.sumOf { it.sizeBytes })
+        return if (isAr) {
+            "جارٍ تنزيل الذكاء الأساسي (${isolateLtr("~$sizeLabel")})…"
+        } else {
+            "Downloading Core AI (~$sizeLabel)…"
         }
     }
 
@@ -7026,7 +7076,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ): String {
         val cur = _ui.value
         val isAr = resolveIsArabic(cur.appLanguage)
-        val ig = stringsForLanguage(isAr).imageGen
+        val strings = stringsForLanguage(isAr)
+        val ig = strings.imageGen
+        // Defense-in-depth < 10 GB RAM guard (matches ModelsScreen & ImagePackInstallPromptCard)
+        if (!HarmonyPackCatalog.isImageGenerationSupportedForRam(cur.hardwareCompatibility.totalRamBytes)) {
+            return strings.packImageLowRamNotice(cur.hardwareCompatibility.detectedRamGbLabel)
+        }
         if (!ImageModelCatalog.isEligibleForOfficialDownload(pack)) {
             return "Selected image pack is not eligible for official download."
         }
@@ -7067,12 +7122,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
      * 3. [HarmonyPackId.VOICE] — Optional Voice pack (ASR + TTS + built-in native VAD)
      */
     fun startPackDownload(packId: HarmonyPackId): String {
-        val isAr = resolveIsArabic(_ui.value.appLanguage)
         return when (packId) {
-            HarmonyPackId.CORE_AI -> {
-                startRecommendedDownload(preferMaxQuality = false, includeImagePack = false)
-                if (isAr) "جارٍ تنزيل الذكاء الأساسي…" else "Downloading Core AI…"
-            }
+            HarmonyPackId.CORE_AI -> startOneTapOnboardingDownloadWithStatus(
+                preferMaxQuality = false,
+                includeImagePack = false,
+            )
             HarmonyPackId.IMAGE_GENERATION -> startOptionalImagePackDownload(ImageModelCatalog.defaultOfficialPack())
             HarmonyPackId.VOICE -> startOptionalVoicePackDownload()
         }
@@ -7117,11 +7171,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * One-click pause for any of the 3 packs (cancels active transfers while keeping resumable `.part` chunks).
+     * One-click pause for any of the 3 packs (cancels both primary and companion `.json` transfers
+     * while keeping resumable `.part` chunks).
      */
     fun pausePackDownload(packId: HarmonyPackId) {
         val cur = _ui.value
-        val targets = HarmonyPackCatalog.resolvePackArtifacts(packId, cur.catalog).map { it.filename }
+        val targets = HarmonyPackCatalog.packTransferFilenames(packId, cur.catalog)
         targets.forEach { repo.cancelDownload(it) }
         _ui.update { state ->
             state.copy(

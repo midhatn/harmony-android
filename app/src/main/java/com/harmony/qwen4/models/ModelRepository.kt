@@ -420,19 +420,25 @@ class ModelRepository(private val context: Context) {
         var removed = 0
         var freed = 0L
         for (art in coreArtifacts) {
-            val target = File(dir, art.filename)
-            if (target.isFile && isContainedPath(dir, target, allowEqualRoot = false)) {
-                val sz = target.length()
-                if (deleteLocalFile(target)) {
-                    removed++
-                    freed += sz
+            val filenamesToDelete = buildList {
+                add(art.filename)
+                if (art.companionFilename.isNotBlank()) add(art.companionFilename)
+            }.distinct()
+            for (fname in filenamesToDelete) {
+                val target = File(dir, fname)
+                if (target.isFile && isContainedPath(dir, target, allowEqualRoot = false)) {
+                    val sz = target.length()
+                    if (deleteLocalFile(target)) {
+                        removed++
+                        freed += sz
+                    }
                 }
-            }
-            for (suffix in listOf(".json", ".part", ".part.meta")) {
-                val pf = File(dir, "${art.filename}$suffix")
-                if (pf.isFile && isContainedPath(dir, pf, allowEqualRoot = false)) {
-                    freed += pf.length()
-                    pf.delete()
+                for (suffix in listOf(".json", ".part", ".part.meta")) {
+                    val pf = File(dir, "$fname$suffix")
+                    if (pf.isFile && isContainedPath(dir, pf, allowEqualRoot = false)) {
+                        freed += pf.length()
+                        pf.delete()
+                    }
                 }
             }
         }
