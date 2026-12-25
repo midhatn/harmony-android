@@ -231,6 +231,12 @@ object ResumableHttpDownloader {
         return raw.toLongOrNull() ?: -1L
     }
 
+    fun parseContentRangeStart(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        val m = Regex("""(?i)^bytes\s+(\d+)-(\d+)/(\d+|\*)$""").matchEntire(header.trim()) ?: return -1L
+        return m.groupValues[1].toLongOrNull() ?: -1L
+    }
+
     fun hasSufficientFreeSpace(
         targetDir: File,
         requiredRemainingBytes: Long,
@@ -289,11 +295,11 @@ object ResumableHttpDownloader {
                 }
                 if (resp.code == 206) {
                     val crTotal = parseContentRangeTotal(resp.header("Content-Range"))
-                    val total = if (crTotal > 0L) crTotal else resp.body?.contentLength() ?: -1L
+                    // Never fall back to 1L (the bytes=0-0 probe body length) when Content-Range is missing!
                     return ResolvedEndpoint(
                         resolvedUrl = curUrl,
-                        totalBytes = total,
-                        acceptsRanges = total > 0L,
+                        totalBytes = crTotal,
+                        acceptsRanges = crTotal > 0L,
                     )
                 }
                 if (resp.isSuccessful) {
@@ -323,17 +329,27 @@ object ResumableHttpDownloader {
         chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES,
         parallelThresholdBytes: Long = DEFAULT_PARALLEL_THRESHOLD_BYTES,
         allowLoopbackForTest: Boolean = false,
+        allowCustomValidatedUrl: Boolean = false,
+        customExpectedRole: ModelRole? = null,
     ): Result {
         val allUrls = (listOf(url) + mirrors).distinct()
         val allowedUrls = allUrls.filter { u ->
             ModelCatalog.isAllowedDownloadUrl(u) ||
+                (allowCustomValidatedUrl &&
+                    customExpectedRole != null &&
+                    CustomModelProfile.validateCustomDownloadUrl(u, customExpectedRole).first == null) ||
                 (allowLoopbackForTest && (u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:")))
         }
         if (allowedUrls.isEmpty()) {
+            val errMsg = if (allowCustomValidatedUrl) {
+                "Blocked invalid custom BYOM download URL."
+            } else {
+                "Blocked non-official download URL. Only ${ModelCatalog.HF_REPO_ID} is permitted."
+            }
             return Result(
                 success = false,
                 destFile = destFile,
-                error = "Blocked non-official download URL. Only ${ModelCatalog.HF_REPO_ID} is permitted.",
+                error = errMsg,
             )
         }
 
@@ -409,8 +425,13 @@ object ResumableHttpDownloader {
             )
         }
 
-        // Seamless fallback to single-stream resumable download for small files or non-Range hosts
-        if (metaFile.exists()) metaFile.delete()
+        // Seamless fallback to single-stream resumable download for small files or non-Range hosts.
+        // If a parallel .part.meta existed, delete BOTH .part.meta and its sparse zero-filled .part file
+        // so single-stream mode cannot mistake the pre-allocated logical length for a completed HTTP 416 file!
+        if (metaFile.exists()) {
+            metaFile.delete()
+            if (partFile.exists()) partFile.delete()
+        }
         return downloadSingleStream(
             sourceUrl = resolved.resolvedUrl,
             destFile = destFile,
@@ -465,10 +486,22 @@ object ResumableHttpDownloader {
             )
         }
         if (!resumingExisting) {
-            RandomAccessFile(partFile, "rw").use { raf ->
-                raf.setLength(totalBytes)
+            try {
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.setLength(totalBytes)
+                }
+                ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, emptySet(), sourceUrl))
+            } catch (t: Throwable) {
+                runCatching { partFile.delete() }
+                runCatching { metaFile.delete() }
+                return Result(
+                    success = false,
+                    destFile = destFile,
+                    error = "Storage I/O error preparing ${destFile.name}: ${t.message ?: t::class.java.simpleName}",
+                    usedUrl = sourceUrl,
+                    parallelUsed = true,
+                )
             }
-            ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, emptySet(), sourceUrl))
         }
 
         val pendingQueue = ConcurrentLinkedQueue<ChunkRange>()
@@ -526,124 +559,145 @@ object ResumableHttpDownloader {
             val futures = (0 until workerCount).map { workerIdx ->
                 pool.submit {
                     val buf = ByteArray(IO_BUF_BYTES)
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        val ch = raf.channel
-                        while (!isCancelled() && fatalError.get() == null) {
-                            // Enforce dynamic concurrency step-down when rate-limited (8 -> 4 -> 2 -> 1)
-                            if (workerIdx >= rateLimiter.currentLimit) {
-                                break
-                            }
-                            val waitMs = rateLimiter.remainingBackoffMs()
-                            if (waitMs > 0L) {
-                                runCatching { Thread.sleep(minOf(waitMs, 500L)) }
-                                continue
-                            }
-                            val chunk = pendingQueue.poll() ?: break
-                            var chunkOk = false
-                            var refreshedCdnOnce = false
-                            var attempts = 0
-                            while (attempts < 5 && !isCancelled() && fatalError.get() == null) {
-                                attempts++
-                                val backoff = rateLimiter.remainingBackoffMs()
-                                if (backoff > 0L) {
-                                    runCatching { Thread.sleep(minOf(backoff, 1000L)) }
+                    try {
+                        RandomAccessFile(partFile, "rw").use { raf ->
+                            val ch = raf.channel
+                            while (!isCancelled() && fatalError.get() == null) {
+                                // Enforce dynamic concurrency step-down when rate-limited (8 -> 4 -> 2 -> 1)
+                                if (workerIdx >= rateLimiter.currentLimit) {
+                                    break
+                                }
+                                val waitMs = rateLimiter.remainingBackoffMs()
+                                if (waitMs > 0L) {
+                                    runCatching { Thread.sleep(minOf(waitMs, 500L)) }
                                     continue
                                 }
-                                activeWorkers.incrementAndGet()
-                                var chunkBytesCommitted = 0L
-                                try {
-                                    val targetUrl = cdnUrlRef.get()
-                                    val req = Request.Builder()
-                                        .url(targetUrl)
-                                        .header("User-Agent", "HarmonyQwen4-Android/1.0")
-                                        .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
-                                        .get()
-                                        .build()
-                                    parallelClient.newCall(req).execute().use { resp ->
-                                        if ((resp.code == 401 || resp.code == 403) && !refreshedCdnOnce) {
-                                            refreshedCdnOnce = true
-                                            synchronized(cdnRefreshLock) {
-                                                if (cdnUrlRef.get() == targetUrl) {
-                                                    val fresh = runCatching { resolveEndpointOnce(sourceUrl) }.getOrNull()
-                                                    if (fresh != null) {
-                                                        cdnUrlRef.set(fresh.resolvedUrl)
+                                val chunk = pendingQueue.poll() ?: break
+                                var chunkOk = false
+                                var refreshedCdnOnce = false
+                                var attempts = 0
+                                var rateLimitHits = 0
+                                while (attempts < 5 && rateLimitHits < 8 && !isCancelled() && fatalError.get() == null) {
+                                    val backoff = rateLimiter.remainingBackoffMs()
+                                    if (backoff > 0L) {
+                                        runCatching { Thread.sleep(minOf(backoff, 1000L)) }
+                                        continue
+                                    }
+                                    if (workerIdx >= rateLimiter.currentLimit) {
+                                        break
+                                    }
+                                    activeWorkers.incrementAndGet()
+                                    var chunkBytesCommitted = 0L
+                                    try {
+                                        val targetUrl = cdnUrlRef.get()
+                                        val req = Request.Builder()
+                                            .url(targetUrl)
+                                            .header("User-Agent", "HarmonyQwen4-Android/1.0")
+                                            .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
+                                            .get()
+                                            .build()
+                                        parallelClient.newCall(req).execute().use { resp ->
+                                            if ((resp.code == 401 || resp.code == 403) && !refreshedCdnOnce) {
+                                                refreshedCdnOnce = true
+                                                synchronized(cdnRefreshLock) {
+                                                    if (cdnUrlRef.get() == targetUrl) {
+                                                        val fresh = runCatching { resolveEndpointOnce(sourceUrl) }.getOrNull()
+                                                        if (fresh != null) {
+                                                            cdnUrlRef.set(fresh.resolvedUrl)
+                                                        }
                                                     }
                                                 }
+                                                return@use
                                             }
-                                            return@use
-                                        }
-                                        if (resp.code == 429 || resp.code == 503) {
-                                            rateLimiter.onRateLimited(resp.header("Retry-After"))
-                                            return@use
-                                        }
-                                        if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
-                                            throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
-                                        }
-                                        val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
-                                        var filePos = chunk.start
-                                        var remaining = chunk.length
-                                        body.byteStream().use { ins ->
-                                            while (remaining > 0L) {
-                                                if (isCancelled()) {
-                                                    if (chunkBytesCommitted > 0L) {
-                                                        totalWrittenBytes.addAndGet(-chunkBytesCommitted)
-                                                        chunkBytesCommitted = 0L
+                                            if (resp.code == 429 || resp.code == 503) {
+                                                rateLimitHits++
+                                                rateLimiter.onRateLimited(resp.header("Retry-After"))
+                                                if (rateLimitHits >= 8 && !isCancelled()) {
+                                                    fatalError.compareAndSet(
+                                                        null,
+                                                        "Chunk ${chunk.index} rate-limited (HTTP ${resp.code}) after $rateLimitHits retries",
+                                                    )
+                                                }
+                                                return@use
+                                            }
+                                            if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
+                                                throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
+                                            }
+                                            val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
+                                            var filePos = chunk.start
+                                            var remaining = chunk.length
+                                            body.byteStream().use { ins ->
+                                                while (remaining > 0L) {
+                                                    if (isCancelled()) {
+                                                        if (chunkBytesCommitted > 0L) {
+                                                            totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                            chunkBytesCommitted = 0L
+                                                        }
+                                                        return@use
                                                     }
-                                                    return@use
+                                                    val want = minOf(buf.size.toLong(), remaining).toInt()
+                                                    val n = ins.read(buf, 0, want)
+                                                    if (n <= 0) break
+                                                    val bb = ByteBuffer.wrap(buf, 0, n)
+                                                    while (bb.hasRemaining()) {
+                                                        filePos += ch.write(bb, filePos)
+                                                    }
+                                                    remaining -= n
+                                                    chunkBytesCommitted += n
+                                                    totalWrittenBytes.addAndGet(n.toLong())
+                                                    emitProgress(force = false)
                                                 }
-                                                val want = minOf(buf.size.toLong(), remaining).toInt()
-                                                val n = ins.read(buf, 0, want)
-                                                if (n <= 0) break
-                                                val bb = ByteBuffer.wrap(buf, 0, n)
-                                                while (bb.hasRemaining()) {
-                                                    filePos += ch.write(bb, filePos)
+                                            }
+                                            if (isCancelled()) {
+                                                return@use
+                                            }
+                                            if (remaining != 0L) {
+                                                if (chunkBytesCommitted > 0L) {
+                                                    totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                    chunkBytesCommitted = 0L
                                                 }
-                                                remaining -= n
-                                                chunkBytesCommitted += n
-                                                totalWrittenBytes.addAndGet(n.toLong())
-                                                emitProgress(force = false)
+                                                throw IllegalStateException("Short read on chunk ${chunk.index} ($remaining B short)")
                                             }
+                                            chunkOk = true
                                         }
-                                        if (isCancelled()) {
-                                            return@use
+                                    } catch (t: Throwable) {
+                                        attempts++
+                                        if (chunkBytesCommitted > 0L && !chunkOk) {
+                                            totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                            chunkBytesCommitted = 0L
                                         }
-                                        if (remaining != 0L) {
-                                            if (chunkBytesCommitted > 0L) {
-                                                totalWrittenBytes.addAndGet(-chunkBytesCommitted)
-                                                chunkBytesCommitted = 0L
-                                            }
-                                            throw IllegalStateException("Short read on chunk ${chunk.index} ($remaining B short)")
+                                        if (attempts >= 5 && !isCancelled()) {
+                                            fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
+                                        } else {
+                                            runCatching { Thread.sleep((250L * attempts).coerceAtMost(2000L)) }
                                         }
-                                        chunkOk = true
+                                    } finally {
+                                        activeWorkers.decrementAndGet()
                                     }
-                                } catch (t: Throwable) {
-                                    if (chunkBytesCommitted > 0L && !chunkOk) {
-                                        totalWrittenBytes.addAndGet(-chunkBytesCommitted)
-                                        chunkBytesCommitted = 0L
-                                    }
-                                    if (attempts >= 5 && !isCancelled()) {
-                                        fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
-                                    } else {
-                                        runCatching { Thread.sleep((250L * attempts).coerceAtMost(2000L)) }
-                                    }
-                                } finally {
-                                    activeWorkers.decrementAndGet()
+                                    if (chunkOk) break
                                 }
-                                if (chunkOk) break
-                            }
-                            if (chunkOk) {
-                                downloadedChunkCount.incrementAndGet()
-                                synchronized(metaLock) {
-                                    completedSet.add(chunk.index)
-                                    ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, completedSet.toSet(), sourceUrl))
+                                if (chunkOk) {
+                                    downloadedChunkCount.incrementAndGet()
+                                    synchronized(metaLock) {
+                                        completedSet.add(chunk.index)
+                                        try {
+                                            ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, completedSet.toSet(), sourceUrl))
+                                        } catch (t: Throwable) {
+                                            fatalError.compareAndSet(null, "Failed persisting chunk metadata: ${t.message ?: t::class.java.simpleName}")
+                                        }
+                                    }
+                                    emitProgress(force = false)
+                                } else if (!isCancelled() && fatalError.get() == null) {
+                                    // Re-queue if this worker stepped down
+                                    pendingQueue.add(chunk)
                                 }
-                                emitProgress(force = false)
-                            } else if (!isCancelled() && fatalError.get() == null) {
-                                // Re-queue if this worker stepped down
-                                pendingQueue.add(chunk)
                             }
+                            runCatching { raf.fd.sync() }
                         }
-                        runCatching { raf.fd.sync() }
+                    } catch (t: Throwable) {
+                        if (!isCancelled()) {
+                            fatalError.compareAndSet(null, "Storage I/O error: ${t.message ?: t::class.java.simpleName}")
+                        }
                     }
                 }
             }
@@ -737,13 +791,26 @@ object ResumableHttpDownloader {
                         return Result(false, destFile, error = "HTTP ${resp.code} while downloading ${destFile.name}")
                     } else {
                         val appendMode = resp.code == 206 && existingBytes > 0L
-                        if (!appendMode && existingBytes > 0L) {
+                        if (appendMode) {
+                            val crHeader = resp.header("Content-Range")
+                            val crStart = parseContentRangeStart(crHeader)
+                            if (crStart != existingBytes) {
+                                return Result(
+                                    false,
+                                    destFile,
+                                    error = "Mismatched Content-Range start offset on HTTP 206 resume (expected $existingBytes, got '${crHeader.orEmpty()}')",
+                                    usedUrl = sourceUrl,
+                                )
+                            }
+                        } else if (existingBytes > 0L) {
                             partFile.delete()
                             existingBytes = 0L
                         }
                         val body = resp.body ?: return Result(false, destFile, error = "Empty response body")
                         val contentLen = body.contentLength()
+                        val crTotal = if (resp.code == 206) parseContentRangeTotal(resp.header("Content-Range")) else -1L
                         val totalBytes = when {
+                            crTotal > 0L -> crTotal
                             contentLen > 0L && appendMode -> existingBytes + contentLen
                             contentLen > 0L -> contentLen
                             expectedSizeBytes > 0L -> expectedSizeBytes
@@ -755,6 +822,7 @@ object ResumableHttpDownloader {
 
                         val buf = ByteArray(1024 * 1024)
                         var written = existingBytes
+                        var bytesReadThisReq = 0L
                         var lastEmitMs = System.currentTimeMillis()
                         var lastEmitBytes = written
 
@@ -769,6 +837,7 @@ object ResumableHttpDownloader {
                                     if (read <= 0) break
                                     fos.write(buf, 0, read)
                                     written += read
+                                    bytesReadThisReq += read
                                     val now = System.currentTimeMillis()
                                     if (now - lastEmitMs >= 350L) {
                                         val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
@@ -782,6 +851,22 @@ object ResumableHttpDownloader {
                             }
                             fos.flush()
                             fos.fd.sync()
+                        }
+                        if (contentLen > 0L && bytesReadThisReq < contentLen) {
+                            return Result(
+                                false,
+                                destFile,
+                                error = "Truncated download stream for ${destFile.name}: received $bytesReadThisReq/$contentLen bytes",
+                                usedUrl = sourceUrl,
+                            )
+                        }
+                        if (totalBytes > 0L && written < totalBytes) {
+                            return Result(
+                                false,
+                                destFile,
+                                error = "Incomplete download for ${destFile.name}: received $written/$totalBytes bytes",
+                                usedUrl = sourceUrl,
+                            )
                         }
                         onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                     }
@@ -812,50 +897,60 @@ object ResumableHttpDownloader {
         parallelUsed: Boolean,
         chunksDownloaded: Int,
     ): Result {
-        val actualSha = computeSha256(partFile)
-        val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
-        // Fail closed on any malformed/truncated non-blank expected SHA-256 (e.g. 63 chars or non-hex)
-        if (normExpected.isNotEmpty() && !SHA256_HEX_64_RE.matches(normExpected)) {
-            partFile.delete()
-            if (metaFile.exists()) metaFile.delete()
-            return Result(
-                success = false,
-                destFile = destFile,
-                sha256 = actualSha,
-                error = "Malformed expected SHA-256 for ${destFile.name} (must be 64 hex chars).",
-                usedUrl = usedUrl,
-                parallelUsed = parallelUsed,
-            )
-        }
-        if (normExpected.length == 64 && actualSha != normExpected) {
-            partFile.delete()
-            if (metaFile.exists()) metaFile.delete()
-            return Result(
-                success = false,
-                destFile = destFile,
-                sha256 = actualSha,
-                error = "SHA-256 mismatch for ${destFile.name}: got ${actualSha.take(12)}…, expected ${normExpected.take(12)}…",
-                usedUrl = usedUrl,
-                parallelUsed = parallelUsed,
-            )
-        }
-
-        if (!partFile.renameTo(destFile)) {
-            if (destFile.exists()) destFile.delete()
-            if (!partFile.renameTo(destFile)) {
-                partFile.copyTo(destFile, overwrite = true)
+        return try {
+            val actualSha = computeSha256(partFile)
+            val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
+            // Fail closed on any malformed/truncated non-blank expected SHA-256 (e.g. 63 chars or non-hex)
+            if (normExpected.isNotEmpty() && !SHA256_HEX_64_RE.matches(normExpected)) {
                 partFile.delete()
+                if (metaFile.exists()) metaFile.delete()
+                return Result(
+                    success = false,
+                    destFile = destFile,
+                    sha256 = actualSha,
+                    error = "Malformed expected SHA-256 for ${destFile.name} (must be 64 hex chars).",
+                    usedUrl = usedUrl,
+                    parallelUsed = parallelUsed,
+                )
             }
+            if (normExpected.length == 64 && actualSha != normExpected) {
+                partFile.delete()
+                if (metaFile.exists()) metaFile.delete()
+                return Result(
+                    success = false,
+                    destFile = destFile,
+                    sha256 = actualSha,
+                    error = "SHA-256 mismatch for ${destFile.name}: got ${actualSha.take(12)}…, expected ${normExpected.take(12)}…",
+                    usedUrl = usedUrl,
+                    parallelUsed = parallelUsed,
+                )
+            }
+
+            if (!partFile.renameTo(destFile)) {
+                if (destFile.exists()) destFile.delete()
+                if (!partFile.renameTo(destFile)) {
+                    partFile.copyTo(destFile, overwrite = true)
+                    partFile.delete()
+                }
+            }
+            if (metaFile.exists()) metaFile.delete()
+            Result(
+                success = true,
+                destFile = destFile,
+                sha256 = actualSha,
+                usedUrl = usedUrl,
+                parallelUsed = parallelUsed,
+                chunksDownloaded = chunksDownloaded,
+            )
+        } catch (t: Throwable) {
+            Result(
+                success = false,
+                destFile = destFile,
+                error = "Storage I/O error finalizing ${destFile.name}: ${t.message ?: t::class.java.simpleName}",
+                usedUrl = usedUrl,
+                parallelUsed = parallelUsed,
+            )
         }
-        if (metaFile.exists()) metaFile.delete()
-        return Result(
-            success = true,
-            destFile = destFile,
-            sha256 = actualSha,
-            usedUrl = usedUrl,
-            parallelUsed = parallelUsed,
-            chunksDownloaded = chunksDownloaded,
-        )
     }
 
     fun computeSha256(file: File): String {

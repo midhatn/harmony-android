@@ -1273,14 +1273,24 @@ class ModelRepository(private val context: Context) {
             if (HarmonyBinaryValidator.isBlockedEngineFilename(safeName)) {
                 return HarmonyBinaryValidator.validateBytes(ByteArray(0), safeName, ModelRole.TRUNK)
             }
-            if (headerBytes.size < 4) {
+            val lower = safeName.lowercase(Locale.ROOT)
+            val isKnownJsonManifest = lower.endsWith(".q4sc.json") ||
+                lower.endsWith(".q4img.json") ||
+                lower.endsWith(".q4aud.json") ||
+                lower == "mllm_tokenizer.json" ||
+                lower == "flux2_qwen3_tokenizer.json"
+            if ((!isKnownJsonManifest && headerBytes.size < 4) || (isKnownJsonManifest && headerBytes.size < 2)) {
                 return HarmonyBinaryValidator.ValidationResult(
                     valid = false,
                     errorMessage = "File too small (< 4 bytes) to be a valid Harmony model artifact: $safeName",
                 )
             }
-            val magic = ByteBuffer.wrap(headerBytes, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
-            if (magic == HarmonyBinaryValidator.MAGIC_ELF) {
+            val magic = if (headerBytes.size >= 4) {
+                ByteBuffer.wrap(headerBytes, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            } else {
+                0
+            }
+            if (headerBytes.size >= 4 && magic == HarmonyBinaryValidator.MAGIC_ELF) {
                 return HarmonyBinaryValidator.ValidationResult(
                     valid = false,
                     magicTag = "ELF",
@@ -1288,15 +1298,8 @@ class ModelRepository(private val context: Context) {
                     isBlockedEngineBinary = true,
                 )
             }
-            val lower = safeName.lowercase(Locale.ROOT)
-            if (lower.endsWith(".q4sc.json") ||
-                lower.endsWith(".q4img.json") ||
-                lower.endsWith(".q4aud.json") ||
-                lower == "mllm_tokenizer.json" ||
-                lower == "flux2_qwen3_tokenizer.json"
-            ) {
-                val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                return if (trimmed.startsWith("{")) {
+            if (isKnownJsonManifest) {
+                return if (HarmonyBinaryValidator.hasValidJsonHeader(headerBytes)) {
                     HarmonyBinaryValidator.ValidationResult(
                         valid = true,
                         detectedRole = ModelRole.fromWire("", safeName),
@@ -1417,6 +1420,19 @@ class ModelRepository(private val context: Context) {
                     errorMessage = "Imported file is missing, unreadable, or empty: $logicalFileName",
                 )
             }
+            val safeName = ModelCatalog.sanitizeFilename(logicalFileName)
+            val lower = safeName.lowercase(Locale.ROOT)
+            if (lower.endsWith(".q4sc.json") ||
+                lower.endsWith(".q4img.json") ||
+                lower.endsWith(".q4aud.json") ||
+                lower == "mllm_tokenizer.json" ||
+                lower == "flux2_qwen3_tokenizer.json"
+            ) {
+                return HarmonyBinaryValidator.validateJsonManifestFile(
+                    file = file,
+                    expectedRole = ModelRole.fromWire("", safeName),
+                )
+            }
             val prefix = runCatching {
                 val buf = ByteArray(896)
                 FileInputStream(file).use { fis ->
@@ -1506,14 +1522,18 @@ class ModelRepository(private val context: Context) {
                 }
                 ModelGeneration.SHARED -> swiftOverlays.firstOrNull()
             }
-            val lmHeadW2Overlay = if (gen == ModelGeneration.V6B) {
-                overlays.firstOrNull {
+            val lmHeadW2Overlay = when (gen) {
+                ModelGeneration.V7 -> overlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    it.file.name.contains("lm_head", ignoreCase = true) &&
+                        (og == ModelGeneration.V7 || og == ModelGeneration.SHARED)
+                }
+                ModelGeneration.V6B -> overlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     it.file.name.contains("lm_head", ignoreCase = true) &&
                         (og == ModelGeneration.V6B || og == ModelGeneration.SHARED)
                 }
-            } else {
-                null
+                else -> null
             }
 
             return PairedLocalArtifacts(

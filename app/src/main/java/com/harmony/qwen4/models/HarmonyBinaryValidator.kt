@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.models
 
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -26,6 +30,7 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4E2: Int = 0x32453451 // "Q4E2" (v2 4 KiB super-page .q4e2)
     const val MAGIC_Q4TK: Int = 0x4B543451 // "Q4TK"
     const val MAGIC_Q4DF: Int = 0x46443451 // "Q4DF"
+    const val MAGIC_Q4DY: Int = 0x59443451 // "Q4DY" (EG-B5 DFly2 zero-KV long-context drafter)
     const val MAGIC_Q4V1: Int = 0x31563451 // "Q4V1"
     const val MAGIC_Q4IM: Int = 0x4D493451 // "Q4IM" (.q4img Maximum-Quality Image Container)
     const val MAGIC_Q4AU: Int = 0x55413451 // "Q4AU" (.q4aud Offline Audio Container)
@@ -86,6 +91,108 @@ object HarmonyBinaryValidator {
     private const val RM_QUANT_PROFILE_OFFSET = 784
     private const val RM_QUANT_PROFILE_LEN = 64
     private const val HEADER_PEEK_BYTES = 896
+    const val MAX_JSON_MANIFEST_BYTES: Long = 4L * 1024L * 1024L
+    const val MAX_LARGE_TOKENIZER_JSON_BYTES: Long = 32L * 1024L * 1024L
+
+    /**
+     * Accepts valid JSON object (`{`) and JSON array (`[`) headers after trimming optional UTF-8
+     * BOM and leading whitespace, while rejecting HTML/error pages and non-JSON garbage.
+     */
+    fun hasValidJsonHeader(headerBytes: ByteArray): Boolean {
+        val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        return trimmed.startsWith("{") || trimmed.startsWith("[")
+    }
+
+    /**
+     * Validates a `.json` manifest or tokenizer file on disk:
+     * - Files `<= 4 MiB` (`.q4sc.json`, `.q4img.json`, `.q4aud.json`) are strictly parsed in full
+     *   via [JSONTokener], accepting only root [JSONObject] or [JSONArray] with zero trailing tokens.
+     * - Large BPE tokenizer JSONs (`> 4 MiB` up to `32 MiB`, e.g. `mllm_tokenizer.json` at `12.2 MB`)
+     *   validate matching `{...}` / `[...]` boundary framing in O(1) memory without risking OOM.
+     */
+    fun validateJsonManifestFile(file: File, expectedRole: ModelRole): ValidationResult {
+        val fileName = file.name
+        if (isBlockedEngineFilename(fileName)) return blockedEngineResult()
+        if (!file.isFile || !file.canRead() || file.length() <= 0L) {
+            return ValidationResult(
+                valid = false,
+                errorMessage = "JSON manifest file is missing, unreadable, or empty: $fileName",
+            )
+        }
+        val fileLen = file.length()
+        if (fileLen > MAX_LARGE_TOKENIZER_JSON_BYTES) {
+            return ValidationResult(
+                valid = false,
+                errorMessage = "JSON manifest exceeds ${MAX_LARGE_TOKENIZER_JSON_BYTES / (1024L * 1024L)} MiB limit: $fileName",
+            )
+        }
+        val prefix = runCatching {
+            FileInputStream(file).use { readPrefixBytes(it, 128) }
+        }.getOrElse {
+            return ValidationResult(
+                valid = false,
+                errorMessage = "Failed reading JSON manifest $fileName: ${it.message}",
+            )
+        }
+        if (prefix.size >= 4 && readU32Le(prefix, 0) == MAGIC_ELF) {
+            return blockedEngineResult()
+        }
+        if (fileLen <= MAX_JSON_MANIFEST_BYTES) {
+            val parsedOk = runCatching {
+                val raw = file.readText(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                if (raw.isEmpty() || (raw[0] != '{' && raw[0] != '[')) return@runCatching false
+                val tokener = JSONTokener(raw)
+                val value = tokener.nextValue()
+                if (value !is JSONObject && value !is JSONArray) return@runCatching false
+                tokener.nextClean() == '\u0000'
+            }.getOrDefault(false)
+            return if (parsedOk) {
+                ValidationResult(
+                    valid = true,
+                    detectedRole = expectedRole,
+                    magicTag = "JSON",
+                    badgeLabel = "Companion Manifest JSON ($fileName)",
+                )
+            } else {
+                ValidationResult(
+                    valid = false,
+                    errorMessage = "Invalid JSON manifest in $fileName",
+                )
+            }
+        }
+        val trimmedHead = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val expectedClose = when {
+            trimmedHead.startsWith("{") -> '}'
+            trimmedHead.startsWith("[") -> ']'
+            else -> return ValidationResult(
+                valid = false,
+                errorMessage = "Invalid JSON manifest header in $fileName",
+            )
+        }
+        val tailOk = runCatching {
+            val tailSize = minOf(fileLen, 128L).toInt()
+            val tailBuf = ByteArray(tailSize)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(fileLen - tailSize)
+                raf.readFully(tailBuf)
+            }
+            val trimmedTail = tailBuf.toString(Charsets.UTF_8).trimEnd(' ', '\t', '\r', '\n')
+            trimmedTail.endsWith(expectedClose)
+        }.getOrDefault(false)
+        return if (tailOk) {
+            ValidationResult(
+                valid = true,
+                detectedRole = expectedRole,
+                magicTag = "JSON",
+                badgeLabel = "Tokenizer JSON ($fileName)",
+            )
+        } else {
+            ValidationResult(
+                valid = false,
+                errorMessage = "Truncated or malformed JSON manifest in $fileName",
+            )
+        }
+    }
 
     const val ENGINE_LOCK_ERROR: String =
         "Engine binaries are locked for safety; only model weight files are supported."
@@ -259,6 +366,11 @@ object HarmonyBinaryValidator {
                 errorMessage = "File is empty (0 bytes): ${file.name}",
             )
         }
+        if (file.name.endsWith(".json", ignoreCase = true) &&
+            (expectedRole == ModelRole.OVERLAY || expectedRole == ModelRole.IMAGE_PACK || expectedRole == ModelRole.AUDIO_PACK)
+        ) {
+            return validateJsonManifestFile(file, expectedRole)
+        }
         val header = try {
             FileInputStream(file).use { readPrefixBytes(it, HEADER_PEEK_BYTES) }
         } catch (t: Throwable) {
@@ -308,22 +420,38 @@ object HarmonyBinaryValidator {
         if (isBlockedEngineFilename(fileName)) {
             return blockedEngineResult()
         }
-        if (headerBytes.size < 4) {
+        val isJsonFile = fileName.endsWith(".json", ignoreCase = true)
+        if ((!isJsonFile && headerBytes.size < 4) || (isJsonFile && headerBytes.size < 2)) {
             return ValidationResult(
                 valid = false,
                 errorMessage = "File too small (< 4 bytes) to contain a valid Harmony container header.",
             )
         }
-        val magic = readU32Le(headerBytes, 0)
-        if (magic == MAGIC_ELF) {
+        val magic = if (headerBytes.size >= 4) readU32Le(headerBytes, 0) else 0
+        if (headerBytes.size >= 4 && magic == MAGIC_ELF) {
             return blockedEngineResult()
         }
-        if (magic == MAGIC_GGUF) {
+        if (headerBytes.size >= 4 && magic == MAGIC_GGUF) {
             return rawGgufResult(fileName, expectedRole)
         }
 
-        // Dense attention overlay (.q4sc): raw packed slab stream paired with <file>.q4sc.json
+        // Dense attention overlay (.q4sc) & companion JSON manifest (.q4sc.json — JSON object or array)
         if (expectedRole == ModelRole.OVERLAY) {
+            if (fileName.endsWith(".q4sc.json", ignoreCase = true) || isJsonFile) {
+                return if (hasValidJsonHeader(headerBytes)) {
+                    ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.OVERLAY,
+                        magicTag = "JSON",
+                        badgeLabel = "Overlay Manifest JSON ($fileName)",
+                    )
+                } else {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "Invalid JSON manifest header in $fileName",
+                    )
+                }
+            }
             if (!fileName.lowercase().endsWith(".q4sc")) {
                 return ValidationResult(
                     valid = false,
@@ -406,15 +534,20 @@ object HarmonyBinaryValidator {
                 }
             }
             ModelRole.DFLASH2 -> {
-                if (magic != MAGIC_Q4DF) {
-                    mismatchError(expected = "Q4DF (.q4d drafter)", actualMagic = magic, fileName = fileName)
-                } else {
-                    ValidationResult(
+                when (magic) {
+                    MAGIC_Q4DF -> ValidationResult(
                         valid = true,
                         detectedRole = ModelRole.DFLASH2,
                         magicTag = "Q4DF",
                         badgeLabel = "Q4DF DFlash2 Drafter",
                     )
+                    MAGIC_Q4DY -> ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.DFLASH2,
+                        magicTag = "Q4DY",
+                        badgeLabel = "Q4DY DFly2 Drafter",
+                    )
+                    else -> mismatchError(expected = "Q4DF or Q4DY (.q4d drafter)", actualMagic = magic, fileName = fileName)
                 }
             }
             ModelRole.VISION -> {
@@ -431,8 +564,7 @@ object HarmonyBinaryValidator {
             }
             ModelRole.IMAGE_PACK -> {
                 if (fileName.endsWith(".json", ignoreCase = true)) {
-                    val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                    if (trimmed.startsWith("{")) {
+                    if (hasValidJsonHeader(headerBytes)) {
                         ValidationResult(
                             valid = true,
                             detectedRole = ModelRole.IMAGE_PACK,
@@ -455,8 +587,7 @@ object HarmonyBinaryValidator {
             }
             ModelRole.AUDIO_PACK -> {
                 if (fileName.endsWith(".json", ignoreCase = true)) {
-                    val trimmed = headerBytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                    if (trimmed.startsWith("{")) {
+                    if (hasValidJsonHeader(headerBytes)) {
                         ValidationResult(
                             valid = true,
                             detectedRole = ModelRole.AUDIO_PACK,

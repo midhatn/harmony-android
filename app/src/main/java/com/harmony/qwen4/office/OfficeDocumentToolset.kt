@@ -381,6 +381,7 @@ class OfficeDocumentToolset(
 
         val validation = OfficePackageSecurity.validateFile(file)
         if (!validation.ok) {
+            runCatching { file.delete() }
             throw IllegalStateException("Generated ${fmt.label} failed structural validation: ${validation.errors.joinToString("; ")}")
         }
         onFileTouched?.invoke(OfficeTouchedFile(file = file, format = fmt, operation = "create", sizeBytes = bytesWritten))
@@ -436,6 +437,11 @@ class OfficeDocumentToolset(
         }
         if (operations.length() > MAX_BATCH_OPS) {
             throw IllegalArgumentException("Batch exceeds maximum $MAX_BATCH_OPS operations")
+        }
+        if (file.length() > OfficePackageSecurity.MAX_COMPRESSED_BYTES) {
+            throw OfficeSecurityException(
+                "Office file '${file.name}' exceeds ${OfficePackageSecurity.MAX_COMPRESSED_BYTES / (1024L * 1024L)} MiB limit",
+            )
         }
         val snapshotBytes = file.readBytes()
         val results = JSONArray()

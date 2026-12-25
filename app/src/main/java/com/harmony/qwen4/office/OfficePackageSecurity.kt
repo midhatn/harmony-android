@@ -122,6 +122,8 @@ object OfficePackageSecurity {
     const val MAX_ENTRIES: Int = 500
     const val MAX_COMPRESSION_RATIO: Double = 100.0
     const val RATIO_CHECK_MIN_BYTES: Long = 64L * 1024L
+    // Java ZipInputStream wraps the underlying stream in a 512 B PushbackInputStream prefetch buffer.
+    private const val ZIP_PREFETCH_BUFFER_BYTES: Long = 512L
 
     const val XML_DECL = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
     const val REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -220,6 +222,9 @@ object OfficePackageSecurity {
         if (raw.contains('\\') || raw.contains(':') || raw.startsWith("/")) {
             throw OfficeSecurityException("Absolute or backslash paths are not allowed: $requestedName")
         }
+        if (raw.contains('?') || raw.contains('#')) {
+            throw OfficeSecurityException("Query or fragment characters ('?', '#') are not allowed in workspace path: $requestedName")
+        }
         val lower = raw.lowercase(Locale.ROOT)
         for (bad in FORBIDDEN_ENCODED_TRAVERSAL) {
             if (lower.contains(bad)) {
@@ -314,6 +319,9 @@ object OfficePackageSecurity {
 
         ZipInputStream(bounded).use { zis ->
             while (true) {
+                // Sample compressed byte count BEFORE nextEntry so ZipInputStream's local-header +
+                // 512 B PushbackInputStream prefetch doesn't under-count compressed bytes on normal XML entries.
+                val compressedBefore = bounded.bytesRead
                 val entry = zis.nextEntry ?: break
                 entryCount++
                 if (entryCount > maxEntries) {
@@ -324,7 +332,6 @@ object OfficePackageSecurity {
                     zis.closeEntry()
                     continue
                 }
-                val compressedBefore = bounded.bytesRead
                 val baos = ByteArrayOutputStream()
                 var entryUncompressed = 0L
                 while (true) {
@@ -343,7 +350,8 @@ object OfficePackageSecurity {
                         )
                     }
                     if (entryUncompressed >= RATIO_CHECK_MIN_BYTES) {
-                        val compressedDelta = (bounded.bytesRead - compressedBefore).coerceAtLeast(1L)
+                        val compressedDelta = ((bounded.bytesRead - compressedBefore).coerceAtLeast(0L) + ZIP_PREFETCH_BUFFER_BYTES)
+                            .coerceAtLeast(1L)
                         val entryRatio = entryUncompressed.toDouble() / compressedDelta.toDouble()
                         if (entryRatio > maxCompressionRatio) {
                             throw OfficeSecurityException(
@@ -477,16 +485,32 @@ object OfficePackageSecurity {
         }
     }
 
-    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String {
-        val charset = when {
-            xmlBytes.size >= 2 && xmlBytes[0] == 0xFF.toByte() && xmlBytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
-            xmlBytes.size >= 2 && xmlBytes[0] == 0xFE.toByte() && xmlBytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
-            xmlBytes.size >= 4 && xmlBytes[0] == 0x00.toByte() && xmlBytes[1] == '<'.code.toByte() -> Charsets.UTF_16BE
-            xmlBytes.size >= 4 && xmlBytes[0] == '<'.code.toByte() && xmlBytes[1] == 0x00.toByte() -> Charsets.UTF_16LE
-            else -> Charsets.UTF_8
+    internal fun detectXmlCharset(xmlBytes: ByteArray): java.nio.charset.Charset {
+        if (xmlBytes.size >= 2) {
+            val b0 = xmlBytes[0].toInt() and 0xFF
+            val b1 = xmlBytes[1].toInt() and 0xFF
+            if (b0 == 0xFF && b1 == 0xFE) return Charsets.UTF_16LE
+            if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
         }
-        return String(xmlBytes, charset)
+        if (xmlBytes.size >= 4) {
+            fun isXmlLeadAscii(b: Int): Boolean =
+                b == '<'.code || b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
+            val b0 = xmlBytes[0].toInt() and 0xFF
+            val b1 = xmlBytes[1].toInt() and 0xFF
+            val b2 = xmlBytes[2].toInt() and 0xFF
+            val b3 = xmlBytes[3].toInt() and 0xFF
+            if (b0 == 0x00 && isXmlLeadAscii(b1) && b2 == 0x00 && (isXmlLeadAscii(b3) || b3 in 0x20..0x7E)) {
+                return Charsets.UTF_16BE
+            }
+            if (isXmlLeadAscii(b0) && b1 == 0x00 && (isXmlLeadAscii(b2) || b2 in 0x20..0x7E) && b3 == 0x00) {
+                return Charsets.UTF_16LE
+            }
+        }
+        return Charsets.UTF_8
     }
+
+    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String =
+        String(xmlBytes, detectXmlCharset(xmlBytes))
 
     fun createHardenedDocumentBuilderFactory(): DocumentBuilderFactory =
         DocumentBuilderFactory.newInstance().apply {
@@ -516,7 +540,11 @@ object OfficePackageSecurity {
                 throw OfficeSecurityException("External XML entity resolution blocked (XXE guard)")
             },
         )
-        return builder.parse(ByteArrayInputStream(xmlBytes))
+        val doc = builder.parse(ByteArrayInputStream(xmlBytes))
+        if (doc.doctype != null) {
+            throw OfficeSecurityException("XML DTD declaration blocked (XXE guard)")
+        }
+        return doc
     }
 
     /**

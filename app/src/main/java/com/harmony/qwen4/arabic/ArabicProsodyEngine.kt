@@ -1613,14 +1613,19 @@ object ArabicProsodyEngine {
         "عروض",
     )
 
+    const val MAX_COUPLET_LINE_CHARS: Int = 512
+    const val MAX_FENCED_POETRY_COUPLETS: Int = 256
+
+    // Strictly linear O(N) dividers (no leading/trailing \s+ or \s* quantifiers -> zero ReDoS backtracking;
+    // splitHemistichsLenient() and stripLightPoetryFormatting() already .trim() both halves).
     private val SEP_MULTI_SPACE_RE = Regex("(?: {3,}|\\t+)")
-    private val SEP_ELLIPSIS_RE = Regex("\\s*(?:\\.{3,}|\u2026)\\s*")
-    private val SEP_ORNAMENT_RE = Regex("\\s+(?:\\*{3}|[❖✦۞٭])\\s+")
-    private val SEP_SINGLE_STAR_RE = Regex("\\s+\\*\\s+")
-    private val SEP_DASH_RE = Regex("\\s+[—–]\\s+")
-    private val SEP_FENCE_PIPE_RE = Regex("\\s+(?:\\||//?)\\s+")
+    private val SEP_ELLIPSIS_RE = Regex("(?:\\.{3,}|\u2026)")
+    private val SEP_ORNAMENT_RE = Regex("\\s(?:\\*{3}|[❖✦۞٭])\\s")
+    private val SEP_SINGLE_STAR_RE = Regex("\\s\\*\\s")
+    private val SEP_DASH_RE = Regex("\\s[—–]\\s")
+    private val SEP_FENCE_PIPE_RE = Regex("\\s(?:\\||//?)\\s")
     private val CODE_OR_URL_RE = Regex("(?:https?://|`|\\{|\\}|:=|==|=>|</?[a-zA-Z])")
-    private val MARKDOWN_PREFIX_RE = Regex("^\\s*(?:#{1,6}\\s|>|[-*+•]\\s|\\d+\\.\\s|\\||```)")
+    private val MARKDOWN_PREFIX_RE = Regex("^(?:#{1,6}\\s|>|[-*+•]\\s|\\d+\\.\\s|\\||```)")
     private val STRIP_INLINE_MD_RE = Regex("(?:\\*\\*|__|~~)")
 
     enum class SeparatorStrength {
@@ -1650,9 +1655,16 @@ object ArabicProsodyEngine {
     fun parseFencedPoetryLines(rawText: String): List<PoetryCouplet> {
         val out = ArrayList<PoetryCouplet>()
         for (rawLine in rawText.lines()) {
+            if (out.size >= MAX_FENCED_POETRY_COUPLETS) break
             val trimmed = rawLine.trim()
             if (trimmed.isEmpty()) continue
-            val clean = stripLightPoetryFormatting(trimmed)
+            val bounded = if (trimmed.length > MAX_COUPLET_LINE_CHARS) {
+                trimmed.take(MAX_COUPLET_LINE_CHARS).trim()
+            } else {
+                trimmed
+            }
+            if (bounded.isEmpty()) continue
+            val clean = stripLightPoetryFormatting(bounded)
             val split = splitHemistichsLenient(clean)
             if (split != null) {
                 out += split
@@ -1670,7 +1682,7 @@ object ArabicProsodyEngine {
      */
     fun parseUnfencedCoupletLine(line: String): ParsedCoupletMatch? {
         val trimmed = line.trim()
-        if (trimmed.length < 12) return null
+        if (trimmed.length < 12 || trimmed.length > MAX_COUPLET_LINE_CHARS) return null
         if (MARKDOWN_PREFIX_RE.containsMatchIn(trimmed)) return null
         if (trimmed.endsWith("|")) return null
         if (CODE_OR_URL_RE.containsMatchIn(trimmed)) return null

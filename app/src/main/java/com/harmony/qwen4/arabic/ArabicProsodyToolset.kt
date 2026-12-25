@@ -24,6 +24,9 @@ object ArabicProsodyToolset {
     const val LOCAL_PROSODY_SERVER_ID = "harmony_arabic_prosody_local"
     const val LOCAL_PROSODY_SERVER_NAME = "Harmony Arabic Prosody"
     const val TOOL_VERIFY_ARABIC_METER = "verify_arabic_meter"
+    const val MAX_POEM_CHARS: Int = 32_768
+    const val MAX_ABYAT: Int = 128
+    const val MAX_HEMISTICH_CHARS: Int = 512
 
     private val POETRY_INTENT_KEYWORDS_RE = Regex(
         "(?i)(?:\\b(?:arabic\\s+(?:poem|poetry|verse|meter|prosody)|classical\\s+arabic\\s+(?:poem|poetry|verse)|" +
@@ -183,7 +186,13 @@ object ArabicProsodyToolset {
      * Pure JSON execution helper for direct unit testing and tool execution.
      */
     fun verifyJson(args: JSONObject): JSONObject {
-        val couplets = extractCoupletsFromArgs(args)
+        val (couplets, validationError) = extractCoupletsFromArgs(args)
+        if (validationError != null) {
+            return JSONObject()
+                .put("ok", false)
+                .put("tool", TOOL_VERIFY_ARABIC_METER)
+                .put("error", validationError)
+        }
         if (couplets.isEmpty()) {
             return JSONObject()
                 .put("ok", false)
@@ -191,9 +200,9 @@ object ArabicProsodyToolset {
                 .put("error", "Provide either 'poem' (diacritized verses), 'sadr'+'ajuz', or 'abyat' array.")
         }
 
-        val expectedRaw = args.optString("expected_meter", "").ifBlank {
-            args.optString("meter", "")
-        }.trim()
+        val expectedRaw = args.optNonNullString("expected_meter").ifBlank {
+            args.optNonNullString("meter")
+        }
         val expectedMeter = ClassicalArabicMeter.fromFlexibleName(expectedRaw)
 
         val analysis = ArabicProsodyEngine.analyzePoem(couplets)
@@ -277,39 +286,110 @@ object ArabicProsodyToolset {
             .put("guidance", guidance)
     }
 
-    private fun extractCoupletsFromArgs(args: JSONObject): List<PoetryCouplet> {
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (!has(key) || isNull(key)) "" else optString(key, "").trim()
+
+    private fun extractCoupletsFromArgs(args: JSONObject): Pair<List<PoetryCouplet>, String?> {
         val abyatArr = args.optJSONArray("abyat") ?: args.optJSONArray("verses")
         if (abyatArr != null && abyatArr.length() > 0) {
+            if (abyatArr.length() > MAX_ABYAT) {
+                return emptyList<PoetryCouplet>() to
+                    "Input exceeds maximum $MAX_ABYAT abyat (got ${abyatArr.length()})."
+            }
             val out = ArrayList<PoetryCouplet>(abyatArr.length())
+            var totalChars = 0
             for (i in 0 until abyatArr.length()) {
+                if (abyatArr.isNull(i)) continue
                 val item = abyatArr.opt(i)
                 when (item) {
                     is JSONObject -> {
-                        val s = item.optString("sadr", "").trim()
-                        val a = item.optString("ajuz", "").trim()
+                        val s = item.optNonNullString("sadr")
+                        val a = item.optNonNullString("ajuz")
+                        if (s.length > MAX_HEMISTICH_CHARS || a.length > MAX_HEMISTICH_CHARS) {
+                            return emptyList<PoetryCouplet>() to
+                                "Hemistich exceeds maximum length of $MAX_HEMISTICH_CHARS characters."
+                        }
+                        totalChars += s.length + a.length
+                        if (totalChars > MAX_POEM_CHARS) {
+                            return emptyList<PoetryCouplet>() to
+                                "Poem exceeds maximum total length of $MAX_POEM_CHARS characters."
+                        }
                         if (s.isNotEmpty() || a.isNotEmpty()) {
                             out += PoetryCouplet(s, a)
                         }
                     }
                     is String -> {
-                        out += ArabicProsodyEngine.parseFencedPoetryLines(item)
+                        totalChars += item.length
+                        if (totalChars > MAX_POEM_CHARS) {
+                            return emptyList<PoetryCouplet>() to
+                                "Poem exceeds maximum total length of $MAX_POEM_CHARS characters."
+                        }
+                        val trimmedLine = item.trim()
+                        if (trimmedLine.length > MAX_HEMISTICH_CHARS * 2 + 16) {
+                            return emptyList<PoetryCouplet>() to
+                                "Verse line exceeds maximum length."
+                        }
+                        val parsed = ArabicProsodyEngine.parseFencedPoetryLines(trimmedLine)
+                        for (c in parsed) {
+                            if (c.sadr.length > MAX_HEMISTICH_CHARS || c.ajuz.length > MAX_HEMISTICH_CHARS) {
+                                return emptyList<PoetryCouplet>() to
+                                    "Hemistich exceeds maximum length of $MAX_HEMISTICH_CHARS characters."
+                            }
+                            if (out.size >= MAX_ABYAT) {
+                                return emptyList<PoetryCouplet>() to
+                                    "Input exceeds maximum $MAX_ABYAT abyat."
+                            }
+                            out += c
+                        }
                     }
                 }
             }
-            if (out.isNotEmpty()) return out
+            if (out.isNotEmpty()) return out to null
         }
 
-        val sadr = args.optString("sadr", "").trim()
-        val ajuz = args.optString("ajuz", "").trim()
-        if (sadr.isNotEmpty()) {
-            return listOf(PoetryCouplet(sadr, ajuz))
+        val sadr = args.optNonNullString("sadr")
+        val ajuz = args.optNonNullString("ajuz")
+        if (sadr.isNotEmpty() || ajuz.isNotEmpty()) {
+            if (sadr.length > MAX_HEMISTICH_CHARS || ajuz.length > MAX_HEMISTICH_CHARS) {
+                return emptyList<PoetryCouplet>() to
+                    "Hemistich exceeds maximum length of $MAX_HEMISTICH_CHARS characters."
+            }
+            if (sadr.isNotEmpty()) {
+                return listOf(PoetryCouplet(sadr, ajuz)) to null
+            }
         }
 
-        val poem = args.optString("poem", "").ifBlank {
-            args.optString("text", "").ifBlank { args.optString("verse", "") }
-        }.trim()
-        if (poem.isEmpty()) return emptyList()
-        return ArabicProsodyEngine.parseFencedPoetryLines(poem)
+        val poem = args.optNonNullString("poem").ifBlank {
+            args.optNonNullString("text").ifBlank { args.optNonNullString("verse") }
+        }
+        if (poem.isEmpty()) return emptyList<PoetryCouplet>() to null
+        if (poem.length > MAX_POEM_CHARS) {
+            return emptyList<PoetryCouplet>() to
+                "Poem exceeds maximum length of $MAX_POEM_CHARS characters (got ${poem.length})."
+        }
+        val nonEmptyLines = poem.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (nonEmptyLines.size > MAX_ABYAT) {
+            return emptyList<PoetryCouplet>() to
+                "Poem exceeds maximum $MAX_ABYAT abyat (got ${nonEmptyLines.size} lines)."
+        }
+        for (line in nonEmptyLines) {
+            if (line.length > MAX_HEMISTICH_CHARS * 2 + 16) {
+                return emptyList<PoetryCouplet>() to
+                    "Verse line exceeds maximum allowed length."
+            }
+        }
+        val parsed = ArabicProsodyEngine.parseFencedPoetryLines(poem)
+        if (parsed.size > MAX_ABYAT) {
+            return emptyList<PoetryCouplet>() to
+                "Poem exceeds maximum $MAX_ABYAT abyat."
+        }
+        for (c in parsed) {
+            if (c.sadr.length > MAX_HEMISTICH_CHARS || c.ajuz.length > MAX_HEMISTICH_CHARS) {
+                return emptyList<PoetryCouplet>() to
+                    "Hemistich exceeds maximum length of $MAX_HEMISTICH_CHARS characters."
+            }
+        }
+        return parsed to null
     }
 
     private fun round2(v: Float): Double = kotlin.math.round(v.toDouble() * 100.0) / 100.0

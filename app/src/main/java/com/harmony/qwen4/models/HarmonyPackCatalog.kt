@@ -608,35 +608,48 @@ object HarmonyPackCatalog {
                 totalCount = 0,
             )
         }
-        val totalBytes = artifacts.sumOf { it.sizeBytes.coerceAtLeast(0L) }.coerceAtLeast(1L)
+        // Include both primary artifacts and their companion manifests (.q4sc.json, etc.)
+        // so a missing companion sidecar never falsely marks Core AI as 100% INSTALLED.
+        val trackedEntries = buildList<Pair<String, Long>> {
+            val seen = HashSet<String>()
+            for (art in artifacts) {
+                if (seen.add(art.filename)) {
+                    add(art.filename to art.sizeBytes.coerceAtLeast(0L))
+                }
+                if (art.companionFilename.isNotBlank() && seen.add(art.companionFilename)) {
+                    add(art.companionFilename to art.companionSizeBytes.coerceAtLeast(0L))
+                }
+            }
+        }
+        val totalBytes = trackedEntries.sumOf { it.second }.coerceAtLeast(1L)
         var installedCount = 0
         var downloadedBytes = 0L
         var anyActive = false
         var anyPartial = false
         var speedBps = 0L
 
-        for (art in artifacts) {
-            val installedBytes = installedSizesByFilename[art.filename]
-            val transfer = activeTransfersByFilename[art.filename]
-            val partialBytes = partialSizesByFilename[art.filename]
+        for ((fname, expectedSize) in trackedEntries) {
+            val installedBytes = installedSizesByFilename[fname]
+            val transfer = activeTransfersByFilename[fname]
+            val partialBytes = partialSizesByFilename[fname]
             when {
                 installedBytes != null -> {
                     installedCount++
-                    downloadedBytes += art.sizeBytes.coerceAtLeast(installedBytes)
+                    downloadedBytes += expectedSize.coerceAtLeast(installedBytes)
                 }
                 transfer != null && (transfer.state == "RUNNING" || transfer.state == "ENQUEUED") -> {
                     anyActive = true
-                    downloadedBytes += transfer.bytesDone.coerceIn(0L, art.sizeBytes.coerceAtLeast(transfer.bytesTotal))
+                    downloadedBytes += transfer.bytesDone.coerceIn(0L, expectedSize.coerceAtLeast(transfer.bytesTotal))
                     speedBps += transfer.speedBps.coerceAtLeast(0L)
                 }
                 partialBytes != null && partialBytes > 0L -> {
                     anyPartial = true
-                    downloadedBytes += partialBytes.coerceAtMost(art.sizeBytes)
+                    downloadedBytes += partialBytes.coerceAtMost(expectedSize)
                 }
             }
         }
 
-        val allInstalled = installedOverride || installedCount == artifacts.size
+        val allInstalled = installedOverride || installedCount == trackedEntries.size
         val clampedDone = if (allInstalled) totalBytes else downloadedBytes.coerceIn(0L, totalBytes)
         val remaining = if (allInstalled) 0L else (totalBytes - clampedDone).coerceAtLeast(0L)
         val fraction = if (allInstalled) 1f else (clampedDone.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
@@ -659,7 +672,7 @@ object HarmonyPackCatalog {
             speedBps = speedBps,
             etaSeconds = etaSeconds,
             installedCount = installedCount,
-            totalCount = artifacts.size,
+            totalCount = trackedEntries.size,
         )
     }
 

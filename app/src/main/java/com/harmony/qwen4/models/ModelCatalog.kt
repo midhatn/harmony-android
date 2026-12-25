@@ -898,6 +898,7 @@ object ModelCatalog {
                 companionFilename = compName,
                 companionSizeBytes = compSize,
                 companionSha256 = compSha,
+                remoteRelativePath = safeRel,
             )
         }
         val merged = parsed.map { art ->

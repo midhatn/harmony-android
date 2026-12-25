@@ -477,6 +477,8 @@ class IncrementalMarkdownParser {
         var pos = fromOffset
         val n = raw.length
         var inCodeFence = false
+        var inGfmTable = false
+        var prevLineHadPipe = false
         var lastSafeEnd = fromOffset
 
         while (pos < n) {
@@ -498,9 +500,11 @@ class IncrementalMarkdownParser {
 
             var start = pos
             while (start < lineEnd && raw[start].isWhitespace()) start++
-            val isBlank = start >= lineEnd
+            var trimEnd = lineEnd
+            while (trimEnd > start && raw[trimEnd - 1].isWhitespace()) trimEnd--
+            val isBlank = start >= trimEnd
             val startsWithFence = !isBlank &&
-                (lineEnd - start) >= 3 &&
+                (trimEnd - start) >= 3 &&
                 raw[start] == '`' &&
                 raw[start + 1] == '`' &&
                 raw[start + 2] == '`'
@@ -508,18 +512,54 @@ class IncrementalMarkdownParser {
             if (inCodeFence) {
                 if (startsWithFence) {
                     inCodeFence = false
+                    prevLineHadPipe = false
                     lastSafeEnd = nl + 1
                 }
             } else {
+                var hasPipe = false
+                if (!isBlank) {
+                    for (k in start until trimEnd) {
+                        if (raw[k] == '|') {
+                            hasPipe = true
+                            break
+                        }
+                    }
+                }
+                if (inGfmTable) {
+                    if (isBlank) {
+                        inGfmTable = false
+                        prevLineHadPipe = false
+                        lastSafeEnd = nl + 1
+                        pos = nl + 1
+                        continue
+                    } else if (hasPipe) {
+                        // Still inside the active GFM table: a table cell starting with ```code``` must NOT open a code fence!
+                        pos = nl + 1
+                        continue
+                    } else {
+                        inGfmTable = false
+                    }
+                }
                 if (startsWithFence) {
                     inCodeFence = true
+                    prevLineHadPipe = false
                 } else if (isBlank) {
+                    prevLineHadPipe = false
                     lastSafeEnd = nl + 1
+                } else if (prevLineHadPipe && hasPipe && TABLE_SEP_RE.matches(raw.substring(start, trimEnd))) {
+                    inGfmTable = true
+                    prevLineHadPipe = false
+                } else {
+                    prevLineHadPipe = hasPipe
                 }
             }
             pos = nl + 1
         }
         return lastSafeEnd
+    }
+
+    companion object {
+        private val TABLE_SEP_RE = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
     }
 }
 
@@ -1514,6 +1554,8 @@ private fun MdParagraphBlock(
     }
 }
 
+private const val MAX_POETRY_UI_ANALYSIS_COUPLETS: Int = 128
+
 private val PoetryLineHeightStyle = LineHeightStyle(
     alignment = LineHeightStyle.Alignment.Center,
     trim = LineHeightStyle.Trim.None,
@@ -1539,12 +1581,17 @@ private fun MdArabicPoetryBlock(
     val strings = LocalAppStrings.current
     val fontScale = LocalDensity.current.fontScale
 
-    // Avoid flashing transient broken-meter diagnostics on an actively streaming incomplete final bayt.
+    // Avoid flashing transient broken-meter diagnostics on an actively streaming incomplete final bayt,
+    // and strictly bound Main-Thread prosody analysis to 128 couplets.
     val analyzableCouplets = remember(block.couplets, isTail) {
         if (isTail) {
-            if (block.couplets.size > 1) block.couplets.dropLast(1) else emptyList()
+            if (block.couplets.size > 1) {
+                block.couplets.dropLast(1).take(MAX_POETRY_UI_ANALYSIS_COUPLETS)
+            } else {
+                emptyList()
+            }
         } else {
-            block.couplets
+            block.couplets.take(MAX_POETRY_UI_ANALYSIS_COUPLETS)
         }
     }
     val analysis = remember(analyzableCouplets) {

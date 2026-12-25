@@ -228,7 +228,7 @@ object StoragePreflight {
                 filename = filename,
                 expectedSha256 = normExpected,
                 actualSha256 = normActual,
-                mustDeleteCorruptFile = false,
+                mustDeleteCorruptFile = true,
                 blocksSilentDegradation = true,
                 errorMessage = "Strict SHA-256 verification required for ${role.name} ($filename): missing pinned 64-hex hash.",
             )
@@ -240,7 +240,7 @@ object StoragePreflight {
                 filename = filename,
                 expectedSha256 = normExpected,
                 actualSha256 = normActual,
-                mustDeleteCorruptFile = false,
+                mustDeleteCorruptFile = true,
                 blocksSilentDegradation = true,
                 errorMessage = "Malformed expected SHA-256 for ${role.name} ($filename): must be 64 lowercase hex characters.",
             )
