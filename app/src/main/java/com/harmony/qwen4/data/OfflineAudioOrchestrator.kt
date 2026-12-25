@@ -10,6 +10,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
@@ -126,6 +127,7 @@ data class SpeechSynthesisOutcome(
 /**
  * Outcome of an offline SAF audio note transcription routed through [OfflineAudioOrchestrator].
  */
+@Immutable
 data class ImportedAudioNoteResult(
     val ok: Boolean,
     val displayName: String,

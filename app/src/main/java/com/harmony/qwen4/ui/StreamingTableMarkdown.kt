@@ -109,34 +109,67 @@ object StreamingTableSplitter {
      * Returns `true` if the final non-empty block of [committedText] is an open GFM table
      * (header + separator row already committed, optionally followed by pipe rows, with no
      * intervening blank line or non-pipe paragraph line).
+     *
+     * Scans backward directly over line offsets (`O(table_tail)` with zero full-string `lines()`
+     * allocation on every 120 Hz streaming frame!).
      */
     fun isTailInsideGfmTable(committedText: String): Boolean {
-        if (committedText.isBlank()) return false
-        val lines = committedText.lines()
-        var idx = lines.lastIndex
-        // Ignore a single trailing empty element produced by trailing '\n'
-        if (idx >= 0 && lines[idx].isEmpty()) {
-            idx--
+        val len = committedText.length
+        if (len == 0 || !committedText.contains('|')) return false
+
+        // Strip a single trailing newline (\n or \r\n) produced by committed lines
+        var end = len
+        if (end > 0 && committedText[end - 1] == '\n') {
+            end--
+            if (end > 0 && committedText[end - 1] == '\r') end--
+        } else if (end > 0 && committedText[end - 1] == '\r') {
+            end--
         }
-        // A blank line closes the table cleanly
-        if (idx < 0 || lines[idx].trim().isEmpty()) return false
+        if (end <= 0) return false
+
+        fun readPrevLineRange(lineEndExclusive: Int): Pair<Int, Int> {
+            val nl = committedText.lastIndexOf('\n', lineEndExclusive - 1)
+            val cr = committedText.lastIndexOf('\r', lineEndExclusive - 1)
+            val sep = maxOf(nl, cr)
+            val start = sep + 1
+            return start to lineEndExclusive
+        }
+
+        fun prevLineEndBefore(lineStart: Int): Int {
+            if (lineStart <= 0) return -1
+            var prev = lineStart - 1
+            if (prev > 0 && committedText[prev] == '\n' && committedText[prev - 1] == '\r') {
+                prev--
+            }
+            return prev
+        }
+
+        // First non-empty line check: a blank line closes the table cleanly
+        var (curStart, curEnd) = readPrevLineRange(end)
+        var curTrimmed = committedText.substring(curStart, curEnd).trim()
+        if (curTrimmed.isEmpty()) return false
 
         // Walk backward over contiguous pipe rows until we find the GFM separator + header
-        var foundSep = false
-        while (idx >= 0) {
-            val trimmed = lines[idx].trim()
-            if (trimmed.isEmpty()) break
-            if (TABLE_SEP_RE.matches(trimmed)) {
-                foundSep = idx > 0 && lines[idx - 1].trim().contains('|')
-                break
+        while (true) {
+            if (curTrimmed.isEmpty()) return false
+            if (TABLE_SEP_RE.matches(curTrimmed)) {
+                val hdrEnd = prevLineEndBefore(curStart)
+                if (hdrEnd <= 0) return false
+                val (hdrStart, hdrStop) = readPrevLineRange(hdrEnd)
+                return committedText.substring(hdrStart, hdrStop).trim().contains('|')
             }
-            if (!trimmed.contains('|')) return false
-            idx--
+            if (!curTrimmed.contains('|')) return false
+            val nextEnd = prevLineEndBefore(curStart)
+            if (nextEnd <= 0) return false
+            val range = readPrevLineRange(nextEnd)
+            curStart = range.first
+            curEnd = range.second
+            curTrimmed = committedText.substring(curStart, curEnd).trim()
         }
-        return foundSep
     }
 
     private fun containsCommittedTable(text: String): Boolean {
+        if (!text.contains('|')) return false
         val lines = text.lines()
         for (i in 0 until lines.size - 1) {
             if (lines[i].trim().contains('|') && TABLE_SEP_RE.matches(lines[i + 1].trim())) {
@@ -224,8 +257,11 @@ fun ZeroTwitchMarkdownTable(
                 ) {
                     for (c in 0 until colCount) {
                         val cellText = headers.getOrElse(c) { "" }
+                        val annotatedHeader = remember(cellText, inlineCodeBg, inlineCodeFg) {
+                            buildInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg)
+                        }
                         Text(
-                            text = buildInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg),
+                            text = annotatedHeader,
                             style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.Content),
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary,
@@ -248,8 +284,11 @@ fun ZeroTwitchMarkdownTable(
                         ) {
                             for (c in 0 until colCount) {
                                 val cell = row.getOrElse(c) { "" }
+                                val annotatedCell = remember(cell, inlineCodeBg, inlineCodeFg) {
+                                    buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg)
+                                }
                                 Text(
-                                    text = buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg),
+                                    text = annotatedCell,
                                     style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
                                     modifier = Modifier.width(colWidthsDp[c].dp),
                                 )

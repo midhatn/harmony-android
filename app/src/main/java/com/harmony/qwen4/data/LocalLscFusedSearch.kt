@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -27,6 +28,7 @@ enum class LscSourceKind(val wire: String) {
     }
 }
 
+@Immutable
 data class LscRecord(
     val id: String,
     val source: LscSourceKind,
@@ -35,6 +37,7 @@ data class LscRecord(
     val timestampMs: Long,
 )
 
+@Immutable
 data class LscSearchHit(
     val record: LscRecord,
     val score: Double,

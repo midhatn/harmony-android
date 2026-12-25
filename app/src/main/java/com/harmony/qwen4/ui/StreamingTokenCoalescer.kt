@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4.ui
+
+import com.harmony.qwen4.data.ContextMeter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Frame-paced streaming UI coalescer engineered for 50–150+ tok/s DFlash2 bursts on 120 Hz
+ * displays without adding TTFT latency:
+ *
+ * - **0 ms First-Token TTFT:** the very first non-empty token (or any explicit `forceImmediate`
+ *   event such as `<think>` -> answer transition, tool call, error, or completion) emits
+ *   immediately on the caller path without waiting for a coalescing window.
+ * - **Bounded UI Mutation Cadence:** subsequent tokens arriving within [intervalMs] (`24 ms`
+ *   default = `~41.6 Hz`, cleanly aligned to 3 vsyncs on 120 Hz displays) are accumulated into
+ *   internal buffers with zero intermediate `StateFlow` mutations or full-text `String` copies.
+ * - **Guaranteed Trailing Flush:** if tokens arrive inside a coalescing window and the stream then
+ *   pauses, a single trailing coroutine timer flushes the buffered text once the window expires so
+ *   no partial output is ever stranded.
+ * - **Exact Final Text:** [finish] cancels any pending timer and immediately flushes any buffered
+ *   tail so final emitted text is 100% character-identical to uncoalesced concatenation.
+ */
+class StreamingTokenCoalescer(
+    private val scope: CoroutineScope,
+    private val intervalMs: Long = DEFAULT_COALESCE_INTERVAL_MS,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val onFlush: (snapshot: Snapshot) -> Unit,
+) {
+    data class Snapshot(
+        val reasoning: String,
+        val content: String,
+        val isFinal: Boolean,
+        val timestampMs: Long,
+    )
+
+    private val lock = Any()
+    private val reasoningBuf = StringBuilder()
+    private val contentBuf = StringBuilder()
+    private val finished = AtomicBoolean(false)
+
+    private var hasEmittedFirst: Boolean = false
+    private var lastFlushMs: Long = Long.MIN_VALUE
+    private var dirty: Boolean = false
+    private var pendingTimerJob: Job? = null
+
+    private val _emitCount = AtomicInteger(0)
+    val emitCount: Int
+        get() = _emitCount.get()
+
+    fun <R> withReasoningChars(block: (CharSequence) -> R): R = synchronized(lock) { block(reasoningBuf) }
+
+    fun <R> withContentChars(block: (CharSequence) -> R): R = synchronized(lock) { block(contentBuf) }
+
+    fun reasoningLength(): Int = synchronized(lock) { reasoningBuf.length }
+
+    fun contentLength(): Int = synchronized(lock) { contentBuf.length }
+
+    fun currentReasoningString(): String = synchronized(lock) { reasoningBuf.toString() }
+
+    fun currentContentString(): String = synchronized(lock) { contentBuf.toString() }
+
+    fun replaceReasoning(replacement: String, forceFlush: Boolean = false) {
+        val snapToEmit = synchronized(lock) {
+            if (finished.get()) return
+            reasoningBuf.setLength(0)
+            reasoningBuf.append(replacement)
+            dirty = true
+            maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
+        }
+        if (snapToEmit != null) {
+            _emitCount.incrementAndGet()
+            onFlush(snapToEmit)
+        }
+    }
+
+    fun replaceContent(replacement: String, forceFlush: Boolean = false) {
+        val snapToEmit = synchronized(lock) {
+            if (finished.get()) return
+            contentBuf.setLength(0)
+            contentBuf.append(replacement)
+            dirty = true
+            maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
+        }
+        if (snapToEmit != null) {
+            _emitCount.incrementAndGet()
+            onFlush(snapToEmit)
+        }
+    }
+
+    fun clearContent(forceFlush: Boolean = false) {
+        val snapToEmit = synchronized(lock) {
+            if (finished.get()) return
+            contentBuf.setLength(0)
+            dirty = true
+            maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
+        }
+        if (snapToEmit != null) {
+            _emitCount.incrementAndGet()
+            onFlush(snapToEmit)
+        }
+    }
+
+    fun append(
+        reasoningDelta: String = "",
+        contentDelta: String = "",
+        forceImmediate: Boolean = false,
+    ) {
+        if (reasoningDelta.isEmpty() && contentDelta.isEmpty() && !forceImmediate) return
+        val snapToEmit = synchronized(lock) {
+            if (finished.get()) return
+            if (reasoningDelta.isNotEmpty()) {
+                reasoningBuf.append(reasoningDelta)
+                dirty = true
+            }
+            if (contentDelta.isNotEmpty()) {
+                contentBuf.append(contentDelta)
+                dirty = true
+            }
+            maybeBuildFlushSnapshotLocked(forceImmediate = forceImmediate, isFinal = false)
+        }
+        if (snapToEmit != null) {
+            _emitCount.incrementAndGet()
+            onFlush(snapToEmit)
+        }
+    }
+
+    /**
+     * Immediately flushes any buffered delta (or emits an explicit forced refresh even when text
+     * buffers are unchanged, e.g., when tool calls or loop-break metadata updated).
+     */
+    fun flushNow(emitIfClean: Boolean = false) {
+        val snapToEmit = synchronized(lock) {
+            if (finished.get()) return
+            if (!dirty && !emitIfClean) return
+            pendingTimerJob?.cancel()
+            pendingTimerJob = null
+            buildSnapshotAndResetLocked(nowMs = clockMs(), isFinal = false)
+        }
+        _emitCount.incrementAndGet()
+        onFlush(snapToEmit)
+    }
+
+    /**
+     * Finalizes the stream: cancels any pending trailing timer and synchronously flushes exact
+     * accumulated text once so no characters are ever lost.
+     */
+    fun finish(emitIfClean: Boolean = true) {
+        val snapToEmit = synchronized(lock) {
+            if (!finished.compareAndSet(false, true)) return
+            pendingTimerJob?.cancel()
+            pendingTimerJob = null
+            if (!dirty && !emitIfClean) return
+            buildSnapshotAndResetLocked(nowMs = clockMs(), isFinal = true)
+        }
+        _emitCount.incrementAndGet()
+        onFlush(snapToEmit)
+    }
+
+    /**
+     * Cancels any pending trailing flush without emitting further UI updates (e.g., turn superseded).
+     */
+    fun cancel() {
+        synchronized(lock) {
+            finished.set(true)
+            pendingTimerJob?.cancel()
+            pendingTimerJob = null
+        }
+    }
+
+    private fun maybeBuildFlushSnapshotLocked(
+        forceImmediate: Boolean,
+        isFinal: Boolean,
+    ): Snapshot? {
+        if (!dirty && !forceImmediate) return null
+        val now = clockMs()
+        val isFirstToken = !hasEmittedFirst && (reasoningBuf.isNotEmpty() || contentBuf.isNotEmpty())
+        val elapsed = if (lastFlushMs == Long.MIN_VALUE) Long.MAX_VALUE else (now - lastFlushMs).coerceAtLeast(0L)
+        if (forceImmediate || isFirstToken || intervalMs <= 0L || elapsed >= intervalMs) {
+            pendingTimerJob?.cancel()
+            pendingTimerJob = null
+            return buildSnapshotAndResetLocked(nowMs = now, isFinal = isFinal)
+        }
+        // Inside coalescing window: schedule ONE trailing timer so buffered tokens are never stranded
+        if (pendingTimerJob == null || pendingTimerJob?.isActive != true) {
+            val waitMs = (intervalMs - elapsed).coerceAtLeast(1L)
+            pendingTimerJob = scope.launch {
+                val thisJob = coroutineContext[Job]
+                delay(waitMs)
+                val trailing = synchronized(lock) {
+                    if (pendingTimerJob === thisJob) {
+                        pendingTimerJob = null
+                    }
+                    if (finished.get() || !dirty) {
+                        null
+                    } else {
+                        buildSnapshotAndResetLocked(nowMs = clockMs(), isFinal = false)
+                    }
+                }
+                if (trailing != null) {
+                    _emitCount.incrementAndGet()
+                    onFlush(trailing)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun buildSnapshotAndResetLocked(nowMs: Long, isFinal: Boolean): Snapshot {
+        dirty = false
+        hasEmittedFirst = true
+        lastFlushMs = nowMs
+        return Snapshot(
+            reasoning = reasoningBuf.toString(),
+            content = contentBuf.toString(),
+            isFinal = isFinal,
+            timestampMs = nowMs,
+        )
+    }
+
+    companion object {
+        const val DEFAULT_COALESCE_INTERVAL_MS: Long = 24L
+    }
+}
+
+/**
+ * O(1)-prior context token tracker for live streaming turns: precomputes the immutable prefix
+ * token sum for all prior messages ONCE at turn start, avoiding O(N_messages × chars) re-scans
+ * on every 40 Hz streaming UI flush.
+ */
+class StreamingContextTokenTracker(
+    private val basePriorTokens: Int,
+    private val includePerMessageOverhead: Boolean,
+) {
+    fun estimateTotal(
+        streamingContent: CharSequence,
+        streamingReasoning: CharSequence,
+    ): Int {
+        val activeTokens = ContextMeter.estimateTokens(streamingContent) +
+            ContextMeter.estimateTokens(streamingReasoning) +
+            if (includePerMessageOverhead) 4 else 0
+        return (basePriorTokens + activeTokens).coerceAtLeast(0)
+    }
+
+    companion object {
+        fun fromConversation(
+            messages: List<ChatMessage>,
+            streamingMessageId: String,
+            compactedSummary: String,
+            compactedUpToSeq: Int,
+        ): StreamingContextTokenTracker {
+            val hasCompaction = compactedSummary.isNotBlank() && compactedUpToSeq >= 0
+            val activeWindow = if (hasCompaction) {
+                messages.filter { it.seq > compactedUpToSeq && it.id != streamingMessageId }
+            } else {
+                messages.filter { it.id != streamingMessageId }
+            }
+            val summaryTokens = if (hasCompaction) ContextMeter.estimateTokens(compactedSummary) + 16 else 0
+            val lastUsage = activeWindow.lastOrNull { it.promptTokens > 0 || it.completionTokens > 0 }
+            if (lastUsage != null && !hasCompaction) {
+                val tailIdx = activeWindow.indexOfLast { it.id == lastUsage.id }
+                val extra = activeWindow.drop(tailIdx + 1).sumOf {
+                    ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning)
+                }
+                return StreamingContextTokenTracker(
+                    basePriorTokens = (lastUsage.promptTokens + lastUsage.completionTokens + extra).coerceAtLeast(0),
+                    includePerMessageOverhead = false,
+                )
+            }
+            val priorSum = summaryTokens + activeWindow.sumOf {
+                ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning) + 4
+            }
+            return StreamingContextTokenTracker(
+                basePriorTokens = priorSum.coerceAtLeast(0),
+                includePerMessageOverhead = true,
+            )
+        }
+    }
+}

@@ -50,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,6 +92,7 @@ import kotlinx.coroutines.delay
 /**
  * UI progress snapshot rendered inside a chat message while local image generation runs.
  */
+@Stable
 data class ImageGenerationUiState(
     val jobId: String,
     val phase: ImageGenPhase,

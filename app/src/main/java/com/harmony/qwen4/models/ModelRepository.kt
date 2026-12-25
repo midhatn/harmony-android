@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -13,6 +14,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import com.harmony.qwen4.BuildConfig
+import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.ocr.WaraqaAssetExtractor
@@ -29,6 +31,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+@Immutable
 data class LocalModelFile(
     val file: File,
     val role: ModelRole,
@@ -36,6 +39,7 @@ data class LocalModelFile(
     val isPartial: Boolean = false,
 )
 
+@Immutable
 data class PrefixCacheSummary(
     val dirPath: String,
     val fileCount: Int,
@@ -50,6 +54,7 @@ data class PausedResumableDownload(
     val artifact: ModelArtifact?,
 )
 
+@Immutable
 data class StorageSummary(
     val modelsDirPath: String,
     val usedBytes: Long,
@@ -115,10 +120,12 @@ class ModelRepository(private val context: Context) {
         return File(customModelsRootDir, safeId).apply { mkdirs() }
     }
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        HarmonyApiClient.sharedBaseOkHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun fetchRemoteCatalog(): Pair<List<ModelArtifact>, String?> = withContext(Dispatchers.IO) {
         try {

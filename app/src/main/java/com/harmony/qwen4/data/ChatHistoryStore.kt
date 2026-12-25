@@ -6,6 +6,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.database.sqlite.SQLiteStatement
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
@@ -87,9 +88,9 @@ class ChatHistoryStore(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
-        execPragmaSafe(db, "PRAGMA synchronous=NORMAL")
-        execPragmaSafe(db, "PRAGMA temp_store=MEMORY")
-        execPragmaSafe(db, "PRAGMA cache_size=-8192")
+        for (pragma in STARTUP_PRAGMAS) {
+            execPragmaSafe(db, pragma)
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -138,9 +139,11 @@ class ChatHistoryStore(context: Context) :
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conv_id, seq)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_conv_pinned_updated ON conversations(pinned DESC, updated_at DESC)")
+        db.execSQL(IDX_MESSAGES_CONV_SEQ)
+        db.execSQL(IDX_MESSAGES_CONV_CREATED)
+        db.execSQL(IDX_MESSAGES_MEDIA_REFS)
+        db.execSQL(IDX_CONV_UPDATED)
+        db.execSQL(IDX_CONV_PINNED_UPDATED)
         ftsReady = ensureFtsTable(db)
         ensureMemoriesSchema(db)
         ensureDocChunksSchema(db)
@@ -200,6 +203,11 @@ class ChatHistoryStore(context: Context) :
         }
         if (oldVersion < 5) {
             ensureDocChunksSchema(db)
+        }
+        if (oldVersion < 6) {
+            db.execSQL(IDX_MESSAGES_CONV_CREATED)
+            db.execSQL(IDX_MESSAGES_MEDIA_REFS)
+            db.execSQL(IDX_DOC_CHUNKS_CONV_CREATED)
         }
     }
 
@@ -317,16 +325,15 @@ class ChatHistoryStore(context: Context) :
     }
 
     /**
-     * O(k) batch incremental upsert for a small set of touched messages (e.g., user + assistant).
+     * O(k) batch incremental upsert for a small set of touched messages (e.g., user + assistant)
+     * reusing compiled [SQLiteStatement] instances across all rows in the transaction.
      */
     fun upsertMessages(messages: List<StoredMessage>) {
         if (messages.isEmpty()) return
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for (m in messages) {
-                upsertMessageInTx(db, m)
-            }
+            upsertMessageBatchInTx(db, messages)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -365,11 +372,72 @@ class ChatHistoryStore(context: Context) :
                 }.onFailure { ftsReady = false }
             }
             db.delete("messages", "conv_id = ?", arrayOf(convId))
-            messages.forEachIndexed { idx, m ->
+            val normalized = messages.mapIndexed { idx, m ->
                 val seq = if (m.seq >= 0) m.seq else idx
-                upsertMessageInTx(db, m.copy(convId = convId, seq = seq))
+                m.copy(convId = convId, seq = seq)
             }
+            upsertMessageBatchInTx(db, normalized)
             db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Immutable
+    data class ConversationWindow(
+        val summary: ConversationSummary?,
+        val totalMessages: Int,
+        val recentMessages: List<StoredMessage>,
+    )
+
+    /**
+     * Loads conversation metadata, exact message count, and the latest `limit` messages inside a
+     * single read-only WAL snapshot transaction for fast instant chat-history switching.
+     */
+    fun loadConversationWindow(convId: String, limit: Int = DEFAULT_PAGE_SIZE): ConversationWindow {
+        val db = readableDatabase
+        val bounded = limit.coerceIn(1, 500)
+        fun runQueries(): ConversationWindow {
+            val summary = db.rawQuery(
+                "SELECT $CONV_COLUMNS FROM conversations WHERE id = ? LIMIT 1",
+                arrayOf(convId),
+            ).use { c -> if (c.moveToFirst()) readConversationRow(c) else null }
+
+            val total = db.rawQuery(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = ?",
+                arrayOf(convId),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+            val recent = ArrayList<StoredMessage>(minOf(bounded, total.coerceAtLeast(1)))
+            db.rawQuery(
+                """
+                SELECT $MSG_COLUMNS
+                FROM messages
+                WHERE conv_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(convId, bounded.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    recent += readMessageRow(c)
+                }
+            }
+            recent.reverse()
+            return ConversationWindow(
+                summary = summary,
+                totalMessages = total,
+                recentMessages = recent,
+            )
+        }
+        if (db.isReadOnly) {
+            return runQueries()
+        }
+        db.beginTransactionNonExclusive()
+        return try {
+            val window = runQueries()
+            db.setTransactionSuccessful()
+            window
         } finally {
             db.endTransaction()
         }
@@ -613,6 +681,74 @@ class ChatHistoryStore(context: Context) :
             }
         }
         return refs
+    }
+
+    private fun upsertMessageBatchInTx(db: SQLiteDatabase, messages: List<StoredMessage>) {
+        if (messages.isEmpty()) return
+        val msgStmt: SQLiteStatement = db.compileStatement(SQL_UPSERT_MESSAGE)
+        val ftsDelStmt: SQLiteStatement? = if (ftsReady) {
+            runCatching { db.compileStatement("DELETE FROM messages_fts WHERE msg_id = ?") }.getOrNull()
+        } else {
+            null
+        }
+        val ftsInsStmt: SQLiteStatement? = if (ftsReady && ftsDelStmt != null) {
+            runCatching {
+                db.compileStatement("INSERT INTO messages_fts(msg_id, conv_id, content) VALUES(?, ?, ?)")
+            }.getOrNull()
+        } else {
+            null
+        }
+        try {
+            for (m in messages) {
+                bindAndExecuteMessageUpsert(msgStmt, m)
+                if (ftsReady && ftsDelStmt != null && ftsInsStmt != null) {
+                    runCatching {
+                        ftsDelStmt.clearBindings()
+                        ftsDelStmt.bindString(1, m.id)
+                        ftsDelStmt.executeUpdateDelete()
+                        if (!m.redacted && m.content.isNotBlank()) {
+                            ftsInsStmt.clearBindings()
+                            ftsInsStmt.bindString(1, m.id)
+                            ftsInsStmt.bindString(2, m.convId)
+                            ftsInsStmt.bindString(3, m.content)
+                            ftsInsStmt.executeInsert()
+                        }
+                    }.onFailure {
+                        ftsReady = false
+                    }
+                }
+            }
+        } finally {
+            runCatching { msgStmt.close() }
+            runCatching { ftsDelStmt?.close() }
+            runCatching { ftsInsStmt?.close() }
+        }
+    }
+
+    private fun bindAndExecuteMessageUpsert(stmt: SQLiteStatement, m: StoredMessage) {
+        stmt.clearBindings()
+        stmt.bindString(1, m.id)
+        stmt.bindString(2, m.convId)
+        stmt.bindLong(3, m.seq.toLong())
+        stmt.bindString(4, m.role)
+        stmt.bindString(5, m.content)
+        stmt.bindString(6, m.reasoning)
+        stmt.bindLong(7, m.thinkingMs)
+        stmt.bindString(8, encodeToolCallsJson(m.toolCalls))
+        stmt.bindString(9, encodeStringListJson(m.attachmentLabels))
+        stmt.bindString(10, encodeStringListJson(m.mediaRefs))
+        stmt.bindString(11, encodeSourcesJson(m.sources))
+        stmt.bindString(12, m.agentSummary)
+        if (m.ttftMs != null) stmt.bindLong(13, m.ttftMs) else stmt.bindNull(13)
+        if (m.tokPerSec != null) stmt.bindDouble(14, m.tokPerSec) else stmt.bindNull(14)
+        stmt.bindLong(15, m.promptTokens.toLong())
+        stmt.bindLong(16, m.completionTokens.toLong())
+        stmt.bindLong(17, if (m.flagged) 1L else 0L)
+        stmt.bindLong(18, if (m.redacted) 1L else 0L)
+        stmt.bindString(19, m.flagCategory)
+        stmt.bindLong(20, m.createdAtMs)
+        stmt.bindString(21, m.recalledContext)
+        stmt.executeInsert()
     }
 
     private fun upsertMessageInTx(db: SQLiteDatabase, m: StoredMessage) {
@@ -994,11 +1130,18 @@ class ChatHistoryStore(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for (id in ids) {
-                db.execSQL(
-                    "UPDATE memories SET use_count = use_count + 1, last_used_at = ? WHERE id = ? AND active = 1",
-                    arrayOf<Any>(nowMs, id),
-                )
+            val stmt = db.compileStatement(
+                "UPDATE memories SET use_count = use_count + 1, last_used_at = ? WHERE id = ? AND active = 1",
+            )
+            try {
+                for (id in ids) {
+                    stmt.clearBindings()
+                    stmt.bindLong(1, nowMs)
+                    stmt.bindString(2, id)
+                    stmt.executeUpdateDelete()
+                }
+            } finally {
+                runCatching { stmt.close() }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1048,9 +1191,40 @@ class ChatHistoryStore(context: Context) :
         ).use { c ->
             while (c.moveToNext()) victims += c.getString(0)
         }
+        if (victims.isEmpty()) return
         val now = System.currentTimeMillis()
-        for (vid in victims) {
-            softInvalidateMemory(vid, supersededBy = "cap_prune", nowMs = now)
+        db.beginTransaction()
+        try {
+            val updateStmt = db.compileStatement(
+                "UPDATE memories SET active = 0, superseded_by = ?, updated_at = ? WHERE id = ?",
+            )
+            val ftsDelStmt = if (memoryFtsMode != MEM_FTS_NONE) {
+                runCatching { db.compileStatement("DELETE FROM memories_fts WHERE mem_id = ?") }.getOrNull()
+            } else {
+                null
+            }
+            try {
+                for (vid in victims) {
+                    updateStmt.clearBindings()
+                    updateStmt.bindString(1, "cap_prune")
+                    updateStmt.bindLong(2, now)
+                    updateStmt.bindString(3, vid)
+                    updateStmt.executeUpdateDelete()
+                    if (ftsDelStmt != null) {
+                        runCatching {
+                            ftsDelStmt.clearBindings()
+                            ftsDelStmt.bindString(1, vid)
+                            ftsDelStmt.executeUpdateDelete()
+                        }
+                    }
+                }
+            } finally {
+                runCatching { updateStmt.close() }
+                runCatching { ftsDelStmt?.close() }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -1106,7 +1280,8 @@ class ChatHistoryStore(context: Context) :
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_doc_chunks_conv ON doc_chunks(conv_id, doc_id, chunk_index)")
+        db.execSQL(IDX_DOC_CHUNKS_CONV)
+        db.execSQL(IDX_DOC_CHUNKS_CONV_CREATED)
         docChunksFtsMode = ensureDocChunksFtsTable(db)
     }
 
@@ -1382,8 +1557,60 @@ class ChatHistoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "harmony_chat_history.db"
-        const val DB_VERSION = 5
+        const val DB_VERSION = 6
         const val DEFAULT_PAGE_SIZE = 60
+
+        /**
+         * High-throughput local SQLite WAL PRAGMAs applied in [onConfigure] right after
+         * `enableWriteAheadLogging()`:
+         * - `synchronous=NORMAL`: WAL-safe reduced fsync latency
+         * - `temp_store=MEMORY`: keep FTS/sort temp B-trees strictly in RAM
+         * - `cache_size=-8192`: 8 MiB SQLite page cache
+         * - `mmap_size=33554432`: 32 MiB zero-copy memory-mapped reads
+         * - `busy_timeout=5000`: avoids transient `SQLITE_BUSY` under concurrent IO coroutines
+         * - `journal_size_limit=16777216`: bounds WAL file growth cleanly at 16 MiB
+         */
+        val STARTUP_PRAGMAS: List<String> = listOf(
+            "PRAGMA synchronous=NORMAL",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA cache_size=-8192",
+            "PRAGMA mmap_size=33554432",
+            "PRAGMA busy_timeout=5000",
+            "PRAGMA journal_size_limit=16777216",
+        )
+
+        internal const val IDX_MESSAGES_CONV_SEQ =
+            "CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conv_id, seq)"
+        internal const val IDX_MESSAGES_CONV_CREATED =
+            "CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conv_id, created_at DESC)"
+        internal const val IDX_MESSAGES_MEDIA_REFS =
+            "CREATE INDEX IF NOT EXISTS idx_messages_media_refs ON messages(conv_id) WHERE media_refs_json != '[]'"
+        internal const val IDX_CONV_UPDATED =
+            "CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC)"
+        internal const val IDX_CONV_PINNED_UPDATED =
+            "CREATE INDEX IF NOT EXISTS idx_conv_pinned_updated ON conversations(pinned DESC, updated_at DESC)"
+        internal const val IDX_DOC_CHUNKS_CONV =
+            "CREATE INDEX IF NOT EXISTS idx_doc_chunks_conv ON doc_chunks(conv_id, doc_id, chunk_index)"
+        internal const val IDX_DOC_CHUNKS_CONV_CREATED =
+            "CREATE INDEX IF NOT EXISTS idx_doc_chunks_conv_created ON doc_chunks(conv_id, created_at ASC, chunk_index ASC)"
+
+        val SCHEMA_INDEX_STATEMENTS: List<String> = listOf(
+            IDX_MESSAGES_CONV_SEQ,
+            IDX_MESSAGES_CONV_CREATED,
+            IDX_MESSAGES_MEDIA_REFS,
+            IDX_CONV_UPDATED,
+            IDX_CONV_PINNED_UPDATED,
+            IDX_DOC_CHUNKS_CONV,
+            IDX_DOC_CHUNKS_CONV_CREATED,
+        )
+
+        private const val SQL_UPSERT_MESSAGE =
+            "INSERT OR REPLACE INTO messages(" +
+                "id, conv_id, seq, role, content, reasoning, thinking_ms, " +
+                "tool_calls_json, attachment_labels, media_refs_json, sources_json, agent_summary, " +
+                "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, " +
+                "flag_category, created_at, recalled_context" +
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
         internal const val MEM_FTS_5 = 5
         internal const val MEM_FTS_4 = 4

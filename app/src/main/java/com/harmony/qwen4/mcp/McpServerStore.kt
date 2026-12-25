@@ -3,6 +3,7 @@ package com.harmony.qwen4.mcp
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.data.SecureKeyVault
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,6 +39,7 @@ enum class McpDevicePresetKind(
     );
 }
 
+@Immutable
 data class McpServerConfig(
     val id: String,
     val name: String,

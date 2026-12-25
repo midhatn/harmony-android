@@ -136,8 +136,11 @@ class SqliteAgentDatabase(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
-        runCatching { db.execSQL("PRAGMA synchronous=NORMAL") }
-        runCatching { db.execSQL("PRAGMA temp_store=MEMORY") }
+        runCatching { db.rawQuery("PRAGMA synchronous=NORMAL", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA temp_store=MEMORY", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA mmap_size=8388608", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA busy_timeout=5000", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA journal_size_limit=8388608", null).use { it.moveToFirst() } }
         runCatching { db.execSQL("PRAGMA foreign_keys=ON") }
     }
 

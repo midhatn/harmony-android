@@ -4,6 +4,7 @@ package com.harmony.qwen4.mcp
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -187,6 +188,7 @@ object McpQrScannerBridge {
  * Discovered LAN `harmony-mcp` desktop advertised via DNS-SD `_mcp._tcp` (`Android NsdManager` —
  * requires ZERO extra Android permissions beyond existing `INTERNET` / `ACCESS_NETWORK_STATE`).
  */
+@Immutable
 data class DiscoveredMcpLanService(
     val serviceName: String,
     val host: String,
@@ -443,6 +445,7 @@ data class PcControlActionResult(
     val message: String = "",
 )
 
+@Immutable
 data class PcControlLiveState(
     val serverId: String,
     val connected: Boolean = false,
@@ -459,17 +462,21 @@ data class PcControlLiveState(
  * `/api/v1/control` (`cancel_all`, `pause`, `resume`).
  */
 class McpPcControlClient(
-    private val httpClient: OkHttpClient = McpNetworkSecurityGuard.buildSecureOkHttpClient(
-        tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
-        connectTimeoutSec = 8L,
-        readTimeoutSec = 15L,
-        writeTimeoutSec = 10L,
-    ),
+    httpClient: OkHttpClient? = null,
     private val tofuPinStore: McpTofuTlsPinStore? = null,
 ) {
+    private val baseHttpClient: OkHttpClient by lazy {
+        httpClient ?: McpNetworkSecurityGuard.buildSecureOkHttpClient(
+            tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 15L,
+            writeTimeoutSec = 10L,
+        )
+    }
+
     private val publicHttpsClient: OkHttpClient by lazy {
-        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = httpClient.dns)
-        httpClient.newBuilder()
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = baseHttpClient.dns)
+        baseHttpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(publicDns)
@@ -483,9 +490,9 @@ class McpPcControlClient(
     ): OkHttpClient {
         val tier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(targetUrl)
         if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
-        val parsed = targetUrl.trim().toHttpUrlOrNull() ?: return httpClient
+        val parsed = targetUrl.trim().toHttpUrlOrNull() ?: return baseHttpClient
         if (parsed.scheme != "https" || !McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
-            return httpClient
+            return baseHttpClient
         }
         val cleanFp = tlsFingerprintSha256?.trim().orEmpty()
         val activePinStore = when {
@@ -500,7 +507,7 @@ class McpPcControlClient(
                 if (ephemeral.prePinFromPairing(targetUrl, cleanFp)) ephemeral else null
             }
             else -> null
-        } ?: return httpClient
+        } ?: return baseHttpClient
         return activePinStore.buildTofuOkHttpClient(
             endpointUrl = targetUrl,
             tier = tier,

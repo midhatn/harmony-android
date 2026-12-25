@@ -17,7 +17,10 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.harmony.app.cua.SideloadCuaController
 import com.harmony.qwen4.data.IncomingIntentParser
 import com.harmony.qwen4.data.ParsedIncomingEntry
@@ -47,14 +50,19 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val state by vm.ui.collectAsStateWithLifecycle()
+            // Observe ONLY themeMode & appLanguage at the Activity root so 120 Hz token streaming,
+            // typing, scrolling, and telemetry polls NEVER trigger root-level recomposition!
+            val themeMode by remember(vm) { vm.ui.map { it.themeMode }.distinctUntilChanged() }
+                .collectAsStateWithLifecycle(initialValue = vm.ui.value.themeMode)
+            val appLanguage by remember(vm) { vm.ui.map { it.appLanguage }.distinctUntilChanged() }
+                .collectAsStateWithLifecycle(initialValue = vm.ui.value.appLanguage)
             val systemDark = isSystemInDarkTheme()
-            val effectiveDark = when (state.themeMode) {
+            val effectiveDark = when (themeMode) {
                 ThemeMode.DARK -> true
                 ThemeMode.LIGHT -> false
                 ThemeMode.SYSTEM -> systemDark
             }
-            val isArabic = resolveIsArabic(state.appLanguage, Locale.getDefault())
+            val isArabic = resolveIsArabic(appLanguage, Locale.getDefault())
             val adaptiveSpec = rememberHarmonyAdaptiveSpec()
 
             LaunchedEffect(effectiveDark) {
@@ -75,7 +83,6 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.setUiForeground(true)
-        vm.refreshSideloadCuaState()
     }
 
     override fun onResume() {
@@ -114,6 +121,8 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val action = intent?.action ?: return
+        // Fast-path standard launcher cold start: skip PackageManager referrer IPC & parser work.
+        if (action == Intent.ACTION_MAIN) return
         val externalCaller = isUntrustedExternalCaller()
         var handled = false
         when (action) {

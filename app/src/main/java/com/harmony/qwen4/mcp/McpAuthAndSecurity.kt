@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.data.SecureKeyVault
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -532,18 +533,22 @@ class McpTransportSecurityInterceptor(
 }
 
 class McpOAuthPkceClient(
-    private val httpClient: OkHttpClient = McpNetworkSecurityGuard.buildSecureOkHttpClient(
-        tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
-        connectTimeoutSec = 8L,
-        readTimeoutSec = 20L,
-        writeTimeoutSec = 15L,
-    ),
+    httpClient: OkHttpClient? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val tofuPinStore: McpTofuTlsPinStore? = null,
 ) {
+    private val baseHttpClient: OkHttpClient by lazy {
+        httpClient ?: McpNetworkSecurityGuard.buildSecureOkHttpClient(
+            tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 20L,
+            writeTimeoutSec = 15L,
+        )
+    }
+
     private val publicHttpsClient: OkHttpClient by lazy {
-        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = httpClient.dns)
-        httpClient.newBuilder()
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = baseHttpClient.dns)
+        baseHttpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(publicDns)
@@ -553,8 +558,8 @@ class McpOAuthPkceClient(
 
     private fun clientFor(url: String, tier: McpNetworkTier): OkHttpClient {
         if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
-        val pinStore = tofuPinStore ?: return httpClient
-        val parsed = url.trim().toHttpUrlOrNull() ?: return httpClient
+        val pinStore = tofuPinStore ?: return baseHttpClient
+        val parsed = url.trim().toHttpUrlOrNull() ?: return baseHttpClient
         return if (parsed.scheme == "https" && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
             pinStore.buildTofuOkHttpClient(
                 endpointUrl = url,
@@ -564,7 +569,7 @@ class McpOAuthPkceClient(
                 writeTimeoutSec = 15L,
             )
         } else {
-            httpClient
+            baseHttpClient
         }
     }
 
@@ -1216,6 +1221,7 @@ enum class McpTofuPinStatus(val wire: String) {
     INVALID_FINGERPRINT("invalid_fingerprint"),
 }
 
+@Immutable
 data class McpTofuVerificationResult(
     val status: McpTofuPinStatus,
     val hostPort: String,
