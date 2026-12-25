@@ -12,9 +12,13 @@ captures/
 
 # Compiled native / Hexagon DSP / Day-One Waraqa OCR blobs (staged via scripts/fetch_engine.{sh,ps1})
 app/src/main/jniLibs/
+app/src/main/nativeDebugSymbols/
 app/src/main/assets/hexagon/
 app/src/main/assets/waraqa/*.q4ocr
+dist/
 *.so
+*.dbg
+*.sym
 *.q4ocr
 
 # Packaged Android binaries & release signing keys
