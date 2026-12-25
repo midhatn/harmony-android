@@ -494,31 +494,42 @@ class MemoryTierAndLeaseP03UnitTest {
         HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = false, threads = 0)
     }
 
-    // ---- 4. Image Generation (< 10 GB) Capability Guard & >= 10 GB Exclusive LLM Unload ----
+    // ---- 4. Image Generation (< 8 GB Guard, 8 GB..10 GB Auto Path-A-Strict, >= 10 GB Auto-Cache) ----
 
     @Test
     fun imageGenerationGuardsBelow10GbCleanlyAndEnforcesExclusiveUnloadOn12GbPlus() = runBlocking {
         val mib = 1024L * 1024L
-        // Direct HardwareCompatibility capability check
-        val cap8Gb = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 7_600L * mib)
-        assertFalse(cap8Gb.supported)
-        assertEquals(ImageCapabilityBlockReason.RAM_BELOW_10GB, cap8Gb.reasonCode)
-        assertEquals(DeviceRamTier.TIER_8GB, cap8Gb.ramTier)
-        assertTrue(cap8Gb.messageEn.contains("10 GB"))
-        assertTrue(OfflineTtsController.containsArabicScript(cap8Gb.messageAr))
-        assertFalse("Consumer message must not leak kernel jargon", cap8Gb.messageEn.contains("lmkd", ignoreCase = true))
+        // 6 GB (< 8 GB / < 6,144 MiB) stays safely guarded!
+        val cap6Gb = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 5_600L * mib)
+        assertFalse(cap6Gb.supported)
+        assertEquals(ImageCapabilityBlockReason.RAM_BELOW_8GB, cap6Gb.reasonCode)
+        assertEquals(DeviceRamTier.SUB_8GB, cap6Gb.ramTier)
+        assertTrue(cap6Gb.messageEn.contains("8 GB"))
+        assertTrue(OfflineTtsController.containsArabicScript(cap6Gb.messageAr))
+        assertFalse("Consumer message must not leak kernel jargon", cap6Gb.messageEn.contains("lmkd", ignoreCase = true))
 
-        val capBoundaryBelow = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 9_999L * mib)
+        val capBoundaryBelow = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 6_143L * mib)
         assertFalse(capBoundaryBelow.supported)
-        assertEquals(ImageCapabilityBlockReason.RAM_BELOW_10GB, capBoundaryBelow.reasonCode)
+        assertEquals(ImageCapabilityBlockReason.RAM_BELOW_8GB, capBoundaryBelow.reasonCode)
 
-        val capBoundaryAt = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 10_000L * mib)
-        assertTrue(capBoundaryAt.supported)
-        assertEquals(ImageCapabilityBlockReason.NONE, capBoundaryAt.reasonCode)
+        // 8 GB (6,144 MiB..9,999 MiB): unlocked automatically with Path-A-strict (ditCacheMb = -1, OpenCL WanVAE ON)!
+        val cap8Gb = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 7_600L * mib)
+        assertTrue("8 GB phone must unlock Image Generation via Path-A-strict", cap8Gb.supported)
+        assertEquals(ImageCapabilityBlockReason.NONE, cap8Gb.reasonCode)
+        assertEquals(DeviceRamTier.TIER_8GB, cap8Gb.ramTier)
+        assertTrue(cap8Gb.pathAStrict)
+        assertEquals(-1, cap8Gb.ditCacheMb)
+        assertTrue(cap8Gb.enableGpuVae)
 
-        // Pipeline execution on 8 GB: MUST abort cleanly BEFORE suspending `:engine` or running `:image`!
-        val exec8 = TieredLeaseFakeExecutor(memTotalMb = 7_600L, memAvailMb = 3_200L)
-        val sched8 = HardwareLeaseScheduler(exec8)
+        val capBoundaryAt12 = HardwareCompatibility.evaluateImageGenerationCapability(totalRamBytes = 10_000L * mib)
+        assertTrue(capBoundaryAt12.supported)
+        assertEquals(ImageCapabilityBlockReason.NONE, capBoundaryAt12.reasonCode)
+        assertFalse(capBoundaryAt12.pathAStrict)
+        assertEquals(0, capBoundaryAt12.ditCacheMb)
+
+        // Pipeline execution on 6 GB (< 8 GB): MUST abort cleanly BEFORE suspending `:engine` or running `:image`!
+        val exec6 = TieredLeaseFakeExecutor(memTotalMb = 5_600L, memAvailMb = 2_400L)
+        val sched6 = HardwareLeaseScheduler(exec6)
         val t2iStage = AgentStage.ImageT2iStage(
             stageId = "render_1",
             stepTitleEn = "Creating image…",
@@ -532,27 +543,46 @@ class MemoryTierAndLeaseP03UnitTest {
             jobProvider = { ImageRenderJob(prompt = "Warm sunset sky", isPhotoEdit = true) },
         )
 
-        val resT2i8 = sched8.run(listOf(t2iStage), PipelineBlackboard(sched8.nextRunId(), "Desert", false, false))
-        assertFalse(resT2i8.success)
-        assertTrue(resT2i8.imageCapabilityBlocked)
-        assertEquals(ImageCapabilityBlockReason.RAM_BELOW_10GB, resT2i8.imageBlockReason)
-        assertFalse("Capability guard must NOT latch FAULT_RECONCILE", resT2i8.faultReconcileLatched)
-        assertEquals("Must NOT suspend LLM when blocked by <10 GB guard", 0, exec8.suspendCalls)
-        assertEquals("Must NOT bind :image on <10 GB device", 0, exec8.imageBatchCalls)
-        assertEquals(HardwareLeaseState.IDLE, sched8.leaseMachine.state)
+        val resT2i6 = sched6.run(listOf(t2iStage), PipelineBlackboard(sched6.nextRunId(), "Desert", false, false))
+        assertFalse(resT2i6.success)
+        assertTrue(resT2i6.imageCapabilityBlocked)
+        assertEquals(ImageCapabilityBlockReason.RAM_BELOW_8GB, resT2i6.imageBlockReason)
+        assertFalse("Capability guard must NOT latch FAULT_RECONCILE", resT2i6.faultReconcileLatched)
+        assertEquals("Must NOT suspend LLM when blocked by <8 GB guard", 0, exec6.suspendCalls)
+        assertEquals("Must NOT bind :image on <8 GB device", 0, exec6.imageBatchCalls)
+        assertEquals(HardwareLeaseState.IDLE, sched6.leaseMachine.state)
 
-        val resEdit8Ar = sched8.run(listOf(editStage), PipelineBlackboard(sched8.nextRunId(), "سماء الغروب", false, true))
-        assertFalse(resEdit8Ar.success)
-        assertTrue(resEdit8Ar.imageCapabilityBlocked)
-        assertTrue(OfflineTtsController.containsArabicScript(resEdit8Ar.errorMessage))
-        assertEquals(0, exec8.suspendCalls)
+        val resEdit6Ar = sched6.run(listOf(editStage), PipelineBlackboard(sched6.nextRunId(), "سماء الغروب", false, true))
+        assertFalse(resEdit6Ar.success)
+        assertTrue(resEdit6Ar.imageCapabilityBlocked)
+        assertTrue(OfflineTtsController.containsArabicScript(resEdit6Ar.errorMessage))
+        assertEquals(0, exec6.suspendCalls)
 
-        // Contrast: 12 GB device allows Image Generation with strict EXCLUSIVE_EPHEMERAL LLM unload before `:image`!
+        // 8 GB device: automatically enforces Path-A-strict (ditCacheMb = -1) + shrinks & unloads `:engine` before `:image`!
+        val exec8 = TieredLeaseFakeExecutor(memTotalMb = 7_600L, memAvailMb = 2_500L)
+        val sched8 = HardwareLeaseScheduler(exec8)
+        val bb8 = PipelineBlackboard(sched8.nextRunId(), "Desert", false, false)
+        val res8 = sched8.run(listOf(t2iStage), bb8)
+        assertTrue(res8.success)
+        assertFalse(res8.imageCapabilityBlocked)
+        assertTrue(res8.imagePathAStrictApplied)
+        assertEquals(-1, res8.imageDitCacheMb)
+        assertEquals(-1, bb8.extras[HardwareLeaseScheduler.EXTRA_IMAGE_DIT_CACHE_MB])
+        assertEquals(true, bb8.extras[HardwareLeaseScheduler.EXTRA_IMAGE_ENABLE_GPU_VAE])
+        assertEquals(1, exec8.shrinkCalls)
+        assertEquals(1, exec8.suspendCalls)
+        assertEquals(1, exec8.imageBatchCalls)
+        assertEquals(1, exec8.resumeCalls)
+        assertEquals(listOf("shrink:image_gen_8gb_pre_unload", "suspend", "image_batch:1", "resume"), exec8.events)
+
+        // Contrast: 12 GB device allows Image Generation with auto-cache & strict EXCLUSIVE_EPHEMERAL LLM unload!
         val exec12 = TieredLeaseFakeExecutor(memTotalMb = 11_400L, memAvailMb = 2_400L)
         val sched12 = HardwareLeaseScheduler(exec12)
         val res12 = sched12.run(listOf(t2iStage), PipelineBlackboard(sched12.nextRunId(), "Desert", false, false))
         assertTrue(res12.success)
         assertFalse(res12.imageCapabilityBlocked)
+        assertFalse(res12.imagePathAStrictApplied)
+        assertEquals(0, res12.imageDitCacheMb)
         assertEquals(1, exec12.suspendCalls)
         assertEquals(1, exec12.imageBatchCalls)
         assertEquals(1, exec12.resumeCalls)

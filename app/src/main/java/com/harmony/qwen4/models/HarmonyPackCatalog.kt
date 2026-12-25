@@ -172,13 +172,14 @@ object HarmonyPackCatalog {
     const val EXPECTED_USER_VISIBLE_PACK_COUNT: Int = 3
     /**
      * Physical RAM threshold required for optional Pack #2 (`Image Generation`, Ming-Image-0.2-Design
-     * FP8 ~5.2 GiB stage peak). Phones reporting `< 10_000 MiB` physical RAM (e.g. 8 GB phones at
-     * `~7.0–7.7 GiB`) keep Pack #1 (`Core AI`) and Pack #3 (`Voice`) enabled while displaying a
-     * calm zero-extra-button notice on Pack #2 so users never download 16.1 GB only to hit OOM.
+     * FP8). Live SM8850 Gate 2 verified Path-A-strict (`--dit-cache-mb -1`) + Adreno OpenCL `WanVAE`
+     * runs at `1.37 GiB` total system RAM drop (`100%` bit-exact SHA-256), unlocking `>= 8 GB`
+     * (`>= 6,144 MiB` kernel `totalMem`) phones automatically with zero extra buttons while keeping
+     * `< 8 GB` (`<= 6 GB` devices) safely guarded.
      * Unknown telemetry (`<= 0L`) fails open to `true` so devices with unreadable telemetry are
      * never falsely locked out.
      */
-    const val IMAGE_GEN_MIN_RAM_MIB: Long = 10_000L
+    const val IMAGE_GEN_MIN_RAM_MIB: Long = com.harmony.qwen4.engine.DeviceMemoryTierPolicy.IMAGE_GEN_MIN_TOTAL_RAM_MB // 6_144L
     const val IMAGE_GEN_MIN_RAM_BYTES: Long = IMAGE_GEN_MIN_RAM_MIB * 1024L * 1024L
 
     fun isImageGenerationSupportedForRam(totalRamBytes: Long): Boolean =

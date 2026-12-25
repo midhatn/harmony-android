@@ -332,15 +332,16 @@ class HarmonyUiInstrumentedTest {
     @Test
     fun onboarding_insufficientRamBlocks35bDownloadAndRoutesToDemoOrCustomModel() {
         val gib = 1024L * 1024L * 1024L
-        // 8 GB phones run automatic 8 GB elastic Core AI (while gating Image Generation < 10 GB);
-        // <= 6 GB phones (< 6,144 MiB kernel totalMem) are blocked as INSUFFICIENT_RAM.
+        // 8 GB phones run automatic 8 GB elastic Core AI AND Path-A-strict Image Generation;
+        // <= 6 GB phones (< 6,144 MiB kernel totalMem) are blocked as INSUFFICIENT_RAM and guard Image Gen.
         val eightGbCompat = HardwareCompatibility.classify(
             totalRamBytes = 8L * gib,
             socTier = DspSkelExtractor.SupportTier.VERIFIED_SM8850,
             detectedSoc = "SM8850",
         )
         assertTrue("8 GB Tier-1 device must allow Core AI elastic mode", eightGbCompat.allowsDirectDownload)
-        assertFalse("8 GB device must gate local Image Generation", HarmonyPackCatalog.isImageGenerationSupportedForRam(8L * gib))
+        assertTrue("8 GB device must unlock local Image Generation via Path-A-strict", HarmonyPackCatalog.isImageGenerationSupportedForRam(8L * gib))
+        assertFalse("5 GB device must remain guarded for local Image Generation", HarmonyPackCatalog.isImageGenerationSupportedForRam(5L * gib))
 
         val lowRamState = tier1ReadyState().copy(
             hardwareCompatibility = HardwareCompatibility.classify(

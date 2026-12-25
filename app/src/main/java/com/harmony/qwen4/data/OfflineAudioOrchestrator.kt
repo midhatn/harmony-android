@@ -1397,6 +1397,8 @@ class OfflineAudioOrchestrator(
             startOffsetMs: Long = 0L,
             speed: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE,
         ): Boolean {
+            // Strict zero main-thread audio write guard: AudioTrack.write() must never block UI thread.
+            if (LowLatencyAudioTrackPolicy.isRunningOnMainThread()) return false
             stopActivePlayback()
             playbackCancelled.set(false)
             lastPlaybackCancelled.set(false)
@@ -1405,11 +1407,17 @@ class OfflineAudioOrchestrator(
             } else {
                 AudioFormat.CHANNEL_OUT_STEREO
             }
-            val minBuf = AudioTrack.getMinBufferSize(
+            val halMinBuf = AudioTrack.getMinBufferSize(
                 parsed.sampleRateHz,
                 channelMask,
                 AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(4096)
+            )
+            val minBuf = LowLatencyAudioTrackPolicy.resolveSafeMinBufferBytes(
+                halMinBufferBytes = halMinBuf,
+                sampleRateHz = parsed.sampleRateHz,
+                channelCount = parsed.channels,
+                minFloorBytes = LowLatencyAudioTrackPolicy.DEFAULT_MIN_BUFFER_FLOOR_BYTES,
+            )
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -1419,16 +1427,11 @@ class OfflineAudioOrchestrator(
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(channelMask)
                 .build()
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                runCatching { track.release() }
-                return false
-            }
+            val track = LowLatencyAudioTrackPolicy.buildStreamingAudioTrack(
+                audioAttributes = attrs,
+                audioFormat = format,
+                bufferSizeInBytes = minBuf,
+            ) ?: return false
             val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
             if (kotlin.math.abs(clampedSpeed - 1.0f) >= 0.02f) {
                 runCatching {
@@ -1437,6 +1440,10 @@ class OfflineAudioOrchestrator(
             }
             activeTrackRef.set(track)
             val frameBytes = (parsed.channels * (parsed.bitsPerSample / 8)).coerceAtLeast(2)
+            val writeChunkBytes = minOf(
+                minBuf,
+                LowLatencyAudioTrackPolicy.resolveLowLatencyWriteChunkBytes(parsed.sampleRateHz, parsed.channels),
+            ).coerceAtLeast(frameBytes)
             return try {
                 track.play()
                 val seekDelta = computePcm16ByteOffsetForMs(parsed, startOffsetMs)
@@ -1444,8 +1451,8 @@ class OfflineAudioOrchestrator(
                 val end = parsed.dataOffset + parsed.dataLength
                 var bytesWritten = 0L
                 while (pos < end && !playbackCancelled.get() && activeTrackRef.get() === track) {
-                    val chunk = minOf(minBuf, end - pos)
-                    val written = track.write(wavBytes, pos, chunk)
+                    val chunk = minOf(writeChunkBytes, end - pos)
+                    val written = track.write(wavBytes, pos, chunk, AudioTrack.WRITE_BLOCKING)
                     if (written <= 0) break
                     pos += written
                     bytesWritten += written
@@ -1486,12 +1493,9 @@ class OfflineAudioOrchestrator(
             playbackCancelled.set(true)
             lastPlaybackCancelled.set(true)
             val prev = activeTrackRef.getAndSet(null)
-            if (prev != null) {
-                // Only pause + flush here; playPcm16ViaAudioTrack's finally owns track.release()
-                // so native AudioTrack is never released concurrently while write() is executing.
-                runCatching { prev.pause() }
-                runCatching { prev.flush() }
-            }
+            // Only pause + flush here (<= 20 ms instant silence); playPcm16ViaAudioTrack's finally
+            // owns track.release() so native AudioTrack is never released concurrently during write().
+            LowLatencyAudioTrackPolicy.stopForBargeInImmediate(track = prev, resumeIfRunning = false)
         }
 
         fun createDefault(context: Context): OfflineAudioOrchestrator {

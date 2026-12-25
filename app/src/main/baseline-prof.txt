@@ -70,6 +70,12 @@ Lcom/harmony/qwen4/data/ContextMeter;
 HSPLcom/harmony/qwen4/data/ContextMeter;->**(**)**
 Lcom/harmony/qwen4/data/TypingPrewarmController;
 HSPLcom/harmony/qwen4/data/TypingPrewarmController;->**(**)**
+Lcom/harmony/qwen4/data/TypingStartPrefixPrewarmer;
+HSPLcom/harmony/qwen4/data/TypingStartPrefixPrewarmer;->**(**)**
+Lcom/harmony/qwen4/data/SpeculativeAttachmentPrewarmer;
+HSPLcom/harmony/qwen4/data/SpeculativeAttachmentPrewarmer;->**(**)**
+Lcom/harmony/qwen4/data/LowLatencyAudioTrackPolicy;
+HSPLcom/harmony/qwen4/data/LowLatencyAudioTrackPolicy;->**(**)**
 
 # Persistence, SQLite WAL/FTS5, Media Cache & Encrypted Key Vault
 Lcom/harmony/qwen4/data/ChatHistoryStore;
