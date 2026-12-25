@@ -1,14 +1,79 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import com.android.build.gradle.internal.tasks.ExtractNativeDebugMetadataTask
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+private fun parseVersionParts(version: String): List<Int>? {
+    val match = Regex("""^(\d+)\.(\d+)\.(\d+)$""").matchEntire(version.trim()) ?: return null
+    return listOf(match.groupValues[1].toInt(), match.groupValues[2].toInt(), match.groupValues[3].toInt())
+}
+
+private fun readInstalledNdkRevision(dir: File): String? {
+    if (!dir.isDirectory || !File(dir, "toolchains/llvm/prebuilt").isDirectory) return null
+    val propsFile = File(dir, "source.properties")
+    if (propsFile.isFile) {
+        val props = Properties()
+        propsFile.inputStream().use { props.load(it) }
+        val rev = props.getProperty("Pkg.Revision")?.trim()
+        if (!rev.isNullOrBlank() && parseVersionParts(rev) != null) return rev
+    }
+    return dir.name.takeIf { parseVersionParts(it) != null }
+}
+
+private fun resolveInstalledNdkVersion(rootDir: File, explicitProp: String?): String? {
+    val explicit = explicitProp?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("HARMONY_NDK_VERSION")?.trim()?.takeIf { it.isNotEmpty() }
+    if (explicit != null) return explicit
+
+    for (envName in listOf("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK_LATEST_HOME")) {
+        val envPath = System.getenv(envName)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+        readInstalledNdkRevision(File(envPath))?.let { return it }
+    }
+
+    val sdkCandidates = mutableListOf<File>()
+    val localProps = File(rootDir, "local.properties")
+    if (localProps.isFile) {
+        val props = Properties()
+        localProps.inputStream().use { props.load(it) }
+        props.getProperty("sdk.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let { sdkCandidates += File(it) }
+    }
+    for (envName in listOf("ANDROID_HOME", "ANDROID_SDK_ROOT")) {
+        System.getenv(envName)?.trim()?.takeIf { it.isNotEmpty() }?.let { sdkCandidates += File(it) }
+    }
+
+    val installed = sdkCandidates
+        .asSequence()
+        .map { File(it, "ndk") }
+        .filter { it.isDirectory }
+        .flatMap { it.listFiles()?.asSequence() ?: emptySequence() }
+        .mapNotNull { dir -> readInstalledNdkRevision(dir)?.let { rev -> rev to parseVersionParts(rev)!! } }
+        .sortedWith(
+            compareByDescending<Pair<String, List<Int>>> { it.second[0] }
+                .thenByDescending { it.second[1] }
+                .thenByDescending { it.second[2] },
+        )
+        .firstOrNull()
+    return installed?.first
+}
+
+val resolvedNdkVersion: String? = resolveInstalledNdkVersion(
+    rootDir = rootProject.rootDir,
+    explicitProp = project.findProperty("harmony.ndkVersion") as? String,
+)
+
 android {
     namespace = "com.harmony.qwen4"
     compileSdk = 36
+    if (resolvedNdkVersion != null) {
+        ndkVersion = resolvedNdkVersion
+    }
 
     defaultConfig {
         applicationId = "com.harmony.qwen4"
@@ -63,7 +128,7 @@ android {
                 include = false
             }
             ndk {
-                debugSymbolLevel = "SYMBOL_TABLE"
+                debugSymbolLevel = "FULL"
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -142,6 +207,42 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+val prebuiltNativeDebugSymbolsDir: File = layout.projectDirectory.dir("src/main/nativeDebugSymbols").asFile
+
+tasks.withType<ExtractNativeDebugMetadataTask>().configureEach {
+    inputs.dir(prebuiltNativeDebugSymbolsDir)
+        .optional()
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    val stagedDir = prebuiltNativeDebugSymbolsDir
+    val outDirProp = outputDir
+    doLast {
+        if (!stagedDir.isDirectory) return@doLast
+        val targetRoot = outDirProp.get().asFile
+        val abiDirs = stagedDir.listFiles()?.filter { it.isDirectory } ?: return@doLast
+        var injected = 0
+        for (abiDir in abiDirs) {
+            val symbolFiles = abiDir.listFiles()?.filter {
+                it.isFile && (it.name.endsWith(".so.dbg") || it.name.endsWith(".so.sym"))
+            } ?: continue
+            if (symbolFiles.isEmpty()) continue
+            val destAbiDir = File(targetRoot, abiDir.name)
+            destAbiDir.mkdirs()
+            for (symFile in symbolFiles) {
+                val baseLib = symFile.name.removeSuffix(".dbg").removeSuffix(".sym")
+                val altExt = if (symFile.name.endsWith(".dbg")) ".sym" else ".dbg"
+                File(destAbiDir, "$baseLib$altExt").delete()
+                symFile.copyTo(File(destAbiDir, symFile.name), overwrite = true)
+                injected += 1
+            }
+        }
+        if (injected > 0) {
+            logger.lifecycle(
+                "[harmony-debug-symbols] Injected $injected prebuilt engine symbol file(s) into ${targetRoot.path}",
+            )
+        }
     }
 }
 

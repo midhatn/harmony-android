@@ -34,7 +34,7 @@ Complete step-by-step guide for publishing **`com.harmony.qwen4` (`v3.0.1`, `ver
    $env:HARMONY_KEY_PASSWORD = "<key-password>"
    .\gradlew.bat :app:bundlePlayRelease :app:assembleSideloadRelease --no-daemon --max-workers=1
    ```
-   Output bundle: `app/build/outputs/bundle/playRelease/app-play-release.aab` (automatically embeds `SYMBOL_TABLE` native debug symbols in `BUNDLE-METADATA/com.android.tools.build.debugsymbols/` and `16 KB` page-aligned `arm64-v8a` libraries).
+   Output bundle: `app/build/outputs/bundle/playRelease/app-play-release.aab` (automatically embeds `FULL` `-g1` native debug symbols in `BUNDLE-METADATA/com.android.tools.build.debugsymbols/` alongside standalone `native-debug-symbols.zip`, and `16 KB` page-aligned `arm64-v8a` libraries).
 
 ### Step C — Complete All Mandatory Policy Declarations (`Monitor and improve -> Policy and programmes -> App content`)
 Complete every section **before** sending your Closed Testing release for review:
