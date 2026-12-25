@@ -237,6 +237,24 @@ class V302A11yRtlFontScaleUnitTest {
         val liveVoiceSrc = File(uiDir, "LiveVoiceScreen.kt").readText()
         assertFalse("LiveVoiceScreen captions must not clamp lineHeight to 23.sp (breaks Arabic & 200% scale)", liveVoiceSrc.contains("lineHeight = 23.sp"))
         assertTrue(liveVoiceSrc.contains("strings.importAudioNoteDesc"))
+        // Prevent TalkBack audio collision: streaming Live Voice assistant captions must NOT carry LiveRegionMode.Polite
+        val captionLiveRegion = Regex("""text\s*=\s*state\.liveVoiceCaptionAssistant[^}]*LiveRegionMode\.Polite""")
+        assertFalse(
+            "LiveVoiceScreen must not attach LiveRegionMode.Polite to streaming assistant captions",
+            captionLiveRegion.containsMatchIn(liveVoiceSrc),
+        )
+
+        // Prevent TalkBack timer/token spam on reasoning trace & per-tick MB/s download counters
+        assertFalse(
+            "ChatScreen must not wrap ticking reasoning timer/tokens in LiveRegionMode.Polite",
+            chatSrc.contains("if (stillThinking) liveRegion = LiveRegionMode.Polite"),
+        )
+        val perTickSpeedLiveRegion = Regex("""MB/s[^}]*LiveRegionMode\.Polite""")
+        val harmonyAppSrc = File(uiDir, "HarmonyApp.kt").readText()
+        val modelsSrc = File(uiDir, "ModelsScreen.kt").readText()
+        assertFalse("HarmonyApp must not spam TalkBack on per-tick MB/s progress", perTickSpeedLiveRegion.containsMatchIn(harmonyAppSrc))
+        assertFalse("ModelsScreen must not spam TalkBack on per-tick MB/s progress", perTickSpeedLiveRegion.containsMatchIn(modelsSrc))
+        assertFalse("ModelsScreen Pause button must be localized EN/AR", modelsSrc.contains("Text(\"Pause\")"))
 
         val imgSrc = File(uiDir, "ImageGenComponents.kt").readText()
         assertTrue(imgSrc.contains("PaddingValues(horizontal = 4.dp, vertical = 8.dp)"))

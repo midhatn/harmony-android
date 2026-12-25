@@ -715,9 +715,7 @@ fun MarkdownMessageBody(
                                             }
                                         }
                                         Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .semantics { liveRegion = LiveRegionMode.Polite },
+                                            modifier = Modifier.weight(1f),
                                         ) {
                                             Text(
                                                 text = "${strings.artifactBuildingPrefix} $buildingLabel…",
@@ -726,6 +724,7 @@ fun MarkdownMessageBody(
                                                 color = MaterialTheme.colorScheme.onSurface,
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                             )
                                             Text(
                                                 text = strings.linesCountLabel(lineCount),

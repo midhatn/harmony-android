@@ -4244,7 +4244,6 @@ private fun ChatMessageCard(
                     .clip(RoundedCornerShape(14.dp))
                     .semantics {
                         stateDescription = if (showReasoning) strings.expandedStateDesc else strings.collapsedStateDesc
-                        if (stillThinking) liveRegion = LiveRegionMode.Polite
                     }
                     .clickable { userPinnedReasoning = !showReasoning },
             ) {

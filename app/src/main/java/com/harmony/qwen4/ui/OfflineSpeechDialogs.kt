@@ -446,7 +446,6 @@ fun OfflineSpeechGateDialogs(
                         if (progressPct != null) {
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             ) {
                                 Text(
                                     text = "${vp.downloadingProgressPrefix} ($progressPct%)",

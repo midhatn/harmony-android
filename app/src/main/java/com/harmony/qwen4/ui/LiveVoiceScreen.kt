@@ -907,7 +907,6 @@ fun LiveVoiceDialog(
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = Color(0xFFF8FAFC),
                                         textAlign = TextAlign.Center,
-                                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                     )
                                 } else if (state.liveVoiceCaptionUser.isBlank()) {
                                     Text(
@@ -1071,7 +1070,6 @@ fun LiveVoiceDialog(
                                                 style = MaterialTheme.typography.bodyLarge,
                                                 color = Color(0xFFF8FAFC),
                                                 textAlign = TextAlign.Center,
-                                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                             )
                                         } else if (state.liveVoiceCaptionUser.isBlank()) {
                                             Text(

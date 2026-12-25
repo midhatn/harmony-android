@@ -735,7 +735,6 @@ fun FirstTimeModelSetupContent(
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),

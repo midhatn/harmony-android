@@ -828,7 +828,6 @@ fun ModelsScreen(
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                         )
                                     }
                                     if (isInstalled) {
@@ -1395,7 +1394,6 @@ fun ModelsScreen(
                                             ),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                         )
                                     }
                                 }
@@ -2118,19 +2116,19 @@ private fun KnowledgeMemoryTierRow(
                     progress = { (downloadState.percent / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val tierIsArabic = LocalAppStrings.current.isArabic
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = String.format(Locale.US, "%d%% · %.1f MB/s", downloadState.percent, downloadState.speedBps / (1024.0 * 1024.0)),
+                        text = isolateLtr(String.format(Locale.US, "%d%% · %.1f MB/s", downloadState.percent, downloadState.speedBps / (1024.0 * 1024.0))),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     OutlinedButton(onClick = onCancel) {
-                        Text("Pause")
+                        Text(if (tierIsArabic) "إيقاف مؤقت" else "Pause")
                     }
                 }
             } else if (installed != null) {
@@ -2284,7 +2282,6 @@ private fun ModelArtifactCard(
                     text = isolateLtr(String.format(Locale.US, "%d%% · %.1f MB/s%s", downloadState.percent, speedMb, etaInfo)),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             } else if (downloadState != null && downloadState.error.isNotBlank()) {
                 Text(
@@ -2692,7 +2689,6 @@ private fun LoadCustomModelDialog(
                         text = prog,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
 
