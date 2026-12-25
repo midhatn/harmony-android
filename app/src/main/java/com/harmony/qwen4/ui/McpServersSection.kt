@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -58,10 +60,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -112,7 +118,7 @@ fun McpServersSettingsSection(
     val context = LocalContext.current
     val mcp = strings.mcp
     val aw = strings.audioWorkflow
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     var selectedPresetKind by remember { mutableStateOf(McpDevicePresetKind.PC) }
     var pcHostInput by rememberSaveable { mutableStateOf("127.0.0.1") }
     var pcUseHttps by rememberSaveable { mutableStateOf(false) }
@@ -144,6 +150,7 @@ fun McpServersSettingsSection(
                         text = mcp.sectionTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = normalizeMcpDisplayCopy(mcp.sectionSubtitle),
@@ -178,6 +185,7 @@ fun McpServersSettingsSection(
                             text = normalizeMcpDisplayCopy(mcp.pcPresetTitle),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { heading() },
                         )
                     }
                     Text(
@@ -198,7 +206,7 @@ fun McpServersSettingsSection(
                                     Text(
                                         "${isolateLtr(kind.defaultHandle)} · ${kind.displayName}",
                                         maxLines = 1,
-                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 },
                             )
@@ -252,8 +260,8 @@ fun McpServersSettingsSection(
                         ) {
                             Text(
                                 "${mcp.pcPresetConnectBtn} ${isolateLtr(selectedPresetKind.defaultHandle)}",
-                                maxLines = 1,
-                                softWrap = false,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -280,13 +288,13 @@ fun McpServersSettingsSection(
                         ) {
                             Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (strings.isArabic) "مسح QR" else "Scan QR", maxLines = 1, softWrap = false)
+                            Text(if (strings.isArabic) "مسح QR" else "Scan QR", maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                         OutlinedButton(
                             onClick = { showPastePairUriDialog = true },
                             shape = RoundedCornerShape(12.dp),
                         ) {
-                            Text(if (strings.isArabic) "لصق رابط الاقتران" else "Paste Pair URI", maxLines = 1, softWrap = false)
+                            Text(if (strings.isArabic) "لصق رابط الاقتران" else "Paste Pair URI", maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                         OutlinedButton(
                             onClick = {
@@ -302,8 +310,8 @@ fun McpServersSettingsSection(
                                 } else {
                                     if (strings.isArabic) "اكتشاف LAN" else "Scan LAN (_mcp._tcp)"
                                 },
-                                maxLines = 1,
-                                softWrap = false,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -312,6 +320,7 @@ fun McpServersSettingsSection(
                             text = state.mcpLanStatusMessage,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
                     state.mcpLanDiscoveredServices.forEach { svc ->
@@ -321,19 +330,23 @@ fun McpServersSettingsSection(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
+                            FlowRow(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .semantics(mergeDescendants = true) {},
+                                ) {
                                     Text(
                                         text = "${isolateLtr(svc.handle)} · ${svc.displayName}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -344,7 +357,7 @@ fun McpServersSettingsSection(
                                                 textDirection = TextDirection.Ltr,
                                             ),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
@@ -356,7 +369,7 @@ fun McpServersSettingsSection(
                                     },
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
-                                    Text(if (strings.isArabic) "إضافة" else "Add", maxLines = 1)
+                                    Text(if (strings.isArabic) "إضافة" else "Add", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -448,8 +461,8 @@ fun McpServersSettingsSection(
                 ) {
                     Text(
                         if (strings.isArabic) "استيراد \u2066JSON\u2069" else "Import JSON",
-                        maxLines = 1,
-                        softWrap = false,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -481,6 +494,7 @@ fun McpServersSettingsSection(
                             text = normalizeMcpDisplayCopy(aw.mcpQuickSetupTitle),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { heading() },
                         )
                     }
                     Text(
@@ -502,7 +516,11 @@ fun McpServersSettingsSection(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics(mergeDescendants = true) {},
+                                ) {
                                     Text(
                                         text = "${cmd.osLabel} · ${isolateLtr(cmd.binaryName)}",
                                         style = MaterialTheme.typography.labelSmall,
@@ -524,7 +542,7 @@ fun McpServersSettingsSection(
                                 }
                                 IconButton(
                                     onClick = {
-                                        clipboard.setText(AnnotatedString(cmd.oneLineCommand))
+                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("mcp_command", cmd.oneLineCommand))
                                         onToast("${aw.mcpCopyCmdToastPrefix} ${cmd.osLabel}")
                                     },
                                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
@@ -566,6 +584,7 @@ fun McpServersSettingsSection(
                             text = aw.workflowsCardTitle,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { heading() },
                         )
                     }
                     Text(
@@ -585,14 +604,18 @@ fun McpServersSettingsSection(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
+                            FlowRow(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .semantics(mergeDescendants = true) {},
+                                ) {
                                     Text(
                                         text = title,
                                         style = MaterialTheme.typography.bodySmall,
@@ -614,7 +637,7 @@ fun McpServersSettingsSection(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                 ) {
-                                    Text(aw.wfRunBtn, maxLines = 1)
+                                    Text(aw.wfRunBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -629,7 +652,10 @@ fun McpServersSettingsSection(
             onDismissRequest = { vm.resolveCrossDeviceConfirmation(pending.taskId, approved = false) },
             title = { Text(aw.wfConfirmPushTitle) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         text = "${aw.wfConfirmPushBodyPrefix} ${pending.targetHandle} (${pending.toolName}):",
                         style = MaterialTheme.typography.bodySmall,
@@ -687,7 +713,10 @@ fun McpServersSettingsSection(
             onDismissRequest = { showPastePairUriDialog = false },
             title = { Text(if (strings.isArabic) "اقتران عبر رابط harmony-mcp://pair" else "Pair via harmony-mcp://pair URI") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         text = if (strings.isArabic) {
                             "الصق رابط الاقتران المنسوخ من harmony-mcp على الحاسوب (يعمل دون صلاحية الكاميرا)."
@@ -878,9 +907,11 @@ private fun McpServerEntryCard(
                     }
                 }
                 Spacer(Modifier.width(6.dp))
+                val toggleServerDesc = if (isArabic) "تفعيل خادم ${server.name}" else "Enable ${server.name}"
                 Switch(
                     checked = server.enabled,
                     onCheckedChange = onToggleEnabled,
+                    modifier = Modifier.semantics { contentDescription = toggleServerDesc },
                 )
                 Spacer(Modifier.width(8.dp))
                 IconButton(
@@ -935,7 +966,9 @@ private fun McpServerEntryCard(
                             label = { Text(strings.pairingPinLabel) },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .widthIn(min = 160.dp),
                         )
                         Button(
                             onClick = {
@@ -949,15 +982,15 @@ private fun McpServerEntryCard(
                         ) {
                             Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(strings.pairWithPinBtn, maxLines = 1, softWrap = false)
+                            Text(strings.pairWithPinBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
                 McpAuthMode.BEARER -> {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedTextField(
                             value = bearerInput,
@@ -965,7 +998,9 @@ private fun McpServerEntryCard(
                             label = { Text(strings.bearerTokenLabel) },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .widthIn(min = 160.dp),
                         )
                         OutlinedButton(
                             onClick = {
@@ -974,7 +1009,7 @@ private fun McpServerEntryCard(
                             },
                             enabled = bearerInput.isNotBlank(),
                         ) {
-                            Text(if (isArabic) "حفظ" else "Save", maxLines = 1, softWrap = false)
+                            Text(if (isArabic) "حفظ" else "Save", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1017,7 +1052,11 @@ private fun McpServerEntryCard(
                                     }
                                 },
                             ) {
-                                Text(if (isArabic) "حفظ الترويسات" else "Save Headers", maxLines = 1, softWrap = false)
+                                Text(
+                                    if (isArabic) "حفظ الترويسات" else "Save Headers",
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -1055,8 +1094,9 @@ private fun McpServerEntryCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isPaused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                         if (!liveControl?.lastLabel.isNullOrBlank()) {
                             Text(
@@ -1082,8 +1122,8 @@ private fun McpServerEntryCard(
                                     } else {
                                         if (isArabic) "بث الأحداث" else "Live Events"
                                     },
-                                    maxLines = 1,
-                                    softWrap = false,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             OutlinedButton(
@@ -1102,8 +1142,8 @@ private fun McpServerEntryCard(
                                     } else {
                                         if (isArabic) "إيقاف مؤقت" else "Pause"
                                     },
-                                    maxLines = 1,
-                                    softWrap = false,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -1122,8 +1162,8 @@ private fun McpServerEntryCard(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 if (isArabic) "إيقاف طارئ (قطع فوري)" else "Emergency Stop (Kill-Switch)",
-                                maxLines = 1,
-                                softWrap = false,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -1149,7 +1189,9 @@ private fun McpServerEntryCard(
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     Text(
                         text = "Quarantined (schema changed): ${server.quarantinedTools.sorted().joinToString(", ")}",
@@ -1165,8 +1207,9 @@ private fun McpServerEntryCard(
                     text = server.lastError,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
@@ -1182,14 +1225,16 @@ private fun McpServerEntryCard(
                 )
             },
             text = {
-                Text(
-                    text = if (isArabic) {
-                        "هل تريد إزالة ${server.name} (${server.handle}) وحذف جميع بيانات الاعتماد والرموز المشفّرة المحفوظة له نهائياً؟"
-                    } else {
-                        "Remove ${server.name} (${server.handle}) and permanently delete its stored encrypted credentials?"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = if (isArabic) {
+                            "هل تريد إزالة ${server.name} (${server.handle}) وحذف جميع بيانات الاعتماد والرموز المشفّرة المحفوظة له نهائياً؟"
+                        } else {
+                            "Remove ${server.name} (${server.handle}) and permanently delete its stored encrypted credentials?"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -1497,21 +1542,25 @@ fun McpToolApprovalDialog(
                         }
                     }
                 }
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(strings.approvalAlwaysAllowBtn, maxLines = 1, fontSize = 12.sp)
-                    }
                     Button(
                         onClick = { onChoose(McpApprovalChoice.ALLOW_ONCE) },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
                     ) {
-                        Text(strings.approvalAllowOnceBtn, maxLines = 1, fontSize = 12.sp)
+                        Text(strings.approvalAllowOnceBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text(strings.approvalAlwaysAllowBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

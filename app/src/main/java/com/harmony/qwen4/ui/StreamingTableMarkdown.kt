@@ -25,11 +25,17 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
 /**
@@ -149,8 +155,10 @@ internal fun computeTableColumnWidthsDp(
     headers: List<String>,
     rows: List<List<String>>,
     colCount: Int,
+    fontScale: Float = 1.0f,
 ): List<Int> {
     val safeCols = colCount.coerceAtLeast(1)
+    val scale = fontScale.coerceIn(1.0f, 1.6f)
     fun visibleLen(raw: String): Int =
         raw.replace("**", "").replace("__", "").replace("`", "").replace("~~", "").trim().length
     return List(safeCols) { c ->
@@ -158,13 +166,14 @@ internal fun computeTableColumnWidthsDp(
             visibleLen(headers.getOrElse(c) { "" }),
             rows.maxOfOrNull { r -> visibleLen(r.getOrElse(c) { "" }) } ?: 0,
         )
-        when {
+        val base = when {
             maxChars <= 6 -> 64
             maxChars <= 12 -> 96
             maxChars <= 20 -> 128
             maxChars <= 32 -> 164
             else -> 204
         }
+        if (scale <= 1.01f) base else (base * scale).toInt()
     }
 }
 
@@ -184,8 +193,10 @@ fun ZeroTwitchMarkdownTable(
     inlineCodeFg: Color = MaterialTheme.colorScheme.primary,
 ) {
     val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
-    val colWidthsDp = remember(headers, rows, colCount) {
-        computeTableColumnWidthsDp(headers, rows, colCount)
+    val fontScale = LocalDensity.current.fontScale
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val colWidthsDp = remember(headers, rows, colCount, fontScale) {
+        computeTableColumnWidthsDp(headers, rows, colCount, fontScale)
     }
     val colSpacingDp = 12
     val totalTableWidth: Dp = remember(colWidthsDp, colCount) {
@@ -284,14 +295,25 @@ fun ZeroTwitchMarkdownTable(
             if (scrollState.canScrollForward) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .width(24.dp)
-                        .height(48.dp)
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color.Transparent, tableBg.copy(alpha = 0.92f)),
-                            ),
-                        ),
+                        .matchParentSize()
+                        .drawBehind {
+                            val fadeW = 24.dp.toPx().coerceAtMost(size.width)
+                            val startX = if (isRtl) 0f else (size.width - fadeW)
+                            val colors = if (isRtl) {
+                                listOf(tableBg.copy(alpha = 0.92f), Color.Transparent)
+                            } else {
+                                listOf(Color.Transparent, tableBg.copy(alpha = 0.92f))
+                            }
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = colors,
+                                    startX = startX,
+                                    endX = startX + fadeW,
+                                ),
+                                topLeft = Offset(startX, 0f),
+                                size = Size(fadeW, size.height),
+                            )
+                        },
                 )
             }
         }

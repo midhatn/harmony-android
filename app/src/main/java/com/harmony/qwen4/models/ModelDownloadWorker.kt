@@ -54,7 +54,7 @@ class ModelDownloadWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val url = inputData.getString(KEY_URL) ?: return@withContext Result.failure()
-        val mirrors = inputData.getStringArray(KEY_MIRRORS)?.toList().orEmpty()
+        val mirrors = inputData.getNullableStringArray(KEY_MIRRORS)?.filterNotNull().orEmpty()
         val filename = ModelCatalog.sanitizeFilename(inputData.getString(KEY_FILENAME) ?: "")
         val expectedSize = inputData.getLong(KEY_SIZE_BYTES, 0L)
         val expectedSha = inputData.getString(KEY_SHA256) ?: ""

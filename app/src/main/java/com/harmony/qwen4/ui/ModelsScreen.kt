@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.content.ClipData
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,10 +20,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -71,11 +74,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.harmony.qwen4.BuildConfig
@@ -132,7 +141,7 @@ fun ModelsScreen(
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val networkStatus = rememberLiveNetworkStatus()
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -307,7 +316,8 @@ fun ModelsScreen(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 4.dp)
+                    .semantics { heading() },
             )
             IconButton(
                 onClick = {
@@ -351,6 +361,7 @@ fun ModelsScreen(
                                 text = if (hasTrunk) strings.modelsReadyHeadline else strings.modelsSetupHeadline,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                         }
                         Text(
@@ -403,7 +414,20 @@ fun ModelsScreen(
                             }
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.wifiOnlyDownloads,
+                                    role = Role.Switch,
+                                    onValueChange = { checked ->
+                                        if (!checked) {
+                                            showCellularConfirm = true
+                                        } else {
+                                            vm.setWifiOnlyDownloads(true)
+                                        }
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -420,13 +444,7 @@ fun ModelsScreen(
                             }
                             Switch(
                                 checked = state.wifiOnlyDownloads,
-                                onCheckedChange = { checked ->
-                                    if (!checked) {
-                                        showCellularConfirm = true
-                                    } else {
-                                        vm.setWifiOnlyDownloads(true)
-                                    }
-                                },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -435,13 +453,24 @@ fun ModelsScreen(
                                 text = sanitizeManifestNotice(notice, strings.isArabic),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                         }
                         state.importBanner?.let { banner ->
-                            Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                            Text(
+                                text = banner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
                         }
                         state.verifyBanner?.let { banner ->
-                            Text(banner, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = banner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
                         }
                     }
                 }
@@ -533,6 +562,9 @@ fun ModelsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
+                                .semantics {
+                                    stateDescription = if (showAdvanced) strings.expandedStateDesc else strings.collapsedStateDesc
+                                }
                                 .clickable { showAdvanced = !showAdvanced },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -541,6 +573,7 @@ fun ModelsScreen(
                                     text = strings.advancedByomTitle,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 Text(
                                     text = strings.advancedByomSubtitle,
@@ -697,7 +730,7 @@ fun ModelsScreen(
             vm = vm,
             onRequestNotifications = onRequestNotifications,
             onCopyText = { label, text ->
-                clipboard.setText(AnnotatedString(text))
+                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
                 onToast("Copied $label")
             },
             onToast = onToast,
@@ -731,14 +764,16 @@ fun ModelsScreen(
                 )
             },
             text = {
-                Text(
-                    text = if (strings.isArabic) {
-                        "سيؤدي هذا إلى حذف \"${target.title}\" (${isolateLtr(target.sizeLabel)}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
-                    } else {
-                        "Permanently delete \"${target.title}\" (${target.sizeLabel}) from this device? You will need to re-download it to use it again."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = if (strings.isArabic) {
+                            "سيؤدي هذا إلى حذف \"${target.title}\" (${isolateLtr(target.sizeLabel)}) نهائياً من جهازك، وستحتاج إلى إعادة تنزيله لاستخدامه مجدداً."
+                        } else {
+                            "Permanently delete \"${target.title}\" (${target.sizeLabel}) from this device? You will need to re-download it to use it again."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -768,13 +803,15 @@ fun ModelsScreen(
                 )
             },
             text = {
-                Text(
-                    if (strings.isArabic) {
-                        "يبلغ حجم حزمة الذكاء الأساسي نحو \u2066~22.4 GiB (24.0 GB)\u2069، وحزمة توليد الصور \u2066~16.1 GiB\u2069، وحزمة الصوت \u2066~1.0 GiB\u2069. هل تسمح بالتنزيل عبر بيانات الجوال؟"
-                    } else {
-                        "Offline packs are ~22.4 GiB (24.0 GB) for Core AI, ~16.1 GiB for Image Generation, and ~1.0 GiB for Voice. Allow downloads on metered cellular networks?"
-                    },
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        if (strings.isArabic) {
+                            "يبلغ حجم حزمة الذكاء الأساسي نحو \u2066~22.4 GiB (24.0 GB)\u2069، وحزمة توليد الصور \u2066~16.1 GiB\u2069، وحزمة الصوت \u2066~1.0 GiB\u2069. هل تسمح بالتنزيل عبر بيانات الجوال؟"
+                        } else {
+                            "Offline packs are ~22.4 GiB (24.0 GB) for Core AI, ~16.1 GiB for Image Generation, and ~1.0 GiB for Voice. Allow downloads on metered cellular networks?"
+                        },
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -1119,6 +1156,7 @@ private fun formatBytes(bytes: Long, isArabic: Boolean = false): String {
     return isolateLtr("${bytes / 1024L} KB")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomModelsSectionCard(
     profiles: List<CustomModelProfile>,
@@ -1129,6 +1167,7 @@ private fun CustomModelsSectionCard(
     onSwitchToOfficial: () -> Unit,
     onDeleteProfile: (CustomModelProfile) -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     val activeCustom = profiles.firstOrNull { it.id == activeCustomProfileId }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1142,6 +1181,7 @@ private fun CustomModelsSectionCard(
                         text = "Custom Model (BYOM)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc",
@@ -1151,7 +1191,7 @@ private fun CustomModelsSectionCard(
                 }
                 Icon(
                     imageVector = Icons.Default.Lock,
-                    contentDescription = "Locked Harmony Engine",
+                    contentDescription = strings.lockedEngineDesc,
                     tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.size(18.dp),
                 )
@@ -1174,7 +1214,10 @@ private fun CustomModelsSectionCard(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Button(onClick = onOpenLoadDialog) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -1211,8 +1254,12 @@ private fun CustomModelsSectionCard(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
                                     Text(
                                         text = profile.displayName,
                                         style = MaterialTheme.typography.titleSmall,
@@ -1230,21 +1277,26 @@ private fun CustomModelsSectionCard(
                                         color = MaterialTheme.colorScheme.primary,
                                     )
                                 }
-                                if (isActive) {
-                                    OutlinedButton(onClick = {}, enabled = false) {
-                                        Text("Active")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (isActive) {
+                                        OutlinedButton(onClick = {}, enabled = false) {
+                                            Text("Active")
+                                        }
+                                    } else {
+                                        Button(onClick = { onActivateProfile(profile) }) {
+                                            Text("Use")
+                                        }
                                     }
-                                } else {
-                                    Button(onClick = { onActivateProfile(profile) }) {
-                                        Text("Use")
+                                    IconButton(
+                                        onClick = { onDeleteProfile(profile) },
+                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = strings.deleteCustomProfileDesc,
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
                                     }
-                                }
-                                IconButton(onClick = { onDeleteProfile(profile) }) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Delete custom profile",
-                                        tint = MaterialTheme.colorScheme.error,
-                                    )
                                 }
                             }
                             if (isActive && engineRunning) {
@@ -1381,7 +1433,11 @@ private fun LoadCustomModelDialog(
             ) {
                 state.customImportProgress?.let { prog ->
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text(prog, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = prog,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
 
                 engineLockError?.let { err ->
@@ -1505,7 +1561,14 @@ private fun LoadCustomModelDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = useOfficialEngram,
+                            role = Role.Switch,
+                            onValueChange = { useOfficialEngram = it },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -1516,7 +1579,7 @@ private fun LoadCustomModelDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = useOfficialEngram, onCheckedChange = { useOfficialEngram = it })
+                    Switch(checked = useOfficialEngram, onCheckedChange = null)
                 }
                 if (!useOfficialEngram) {
                     CustomSlotSection(
@@ -1557,7 +1620,14 @@ private fun LoadCustomModelDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = useOfficialTokenizer,
+                            role = Role.Switch,
+                            onValueChange = { useOfficialTokenizer = it },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -1568,7 +1638,7 @@ private fun LoadCustomModelDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = useOfficialTokenizer, onCheckedChange = { useOfficialTokenizer = it })
+                    Switch(checked = useOfficialTokenizer, onCheckedChange = null)
                 }
                 if (!useOfficialTokenizer) {
                     CustomSlotSection(
@@ -1697,6 +1767,7 @@ private fun LoadCustomModelDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomSlotSection(
     title: String,
@@ -1711,7 +1782,10 @@ private fun CustomSlotSection(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             OutlinedButton(onClick = onPickSaf) {
                 Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))

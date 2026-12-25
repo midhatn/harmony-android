@@ -2,6 +2,7 @@
 package com.harmony.qwen4.ui
 
 import android.app.StatusBarManager
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
 import android.graphics.drawable.Icon as AndroidIcon
@@ -26,9 +27,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -75,11 +79,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -138,7 +148,7 @@ fun ApiIntegrationsScreen(
     onBack: () -> Unit = {},
     onOpenApiHub: () -> Unit = {},
 ) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
@@ -174,7 +184,7 @@ fun ApiIntegrationsScreen(
     }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
-        clipboard.setText(AnnotatedString(text))
+        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
         onToast("Copied $label")
     }
     val safWorkspaceSavedToast = stringResource(R.string.saf_workspace_saved_toast)
@@ -217,7 +227,8 @@ fun ApiIntegrationsScreen(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 4.dp)
+                    .semantics { heading() },
             )
         }
 
@@ -244,6 +255,7 @@ fun ApiIntegrationsScreen(
                             text = strings.generalSectionTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
                         )
 
                         // Appearance (System / Dark / Light)
@@ -330,7 +342,13 @@ fun ApiIntegrationsScreen(
                                             vm.setThinkingMode(mode)
                                             onToast("${strings.answerStyleTitle}: $label")
                                         },
-                                        label = { Text(label, maxLines = 1, softWrap = false) },
+                                        label = {
+                                            Text(
+                                                label,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
                                     )
                                 }
                             }
@@ -339,8 +357,33 @@ fun ApiIntegrationsScreen(
                         // Swift Mode toggle shown ONLY when an overlay is already installed on disk (zero extra download buttons!)
                         if (overlayReady) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val onToggleSwiftMode: (Boolean) -> Unit = { enabled ->
+                                vm.setSwiftOverlayEnabled(enabled)
+                                onToast(
+                                    if (state.telemetry.running) {
+                                        if (strings.isArabic) {
+                                            "تم تحديث الوضع السريع — أعد تشغيل المحرك للتطبيق"
+                                        } else {
+                                            "Swift Mode updated — restart engine to apply"
+                                        }
+                                    } else {
+                                        if (strings.isArabic) {
+                                            if (enabled) "تم تفعيل الوضع السريع" else "تم إيقاف الوضع السريع"
+                                        } else {
+                                            "Swift Mode ${if (enabled) "enabled" else "disabled"}"
+                                        }
+                                    },
+                                )
+                            }
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.swiftOverlayEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = onToggleSwiftMode,
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -357,24 +400,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.swiftOverlayEnabled,
-                                    onCheckedChange = { enabled ->
-                                        vm.setSwiftOverlayEnabled(enabled)
-                                        onToast(
-                                            if (state.telemetry.running) {
-                                                if (strings.isArabic) {
-                                                    "تم تحديث الوضع السريع — أعد تشغيل المحرك للتطبيق"
-                                                } else {
-                                                    "Swift Mode updated — restart engine to apply"
-                                                }
-                                            } else {
-                                                if (strings.isArabic) {
-                                                    if (enabled) "تم تفعيل الوضع السريع" else "تم إيقاف الوضع السريع"
-                                                } else {
-                                                    "Swift Mode ${if (enabled) "enabled" else "disabled"}"
-                                                }
-                                            },
-                                        )
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
                         }
@@ -383,7 +409,14 @@ fun ApiIntegrationsScreen(
 
                         // Keep Ready in Background
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.keepEngineLoaded,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setKeepEngineLoaded(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -400,7 +433,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.keepEngineLoaded,
-                                onCheckedChange = { vm.setKeepEngineLoaded(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -486,6 +519,7 @@ fun ApiIntegrationsScreen(
                                 text = strings.personalizeSectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = strings.personalizeSectionSubtitle,
@@ -610,7 +644,18 @@ fun ApiIntegrationsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.neuralVoiceTtsEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        vm.setNeuralVoiceTtsEnabled(enabled)
+                                        onToast(
+                                            if (enabled) strings.audioWorkflow.neuralVoiceTitle
+                                            else strings.audioWorkflow.neuralVoiceFallbackBadge,
+                                        )
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(
@@ -653,13 +698,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.neuralVoiceTtsEnabled,
-                                onCheckedChange = { enabled ->
-                                    vm.setNeuralVoiceTtsEnabled(enabled)
-                                    onToast(
-                                        if (enabled) strings.audioWorkflow.neuralVoiceTitle
-                                        else strings.audioWorkflow.neuralVoiceFallbackBadge,
-                                    )
-                                },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -686,7 +725,13 @@ fun ApiIntegrationsScreen(
                                                 vm.setTtsVoiceQualityMode(mode)
                                                 onToast(label)
                                             },
-                                            label = { Text(label, maxLines = 1, softWrap = false) },
+                                            label = {
+                                            Text(
+                                                label,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
                                         )
                                     }
                                 }
@@ -734,7 +779,25 @@ fun ApiIntegrationsScreen(
 
                         // AUD-01 Opt-In Media-Friendly Mic Mode (VOICE_RECOGNITION + AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK + pause-mic-during-TTS)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.mediaFriendlyMicMode,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        vm.setMediaFriendlyMicMode(enabled)
+                                        onToast(
+                                            if (enabled) {
+                                                if (strings.isArabic) "تم تفعيل وضع الميكروفون المتوافق مع الوسائط"
+                                                else "Media-Friendly Mic Mode enabled"
+                                            } else {
+                                                if (strings.isArabic) "الوضع الافتراضي: مقاطعة فورية مع AEC عتادي"
+                                                else "Default Full-Duplex Barge-In (HW AEC) active"
+                                            },
+                                        )
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -759,18 +822,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.mediaFriendlyMicMode,
-                                onCheckedChange = { enabled ->
-                                    vm.setMediaFriendlyMicMode(enabled)
-                                    onToast(
-                                        if (enabled) {
-                                            if (strings.isArabic) "تم تفعيل وضع الميكروفون المتوافق مع الوسائط"
-                                            else "Media-Friendly Mic Mode enabled"
-                                        } else {
-                                            if (strings.isArabic) "الوضع الافتراضي: مقاطعة فورية مع AEC عتادي"
-                                            else "Default Full-Duplex Barge-In (HW AEC) active"
-                                        },
-                                    )
-                                },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -780,7 +832,14 @@ fun ApiIntegrationsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.audioNoteVerbatimMode,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        vm.setAudioNoteVerbatimMode(enabled)
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(
@@ -800,9 +859,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.audioNoteVerbatimMode,
-                                onCheckedChange = { enabled ->
-                                    vm.setAudioNoteVerbatimMode(enabled)
-                                },
+                                onCheckedChange = null,
                             )
                         }
                     }
@@ -826,6 +883,7 @@ fun ApiIntegrationsScreen(
                                 text = strings.memorySectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = strings.memorySectionSubtitle,
@@ -838,7 +896,12 @@ fun ApiIntegrationsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.memoryEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setMemoryEnabled(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -855,7 +918,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.memoryEnabled,
-                                onCheckedChange = { vm.setMemoryEnabled(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -865,7 +928,13 @@ fun ApiIntegrationsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.memoryAutoLearn,
+                                    enabled = state.memoryEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setMemoryAutoLearn(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -883,7 +952,7 @@ fun ApiIntegrationsScreen(
                             Switch(
                                 checked = state.memoryAutoLearn,
                                 enabled = state.memoryEnabled,
-                                onCheckedChange = { vm.setMemoryAutoLearn(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -931,6 +1000,7 @@ fun ApiIntegrationsScreen(
                             )
                         } else {
                             val displayedMemories = visibleMemories.take(memoryDisplayLimit)
+                            val stackMemoryActions = LocalDensity.current.fontScale >= 1.35f
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 displayedMemories.forEach { mem ->
                                     Surface(
@@ -939,13 +1009,11 @@ fun ApiIntegrationsScreen(
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                        ) {
+                                        @Composable
+                                        fun MemoryTextBlock(modifier: Modifier = Modifier) {
                                             Column(
                                                 verticalArrangement = Arrangement.spacedBy(2.dp),
-                                                modifier = Modifier.weight(1f),
+                                                modifier = modifier.semantics(mergeDescendants = true) {},
                                             ) {
                                                 Text(
                                                     text = strings.localizeMemoryCategory(mem.category),
@@ -959,6 +1027,9 @@ fun ApiIntegrationsScreen(
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
                                             }
+                                        }
+                                        @Composable
+                                        fun MemoryActionIcons() {
                                             IconButton(
                                                 onClick = { vm.toggleMemoryPinned(mem.id) },
                                                 modifier = Modifier.size(48.dp),
@@ -993,13 +1064,36 @@ fun ApiIntegrationsScreen(
                                                 )
                                             }
                                         }
+                                        if (stackMemoryActions) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 2.dp),
+                                            ) {
+                                                MemoryTextBlock(modifier = Modifier.fillMaxWidth())
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.End,
+                                                ) {
+                                                    MemoryActionIcons()
+                                                }
+                                            }
+                                        } else {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                            ) {
+                                                MemoryTextBlock(modifier = Modifier.weight(1f))
+                                                MemoryActionIcons()
+                                            }
+                                        }
                                     }
                                 }
                                 if (visibleMemories.size > memoryDisplayLimit) {
-                                    Row(
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
                                         Text(
                                             text = if (strings.isArabic) {
@@ -1009,6 +1103,9 @@ fun ApiIntegrationsScreen(
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .weight(1f, fill = false)
+                                                .align(Alignment.CenterVertically),
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             TextButton(onClick = { memoryDisplayLimit += 25 }) {
@@ -1041,7 +1138,7 @@ fun ApiIntegrationsScreen(
                                 onClick = {
                                     scope.launch {
                                         val json = withContext(Dispatchers.IO) { vm.exportMemoriesJson() }
-                                        clipboard.setText(AnnotatedString(json))
+                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("memories", json))
                                         onToast(strings.memoryExportedToast)
                                     }
                                 },
@@ -1081,6 +1178,7 @@ fun ApiIntegrationsScreen(
                                 text = strings.webResearchSectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = strings.webResearchSectionSubtitle,
@@ -1091,7 +1189,20 @@ fun ApiIntegrationsScreen(
 
                         // Toggle 1: Web Research (DuckDuckGo + Wikipedia · Free)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.webResearchConsentAccepted,
+                                    role = Role.Switch,
+                                    onValueChange = { wantOn ->
+                                        if (wantOn) {
+                                            showWebConsentDialog = true
+                                        } else {
+                                            vm.setWebResearchEnabled(false)
+                                        }
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1108,13 +1219,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.webResearchConsentAccepted,
-                                onCheckedChange = { wantOn ->
-                                    if (wantOn) {
-                                        showWebConsentDialog = true
-                                    } else {
-                                        vm.setWebResearchEnabled(false)
-                                    }
-                                },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -1122,7 +1227,14 @@ fun ApiIntegrationsScreen(
 
                         // Toggle 2: Smart Page Reader (for modern JS websites · Free via r.jina.ai)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.jsMarkdownReaderEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setJsMarkdownReaderEnabled(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1139,7 +1251,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.jsMarkdownReaderEnabled,
-                                onCheckedChange = { vm.setJsMarkdownReaderEnabled(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -1147,7 +1259,15 @@ fun ApiIntegrationsScreen(
 
                         // Toggle 3: Allow Serial Agents (/team) to search web (strictly gated on Web Research consent)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.webResearchConsentAccepted && state.serialTeamWebEnabled,
+                                    enabled = state.webResearchConsentAccepted,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setSerialTeamWebEnabled(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1169,7 +1289,7 @@ fun ApiIntegrationsScreen(
                             Switch(
                                 checked = state.webResearchConsentAccepted && state.serialTeamWebEnabled,
                                 enabled = state.webResearchConsentAccepted,
-                                onCheckedChange = { vm.setSerialTeamWebEnabled(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -1179,6 +1299,10 @@ fun ApiIntegrationsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    stateDescription = if (showAdvancedSearchProviders) strings.expandedStateDesc else strings.collapsedStateDesc
+                                }
                                 .clickable { showAdvancedSearchProviders = !showAdvancedSearchProviders }
                                 .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1425,6 +1549,7 @@ fun ApiIntegrationsScreen(
                                 text = strings.privacyLegalTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = strings.privacyLegalSubtitle,
@@ -1434,7 +1559,19 @@ fun ApiIntegrationsScreen(
                         }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.agentRestartRecoveryEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        vm.setAgentRestartRecoveryEnabled(enabled)
+                                        if (!enabled) {
+                                            onToast(strings.multiAgent.recoveryDisabledPurgedToast)
+                                        }
+                                    },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -1455,17 +1592,19 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.agentRestartRecoveryEnabled,
-                                onCheckedChange = { enabled ->
-                                    vm.setAgentRestartRecoveryEnabled(enabled)
-                                    if (!enabled) {
-                                        onToast(strings.multiAgent.recoveryDisabledPurgedToast)
-                                    }
-                                },
+                                onCheckedChange = null,
                             )
                         }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.voiceOnlineFallbackConsented,
+                                    role = Role.Switch,
+                                    onValueChange = { vm.setVoiceOnlineFallbackConsented(it) },
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -1486,7 +1625,7 @@ fun ApiIntegrationsScreen(
                             }
                             Switch(
                                 checked = state.voiceOnlineFallbackConsented,
-                                onCheckedChange = { vm.setVoiceOnlineFallbackConsented(it) },
+                                onCheckedChange = null,
                             )
                         }
 
@@ -1618,6 +1757,7 @@ fun ApiIntegrationsScreen(
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = if (strings.isArabic) {
@@ -1629,7 +1769,22 @@ fun ApiIntegrationsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = cua.enabledByUser,
+                                        role = Role.Switch,
+                                        onValueChange = { enable ->
+                                            val ok = vm.setSideloadCuaConsentAndEnabled(
+                                                enabled = enable,
+                                                consentGranted = enable,
+                                            )
+                                            onToast(
+                                                if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
+                                            )
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
@@ -1651,15 +1806,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = cua.enabledByUser,
-                                    onCheckedChange = { enable ->
-                                        val ok = vm.setSideloadCuaConsentAndEnabled(
-                                            enabled = enable,
-                                            consentGranted = enable,
-                                        )
-                                        onToast(
-                                            if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
-                                        )
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
                             FlowRow(
@@ -1677,6 +1824,7 @@ fun ApiIntegrationsScreen(
                                             Text(
                                                 text = if (strings.isArabic) backend.labelAr else backend.labelEn,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         },
                                     )
@@ -1694,7 +1842,8 @@ fun ApiIntegrationsScreen(
                                     label = {
                                         Text(
                                             if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
-                                            maxLines = 1,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     },
                                 )
@@ -1708,7 +1857,11 @@ fun ApiIntegrationsScreen(
                                         onToast(if (ok) "CUA step started" else "CUA step blocked")
                                     },
                                 ) {
-                                    Text(if (strings.isArabic) "فحص الواجهة" else "Probe UI", maxLines = 1)
+                                    Text(
+                                        if (strings.isArabic) "فحص الواجهة" else "Probe UI",
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -1716,7 +1869,11 @@ fun ApiIntegrationsScreen(
                                         onToast("Sideload CUA stopped")
                                     },
                                 ) {
-                                    Text(if (strings.isArabic) "إيقاف فوري" else "Abort CUA", maxLines = 1)
+                                    Text(
+                                        if (strings.isArabic) "إيقاف فوري" else "Abort CUA",
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
@@ -1750,6 +1907,7 @@ fun ApiIntegrationsScreen(
                                 text = stringResource(R.string.saf_workspace_title),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                         }
                         Text(
@@ -1844,7 +2002,11 @@ fun ApiIntegrationsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showDevTools = !showDevTools }
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                stateDescription = if (showDevTools) strings.expandedStateDesc else strings.collapsedStateDesc
+                            }
+                            .clickable(onClickLabel = strings.toggleDevToolsDesc) { showDevTools = !showDevTools }
                             .padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1853,6 +2015,7 @@ fun ApiIntegrationsScreen(
                                 text = strings.devEngineToolsTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = strings.devEngineToolsSubtitle,
@@ -1862,7 +2025,7 @@ fun ApiIntegrationsScreen(
                         }
                         Icon(
                             if (showDevTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = strings.toggleDevToolsDesc,
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -1883,11 +2046,22 @@ fun ApiIntegrationsScreen(
                                 text = "Display, Vision & Context",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
 
                             // Opt-in Live Performance HUD toggle (default OFF!)
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.showPerformanceStats,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setShowPerformanceStats(enabled)
+                                            onToast("Live performance HUD ${if (enabled) "shown" else "hidden"}")
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -1904,10 +2078,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.showPerformanceStats,
-                                    onCheckedChange = { enabled ->
-                                        vm.setShowPerformanceStats(enabled)
-                                        onToast("Live performance HUD ${if (enabled) "shown" else "hidden"}")
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
 
@@ -1928,7 +2099,10 @@ fun ApiIntegrationsScreen(
                                     VisionPreset.BALANCED to "Standard",
                                     VisionPreset.DETAILED to "High Detail",
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     detailLabels.forEach { (preset, label) ->
                                         FilterChip(
                                             selected = state.visionPreset == preset,
@@ -1936,7 +2110,7 @@ fun ApiIntegrationsScreen(
                                                 vm.setVisionPreset(preset)
                                                 onToast("Photo detail: $label")
                                             },
-                                            label = { Text(label, maxLines = 1, softWrap = false) },
+                                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         )
                                     }
                                 }
@@ -1944,7 +2118,23 @@ fun ApiIntegrationsScreen(
 
                             // Hybrid Vision + Waraqa Arabic OCR Auto-Grounding (Default ON)
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.hybridArabicVisionGrounding,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setHybridArabicVisionGrounding(enabled)
+                                            onToast(
+                                                if (enabled) {
+                                                    "${strings.hybridVisionOcrTitle}: ON"
+                                                } else {
+                                                    "${strings.hybridVisionOcrTitle}: OFF"
+                                                },
+                                            )
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
@@ -1965,16 +2155,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.hybridArabicVisionGrounding,
-                                    onCheckedChange = { enabled ->
-                                        vm.setHybridArabicVisionGrounding(enabled)
-                                        onToast(
-                                            if (enabled) {
-                                                "${strings.hybridVisionOcrTitle}: ON"
-                                            } else {
-                                                "${strings.hybridVisionOcrTitle}: OFF"
-                                            },
-                                        )
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
 
@@ -2024,7 +2205,23 @@ fun ApiIntegrationsScreen(
                                     }
                                 // GAP-A09 (nuqta-ocr#6): Uthmani -> Modern Arabic Imla'i normalization toggle
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = state.ocrUthmaniNormalizeEnabled,
+                                            role = Role.Switch,
+                                            onValueChange = { enabled ->
+                                                vm.setOcrUthmaniNormalizeEnabled(enabled)
+                                                onToast(
+                                                    if (strings.isArabic) {
+                                                        if (enabled) "تطبيع الرسم العثماني: مفعّل" else "تطبيع الرسم العثماني: معطّل"
+                                                    } else {
+                                                        if (enabled) "Uthmani -> Imla'i normalization: ON" else "Uthmani -> Imla'i normalization: OFF"
+                                                    },
+                                                )
+                                            },
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
@@ -2053,16 +2250,7 @@ fun ApiIntegrationsScreen(
                                     }
                                     Switch(
                                         checked = state.ocrUthmaniNormalizeEnabled,
-                                        onCheckedChange = { enabled ->
-                                            vm.setOcrUthmaniNormalizeEnabled(enabled)
-                                            onToast(
-                                                if (strings.isArabic) {
-                                                    if (enabled) "تطبيع الرسم العثماني: مفعّل" else "تطبيع الرسم العثماني: معطّل"
-                                                } else {
-                                                    if (enabled) "Uthmani -> Imla'i normalization: ON" else "Uthmani -> Imla'i normalization: OFF"
-                                                },
-                                            )
-                                        },
+                                        onCheckedChange = null,
                                     )
                                 }
                             }
@@ -2095,7 +2283,14 @@ fun ApiIntegrationsScreen(
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             val ig = strings.imageGen
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.mingPromptEnhanceEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setMingPromptEnhanceEnabled(it) },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2112,11 +2307,18 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.mingPromptEnhanceEnabled,
-                                    onCheckedChange = { vm.setMingPromptEnhanceEnabled(it) },
+                                    onCheckedChange = null,
                                 )
                             }
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.imageTransparentRgbaEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setImageTransparentRgbaEnabled(it) },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2133,11 +2335,18 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.imageTransparentRgbaEnabled,
-                                    onCheckedChange = { vm.setImageTransparentRgbaEnabled(it) },
+                                    onCheckedChange = null,
                                 )
                             }
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.arabicTypographyHarmonizerEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2154,7 +2363,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.arabicTypographyHarmonizerEnabled,
-                                    onCheckedChange = { vm.setArabicTypographyHarmonizerEnabled(it) },
+                                    onCheckedChange = null,
                                 )
                             }
 
@@ -2216,11 +2425,22 @@ fun ApiIntegrationsScreen(
                                 text = "Engine Accelerators (Waves 12–15)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
 
                             // Adaptive Speculative Depth (Wave-14C-1 EMA K in {4,6,8})
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.draftAdaptiveEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setDraftAdaptiveEnabled(enabled)
+                                            onToast("Adaptive Speculative Depth (K=4/6/8) ${if (enabled) "enabled" else "disabled"}")
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -2241,16 +2461,23 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.draftAdaptiveEnabled,
-                                    onCheckedChange = { enabled ->
-                                        vm.setDraftAdaptiveEnabled(enabled)
-                                        onToast("Adaptive Speculative Depth (K=4/6/8) ${if (enabled) "enabled" else "disabled"}")
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
 
                             // Spine-Tree Speculation (Wave-14C-2 Confidence-Adaptive 1-2 Fork K=8 Tree, +0 B DDR)
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.draftTreeEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setDraftTreeEnabled(enabled)
+                                            onToast("Spine-Tree Speculation (K=8 Forks) ${if (enabled) "enabled" else "disabled"}")
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -2271,16 +2498,23 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.draftTreeEnabled,
-                                    onCheckedChange = { enabled ->
-                                        vm.setDraftTreeEnabled(enabled)
-                                        onToast("Spine-Tree Speculation (K=8 Forks) ${if (enabled) "enabled" else "disabled"}")
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
 
                             // RAM-Only Typing Pre-Warm (Wave-15B POST /api/prewarm, 0 B flash wear)
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.typingPrewarmEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setTypingPrewarmEnabled(enabled)
+                                            onToast("Typing Pre-Warm (0 B flash wear) ${if (enabled) "enabled" else "disabled"}")
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -2297,17 +2531,24 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.typingPrewarmEnabled,
-                                    onCheckedChange = { enabled ->
-                                        vm.setTypingPrewarmEnabled(enabled)
-                                        onToast("Typing Pre-Warm (0 B flash wear) ${if (enabled) "enabled" else "disabled"}")
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
 
                             // Instant Session Resume (.q4state v2 Opt-In SSD Prefix Cache + Clear Session Cache)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = state.stateCacheEnabled,
+                                            role = Role.Switch,
+                                            onValueChange = { enabled ->
+                                                vm.setStateCacheEnabled(enabled)
+                                                onToast("Instant Session Resume (.q4state) ${if (enabled) "enabled" else "disabled"}")
+                                            },
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
@@ -2324,16 +2565,13 @@ fun ApiIntegrationsScreen(
                                     }
                                     Switch(
                                         checked = state.stateCacheEnabled,
-                                        onCheckedChange = { enabled ->
-                                            vm.setStateCacheEnabled(enabled)
-                                            onToast("Instant Session Resume (.q4state) ${if (enabled) "enabled" else "disabled"}")
-                                        },
+                                        onCheckedChange = null,
                                     )
                                 }
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
                                         text = if (totalSessionFiles > 0) {
@@ -2350,7 +2588,9 @@ fun ApiIntegrationsScreen(
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .align(Alignment.CenterVertically),
                                     )
                                     OutlinedButton(
                                         onClick = {
@@ -2367,7 +2607,17 @@ fun ApiIntegrationsScreen(
                             // Two-Pass Ultra Prefill (Wave-13B Solo-NPU, bound to live HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER)
                             val kSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.twoPassPrefillEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setTwoPassPrefillEnabled(enabled)
+                                            onToast("Two-Pass Ultra Prefill (K=$kSuper) ${if (enabled) "enabled" else "disabled"}")
+                                        },
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -2384,10 +2634,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.twoPassPrefillEnabled,
-                                    onCheckedChange = { enabled ->
-                                        vm.setTwoPassPrefillEnabled(enabled)
-                                        onToast("Two-Pass Ultra Prefill (K=$kSuper) ${if (enabled) "enabled" else "disabled"}")
-                                    },
+                                    onCheckedChange = null,
                                 )
                             }
 
@@ -2448,7 +2695,13 @@ fun ApiIntegrationsScreen(
                                                 vm.setPrefixCacheRamSlots(slotsVal)
                                                 onToast("Prefix Cache RAM LRU: $label")
                                             },
-                                            label = { Text(label, maxLines = 1, softWrap = false) },
+                                            label = {
+                                            Text(
+                                                label,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
                                         )
                                     }
                                 }
@@ -2470,14 +2723,17 @@ fun ApiIntegrationsScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     FilterChip(
                                         selected = state.moeTopK == HarmonyPreferences.DEFAULT_MOE_TOP_K,
                                         onClick = {
                                             vm.setMoeTopK(HarmonyPreferences.DEFAULT_MOE_TOP_K)
                                             onToast("MoE routing: Top-8")
                                         },
-                                        label = { Text("Top-8 (Default)", maxLines = 1, softWrap = false) },
+                                        label = { Text("Top-8 (Default)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     )
                                     FilterChip(
                                         selected = state.moeTopK == HarmonyPreferences.HIGH_REASONING_MOE_TOP_K && top16Allowed,
@@ -2486,7 +2742,7 @@ fun ApiIntegrationsScreen(
                                             vm.setMoeTopK(HarmonyPreferences.HIGH_REASONING_MOE_TOP_K)
                                             onToast("High-Reasoning Top-16 enabled — restart engine to apply")
                                         },
-                                        label = { Text("Top-16 (16 GB+)", maxLines = 1, softWrap = false) },
+                                        label = { Text("Top-16 (16 GB+)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     )
                                 }
                             }
@@ -2552,6 +2808,7 @@ fun ApiIntegrationsScreen(
                                 text = "Shared Local OpenAI API (:engine)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = "http://127.0.0.1:${state.port}/v1",
@@ -2566,6 +2823,7 @@ fun ApiIntegrationsScreen(
                                 text = localApiStatusLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2718,10 +2976,18 @@ fun ApiIntegrationsScreen(
                                 text = "Hermes APK & Termux SDK",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             if (state.apiKey.isNotBlank()) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = revealDevApiKeyInSnippets,
+                                            role = Role.Switch,
+                                            onValueChange = { revealDevApiKeyInSnippets = it },
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
@@ -2736,7 +3002,7 @@ fun ApiIntegrationsScreen(
                                     )
                                     Switch(
                                         checked = revealDevApiKeyInSnippets,
-                                        onCheckedChange = { revealDevApiKeyInSnippets = it },
+                                        onCheckedChange = null,
                                     )
                                 }
                             }
@@ -2757,7 +3023,10 @@ fun ApiIntegrationsScreen(
                                     )
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 OutlinedButton(onClick = { copyWithToast("Hermes config", safeHermesSnippet) }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
@@ -2788,27 +3057,34 @@ fun ApiIntegrationsScreen(
                                 text = "API Security & Network Binding",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            OutlinedTextField(
+                                value = portInput,
+                                onValueChange = {
+                                    val digits = it.filter { ch -> ch.isDigit() }.take(5)
+                                    portInput = digits
+                                    val parsed = digits.toIntOrNull()
+                                    if (parsed != null && parsed in 1024..65535) {
+                                        vm.setPort(digits)
+                                    }
+                                },
+                                label = { Text("Port") },
+                                isError = portInvalid,
+                                singleLine = true,
+                                modifier = Modifier.widthIn(min = 120.dp, max = 200.dp),
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.lanEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setLanEnabled(it) },
+                                    ),
                             ) {
-                                OutlinedTextField(
-                                    value = portInput,
-                                    onValueChange = {
-                                        val digits = it.filter { ch -> ch.isDigit() }.take(5)
-                                        portInput = digits
-                                        val parsed = digits.toIntOrNull()
-                                        if (parsed != null && parsed in 1024..65535) {
-                                            vm.setPort(digits)
-                                        }
-                                    },
-                                    label = { Text("Port") },
-                                    isError = portInvalid,
-                                    singleLine = true,
-                                    modifier = Modifier.width(116.dp),
-                                )
-                                Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Expose on LAN (0.0.0.0)", style = MaterialTheme.typography.bodySmall)
                                     Text(
@@ -2819,7 +3095,7 @@ fun ApiIntegrationsScreen(
                                 }
                                 Switch(
                                     checked = state.lanEnabled,
-                                    onCheckedChange = { vm.setLanEnabled(it) },
+                                    onCheckedChange = null,
                                 )
                             }
                             if (portInvalid) {
@@ -2877,6 +3153,7 @@ fun ApiIntegrationsScreen(
                                 text = "Hardware Diagnostics & Background Survival",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
                             )
                             Text(
                                 text = state.socProfile.badgeLabel,
@@ -2950,6 +3227,7 @@ fun ApiIntegrationsScreen(
                                     text = p.humanDiagnosis,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (p.ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                 )
                             }
                             FlowRow(
@@ -3006,7 +3284,11 @@ fun ApiIntegrationsScreen(
         AlertDialog(
             onDismissRequest = { showWebConsentDialog = false },
             title = { Text(title) },
-            text = { Text(body) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(body)
+                }
+            },
             dismissButton = {
                 TextButton(onClick = { showWebConsentDialog = false }) {
                     Text(cancel)
@@ -3029,7 +3311,11 @@ fun ApiIntegrationsScreen(
         AlertDialog(
             onDismissRequest = { showConfirmDeleteAllDialog = false },
             title = { Text(strings.clearAllDialogTitle) },
-            text = { Text(strings.clearAllDialogBody) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(strings.clearAllDialogBody)
+                }
+            },
             dismissButton = {
                 TextButton(onClick = { showConfirmDeleteAllDialog = false }) {
                     Text(strings.cancelLabel)
@@ -3076,7 +3362,11 @@ fun ApiIntegrationsScreen(
         AlertDialog(
             onDismissRequest = { showConfirmClearMemoriesDialog = false },
             title = { Text(strings.memoryClearAllTitle) },
-            text = { Text(strings.memoryClearAllBody) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(strings.memoryClearAllBody)
+                }
+            },
             dismissButton = {
                 TextButton(
                     onClick = { showConfirmClearMemoriesDialog = false },
@@ -3121,7 +3411,10 @@ private fun AddEditMemoryDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isEdit) strings.memoryEditDialogTitle else strings.memoryAddDialogTitle) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3147,7 +3440,12 @@ private fun AddEditMemoryDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 48.dp),
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = pinned,
+                            role = Role.Switch,
+                            onValueChange = { pinned = it },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -3155,7 +3453,7 @@ private fun AddEditMemoryDialog(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f),
                     )
-                    Switch(checked = pinned, onCheckedChange = { pinned = it })
+                    Switch(checked = pinned, onCheckedChange = null)
                 }
             }
         },
