@@ -1004,6 +1004,17 @@ object ArtifactExtractor {
                         }
                         appendLine("</tbody></table></div>")
                     }
+                    is MdBlock.PoetryBlock -> {
+                        appendLine("<div class=\"poetry\" dir=\"rtl\">")
+                        b.couplets.forEach { c ->
+                            append("<div class=\"bayt\"><span>${escapeHtml(c.sadr)}</span>")
+                            if (c.ajuz.isNotBlank()) {
+                                append("<span>${escapeHtml(c.ajuz)}</span>")
+                            }
+                            appendLine("</div>")
+                        }
+                        appendLine("</div>")
+                    }
                 }
             }
         }
@@ -1022,6 +1033,8 @@ object ArtifactExtractor {
               table { width: 100%; border-collapse: collapse; font-size: 13px; }
               th, td { border: 1px solid $border; padding: 7px 10px; text-align: start; }
               th { background: $card; }
+              .poetry { background: $card; border: 1px solid $border; border-radius: 12px; padding: 14px 16px; margin: 12px 0; line-height: 1.85; }
+              .bayt { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 20px; text-align: center; margin: 6px 0; }
             </style>
             </head>
             <body>

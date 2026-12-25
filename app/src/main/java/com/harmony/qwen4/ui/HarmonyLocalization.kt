@@ -2067,3 +2067,68 @@ fun AppStrings.localizeFlagCategory(rawCategory: String): String {
         else -> rawCategory
     }
 }
+
+// Classical Arabic Poetry (علم العروض) Couplet Card & TalkBack Semantics
+val AppStrings.poetryCardDefaultTitle: String get() = if (isArabic) "شعر عربي" else "Arabic Poetry"
+val AppStrings.poetryBrokenPillLabel: String get() = "مكسور"
+val AppStrings.poetryCopyPoemDesc: String get() = if (isArabic) "نسخ الأبيات الشعرية" else "Copy Arabic poetry verses"
+
+fun AppStrings.poetryMeterPillLabel(arabicMeterName: String, englishMeterName: String): String =
+    if (isArabic) "البحر: $arabicMeterName" else "$arabicMeterName · $englishMeterName"
+
+fun AppStrings.poetryHeaderContentDescription(
+    arabicMeterName: String?,
+    englishMeterName: String?,
+    brokenCount: Int,
+    totalCount: Int,
+): String = if (isArabic) {
+    when {
+        brokenCount > 0 && arabicMeterName != null ->
+            "شعر عربي، بحر $arabicMeterName، كسر عروضي في ${isolateLtr(brokenCount.toString())} من ${isolateLtr(totalCount.toString())} أبيات"
+        brokenCount > 0 ->
+            "شعر عربي، كسر عروضي في ${isolateLtr(brokenCount.toString())} من ${isolateLtr(totalCount.toString())} أبيات"
+        arabicMeterName != null ->
+            "شعر عربي موزون على بحر $arabicMeterName"
+        else ->
+            "أبيات شعرية عربية"
+    }
+} else {
+    when {
+        brokenCount > 0 && englishMeterName != null ->
+            "Classical Arabic poetry, $englishMeterName ($arabicMeterName) meter, meter break detected in $brokenCount of $totalCount verses"
+        brokenCount > 0 ->
+            "Classical Arabic poetry, meter break detected in $brokenCount of $totalCount verses"
+        englishMeterName != null ->
+            "Classical Arabic poetry, metrically sound on $englishMeterName ($arabicMeterName) meter"
+        else ->
+            "Classical Arabic poetry"
+    }
+}
+
+fun AppStrings.poetryCoupletContentDescription(
+    baytIndex: Int,
+    sadr: String,
+    ajuz: String,
+    brokenSideWire: String?,
+): String {
+    val verseSpoken = if (ajuz.isNotBlank()) "$sadr\u060C $ajuz" else sadr
+    return if (isArabic) {
+        val brokenNote = when (brokenSideWire) {
+            "sadr" -> "، كسر عروضي في الصدر"
+            "ajuz" -> "، كسر عروضي في العجز"
+            "both" -> "، كسر عروضي في الشطرين"
+            "mismatch" -> "، اختلاف الوزن بين الصدر والعجز"
+            else -> ""
+        }
+        "البيت ${isolateLtr(baytIndex.toString())}: $verseSpoken$brokenNote"
+    } else {
+        val brokenNote = when (brokenSideWire) {
+            "sadr" -> ", meter break in first hemistich"
+            "ajuz" -> ", meter break in second hemistich"
+            "both" -> ", meter break in both hemistichs"
+            "mismatch" -> ", meter mismatch between hemistichs"
+            else -> ""
+        }
+        "Verse $baytIndex: $verseSpoken$brokenNote"
+    }
+}
