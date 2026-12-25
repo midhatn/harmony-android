@@ -221,7 +221,8 @@ class And05AppFunctionsAssistMcpPdfUnitTest {
         )
         val advertised = handler.advertisedTools().map { it.name }
         assertTrue(advertised.containsAll(McpLocalServerHandler.PHONE_CONTROL_TOOL_NAMES))
-        assertEquals(11, advertised.size)
+        assertTrue(advertised.containsAll(McpLocalServerHandler.QURAN_TOOL_NAMES))
+        assertEquals(McpLocalServerHandler.ALL_TOOL_NAMES.size, advertised.size)
 
         suspend fun callTool(name: String, argsJson: String): JSONObject {
             val req = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"$name","arguments":$argsJson}}"""

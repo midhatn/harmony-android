@@ -1505,12 +1505,20 @@ data class McpSanitizationReport(
  * tool outputs. Strips & flags invisible Unicode `Cf` (`Character.FORMAT` — e.g. U+200B..U+200F,
  * U+202A..U+202E bidi overrides, U+2060..U+206F, U+FEFF, U+E0000..U+E007F Unicode tags) and
  * non-whitespace `Cc` (`Character.CONTROL` excluding `\n`, `\r`, `\t`) while keeping standard
- * Arabic, English, emoji, and formatting whitespace 100% intact.
+ * Arabic, English, emoji, formatting whitespace, and Quranic End-of-Ayah `۝` (`U+06DD`) 100% intact.
  */
 object McpContentSanitizer {
 
+    /**
+     * Unicode `U+06DD` (`۝`, ARABIC END OF AYAH) has general category `Cf` (`Character.FORMAT`),
+     * yet is a visible, essential Quranic verse-end marker in canonical Hafs Uthmani text.
+     * Whitelisting it prevents prompt-injection `Cf` stripping from deleting Quranic ayah markers.
+     */
+    const val QURAN_END_OF_AYAH_CODE_POINT: Int = 0x06DD
+
     fun isDisallowedCodePoint(codePoint: Int): Boolean {
         if (codePoint == '\n'.code || codePoint == '\r'.code || codePoint == '\t'.code) return false
+        if (codePoint == QURAN_END_OF_AYAH_CODE_POINT) return false
         val type = Character.getType(codePoint).toByte()
         if (type == Character.FORMAT || type == Character.CONTROL) return true
         // Explicit supplementary Unicode Tags block (U+E0000..U+E007F) defense in depth
