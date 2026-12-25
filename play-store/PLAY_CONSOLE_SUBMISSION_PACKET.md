@@ -57,7 +57,7 @@ $env:HARMONY_KEY_PASSWORD = "<key-password>"
 ```
 
 - **Upload artifact path:** `app/build/outputs/bundle/playRelease/app-play-release.aab`
-- **Embedded native debug symbols:** Automatically packaged via `debugSymbolLevel = "SYMBOL_TABLE"` (`BUNDLE-METADATA/com.android.tools.build.debugsymbols/`).
+- **Embedded native debug symbols:** Automatically packaged via `debugSymbolLevel = "FULL"` (`BUNDLE-METADATA/com.android.tools.build.debugsymbols/arm64-v8a/*.so.dbg` + standalone `harmony-<tag>-native-debug-symbols.zip`).
 - **Zero Play-forbidden permissions (`PLAY_PERMS=11`, `FORBIDDEN_PERMS_COUNT=0`):** Foreground-only runtime opt-in `RECORD_AUDIO` (+ normal zero-prompt `MODIFY_AUDIO_SETTINGS` for hardware AEC; offline Voice Bundle `Cohere Transcribe 2.0 Nano` Apache-2.0 + `Audar-TTS-V1-Flash + NeuCodec` AudarAI Open License v1.0 / Apache-2.0); verified `0` occurrences of `FOREGROUND_SERVICE_MICROPHONE`, `CAMERA`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES`, and `RUN_COMMAND`.
 
 ---

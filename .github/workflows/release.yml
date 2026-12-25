@@ -63,6 +63,20 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Log installed Android NDK toolchain for native debug symbol extraction
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          echo "ANDROID_HOME=${SDK_DIR}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}"
+          echo "ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-}"
+          if [[ -d "${SDK_DIR}/ndk" ]]; then
+            ls -la "${SDK_DIR}/ndk"
+          else
+            echo "ERROR: No Android NDK directory found under ${SDK_DIR}/ndk" >&2
+            exit 1
+          fi
+
       - name: Run dual-flavor tests, lintVital, Play AAB, and Sideload APK builds
         env:
           HARMONY_KEYSTORE_PASSWORD: ${{ secrets.HARMONY_KEYSTORE_PASSWORD }}
@@ -74,6 +88,7 @@ jobs:
             :app:testSideloadDebugUnitTest \
             :app:lintVitalPlayRelease \
             :app:bundlePlayRelease \
+            :app:mergePlayReleaseNativeDebugMetadata \
             :app:assembleSideloadRelease \
             --no-daemon --max-workers=1
 
@@ -84,11 +99,14 @@ jobs:
             shred -u "$RUNNER_TEMP/harmony-upload.jks" 2>/dev/null || rm -f "$RUNNER_TEMP/harmony-upload.jks"
           fi
 
-      - name: Stage release assets, verify 16 KB zipalign, and generate SHA256SUMS.txt
+      - name: Stage release assets, verify 16 KB zipalign & Play debug symbols, and generate SHA256SUMS.txt
         run: |
+          set -euo pipefail
           mkdir -p dist
           AAB_SRC="app/build/outputs/bundle/playRelease/app-play-release.aab"
           APK_SRC="$(ls app/build/outputs/apk/sideload/release/app-sideload-release*.apk | head -n 1)"
+          SYM_AGP="app/build/outputs/native-debug-symbols/playRelease/native-debug-symbols.zip"
+          SYM_ENG="app/build/harmony-engine-symbols/harmony-native-debug-symbols-arm64-v8a.zip"
           test -f "$AAB_SRC"
           test -f "$APK_SRC"
 
@@ -99,7 +117,64 @@ jobs:
 
           cp "$APK_SRC" "dist/harmony-${RELEASE_TAG}-arm64-v8a-sideload.apk"
           cp "$AAB_SRC" "dist/harmony-${RELEASE_TAG}-play-release.aab"
-          (cd dist && sha256sum "harmony-${RELEASE_TAG}-arm64-v8a-sideload.apk" "harmony-${RELEASE_TAG}-play-release.aab" > SHA256SUMS.txt)
+
+          SYM_DST="dist/harmony-${RELEASE_TAG}-native-debug-symbols.zip"
+          if [[ -f "$SYM_AGP" ]]; then
+            cp "$SYM_AGP" "$SYM_DST"
+          elif [[ -f "$SYM_ENG" ]]; then
+            cp "$SYM_ENG" "$SYM_DST"
+          else
+            echo "ERROR: Neither AGP native-debug-symbols.zip nor staged engine symbols archive was produced." >&2
+            exit 1
+          fi
+
+          python3 -B - "$AAB_SRC" "$SYM_DST" "app/src/main/nativeDebugSymbols" <<'PY'
+          import pathlib, re, sys, zipfile
+
+          aab_path = pathlib.Path(sys.argv[1])
+          sym_zip_path = pathlib.Path(sys.argv[2])
+          staged_dir = pathlib.Path(sys.argv[3])
+          prefix = "BUNDLE-METADATA/com.android.tools.build.debugsymbols/"
+          member_re = re.compile(r"^(arm64-v8a|armeabi-v7a|x86_64|x86)/[A-Za-z0-9._-]+\.so\.(dbg|sym)$")
+
+          with zipfile.ZipFile(aab_path, "r") as zf:
+              so_libs = sorted(n for n in zf.namelist() if n.startswith("base/lib/") and n.endswith(".so"))
+              dbg_entries = sorted(
+                  (info.filename, info.file_size)
+                  for info in zf.infolist()
+                  if info.filename.startswith(prefix) and not info.is_dir()
+              )
+
+          print(f"[release] AAB native libs ({len(so_libs)}): {so_libs}")
+          print(f"[release] AAB debug symbol entries ({len(dbg_entries)}):")
+          for name, sz in dbg_entries:
+              print(f"  {name} ({sz:,d} B)")
+
+          if so_libs and not dbg_entries:
+              raise SystemExit("ERROR: AAB contains native .so libraries but zero BUNDLE-METADATA/com.android.tools.build.debugsymbols entries!")
+
+          dbg_rel = {name[len(prefix):] for name, _ in dbg_entries}
+          if staged_dir.is_dir():
+              for fp in sorted(staged_dir.rglob("*")):
+                  if fp.is_file() and (fp.name.endswith(".so.dbg") or fp.name.endswith(".so.sym")):
+                      rel = fp.relative_to(staged_dir).as_posix()
+                      if rel not in dbg_rel:
+                          raise SystemExit(f"ERROR: Staged engine debug symbol {rel!r} missing from AAB {prefix}!")
+
+          with zipfile.ZipFile(sym_zip_path, "r") as zf:
+              zip_entries = [info for info in zf.infolist() if not info.is_dir()]
+              if not zip_entries:
+                  raise SystemExit(f"ERROR: Standalone debug symbols archive is empty: {sym_zip_path}")
+              for info in zip_entries:
+                  if not member_re.match(info.filename):
+                      raise SystemExit(f"ERROR: Unexpected entry in {sym_zip_path.name}: {info.filename!r}")
+              print(f"[release] Standalone Play Console symbols zip verified ({len(zip_entries)} entries): {sym_zip_path}")
+          PY
+
+          (cd dist && sha256sum \
+            "harmony-${RELEASE_TAG}-arm64-v8a-sideload.apk" \
+            "harmony-${RELEASE_TAG}-play-release.aab" \
+            "harmony-${RELEASE_TAG}-native-debug-symbols.zip" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Generate build provenance attestations
@@ -108,6 +183,7 @@ jobs:
           subject-path: |
             dist/harmony-${{ env.RELEASE_TAG }}-arm64-v8a-sideload.apk
             dist/harmony-${{ env.RELEASE_TAG }}-play-release.aab
+            dist/harmony-${{ env.RELEASE_TAG }}-native-debug-symbols.zip
 
       - name: Publish GitHub Release
         if: (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v'))) && steps.keystore.outputs.signed == 'true'
@@ -119,4 +195,5 @@ jobs:
           files: |
             dist/harmony-${{ env.RELEASE_TAG }}-arm64-v8a-sideload.apk
             dist/harmony-${{ env.RELEASE_TAG }}-play-release.aab
+            dist/harmony-${{ env.RELEASE_TAG }}-native-debug-symbols.zip
             dist/SHA256SUMS.txt
