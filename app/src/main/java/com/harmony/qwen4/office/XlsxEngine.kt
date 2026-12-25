@@ -692,17 +692,23 @@ object XlsxEngine {
     // ---- Internal Formula Evaluator (lightweight OfficeCLI-style calc on write) ----
 
     internal fun evaluateAllFormulasInGrid(grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>) {
-        // Two passes handle chained formulas (e.g. C5 = SUM(C2:C4), C6 = C5*1.15)
-        repeat(2) {
-            for ((r, rowMap) in grid) {
+        // Fixed-point evaluation (up to 8 passes) handles multi-hop formula chains cleanly
+        for (pass in 0 until 8) {
+            var anyChanged = false
+            for ((_, rowMap) in grid) {
                 for ((c, cell) in rowMap.entries.toList()) {
                     val f = cell.formula?.trim() ?: continue
                     val computed = evaluateFormulaExpr(f, grid)
                     if (computed != null) {
-                        rowMap[c] = cell.copy(value = formatNumber(computed))
+                        val nextVal = formatNumber(computed)
+                        if (nextVal != cell.value) {
+                            rowMap[c] = cell.copy(value = nextVal)
+                            anyChanged = true
+                        }
                     }
                 }
             }
+            if (!anyChanged) break
         }
     }
 
@@ -1110,10 +1116,19 @@ object XlsxEngine {
                 val styleAttr = cell.styleIndex?.let { " s=\"$it\"" }.orEmpty()
                 when {
                     !cell.formula.isNullOrBlank() -> {
-                        sb.append("<c r=\"").append(cell.ref).append("\"").append(styleAttr).append(">")
+                        val trimmedVal = cell.value.trim()
+                        val (typeAttr, serializedVal) = when {
+                            trimmedVal.isEmpty() -> "" to ""
+                            trimmedVal.equals("TRUE", ignoreCase = true) -> " t=\"b\"" to "1"
+                            trimmedVal.equals("FALSE", ignoreCase = true) -> " t=\"b\"" to "0"
+                            trimmedVal.startsWith("#") && trimmedVal.length <= 16 -> " t=\"e\"" to trimmedVal
+                            NUMERIC_RE.matches(trimmedVal) -> "" to trimmedVal
+                            else -> " t=\"str\"" to cell.value
+                        }
+                        sb.append("<c r=\"").append(cell.ref).append("\"").append(typeAttr).append(styleAttr).append(">")
                         sb.append("<f>").append(OfficePackageSecurity.escapeXml(cell.formula)).append("</f>")
-                        if (cell.value.isNotBlank()) {
-                            sb.append("<v>").append(OfficePackageSecurity.escapeXml(cell.value)).append("</v>")
+                        if (serializedVal.isNotEmpty()) {
+                            sb.append("<v>").append(OfficePackageSecurity.escapeXml(serializedVal)).append("</v>")
                         }
                         sb.append("</c>")
                     }

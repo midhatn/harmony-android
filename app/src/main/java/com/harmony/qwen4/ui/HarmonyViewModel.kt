@@ -228,6 +228,7 @@ import com.harmony.qwen4.studio.AssetObjectFit
 import com.harmony.qwen4.studio.MaterialRasterRegion
 import com.harmony.qwen4.studio.NativePptxCompiler
 import com.harmony.qwen4.office.OfficeDocumentToolset
+import com.harmony.qwen4.office.OfficeFormat
 import com.harmony.qwen4.studio.PictureToCodeEngine
 import com.harmony.qwen4.studio.PictureToCodePath
 import com.harmony.qwen4.studio.PixelRect
@@ -2588,7 +2589,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun stopVoiceNotePreviewPlayback() {
         voiceNotePlaybackJob?.cancel()
         voiceNotePlaybackJob = null
-        clearIncognitoOfficeWorkspace()
         OfflineAudioOrchestrator.stopActivePlayback()
     }
 
@@ -5421,19 +5421,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (activeTurnId.get() != turnId) return@launch
 
                 // Built-in 100% offline pure-Kotlin Office document tools (.docx / .xlsx / .pptx)
+                // Scoped strictly to the current conversation so unrelated chats preserve .q4pc L0 prefix caching!
                 val touchedOfficePaths = LinkedHashSet<String>()
                 val turnOfficeToolset = OfficeDocumentToolset(
                     workspaceDirProvider = { officeWorkspaceDir(isIncognitoTurn) },
                     onFileTouched = { touched -> touchedOfficePaths += touched.file.absolutePath },
                 )
-                val officeWorkspaceHasFiles = withContext(Dispatchers.IO) {
-                    turnOfficeToolset.listWorkspaceFiles().isNotEmpty()
-                }
+                val conversationHasOfficeContext = hasConversationOfficeContext(promptHistory)
                 val exposeOfficeTools = endpoint.mode != EndpointMode.DEMO_REPLAY &&
                     OfficeDocumentToolset.shouldExposeToolsForTurn(
                         userPrompt = latestUserPrompt,
                         attachedOfficeFileNames = latestUserMsg?.attachmentLabels.orEmpty(),
-                        workspaceHasOfficeFiles = officeWorkspaceHasFiles,
+                        workspaceHasOfficeFiles = conversationHasOfficeContext,
                     )
                 val officeSystemPrompt = if (exposeOfficeTools) {
                     withContext(Dispatchers.IO) { turnOfficeToolset.buildQwenToolSystemPrompt() }
@@ -9293,6 +9292,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             "List the most important key points and takeaways from this file."
         const val QUICK_DOC_TRANSLATE_PROMPT =
             "Translate the key content of this file clearly."
+
+        internal fun hasConversationOfficeContext(messages: List<ChatMessage>): Boolean =
+            messages.any { msg ->
+                msg.officeArtifactPaths.isNotEmpty() ||
+                    msg.attachmentLabels.any { OfficeFormat.fromFileName(it) != null }
+            }
 
         internal fun mergeOpenAiToolsJson(vararg arrays: JSONArray?): JSONArray? {
             val merged = JSONArray()

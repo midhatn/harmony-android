@@ -18,6 +18,7 @@ import com.harmony.qwen4.office.XlsxEngine
 import com.harmony.qwen4.office.XlsxSheetInput
 import com.harmony.qwen4.studio.PptxStructuralValidator
 import com.harmony.qwen4.ui.ArabicStrings
+import com.harmony.qwen4.ui.ChatMessage
 import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.HarmonyViewModel
 import org.json.JSONArray
@@ -578,6 +579,8 @@ class OfficeDocumentToolsUnitTest {
             """<tool_call>{"name":"office_edit","arguments":{"file":"plan.docx","op":"batch","operations":[{"op":"append_paragraph","text":"Temp line"},{"op":"set_path","path":"/body/p[99]","text":"Boom"}]}}</tool_call>""",
         )[0]
         val failBatchOut = toolset.execute(failBatchCall)
+        assertTrue("Failed atomic batch MUST set isError=true", failBatchOut.isError)
+        assertEquals("LOCAL_OFFICE_ERROR", failBatchOut.decisionLabel)
         val failJson = JSONObject(failBatchOut.textSummary)
         assertFalse(failJson.getBoolean("ok"))
         assertTrue(failJson.getBoolean("atomic_rolled_back"))
@@ -586,6 +589,14 @@ class OfficeDocumentToolsUnitTest {
             bytesBeforeFailedBatch,
             planFile.readBytes(),
         )
+
+        // 3b. merge_template is rejected inside atomic batch so no orphan output_file can be left behind
+        val orphanMergeBatch = McpToolBridge.parseToolCalls(
+            """<tool_call>{"name":"office_edit","arguments":{"file":"plan.docx","op":"batch","operations":[{"op":"merge_template","output_file":"orphan.docx","variables":{"k":"v"}}]}}</tool_call>""",
+        )[0]
+        val orphanMergeOut = toolset.execute(orphanMergeBatch)
+        assertTrue(orphanMergeOut.isError)
+        assertFalse("Orphan merge output must not be created inside batch", File(ws, "orphan.docx").exists())
 
         // 4. Successful atomic batch (append + search_replace)
         val okBatchCall = McpToolBridge.parseToolCalls(
@@ -621,11 +632,86 @@ class OfficeDocumentToolsUnitTest {
         assertTrue(OfficeDocumentToolset.shouldExposeToolsForTurn("Summarize this", attachedOfficeFileNames = listOf("brief.docx")))
         assertTrue(OfficeDocumentToolset.shouldExposeToolsForTurn("Edit it", workspaceHasOfficeFiles = true))
 
-        // 7. Merge OpenAI tool arrays cleanly
+        // 7. Conversation-scoped Office context prevents global workspace from invalidating .q4pc L0 cache
+        val casualChat = listOf(
+            ChatMessage(role = "user", content = "What is the capital of France?"),
+            ChatMessage(role = "assistant", content = "Paris."),
+        )
+        assertFalse(HarmonyViewModel.hasConversationOfficeContext(casualChat))
+        val officeArtifactChat = casualChat + ChatMessage(role = "assistant", officeArtifactPaths = listOf(planFile.absolutePath))
+        assertTrue(HarmonyViewModel.hasConversationOfficeContext(officeArtifactChat))
+        val attachedDocxChat = listOf(ChatMessage(role = "user", content = "Edit this", attachmentLabels = listOf("report.docx")))
+        assertTrue(HarmonyViewModel.hasConversationOfficeContext(attachedDocxChat))
+
+        // 8. Merge OpenAI tool arrays cleanly
         val extra = JSONArray().put(JSONObject().put("type", "function").put("function", JSONObject().put("name", "mcp__pc__ping")))
         val merged = HarmonyViewModel.mergeOpenAiToolsJson(openAiSchemas, extra)
         assertNotNull(merged)
         assertEquals(7, merged!!.length())
+    }
+
+    @Test
+    fun roundTripPreservesStringAndBoolFormulasMultiHopChainsAndLtrToArabicDocxRunRtl() {
+        // 1. XLSX string-valued formula (t="str"), boolean formula (t="b"), and 4-hop chain (B1->B2->B3->B4->B5)
+        val xlsxFile = File(tempFolder.root, "formula_edge_cases.xlsx")
+        XlsxEngine.create(
+            outFile = xlsxFile,
+            sheets = listOf(
+                XlsxSheetInput(
+                    name = "Calc",
+                    headerBold = false,
+                    rows = listOf(
+                        listOf("Base", 10),
+                        listOf("Hop1", "=B1+5"),
+                        listOf("Hop2", "=B2*2"),
+                        listOf("Hop3", "=B3+10"),
+                        listOf("Hop4", "=B4*3"),
+                    ),
+                ),
+            ),
+        )
+        val readChain = XlsxEngine.readRange(xlsxFile, sheetSelector = "Calc")
+        assertEquals("120", readChain.getJSONArray("rows").getJSONArray(4).getString(1))
+
+        // Inject existing string-result formula (t="str") & boolean-result formula (t="b") into worksheet XML,
+        // then edit an unrelated cell via setCells and verify t="str" and t="b" are preserved (never emitted as numeric!).
+        val entries = OfficePackageSecurity.readZipSafely(xlsxFile)
+        val sheetXml = String(entries.getValue("xl/worksheets/sheet1.xml"), Charsets.UTF_8)
+        val injectedSheetXml = sheetXml.replace(
+            "</sheetData>",
+            "<row r=\"6\"><c r=\"A6\" t=\"str\"><f>IF(B1&gt;5,\"Pass\",\"Fail\")</f><v>Pass</v></c>" +
+                "<c r=\"B6\" t=\"b\"><f>B1&gt;5</f><v>1</v></c></row></sheetData>",
+        )
+        entries["xl/worksheets/sheet1.xml"] = injectedSheetXml.toByteArray(Charsets.UTF_8)
+        OfficePackageSecurity.writeZipAtomically(xlsxFile, entries)
+
+        XlsxEngine.setCells(xlsxFile, sheetSelector = "Calc", cells = mapOf("B1" to 20))
+        val afterEntries = OfficePackageSecurity.readZipSafely(xlsxFile)
+        val afterXml = String(afterEntries.getValue("xl/worksheets/sheet1.xml"), Charsets.UTF_8)
+        assertTrue("String formula cell MUST preserve t=\"str\" on re-save", afterXml.contains("<c r=\"A6\" t=\"str\"><f>"))
+        assertTrue("Boolean formula cell MUST preserve t=\"b\" on re-save", afterXml.contains("<c r=\"B6\" t=\"b\"><f>"))
+        // 4-hop chain also recalculated from B1=20: 20 -> 25 -> 50 -> 60 -> 180!
+        val afterRead = XlsxEngine.readRange(xlsxFile, sheetSelector = "Calc")
+        assertEquals("180", afterRead.getJSONArray("rows").getJSONArray(4).getString(1))
+        assertEquals("Pass", afterRead.getJSONArray("rows").getJSONArray(5).getString(0))
+        assertEquals("TRUE", afterRead.getJSONArray("rows").getJSONArray(5).getString(1))
+        assertTrue(OfficePackageSecurity.validateFile(xlsxFile).ok)
+
+        // 2. DOCX editing an existing styled LTR paragraph (existingRPr != null, bold/italic omitted) to Arabic adds <w:rtl/>
+        val docxFile = File(tempFolder.root, "ltr_to_arabic_edit.docx")
+        DocxEngine.create(
+            outFile = docxFile,
+            paragraphs = listOf(
+                DocxParagraphSpec(text = "Styled English Heading", bold = true, rtl = false),
+            ),
+            rtl = false,
+        )
+        DocxEngine.setByPath(docxFile, "/body/p[1]", "عنوان عربي محدّث")
+        val editedDocXml = String(OfficePackageSecurity.readZipSafely(docxFile).getValue("word/document.xml"), Charsets.UTF_8)
+        assertTrue("Editing existing LTR bold run to Arabic MUST emit <w:bidi/>", editedDocXml.contains("<w:bidi"))
+        assertTrue("Editing existing LTR bold run to Arabic MUST emit <w:rtl/> inside cloned <w:rPr>", editedDocXml.contains("<w:rtl"))
+        assertEquals("عنوان عربي محدّث", DocxEngine.read(docxFile, "/body/p[1]").getString("text"))
+        assertTrue(OfficePackageSecurity.validateFile(docxFile).ok)
     }
 
     @Test

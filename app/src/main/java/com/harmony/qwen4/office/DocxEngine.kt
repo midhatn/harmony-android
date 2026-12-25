@@ -777,6 +777,17 @@ object DocxEngine {
 
         val runEl = doc.createElementNS(W_NS, "w:r")
         if (existingRPr != null) {
+            val clonedRPr = existingRPr as? Element
+            if (clonedRPr != null && effectiveRtl) {
+                if (firstDirectChild(clonedRPr, W_NS, "rtl") == null) {
+                    clonedRPr.appendChild(doc.createElementNS(W_NS, "w:rtl"))
+                }
+                if (firstDirectChild(clonedRPr, W_NS, "lang") == null) {
+                    val lang = doc.createElementNS(W_NS, "w:lang")
+                    lang.setAttributeNS(W_NS, "w:bidi", "ar-SA")
+                    clonedRPr.appendChild(lang)
+                }
+            }
             runEl.appendChild(existingRPr)
         } else if (bold == true || italic == true || effectiveRtl) {
             val rPr = doc.createElementNS(W_NS, "w:rPr")

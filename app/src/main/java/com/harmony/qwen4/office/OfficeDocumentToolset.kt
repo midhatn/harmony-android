@@ -210,6 +210,7 @@ class OfficeDocumentToolset(
                 TOOL_SEARCH_REPLACE -> execSearchReplace(args)
                 else -> throw IllegalArgumentException("Unknown Office tool '${call.rawName}'")
             }
+            val ok = resultJson.optBoolean("ok", true)
             McpToolExecutionOutcome(
                 callId = call.id,
                 serverId = LOCAL_OFFICE_SERVER_ID,
@@ -217,8 +218,8 @@ class OfficeDocumentToolset(
                 serverHandle = McpServerStore.LOCAL_PHONE_HANDLE,
                 toolName = toolName,
                 allowed = true,
-                decisionLabel = "AUTO_ALLOW_LOCAL_OFFICE",
-                isError = false,
+                decisionLabel = if (ok) "AUTO_ALLOW_LOCAL_OFFICE" else "LOCAL_OFFICE_ERROR",
+                isError = !ok,
                 textSummary = resultJson.toString(),
                 durationMs = (clockMs() - startedMs).coerceAtLeast(0L),
             )
@@ -451,6 +452,11 @@ class OfficeDocumentToolset(
             }
             val subOp = item.optString("op", item.optString("command", "")).trim().lowercase(Locale.ROOT)
             try {
+                if (subOp == "merge_template") {
+                    throw IllegalArgumentException(
+                        "merge_template cannot run inside atomic batch (writes a separate output_file); invoke office_edit op='merge_template' directly",
+                    )
+                }
                 val stepRes = if (subOp == "search_replace") {
                     execSearchReplaceOnFile(file, fmt, item)
                 } else {
