@@ -34,8 +34,15 @@ if ([string]::IsNullOrWhiteSpace($env:JAVA_HOME) -or -not (Test-Path (Join-Path 
 $env:PATH = (Join-Path $env:JAVA_HOME "bin") + ";" + $env:PATH
 Write-Host "[build_apk] JAVA_HOME=$env:JAVA_HOME"
 
-# 2. Verify Android SDK
+# 2. Verify Android SDK (auto-detect standard Windows Android Studio SDK when env vars are unset)
 $sdkDir = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { "" }
+if ([string]::IsNullOrWhiteSpace($sdkDir) -or -not (Test-Path $sdkDir)) {
+    $defaultSdk = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk" } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($defaultSdk) -and (Test-Path $defaultSdk)) {
+        $sdkDir = $defaultSdk
+        Write-Host "[build_apk] Auto-detected Android SDK at $sdkDir"
+    }
+}
 if ([string]::IsNullOrWhiteSpace($sdkDir) -or -not (Test-Path $sdkDir)) {
     throw "ANDROID_HOME / ANDROID_SDK_ROOT is not set to a valid Android SDK directory."
 }

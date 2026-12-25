@@ -55,6 +55,10 @@ data class XlsxCellRange(
 object XlsxEngine {
 
     const val SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    const val MAX_EXCEL_ROW: Int = 1_048_576
+    const val MAX_EXCEL_COL: Int = 16_383 // Column XFD (0-based)
+    const val MAX_READ_RANGE_COLS: Int = 128
+    const val MAX_READ_RANGE_CELLS: Int = 50_000
     private const val CT_SS_PREFIX = "application/vnd.openxmlformats-officedocument.spreadsheetml."
     private const val XML_NS = "http://www.w3.org/XML/1998/namespace"
 
@@ -87,11 +91,12 @@ object XlsxEngine {
         return sb.reverse().toString()
     }
 
-    /** Parses an A1 cell reference into `(row1Based, col0Based)`. */
+    /** Parses an A1 cell reference into `(row1Based, col0Based)`, enforcing strict Excel limits (`1..1,048,576`, `A..XFD`). */
     fun parseCellRef(rawRef: String): Pair<Int, Int>? {
         val m = CELL_REF_RE.matchEntire(rawRef.trim()) ?: return null
         val col = columnLettersToIndex(m.groupValues[1])
-        val row = m.groupValues[2].toIntOrNull()?.takeIf { it >= 1 } ?: return null
+        if (col !in 0..MAX_EXCEL_COL) return null
+        val row = m.groupValues[2].toIntOrNull()?.takeIf { it in 1..MAX_EXCEL_ROW } ?: return null
         return row to col
     }
 
@@ -327,6 +332,7 @@ object XlsxEngine {
         sheetSelector: String? = null,
         rangeA1: String? = null,
         maxRows: Int = 200,
+        maxCols: Int = MAX_READ_RANGE_COLS,
     ): JSONObject {
         val entries = OfficePackageSecurity.readZipSafely(file)
         val sharedStrings = readSharedStrings(entries)
@@ -345,10 +351,18 @@ object XlsxEngine {
         val maxRowInSheet = parsed.grid.keys.maxOrNull() ?: 0
         val maxColInSheet = parsed.grid.values.flatMap { it.keys }.maxOrNull() ?: -1
 
+        val safeMaxRows = maxRows.coerceIn(1, 500)
+        val safeMaxCols = maxCols.coerceIn(1, MAX_READ_RANGE_COLS)
         val startRow = parsedRange?.startRow ?: (parsed.grid.keys.minOrNull() ?: 1)
-        val endRow = minOf(parsedRange?.endRow ?: maxRowInSheet, startRow + maxRows.coerceIn(1, 500) - 1)
         val startCol = parsedRange?.startCol ?: 0
-        val endCol = parsedRange?.endCol ?: maxColInSheet.coerceAtLeast(startCol)
+        val rawEndCol = parsedRange?.endCol ?: maxColInSheet.coerceAtLeast(startCol)
+        val endCol = minOf(rawEndCol, startCol + safeMaxCols - 1)
+        val colSpan = (endCol - startCol + 1).coerceAtLeast(1)
+        val maxRowsByCellBudget = (MAX_READ_RANGE_CELLS / colSpan).coerceAtLeast(1)
+        val effectiveMaxRows = minOf(safeMaxRows, maxRowsByCellBudget)
+        val rawEndRow = parsedRange?.endRow ?: maxRowInSheet
+        val endRow = minOf(rawEndRow, startRow + effectiveMaxRows - 1)
+        val truncated = (rawEndCol > endCol) || (rawEndRow > endRow)
 
         val rowsMatrix = ArrayList<List<String>>()
         val cellsArr = JSONArray()
@@ -386,6 +400,8 @@ object XlsxEngine {
             put("path", "/${targetSheet.name}/$effectiveDim")
             put("dimension", computeDimension(parsed.grid))
             put("row_count", rowsMatrix.size)
+            put("col_count", if (rowsMatrix.isEmpty()) 0 else colSpan)
+            if (truncated) put("truncated", true)
             put("rows", rowsJson)
             put("cells", cellsArr)
             put("csv", csv)
@@ -728,10 +744,9 @@ object XlsxEngine {
             for (arg in args) {
                 val range = parseRangeOnly(arg)
                 if (range != null) {
-                    for (r in range.startRow..range.endRow) {
-                        val rowMap = grid[r] ?: continue
-                        for (c in range.startCol..range.endCol) {
-                            val cell = rowMap[c] ?: continue
+                    // Sparse TreeMap.subMap iteration evaluates 17B-cell ranges (e.g. B1:XFD1048576) in O(populated_cells)
+                    for ((_, rowMap) in grid.subMap(range.startRow, true, range.endRow, true)) {
+                        for ((_, cell) in rowMap.subMap(range.startCol, true, range.endCol, true)) {
                             if (cell.value.isNotEmpty()) nonEmptyCount++
                             cell.value.toDoubleOrNull()?.let { numbers += it }
                         }

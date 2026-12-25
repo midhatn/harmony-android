@@ -429,6 +429,7 @@ object PptxEngine {
         var slideModified = false
         val slideDoc = OfficePackageSecurity.parseXmlDomSafe(target.bytes)
         val textShapes = collectTextShapeElements(slideDoc)
+        val fallbackTxShapes by lazy { collectAllTxBodyShapeElements(slideDoc) }
 
         if (shapeIndex != null && text != null) {
             val spEl = textShapes.getOrNull(shapeIndex - 1)
@@ -438,7 +439,7 @@ object PptxEngine {
             slideModified = true
         } else {
             if (title != null) {
-                val titleShape = textShapes.firstOrNull()
+                val titleShape = textShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
                     ?: throw IllegalArgumentException("Slide $slideNumber has no editable text shapes")
                 replaceShapeParagraphs(slideDoc, titleShape, listOf(title), isBullet = false, rtl = rtl)
                 slideModified = true
@@ -470,7 +471,7 @@ object PptxEngine {
                 slideModified = true
             }
             if (text != null && title == null && bullets == null) {
-                val bodyOrFirst = textShapes.getOrNull(1) ?: textShapes.firstOrNull()
+                val bodyOrFirst = textShapes.getOrNull(1) ?: textShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
                     ?: throw IllegalArgumentException("Slide $slideNumber has no editable text shapes")
                 replaceShapeParagraphs(slideDoc, bodyOrFirst, text.split('\n'), isBullet = false, rtl = rtl)
                 slideModified = true
@@ -568,12 +569,12 @@ object PptxEngine {
 
         entries[presEntry.key] = OfficePackageSecurity.serializeXmlDom(presDoc)
         entries[presRelsEntry.key] = OfficePackageSecurity.serializeXmlDom(presRelsDoc)
-        entries.remove(target.partPath)
-        entries.remove(relsPathForPart(target.partPath))
+        removeEntryIgnoreCase(entries, target.partPath)
+        removeEntryIgnoreCase(entries, relsPathForPart(target.partPath))
         removeContentTypeOverride(entries, "/${target.partPath}")
         if (target.notesPartPath != null) {
-            entries.remove(target.notesPartPath)
-            entries.remove(relsPathForPart(target.notesPartPath))
+            removeEntryIgnoreCase(entries, target.notesPartPath)
+            removeEntryIgnoreCase(entries, relsPathForPart(target.notesPartPath))
             removeContentTypeOverride(entries, "/${target.notesPartPath}")
         }
 
@@ -921,7 +922,27 @@ object PptxEngine {
         return out
     }
 
+    /**
+     * Collects text-bearing `<p:sp>` elements strictly aligned 1-to-1 with [extractSlideShapes]
+     * (skipping empty `<p:txBody>` shapes so `updateSlide(shapeIndex = ...)` targets the exact
+     * shape reported by `readSlide` / `inspect`).
+     */
     private fun collectTextShapeElements(doc: Document): List<Element> {
+        val out = ArrayList<Element>()
+        val spNodes = doc.getElementsByTagNameNS(P_NS, "sp")
+        for (i in 0 until spNodes.length) {
+            val sp = spNodes.item(i) as? Element ?: continue
+            val txBody = firstDirectChild(sp, P_NS, "txBody") ?: continue
+            val hasText = directChildElements(txBody, A_NS, "p")
+                .any { extractDrawingParagraphText(it).isNotEmpty() }
+            if (hasText) {
+                out += sp
+            }
+        }
+        return out
+    }
+
+    private fun collectAllTxBodyShapeElements(doc: Document): List<Element> {
         val out = ArrayList<Element>()
         val spNodes = doc.getElementsByTagNameNS(P_NS, "sp")
         for (i in 0 until spNodes.length) {
@@ -931,6 +952,13 @@ object PptxEngine {
             }
         }
         return out
+    }
+
+    private fun removeEntryIgnoreCase(entries: MutableMap<String, ByteArray>, path: String) {
+        val keys = entries.keys.filter { it.equals(path, ignoreCase = true) }
+        for (k in keys) {
+            entries.remove(k)
+        }
     }
 
     private fun extractNotesText(notesBytes: ByteArray): String {

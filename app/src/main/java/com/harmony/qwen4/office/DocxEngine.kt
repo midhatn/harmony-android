@@ -681,12 +681,27 @@ object DocxEngine {
         var matched = 0
         val affected = LinkedHashSet<String>()
         for ((pPath, pEl) in targetPairs) {
-            val fullText = extractParagraphText(pEl)
-            val count = countOccurrences(fullText, find, ignoreCase = !caseSensitive)
-            if (count > 0) {
-                matched += count
-                val updated = fullText.replace(find, replace, ignoreCase = !caseSensitive)
+            var paraMatched = 0
+            // 1. Replace text across direct <w:r> children while preserving <w:hyperlink>, bookmarks, and embedded media
+            val directRunText = extractDirectRunsText(pEl)
+            val directCount = countOccurrences(directRunText, find, ignoreCase = !caseSensitive)
+            if (directCount > 0) {
+                paraMatched += directCount
+                val updated = directRunText.replace(find, replace, ignoreCase = !caseSensitive)
                 replaceParagraphTextPreservingStyle(doc, pEl, updated)
+            }
+            // 2. Replace text inside each <w:hyperlink> child in place without stripping the hyperlink wrapper
+            for (hlEl in directChildElements(pEl, W_NS, "hyperlink")) {
+                val hlText = extractDirectRunsText(hlEl)
+                val hlCount = countOccurrences(hlText, find, ignoreCase = !caseSensitive)
+                if (hlCount > 0) {
+                    paraMatched += hlCount
+                    val updatedHl = hlText.replace(find, replace, ignoreCase = !caseSensitive)
+                    replaceParagraphTextPreservingStyle(doc, hlEl, updatedHl)
+                }
+            }
+            if (paraMatched > 0) {
+                matched += paraMatched
                 affected += pPath
             }
         }
@@ -706,27 +721,84 @@ object DocxEngine {
         return count
     }
 
-    private fun replaceParagraphTextPreservingStyle(doc: Document, pEl: Element, newText: String) {
-        val existingRPr = directChildElements(pEl, W_NS, "r")
-            .firstOrNull()
-            ?.let { firstDirectChild(it, W_NS, "rPr")?.cloneNode(true) }
-
-        val toRemove = mutableListOf<Node>()
-        var child = pEl.firstChild
-        while (child != null) {
-            if (child is Element && !(child.namespaceURI == W_NS && child.localName == "pPr")) {
-                toRemove += child
+    private fun extractDirectRunsText(container: Element): String {
+        val sb = StringBuilder()
+        for (runEl in directChildElements(container, W_NS, "r")) {
+            var c = runEl.firstChild
+            while (c != null) {
+                if (c is Element && c.namespaceURI == W_NS) {
+                    when (c.localName) {
+                        "t" -> sb.append(c.textContent.orEmpty())
+                        "tab" -> sb.append('\t')
+                        "br", "cr" -> sb.append('\n')
+                    }
+                }
+                c = c.nextSibling
             }
-            child = child.nextSibling
         }
-        for (n in toRemove) pEl.removeChild(n)
+        return sb.toString()
+    }
+
+    private fun hasPreservedNonTextRunChild(runEl: Element): Boolean {
+        var c = runEl.firstChild
+        while (c != null) {
+            if (c is Element) {
+                val isTextualOrRpr = c.namespaceURI == W_NS &&
+                    c.localName in setOf("rPr", "t", "tab", "br", "cr")
+                if (!isTextualOrRpr) return true
+            }
+            c = c.nextSibling
+        }
+        return false
+    }
+
+    private fun replaceParagraphTextPreservingStyle(doc: Document, pEl: Element, newText: String) {
+        val directRuns = directChildElements(pEl, W_NS, "r")
+        val existingRPr = directRuns
+            .firstOrNull { !hasPreservedNonTextRunChild(it) }
+            ?.let { firstDirectChild(it, W_NS, "rPr")?.cloneNode(true) }
+            ?: directRuns.firstOrNull()?.let { firstDirectChild(it, W_NS, "rPr")?.cloneNode(true) }
+
+        // Preserve non-run children (<w:pPr>, <w:bookmarkStart>/<w:bookmarkEnd>, <w:hyperlink>, etc.)
+        // AND preserve any <w:r> containing embedded media (<w:drawing>, <w:pict>, <w:object>, fields) in place!
+        var insertAnchor: Node? = null
+        val toRemove = mutableListOf<Element>()
+        for (runEl in directRuns) {
+            if (hasPreservedNonTextRunChild(runEl)) {
+                // Keep embedded media/field run intact; remove only text children inside it so text isn't duplicated
+                val textChildren = mutableListOf<Node>()
+                var rc = runEl.firstChild
+                while (rc != null) {
+                    if (rc is Element && rc.namespaceURI == W_NS && rc.localName in setOf("t", "tab", "br", "cr")) {
+                        textChildren += rc
+                    }
+                    rc = rc.nextSibling
+                }
+                if (textChildren.isNotEmpty() && insertAnchor == null) {
+                    insertAnchor = runEl
+                }
+                for (tc in textChildren) runEl.removeChild(tc)
+            } else {
+                if (insertAnchor == null) {
+                    insertAnchor = runEl
+                }
+                toRemove += runEl
+            }
+        }
 
         val runEl = doc.createElementNS(W_NS, "w:r")
         if (existingRPr != null) {
             runEl.appendChild(existingRPr)
         }
         appendLinesToRun(doc, runEl, newText)
-        pEl.appendChild(runEl)
+        if (insertAnchor != null && insertAnchor.parentNode === pEl) {
+            pEl.insertBefore(runEl, insertAnchor)
+        } else {
+            pEl.appendChild(runEl)
+        }
+        for (n in toRemove) {
+            if (n.parentNode === pEl) pEl.removeChild(n)
+        }
     }
 
     private fun replaceParagraphContent(

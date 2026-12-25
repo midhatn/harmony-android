@@ -30,6 +30,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.text.Normalizer
+import java.util.Locale
 import java.util.UUID
 
 enum class DocumentKind(val label: String) {
@@ -137,6 +138,7 @@ object DocumentReader {
         uri: Uri,
         mimeHint: String = "",
         onOcrProgress: ((WaraqaPageProgress) -> Unit)? = null,
+        isArabic: Boolean = false,
     ): Result<AttachedDocument> = withContext(Dispatchers.IO) {
         try {
             val cr = context.contentResolver
@@ -145,18 +147,24 @@ object DocumentReader {
             val kind = detectDocumentKind(displayName, resolvedMime)
 
             val doc = when (kind) {
-                DocumentKind.PDF -> readPdfFromUri(context, uri, displayName, onOcrProgress)
-                DocumentKind.DOCX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.DOCX)
-                DocumentKind.XLSX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.XLSX)
-                DocumentKind.PPTX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.PPTX)
-                DocumentKind.ODT -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.ODT)
-                DocumentKind.EPUB -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.EPUB)
+                DocumentKind.PDF -> readPdfFromUri(context, uri, displayName, onOcrProgress, isArabic = isArabic)
+                DocumentKind.DOCX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.DOCX, isArabic = isArabic)
+                DocumentKind.XLSX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.XLSX, isArabic = isArabic)
+                DocumentKind.PPTX -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.PPTX, isArabic = isArabic)
+                DocumentKind.ODT -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.ODT, isArabic = isArabic)
+                DocumentKind.EPUB -> readOfficeFromUri(context, uri, displayName, kind, OfficeDocumentExtractor.Format.EPUB, isArabic = isArabic)
                 else -> {
                     val raw = cr.openInputStream(uri)?.use { readBoundedBytes(it, MAX_TEXT_BYTES + 1) }
                         ?: return@withContext Result.failure(IllegalStateException("Unable to open file"))
                     val truncated = raw.size > MAX_TEXT_BYTES
                     val slice = if (truncated) raw.copyOf(MAX_TEXT_BYTES) else raw
-                    parseTextBytes(displayName = displayName, bytes = slice, kind = kind, truncated = truncated)
+                    parseTextBytes(
+                        displayName = displayName,
+                        bytes = slice,
+                        kind = kind,
+                        truncated = truncated,
+                        isArabic = isArabic,
+                    )
                 }
             }
             Result.success(doc)
@@ -191,6 +199,7 @@ object DocumentReader {
         bytes: ByteArray,
         kind: DocumentKind = detectDocumentKind(displayName),
         truncated: Boolean = false,
+        isArabic: Boolean = false,
     ): AttachedDocument {
         if (bytes.isEmpty()) {
             throw IllegalArgumentException("File \"$displayName\" is empty")
@@ -209,7 +218,17 @@ object DocumentReader {
                 val delimiter = if (ext == "tsv") '\t' else ','
                 val (tableMd, rowCount) = csvToMarkdownTable(decoded, delimiter = delimiter, maxRows = MAX_CSV_ROWS)
                 sectionCount = rowCount
-                badgeOverride = "CSV · $rowCount ${if (rowCount == 1) "row" else "rows"}"
+                badgeOverride = if (isArabic) {
+                    val unit = when {
+                        rowCount == 1 -> "صف واحد"
+                        rowCount == 2 -> "صفان"
+                        rowCount in 3..10 -> "\u2066$rowCount\u2069 صفوف"
+                        else -> "\u2066$rowCount\u2069 صف"
+                    }
+                    "\u2066CSV\u2069 · $unit"
+                } else {
+                    "CSV · $rowCount ${if (rowCount == 1) "row" else "rows"}"
+                }
                 tableMd
             }
             DocumentKind.CODE -> {
@@ -225,7 +244,7 @@ object DocumentReader {
         }
         val words = countWords(formatted)
         val tokens = ContextMeter.estimateTokens(formatted)
-        val badge = badgeOverride ?: buildBadgeText(kind.label, wordCount = words)
+        val badge = badgeOverride ?: buildBadgeText(kind.label, wordCount = words, isArabic = isArabic)
         return AttachedDocument(
             displayName = displayName,
             kind = kind,
@@ -384,10 +403,20 @@ object DocumentReader {
         return count
     }
 
-    fun formatWordCount(words: Int): String = when {
-        words >= 1000 -> String.format("%.1fK words", words / 1000.0)
-        words == 1 -> "1 word"
-        else -> "$words words"
+    fun formatWordCount(words: Int, isArabic: Boolean = false): String = if (isArabic) {
+        when {
+            words >= 1000 -> "\u2066${String.format(Locale.US, "%.1fK", words / 1000.0)}\u2069 كلمة"
+            words == 1 -> "كلمة واحدة"
+            words == 2 -> "كلمتان"
+            words in 3..10 -> "\u2066$words\u2069 كلمات"
+            else -> "\u2066$words\u2069 كلمة"
+        }
+    } else {
+        when {
+            words >= 1000 -> String.format(Locale.US, "%.1fK words", words / 1000.0)
+            words == 1 -> "1 word"
+            else -> "$words words"
+        }
     }
 
     fun buildBadgeText(
@@ -397,16 +426,53 @@ object DocumentReader {
         wordCount: Int = 0,
         sectionCount: Int = 0,
         sectionUnit: String = "",
-    ): String = when {
-        formatLabel == "PDF" && scannedCount > 0 && wordCount < 40 ->
-            "PDF · $scannedCount scanned ${if (scannedCount == 1) "page" else "pages"} (Vision)"
-        formatLabel == "PDF" && pageCount > 0 && scannedCount > 0 ->
-            "PDF · $pageCount ${if (pageCount == 1) "page" else "pages"} ($scannedCount Vision)"
-        formatLabel == "PDF" && pageCount > 0 ->
-            "PDF · $pageCount ${if (pageCount == 1) "page" else "pages"}"
-        sectionUnit in setOf("slide", "slides", "sheet", "sheets", "chapter", "chapters") && sectionCount > 0 ->
-            "$formatLabel · $sectionCount $sectionUnit"
-        else -> "$formatLabel · ${formatWordCount(wordCount)}"
+        isArabic: Boolean = false,
+    ): String {
+        if (!isArabic) {
+            return when {
+                formatLabel == "PDF" && scannedCount > 0 && wordCount < 40 ->
+                    "PDF · $scannedCount scanned ${if (scannedCount == 1) "page" else "pages"} (Vision)"
+                formatLabel == "PDF" && pageCount > 0 && scannedCount > 0 ->
+                    "PDF · $pageCount ${if (pageCount == 1) "page" else "pages"} ($scannedCount Vision)"
+                formatLabel == "PDF" && pageCount > 0 ->
+                    "PDF · $pageCount ${if (pageCount == 1) "page" else "pages"}"
+                sectionUnit in setOf("slide", "slides", "sheet", "sheets", "chapter", "chapters") && sectionCount > 0 ->
+                    "$formatLabel · $sectionCount $sectionUnit"
+                else -> "$formatLabel · ${formatWordCount(wordCount, isArabic = false)}"
+            }
+        }
+        val localizedFormat = when (formatLabel) {
+            "Text" -> "نص"
+            "Code" -> "كود"
+            else -> "\u2066$formatLabel\u2069"
+        }
+        fun arPages(n: Int): String = when {
+            n == 1 -> "صفحة واحدة"
+            n == 2 -> "صفحتان"
+            n in 3..10 -> "\u2066$n\u2069 صفحات"
+            else -> "\u2066$n\u2069 صفحة"
+        }
+        return when {
+            formatLabel == "PDF" && scannedCount > 0 && wordCount < 40 ->
+                "$localizedFormat · ${arPages(scannedCount)} ممسوحة (رؤية)"
+            formatLabel == "PDF" && pageCount > 0 && scannedCount > 0 ->
+                "$localizedFormat · ${arPages(pageCount)} (\u2066$scannedCount\u2069 رؤية)"
+            formatLabel == "PDF" && pageCount > 0 ->
+                "$localizedFormat · ${arPages(pageCount)}"
+            sectionUnit in setOf("slide", "slides") && sectionCount > 0 -> {
+                val u = if (sectionCount == 1) "شريحة واحدة" else if (sectionCount == 2) "شريحتان" else if (sectionCount in 3..10) "\u2066$sectionCount\u2069 شرائح" else "\u2066$sectionCount\u2069 شريحة"
+                "$localizedFormat · $u"
+            }
+            sectionUnit in setOf("sheet", "sheets") && sectionCount > 0 -> {
+                val u = if (sectionCount == 1) "ورقة واحدة" else if (sectionCount == 2) "ورقتان" else if (sectionCount in 3..10) "\u2066$sectionCount\u2069 أوراق" else "\u2066$sectionCount\u2069 ورقة"
+                "$localizedFormat · $u"
+            }
+            sectionUnit in setOf("chapter", "chapters") && sectionCount > 0 -> {
+                val u = if (sectionCount == 1) "فصل واحد" else if (sectionCount == 2) "فصلان" else if (sectionCount in 3..10) "\u2066$sectionCount\u2069 فصول" else "\u2066$sectionCount\u2069 فصل"
+                "$localizedFormat · $u"
+            }
+            else -> "$localizedFormat · ${formatWordCount(wordCount, isArabic = true)}"
+        }
     }
 
     private fun readOfficeFromUri(
@@ -415,6 +481,7 @@ object DocumentReader {
         displayName: String,
         kind: DocumentKind,
         format: OfficeDocumentExtractor.Format,
+        isArabic: Boolean = false,
     ): AttachedDocument {
         val result = context.contentResolver.openInputStream(uri)?.use { stream ->
             OfficeDocumentExtractor.extract(stream, format)
@@ -430,6 +497,7 @@ object DocumentReader {
             wordCount = words,
             sectionCount = result.sectionCount,
             sectionUnit = result.sectionUnit,
+            isArabic = isArabic,
         )
         return AttachedDocument(
             displayName = displayName,
@@ -461,6 +529,7 @@ object DocumentReader {
         scannedCount: Int,
         scannedImages: List<MediaAttachment>,
         runOfflineWaraqaOcr: (() -> WaraqaDocumentResult?)? = null,
+        isArabic: Boolean = false,
     ): AttachedDocument {
         val safeTotalPages = totalPages.coerceAtLeast(1)
         val shouldTryWaraqa = WaraqaOcrSessionManager.shouldTriggerScannedPdfOcr(
@@ -508,6 +577,7 @@ object DocumentReader {
             pageCount = safeTotalPages,
             scannedCount = scannedImages.size.takeIf { scannedCount > 0 } ?: 0,
             wordCount = words,
+            isArabic = isArabic,
         )
         val warning = when {
             scannedCount > MAX_SCANNED_VISION_PAGES ->
@@ -535,6 +605,7 @@ object DocumentReader {
         uri: Uri,
         displayName: String,
         onOcrProgress: ((WaraqaPageProgress) -> Unit)? = null,
+        isArabic: Boolean = false,
     ): AttachedDocument {
         val tmpDir = File(context.cacheDir, DOC_TMP_DIR).apply { mkdirs() }
         pruneStaleTmpFiles(tmpDir)
@@ -564,7 +635,7 @@ object DocumentReader {
 
             val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
             pfd.use { fd ->
-                return extractPdfFromPfd(context, fd, displayName, onOcrProgress)
+                return extractPdfFromPfd(context, fd, displayName, onOcrProgress, isArabic = isArabic)
             }
         } catch (se: SecurityException) {
             throw IllegalStateException("Unable to access PDF (permission denied): ${se.message ?: "SecurityException"}")
@@ -579,6 +650,7 @@ object DocumentReader {
         pfd: ParcelFileDescriptor,
         displayName: String,
         onOcrProgress: ((WaraqaPageProgress) -> Unit)? = null,
+        isArabic: Boolean = false,
     ): AttachedDocument {
         val pageBlocks = ArrayList<String>()
         val scannedImages = ArrayList<MediaAttachment>()
@@ -717,6 +789,7 @@ object DocumentReader {
             scannedCount = scannedCount,
             scannedImages = scannedImages,
             runOfflineWaraqaOcr = { waraqaResult },
+            isArabic = isArabic,
         )
     }
 

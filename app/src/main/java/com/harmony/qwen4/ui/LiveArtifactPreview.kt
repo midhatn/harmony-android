@@ -767,10 +767,9 @@ object ArtifactExtractor {
                 i++
                 continue
             }
-            // Skip HTML comments <!-- ... --> (unclosed comment runs to EOF per HTML5 spec)
+            // Skip HTML5 comments including abrupt-closing (<!-->, <!--->) and bang-closing (--!>) per WHATWG §13.2.5.42–48
             if (i + 3 < len && doc[i + 1] == '!' && doc[i + 2] == '-' && doc[i + 3] == '-') {
-                val closeIdx = doc.indexOf("-->", i + 4)
-                i = if (closeIdx >= 0) closeIdx + 3 else len
+                i = LiveCanvasSandboxPolicy.findHtmlCommentEnd(doc, i)
                 continue
             }
             // Match <!DOCTYPE ...> outside comments

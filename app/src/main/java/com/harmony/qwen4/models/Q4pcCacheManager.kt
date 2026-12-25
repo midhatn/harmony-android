@@ -138,6 +138,15 @@ object Q4pcCacheManager {
                 maxMb = 0,
             )
         }
+        // Check default-ON 4 GiB free floor BEFORE 3 GiB shrink tier so the budget stays strictly monotonic!
+        if (requireDefaultOnFreeFloor && availableBytes < MIN_FREE_DEFAULT_ON_BYTES) {
+            return CacheBudgetDecision(
+                effectiveEnabled = false,
+                pauseDiskWrites = true,
+                maxBytes = 0L,
+                maxMb = 0,
+            )
+        }
         if (availableBytes < BACKPRESSURE_SHRINK_FREE_BYTES) {
             val shrunkMb = minOf(baseMb, BACKPRESSURE_SHRUNK_CAP_MB)
             return CacheBudgetDecision(
@@ -145,14 +154,6 @@ object Q4pcCacheManager {
                 pauseDiskWrites = false,
                 maxBytes = shrunkMb.toLong() * MIB,
                 maxMb = shrunkMb,
-            )
-        }
-        if (requireDefaultOnFreeFloor && availableBytes < MIN_FREE_DEFAULT_ON_BYTES) {
-            return CacheBudgetDecision(
-                effectiveEnabled = false,
-                pauseDiskWrites = true,
-                maxBytes = 0L,
-                maxMb = 0,
             )
         }
         return CacheBudgetDecision(
@@ -325,17 +326,15 @@ object Q4pcCacheManager {
                 continue
             }
 
-            // Trunk fingerprint mismatch purge (V4 -> V5-A upgrade auto-reclaim)
-            if (enforceFp) {
-                val fileFp = readModelFpSha256Hex(f)
-                if (fileFp != null && fileFp != activeFpNorm) {
-                    val sz = f.length()
-                    if (f.delete()) {
-                        deletedFpMismatch++
-                        bytesFreed += sz
-                    }
-                    continue
+            // Trunk fingerprint mismatch & corrupt/truncated header purge (V4 -> V5-A upgrade auto-reclaim)
+            val fileFp = readModelFpSha256Hex(f)
+            if (fileFp == null || (enforceFp && fileFp != activeFpNorm)) {
+                val sz = f.length()
+                if (f.delete()) {
+                    deletedFpMismatch++
+                    bytesFreed += sz
                 }
+                continue
             }
 
             survivors += f
