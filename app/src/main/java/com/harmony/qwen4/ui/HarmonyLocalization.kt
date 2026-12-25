@@ -2209,6 +2209,7 @@ val AppStrings.userNotesScrubbedToast: String get() = if (isArabic) {
 } else {
     "Note permanently scrubbed from disk"
 }
+val AppStrings.userNotesRetryBtn: String get() = if (isArabic) "إعادة المحاولة" else "Retry"
 val AppStrings.userNotesOpenBtn: String get() = if (isArabic) "إدارة الملاحظات الشخصية" else "Manage Personal Notes"
 
 // V8 Developer Options Controls (Supertonic-3 Steps, Reflex Fastpath, Auto-Effort, Noise Gate, Notes DB)

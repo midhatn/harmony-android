@@ -42,7 +42,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +74,8 @@ fun UserNotesSheet(
     searchQuery: String,
     fromEngine: Boolean,
     isLoading: Boolean,
+    errorMessage: String = "",
+    onDismissError: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onAddNote: (subject: String, body: String, tags: String) -> Unit,
@@ -87,10 +88,6 @@ fun UserNotesSheet(
     var showAddDialog by remember { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<UserNoteEntry?>(null) }
     var erasingNote by remember { mutableStateOf<UserNoteEntry?>(null) }
-
-    LaunchedEffect(Unit) {
-        onRefresh()
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -194,6 +191,41 @@ fun UserNotesSheet(
 
             if (isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            if (errorMessage.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onRefresh) {
+                            Text(strings.userNotesRetryBtn)
+                        }
+                        IconButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = strings.closeLabel,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             if (notes.isEmpty() && !isLoading) {

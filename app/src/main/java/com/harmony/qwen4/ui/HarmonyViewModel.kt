@@ -247,6 +247,7 @@ import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import com.harmony.qwen4.ocr.OkHttpQuranTajweedClient
 import com.harmony.qwen4.ocr.QuranMushafPipeline
+import com.harmony.qwen4.ocr.QuranTajweedEndpointClient
 import com.harmony.qwen4.ocr.WaraqaNativeBridge
 import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
 import com.harmony.qwen4.ocr.WaraqaPageResult
@@ -276,6 +277,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -590,6 +593,7 @@ data class HarmonyUiState(
     val userNotesSearchQuery: String = "",
     val userNotesFromEngine: Boolean = false,
     val userNotesLoading: Boolean = false,
+    val userNotesError: String = "",
     val showUserNotesSheet: Boolean = false,
 ) {
     /**
@@ -758,7 +762,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ).apply {
         setSpeechRate(prefs.ttsSpeechRate)
     }
-    private val offlineAudioOrchestrator = OfflineAudioOrchestrator.createDefault(appContext)
+    private val offlineAudioOrchestrator = OfflineAudioOrchestrator.createDefault(appContext).apply {
+        setSupertonic3Steps(prefs.supertonic3Steps)
+    }
     private val localLscSearch = LocalLscFusedSearch(File(appContext.noBackupFilesDir, "harmony_lsc.log"))
     private val fullDuplexDriver = AndroidFullDuplexAudioDriver(appContext)
     @Volatile
@@ -779,7 +785,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
         playbackSink = fullDuplexDriver,
         audioHandleLease = offlineAudioOrchestrator,
-        smartTurnHandleProvider = { offlineAudioOrchestrator.getOrLoadSmartTurnHandle() },
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
                 completeActiveFullDuplexTtsLease()
@@ -848,6 +853,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         ),
     )
     private val quranTajweedClient = OkHttpQuranTajweedClient()
+    private val userNotesMutex = Mutex()
     private var userNotesSearchJob: Job? = null
     private val crossDeviceWorkflowEngine = CrossDeviceWorkflowEngine(parallelOrchestrator)
     private var neuralTtsJob: Job? = null
@@ -1620,6 +1626,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 speed = _ui.value.ttsSpeechRate,
                                 isArabicUi = _ui.value.appLanguage == AppLanguage.ARABIC,
                                 voicePreset = preset,
+                                supertonic3StepsOverride = _ui.value.supertonic3Steps,
                                 onFallbackToSystemTts = { cleaned ->
                                     ttsController.speak("appfn_voice_brief", cleaned)
                                 },
@@ -2689,6 +2696,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setSupertonic3Steps(steps: Int) {
         val clamped = HarmonyPreferences.clampSupertonic3Steps(steps)
         prefs.supertonic3Steps = clamped
+        offlineAudioOrchestrator.setSupertonic3Steps(clamped)
         fullDuplexSession.setSupertonic3StepMode(Supertonic3StepMode.fromSteps(clamped))
         _ui.update { it.copy(supertonic3Steps = clamped) }
     }
@@ -2714,40 +2722,72 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openUserNotesSheet() {
-        _ui.update { it.copy(showUserNotesSheet = true) }
+        _ui.update { it.copy(showUserNotesSheet = true, userNotesError = "") }
         refreshUserNotes()
     }
 
     fun dismissUserNotesSheet() {
-        _ui.update { it.copy(showUserNotesSheet = false) }
+        _ui.update { it.copy(showUserNotesSheet = false, userNotesError = "") }
+    }
+
+    fun clearUserNotesError() {
+        _ui.update { it.copy(userNotesError = "") }
+    }
+
+    private suspend fun refreshUserNotesLocked(
+        port: Int,
+        apiKey: String,
+        query: String,
+    ) {
+        if (query.isEmpty()) {
+            val res = userNotesClient.listNotes(port = port, apiKey = apiKey)
+            _ui.update {
+                if (res.error.isNotBlank()) {
+                    it.copy(
+                        userNotesFromEngine = res.fromEngine,
+                        userNotesLoading = false,
+                        userNotesError = res.error,
+                    )
+                } else {
+                    it.copy(
+                        userNotes = res.notes,
+                        userNotesFromEngine = res.fromEngine,
+                        userNotesLoading = false,
+                        userNotesError = "",
+                    )
+                }
+            }
+        } else {
+            val res = userNotesClient.searchNotes(port = port, apiKey = apiKey, query = query)
+            _ui.update {
+                if (res.error.isNotBlank()) {
+                    it.copy(
+                        userNotesFromEngine = res.fromEngine,
+                        userNotesLoading = false,
+                        userNotesError = res.error,
+                    )
+                } else {
+                    it.copy(
+                        userNotes = res.notes,
+                        userNotesFromEngine = res.fromEngine,
+                        userNotesLoading = false,
+                        userNotesError = "",
+                    )
+                }
+            }
+        }
     }
 
     fun refreshUserNotes(queryOverride: String? = null) {
         val st = _ui.value
         val query = (queryOverride ?: st.userNotesSearchQuery).trim()
-        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        val apiKey = effectiveLocalServiceApiKey(st)
         val port = st.port
-        _ui.update { it.copy(userNotesLoading = true) }
+        _ui.update { it.copy(userNotesLoading = true, userNotesError = "") }
         userNotesSearchJob?.cancel()
         userNotesSearchJob = viewModelScope.launch(Dispatchers.IO) {
-            if (query.isEmpty()) {
-                val res = userNotesClient.listNotes(port = port, apiKey = apiKey)
-                _ui.update {
-                    it.copy(
-                        userNotes = res.notes,
-                        userNotesFromEngine = res.fromEngine,
-                        userNotesLoading = false,
-                    )
-                }
-            } else {
-                val res = userNotesClient.searchNotes(port = port, apiKey = apiKey, query = query)
-                _ui.update {
-                    it.copy(
-                        userNotes = res.notes,
-                        userNotesFromEngine = res.fromEngine,
-                        userNotesLoading = false,
-                    )
-                }
+            userNotesMutex.withLock {
+                refreshUserNotesLocked(port = port, apiKey = apiKey, query = query)
             }
         }
     }
@@ -2757,49 +2797,103 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         refreshUserNotes(queryOverride = query)
     }
 
-    fun addUserNote(subject: String, body: String, tags: String) {
+    fun addUserNote(subject: String, body: String, tags: String, onDone: (Boolean) -> Unit = {}) {
         val st = _ui.value
-        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        val apiKey = effectiveLocalServiceApiKey(st)
+        val port = st.port
+        userNotesSearchJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
-            userNotesClient.addNote(
-                port = st.port,
-                apiKey = apiKey,
-                subject = subject,
-                body = body,
-                tags = tags,
-            )
-            refreshUserNotes()
+            val ok = userNotesMutex.withLock {
+                _ui.update { it.copy(userNotesLoading = true, userNotesError = "") }
+                val res = userNotesClient.addNote(
+                    port = port,
+                    apiKey = apiKey,
+                    subject = subject,
+                    body = body,
+                    tags = tags,
+                )
+                if (!res.ok) {
+                    _ui.update {
+                        it.copy(
+                            userNotesLoading = false,
+                            userNotesError = res.error.ifBlank { "Failed to save personal note" },
+                        )
+                    }
+                    false
+                } else {
+                    refreshUserNotesLocked(port = port, apiKey = apiKey, query = _ui.value.userNotesSearchQuery.trim())
+                    true
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onDone(ok)
+            }
         }
     }
 
-    fun editUserNote(id: Long, subject: String, body: String, tags: String) {
+    fun editUserNote(id: Long, subject: String, body: String, tags: String, onDone: (Boolean) -> Unit = {}) {
         val st = _ui.value
-        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        val apiKey = effectiveLocalServiceApiKey(st)
+        val port = st.port
+        userNotesSearchJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
-            userNotesClient.editNote(
-                port = st.port,
-                apiKey = apiKey,
-                id = id,
-                subject = subject,
-                body = body,
-                tags = tags,
-            )
-            refreshUserNotes()
+            val ok = userNotesMutex.withLock {
+                _ui.update { it.copy(userNotesLoading = true, userNotesError = "") }
+                val res = userNotesClient.editNote(
+                    port = port,
+                    apiKey = apiKey,
+                    id = id,
+                    subject = subject,
+                    body = body,
+                    tags = tags,
+                )
+                if (!res.ok) {
+                    _ui.update {
+                        it.copy(
+                            userNotesLoading = false,
+                            userNotesError = res.error.ifBlank { "Failed to update personal note" },
+                        )
+                    }
+                    false
+                } else {
+                    refreshUserNotesLocked(port = port, apiKey = apiKey, query = _ui.value.userNotesSearchQuery.trim())
+                    true
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onDone(ok)
+            }
         }
     }
 
     fun eraseUserNotePermanently(id: Long, onDone: (Boolean) -> Unit = {}) {
         val st = _ui.value
-        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        val apiKey = effectiveLocalServiceApiKey(st)
+        val port = st.port
+        userNotesSearchJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
-            val res = userNotesClient.eraseNotePermanently(
-                port = st.port,
-                apiKey = apiKey,
-                id = id,
-            )
-            refreshUserNotes()
+            val ok = userNotesMutex.withLock {
+                _ui.update { it.copy(userNotesLoading = true, userNotesError = "") }
+                val res = userNotesClient.eraseNotePermanently(
+                    port = port,
+                    apiKey = apiKey,
+                    id = id,
+                )
+                if (!res.ok) {
+                    _ui.update {
+                        it.copy(
+                            userNotesLoading = false,
+                            userNotesError = res.error.ifBlank { "Failed to scrub-erase personal note" },
+                        )
+                    }
+                    false
+                } else {
+                    refreshUserNotesLocked(port = port, apiKey = apiKey, query = _ui.value.userNotesSearchQuery.trim())
+                    true
+                }
+            }
             withContext(Dispatchers.Main) {
-                onDone(res.ok)
+                onDone(ok)
             }
         }
     }
@@ -5043,6 +5137,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     speed = speed,
                     isArabicUi = isAr,
                     voicePreset = voicePreset,
+                    supertonic3StepsOverride = _ui.value.supertonic3Steps,
                     onFallbackToSystemTts = {
                         fellBack = true
                         ttsController.speak(messageId, markdownText)
@@ -6083,6 +6178,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         height = h,
                                         compositeAlphaOnWhite = true,
                                     )
+                                    val localTajweedClient = if (state.telemetry.running) {
+                                        quranTajweedClient
+                                    } else {
+                                        QuranTajweedEndpointClient.Unavailable
+                                    }
                                     QuranMushafPipeline.runTwoStagePipeline(
                                         vlocrModelPath = vlocrModelFile.absolutePath,
                                         rgbaBytes = rgba,
@@ -6090,8 +6190,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         height = h,
                                         userPrompt = userPromptForMushaf,
                                         enginePort = state.port,
-                                        engineApiKey = endpoint.apiKey,
-                                        tajweedClient = quranTajweedClient,
+                                        engineApiKey = effectiveLocalServiceApiKey(state),
+                                        tajweedClient = localTajweedClient,
                                     )
                                 } finally {
                                     if (!bmp.isRecycled) bmp.recycle()

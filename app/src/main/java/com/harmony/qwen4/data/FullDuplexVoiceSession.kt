@@ -195,6 +195,7 @@ class FullDuplexVoiceSession(
     private var consecutiveSpeechFrames = 0
     private var consecutiveSilenceFrames = 0
     private var tentativeSpeechFramesTotal = 0
+    private var smartTurnHoldExtraFrames = 0
     private var streamDoneForEpoch: Long = -1L
     private var spokenClausesCurrentTurn = StringBuilder()
 
@@ -279,6 +280,7 @@ class FullDuplexVoiceSession(
             consecutiveSpeechFrames = 0
             consecutiveSilenceFrames = 0
             tentativeSpeechFramesTotal = 0
+            smartTurnHoldExtraFrames = 0
             streamDoneForEpoch = -1L
             splitter.reset()
             spokenClausesCurrentTurn.clear()
@@ -335,6 +337,7 @@ class FullDuplexVoiceSession(
         consecutiveSpeechFrames = 0
         consecutiveSilenceFrames = 0
         tentativeSpeechFramesTotal = 0
+        smartTurnHoldExtraFrames = 0
         _snapshot.value = _snapshot.value.copy(
             state = FullDuplexState.THINKING_AND_SPEAKING,
             epoch = ep,
@@ -418,6 +421,7 @@ class FullDuplexVoiceSession(
         var bargeInPayload: Pair<Long, String>? = null
         var utteranceToTranscribe: Pair<Long, ShortArray>? = null
         var drainedToListeningEpoch: Long? = null
+        var smartTurnCandidate: Triple<Long, ShortArray, Int>? = null
 
         synchronized(lock) {
             val curState = _snapshot.value.state
@@ -480,6 +484,7 @@ class FullDuplexVoiceSession(
                             for (f in preRollFrames) capturedUtterance += f
                             consecutiveSilenceFrames = 0
                             tentativeSpeechFramesTotal = 0
+                            smartTurnHoldExtraFrames = 0
                             playbackSink.flushImmediately()
                             _snapshot.value = _snapshot.value.copy(
                                 state = FullDuplexState.USER_SPEAKING,
@@ -525,6 +530,7 @@ class FullDuplexVoiceSession(
                             capturedUtterance.clear()
                             for (f in preRollFrames) capturedUtterance += f
                             consecutiveSilenceFrames = 0
+                            smartTurnHoldExtraFrames = 0
                             _snapshot.value = _snapshot.value.copy(
                                 state = FullDuplexState.USER_SPEAKING,
                                 vadProbability = prob,
@@ -543,60 +549,43 @@ class FullDuplexVoiceSession(
                     capturedUtterance += pcm16.copyOf()
                     if (isSpeech) {
                         consecutiveSilenceFrames = 0
+                        smartTurnHoldExtraFrames = 0
                     } else {
                         consecutiveSilenceFrames++
                     }
-                    // Adaptive endpointing + optional V8 Smart Turn v3 semantic EoT check
+                    // Adaptive endpointing + optional V8 Smart Turn v3 semantic EoT check (scored off-lock via refcounted borrow)
                     val activeSpeechFrames = (capturedUtterance.size - consecutiveSilenceFrames).coerceAtLeast(0)
-                    val requiredSilence = if (activeSpeechFrames < briefSpeechThresholdFrames) {
+                    val baseRequiredSilence = if (activeSpeechFrames < briefSpeechThresholdFrames) {
                         briefSpeechSilenceEndpointFrames
                     } else {
                         normalSilenceEndpointFrames
                     }
-                    var smartTurnComplete = false
-                    var smartTurnProb = _snapshot.value.lastSmartTurnProb
-                    var smartTurnActive = false
-                    val stHandle = runCatching { smartTurnHandleProvider() }.getOrDefault(0L)
-                    if (stHandle != 0L &&
-                        consecutiveSilenceFrames >= SMART_TURN_MIN_SILENCE_FRAMES &&
-                        consecutiveSilenceFrames % SMART_TURN_EVAL_STRIDE_FRAMES == 0 &&
-                        activeSpeechFrames >= speechStartFrames
-                    ) {
-                        smartTurnActive = true
-                        val mergedTail = flattenShortFrames(capturedUtterance)
-                        val predicted = runCatching {
-                            backend.smartTurnPredict(stHandle, mergedTail, sampleRate, smartTurnThreshold)
-                        }.getOrDefault(-1f)
-                        if (predicted in 0f..1f) {
-                            smartTurnProb = predicted
-                            smartTurnComplete = predicted >= smartTurnThreshold
-                        }
-                    }
-                    val shouldEndpoint = smartTurnComplete ||
-                        consecutiveSilenceFrames >= requiredSilence ||
+                    val requiredSilence = minOf(maxUtteranceFrames, baseRequiredSilence + smartTurnHoldExtraFrames)
+                    val shouldEndpointNow = consecutiveSilenceFrames >= requiredSilence ||
                         capturedUtterance.size >= maxUtteranceFrames
-                    if (shouldEndpoint) {
+                    if (shouldEndpointNow) {
                         val merged = flattenShortFrames(capturedUtterance)
                         capturedUtterance.clear()
                         preRollFrames.clear()
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
+                        smartTurnHoldExtraFrames = 0
                         val ep = turnEpoch.incrementAndGet()
                         withVadHandle { h -> backend.vadReset(h) }
                         _snapshot.value = _snapshot.value.copy(
                             state = FullDuplexState.TRANSCRIBING,
                             epoch = ep,
                             vadProbability = prob,
-                            smartTurnActive = smartTurnActive,
-                            lastSmartTurnProb = smartTurnProb,
                         )
                         utteranceToTranscribe = ep to merged
                     } else {
-                        _snapshot.value = _snapshot.value.copy(
-                            vadProbability = prob,
-                            smartTurnActive = smartTurnActive || _snapshot.value.smartTurnActive,
-                            lastSmartTurnProb = smartTurnProb,
-                        )
+                        if (consecutiveSilenceFrames >= SMART_TURN_MIN_SILENCE_FRAMES &&
+                            consecutiveSilenceFrames % SMART_TURN_EVAL_STRIDE_FRAMES == 0 &&
+                            activeSpeechFrames >= speechStartFrames
+                        ) {
+                            smartTurnCandidate = Triple(turnEpoch.get(), flattenShortFrames(capturedUtterance), sampleRate)
+                        }
+                        _snapshot.value = _snapshot.value.copy(vadProbability = prob)
                     }
                 }
 
@@ -616,6 +605,55 @@ class FullDuplexVoiceSession(
         bargeInPayload?.let { (newEp, interrupted) ->
             abortNativeTtsSafe()
             callbacks.onBargeIn(newEp, interrupted)
+        }
+
+        // Run V8 Smart Turn v3 scoring strictly off-lock under ref-counted borrow lease (0 UAF, 0 lock hold!)
+        smartTurnCandidate?.let { (candidateEpoch, pcmSnapshot, sr) ->
+            var usedSmartTurn = false
+            val predicted = withSmartTurnHandle { stHandle ->
+                if (stHandle != 0L) {
+                    usedSmartTurn = true
+                    runCatching {
+                        backend.smartTurnPredict(stHandle, pcmSnapshot, sr, smartTurnThreshold)
+                    }.getOrDefault(-1f)
+                } else {
+                    -1f
+                }
+            }
+            if (usedSmartTurn) {
+                synchronized(lock) {
+                    if (turnEpoch.get() == candidateEpoch && _snapshot.value.state == FullDuplexState.USER_SPEAKING) {
+                        val validProb = predicted in 0f..1f
+                        val nextProb = if (validProb) predicted else _snapshot.value.lastSmartTurnProb
+                        if (validProb && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty()) {
+                            val merged = flattenShortFrames(capturedUtterance)
+                            capturedUtterance.clear()
+                            preRollFrames.clear()
+                            consecutiveSpeechFrames = 0
+                            consecutiveSilenceFrames = 0
+                            smartTurnHoldExtraFrames = 0
+                            val ep = turnEpoch.incrementAndGet()
+                            withVadHandle { h -> backend.vadReset(h) }
+                            _snapshot.value = _snapshot.value.copy(
+                                state = FullDuplexState.TRANSCRIBING,
+                                epoch = ep,
+                                smartTurnActive = true,
+                                lastSmartTurnProb = nextProb,
+                            )
+                            utteranceToTranscribe = ep to merged
+                        } else {
+                            // User is mid-thought (prob < threshold) -> extend silence patience so we do not cut them off!
+                            if (validProb) {
+                                smartTurnHoldExtraFrames = SMART_TURN_HOLD_EXTRA_FRAMES
+                            }
+                            _snapshot.value = _snapshot.value.copy(
+                                smartTurnActive = true,
+                                lastSmartTurnProb = nextProb,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         utteranceToTranscribe?.let { (ep, mergedPcm) ->
@@ -714,6 +752,7 @@ class FullDuplexVoiceSession(
             consecutiveSpeechFrames = 0
             consecutiveSilenceFrames = 0
             tentativeSpeechFramesTotal = 0
+            smartTurnHoldExtraFrames = 0
             withVadHandle { h -> backend.vadReset(h) }
             scopeToCancel = ttsWorkerScope
             ttsWorkerScope = null
@@ -809,6 +848,11 @@ class FullDuplexVoiceSession(
     private fun <T> withVadHandle(block: (Long) -> T): T {
         val lease = audioHandleLease
         return if (lease != null) lease.withVadHandle(block) else block(0L)
+    }
+
+    private fun <T> withSmartTurnHandle(block: (Long) -> T): T {
+        val lease = audioHandleLease
+        return if (lease != null) lease.withSmartTurnHandle(block) else block(runCatching { smartTurnHandleProvider() }.getOrDefault(0L))
     }
 
     private fun <T> withAsrHandle(block: (Long) -> T): T {
@@ -924,6 +968,7 @@ class FullDuplexVoiceSession(
         const val FRAME_SAMPLES_20MS: Int = 320 // 20 ms @ 16 kHz
         const val SMART_TURN_MIN_SILENCE_FRAMES: Int = 10 // 200 ms pause before invoking Smart Turn v3
         const val SMART_TURN_EVAL_STRIDE_FRAMES: Int = 5 // Re-evaluate every 100 ms of pause
+        const val SMART_TURN_HOLD_EXTRA_FRAMES: Int = 25 // +500 ms patience when Smart Turn predicts mid-thought pause
 
         const val DEFAULT_LISTENING_VAD_THRESHOLD: Float = 0.50f
         const val DEFAULT_SPEAKING_VAD_THRESHOLD: Float = 0.72f // Echo guard while speaking

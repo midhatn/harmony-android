@@ -584,6 +584,8 @@ fun HarmonyApp(
                     searchQuery = state.userNotesSearchQuery,
                     fromEngine = state.userNotesFromEngine,
                     isLoading = state.userNotesLoading,
+                    errorMessage = state.userNotesError,
+                    onDismissError = { vm.clearUserNotesError() },
                     onSearchQueryChange = { vm.setUserNotesSearchQuery(it) },
                     onRefresh = { vm.refreshUserNotes() },
                     onAddNote = { subject, body, tags -> vm.addUserNote(subject, body, tags) },

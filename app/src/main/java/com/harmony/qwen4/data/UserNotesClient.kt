@@ -148,15 +148,17 @@ class LocalScrubbingNotesStore(
 
     private fun persistLocked(scrubBeforeRewrite: Boolean): Boolean {
         val file = backingFile ?: return true
+        val tmp = File(file.parentFile, "${file.name}.tmp")
         return runCatching {
             file.parentFile?.mkdirs()
-            if (scrubBeforeRewrite && file.isFile && file.length() > 0L) {
-                scrubFileBytesOnDisk(file)
-            }
             if (notes.isEmpty()) {
                 if (file.exists()) {
                     scrubFileBytesOnDisk(file)
                     file.delete()
+                }
+                if (tmp.exists()) {
+                    scrubFileBytesOnDisk(tmp)
+                    tmp.delete()
                 }
                 return@runCatching true
             }
@@ -173,14 +175,29 @@ class LocalScrubbingNotesStore(
                 )
             }
             val payload = JSONObject().put("notes", arr).toString().toByteArray(Charsets.UTF_8)
-            val tmp = File(file.parentFile, "${file.name}.tmp")
             FileOutputStream(tmp).use { fos ->
                 fos.write(payload)
                 fos.fd.sync()
             }
             runCatching { Os.chmod(tmp.absolutePath, 384) } // 0600 owner rw only
-            if (file.exists() && !tmp.renameTo(file)) {
-                file.writeBytes(payload)
+            if (scrubBeforeRewrite && file.isFile && file.length() > 0L) {
+                scrubFileBytesOnDisk(file)
+            }
+            var renamed = tmp.renameTo(file)
+            if (!renamed && file.exists()) {
+                scrubFileBytesOnDisk(file)
+                file.delete()
+                renamed = tmp.renameTo(file)
+            }
+            if (!renamed) {
+                FileOutputStream(file).use { fos ->
+                    fos.write(payload)
+                    fos.fd.sync()
+                }
+                scrubFileBytesOnDisk(tmp)
+                tmp.delete()
+            }
+            if (tmp.exists()) {
                 scrubFileBytesOnDisk(tmp)
                 tmp.delete()
             }
@@ -311,9 +328,23 @@ class UserNotesClient(
             url = "${rootUrl(port)}/v1/harmony/notes",
             apiKey = apiKey,
         )
-        if (resp != null && resp.first in 200..299) {
-            val parsed = parseNotesListJson(resp.second)
-            if (parsed != null) return parsed
+        if (resp != null) {
+            if (resp.first in 200..299) {
+                val parsed = parseNotesListJson(resp.second)
+                if (parsed != null) return parsed
+                return UserNotesListResult(
+                    notes = emptyList(),
+                    fromEngine = true,
+                    error = "Malformed notes response from engine",
+                )
+            }
+            if (!shouldFallbackToLocalStore(resp.first, resp.second, isSingleItemMutation = false)) {
+                return UserNotesListResult(
+                    notes = emptyList(),
+                    fromEngine = true,
+                    error = formatEngineHttpError(resp.first, resp.second),
+                )
+            }
         }
         val local = fallbackStore.listAll()
         return UserNotesListResult(
@@ -348,9 +379,19 @@ class UserNotesClient(
             apiKey = apiKey,
             jsonBody = payload,
         )
-        if (resp != null && resp.first in 200..299) {
-            val id = parseMutationId(resp.second)
-            return UserNoteMutationResult(ok = true, id = id, fromEngine = true)
+        if (resp != null) {
+            if (resp.first in 200..299) {
+                val id = parseMutationId(resp.second)
+                return UserNoteMutationResult(ok = true, id = id, fromEngine = true)
+            }
+            if (!shouldFallbackToLocalStore(resp.first, resp.second, isSingleItemMutation = false)) {
+                return UserNoteMutationResult(
+                    ok = false,
+                    fromEngine = true,
+                    scrubbedOnDisk = false,
+                    error = formatEngineHttpError(resp.first, resp.second),
+                )
+            }
         }
         val created = fallbackStore.add(cleanSub, cleanBody, cleanTags)
         return UserNoteMutationResult(ok = true, id = created.id, fromEngine = false)
@@ -383,8 +424,19 @@ class UserNotesClient(
             apiKey = apiKey,
             jsonBody = payload,
         )
-        if (resp != null && resp.first in 200..299) {
-            return UserNoteMutationResult(ok = true, id = id, fromEngine = true, scrubbedOnDisk = true)
+        if (resp != null) {
+            if (resp.first in 200..299) {
+                return UserNoteMutationResult(ok = true, id = id, fromEngine = true, scrubbedOnDisk = true)
+            }
+            if (!shouldFallbackToLocalStore(resp.first, resp.second, isSingleItemMutation = true)) {
+                return UserNoteMutationResult(
+                    ok = false,
+                    id = id,
+                    fromEngine = true,
+                    scrubbedOnDisk = false,
+                    error = formatEngineHttpError(resp.first, resp.second),
+                )
+            }
         }
         val edited = fallbackStore.edit(id, cleanSub, cleanBody, cleanTags)
         return UserNoteMutationResult(
@@ -399,7 +451,8 @@ class UserNotesClient(
     /**
      * Permanently scrub-erases note [id]: invokes `DELETE /v1/harmony/notes?id=<id>` on the live
      * `:engine` (which volatile-zeroes RAM and atomically rewrites the `0600` journal with zero
-     * erased bytes remaining), or zero-overwrites and compacts the app-private fallback store.
+     * erased bytes remaining), or zero-overwrites and compacts the app-private fallback store
+     * strictly when `:engine` is unreachable or unconfigured (`501`/`503`).
      */
     suspend fun eraseNotePermanently(
         port: Int,
@@ -412,8 +465,19 @@ class UserNotesClient(
             url = "${rootUrl(port)}/v1/harmony/notes?id=$id",
             apiKey = apiKey,
         )
-        if (resp != null && resp.first in 200..299) {
-            return UserNoteMutationResult(ok = true, id = id, fromEngine = true, scrubbedOnDisk = true)
+        if (resp != null) {
+            if (resp.first in 200..299) {
+                return UserNoteMutationResult(ok = true, id = id, fromEngine = true, scrubbedOnDisk = true)
+            }
+            if (!shouldFallbackToLocalStore(resp.first, resp.second, isSingleItemMutation = true)) {
+                return UserNoteMutationResult(
+                    ok = false,
+                    id = id,
+                    fromEngine = true,
+                    scrubbedOnDisk = false,
+                    error = formatEngineHttpError(resp.first, resp.second),
+                )
+            }
         }
         val erased = fallbackStore.scrubErase(id)
         return UserNoteMutationResult(
@@ -448,9 +512,23 @@ class UserNotesClient(
             apiKey = apiKey,
             jsonBody = payload,
         )
-        if (resp != null && resp.first in 200..299) {
-            val parsed = parseNotesQueryJson(resp.second)
-            if (parsed != null) return parsed
+        if (resp != null) {
+            if (resp.first in 200..299) {
+                val parsed = parseNotesQueryJson(resp.second)
+                if (parsed != null) return parsed
+                return UserNotesQueryResult(
+                    notes = emptyList(),
+                    fromEngine = true,
+                    error = "Malformed notes query response from engine",
+                )
+            }
+            if (!shouldFallbackToLocalStore(resp.first, resp.second, isSingleItemMutation = false)) {
+                return UserNotesQueryResult(
+                    notes = emptyList(),
+                    fromEngine = true,
+                    error = formatEngineHttpError(resp.first, resp.second),
+                )
+            }
         }
         val hits = fallbackStore.searchBilingual(clean, topK = topK)
         return UserNotesQueryResult(
@@ -467,17 +545,59 @@ class UserNotesClient(
         const val MAX_BODY_CHARS: Int = 2_000
         const val MAX_TAGS_CHARS: Int = 160
 
+        /**
+         * Determines whether a non-2xx engine HTTP response indicates the notes feature/route is
+         * genuinely absent or unconfigured (safe to fall back to [LocalScrubbingNotesStore]) vs an
+         * authoritative engine failure (`400`/`401`/`403`/`404 note_not_found`/`413`/`500`/`507`)
+         * which MUST fail closed to prevent split-brain between `:engine` and fallback disk files.
+         */
+        fun shouldFallbackToLocalStore(
+            httpCode: Int,
+            rawBody: String,
+            isSingleItemMutation: Boolean,
+        ): Boolean {
+            if (httpCode == 501 || httpCode == 503) return true
+            if (httpCode == 404 && !isSingleItemMutation) {
+                val lower = rawBody.lowercase(Locale.ROOT)
+                if (!lower.contains("note_not_found") && !lower.contains("not_found")) {
+                    return true
+                }
+                // Engine returns {"error":{"code":"not_found"}} for unknown route on legacy v3.0.1
+                // vs explicit note_not_found for an existing route; allow fallback only when route
+                // itself is unknown (no "note" mention).
+                return !lower.contains("note")
+            }
+            return false
+        }
+
+        private fun formatEngineHttpError(httpCode: Int, rawBody: String): String {
+            val detail = runCatching {
+                val root = JSONObject(rawBody)
+                val errObj = root.optJSONObject("error")
+                errObj?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: errObj?.optString("code")?.takeIf { it.isNotBlank() }
+                    ?: root.optString("error").takeIf { it.isNotBlank() }
+            }.getOrNull().orEmpty()
+            return if (detail.isNotBlank()) "HTTP $httpCode: $detail" else "HTTP $httpCode"
+        }
+
         fun parseNotesListJson(rawJson: String): UserNotesListResult? {
             if (rawJson.isBlank()) return null
             return runCatching {
                 val root = JSONObject(rawJson)
                 val arr = root.optJSONArray("notes") ?: root.optJSONArray("items") ?: JSONArray()
                 val items = parseNoteArray(arr)
+                val statsObj = root.optJSONObject("stats")
+                val statsLive = statsObj?.optInt("live_notes", -1)?.takeIf { it >= 0 }
+                val totalCount = (statsLive ?: root.optInt("live_count", root.optInt("count", items.size)))
+                    .coerceAtLeast(items.size)
+                val statsBytes = statsObj?.optLong("journal_bytes", -1L)?.takeIf { it >= 0L }
+                val journalBytes = (statsBytes ?: root.optLong("journal_bytes", 0L)).coerceAtLeast(0L)
                 UserNotesListResult(
                     notes = items,
                     fromEngine = true,
-                    totalCount = root.optInt("live_count", root.optInt("count", items.size)).coerceAtLeast(items.size),
-                    journalBytes = root.optLong("journal_bytes", 0L).coerceAtLeast(0L),
+                    totalCount = totalCount,
+                    journalBytes = journalBytes,
                 )
             }.getOrNull()
         }
@@ -503,12 +623,19 @@ class UserNotesClient(
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optLong("id", obj.optLong("note_id", 0L))
                 if (id <= 0L) continue
+                val rawMs = obj.optLong("updated_at_ms", obj.optLong("updated_at", -1L))
+                val rawSec = obj.optLong("updated_sec", -1L)
+                val updatedAtMs = when {
+                    rawMs > 0L -> rawMs
+                    rawSec > 0L -> rawSec * 1_000L
+                    else -> 0L
+                }
                 out += UserNoteEntry(
                     id = id,
                     subject = obj.optString("subject", "").trim(),
                     body = obj.optString("body", obj.optString("text", "")).trim(),
                     tags = obj.optString("tags", "").trim(),
-                    updatedAtMs = obj.optLong("updated_at_ms", obj.optLong("updated_at", 0L)).coerceAtLeast(0L),
+                    updatedAtMs = updatedAtMs,
                 )
             }
             return out

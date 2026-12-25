@@ -59,6 +59,12 @@ interface AudioHandleLease {
      * `processMicFrame` ticks and `stop()` never open, swap, or contend on `.q4aud` weights.
      */
     fun <T> withVadHandle(block: (handle: Long) -> T): T = block(0L)
+
+    /**
+     * Ref-counted borrow lease for V8 Smart Turn v3 (`Q4ST`) preventing concurrent native C UAF
+     * (`nativeSmartTurnUnload` defers until all active `nativeSmartTurnPredict` borrows exit).
+     */
+    fun <T> withSmartTurnHandle(block: (handle: Long) -> T): T = block(0L)
 }
 
 /**
@@ -306,6 +312,14 @@ class OfflineAudioOrchestrator(
         var ttsAborted: Boolean = false,
     )
 
+    private class SmartTurnEntry(
+        val handle: Long,
+        val path: String,
+        var refCount: Int = 0,
+        var closeRequested: Boolean = false,
+        var closed: Boolean = false,
+    )
+
     private val lock = ReentrantLock()
     private val retiredCondition = lock.newCondition()
     private var activeEntry: HandleEntry? = null
@@ -313,58 +327,145 @@ class OfflineAudioOrchestrator(
     private var openingInProgress: Boolean = false
     private var sessionGeneration: Long = 0L
     private val threadBorrowDepth = ThreadLocal.withInitial { 0 }
-    private var smartTurnHandle: Long = 0L
-    private var smartTurnLoadedPath: String = ""
+
+    private val smartTurnLock = ReentrantLock()
+    private var activeSmartTurn: SmartTurnEntry? = null
+    private val retiringSmartTurns = mutableListOf<SmartTurnEntry>()
+    private var smartTurnGeneration: Long = 0L
+
+    @Volatile
+    private var supertonic3Steps: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS
+
+    fun setSupertonic3Steps(steps: Int) {
+        supertonic3Steps = HarmonyAudioNative.clampSupertonic3Steps(steps)
+    }
+
+    fun currentSupertonic3Steps(): Int = supertonic3Steps
 
     /**
-     * Lazily loads V8 `Smart Turn v3` (`Q4ST`) if installed in [audioModelsDir], returning `0L`
-     * cleanly when unavailable so Full-Duplex Voice degrades seamlessly to adaptive silence VAD.
+     * Ref-counted borrow lease for V8 `Smart Turn v3` (`Q4ST`): guarantees `nativeSmartTurnUnload`
+     * NEVER frees the underlying C `q4_smart_turn_ctx_t` while `nativeSmartTurnPredict` is active
+     * on the audio capture thread (`0` UAF / `0` SIGSEGV).
      */
-    fun getOrLoadSmartTurnHandle(nThreads: Int = 2): Long {
-        if (!backend.isAvailable) return 0L
-        val stFile = inspectPacks().smartTurnModelFile ?: return 0L
-        val path = stFile.absolutePath
-        lock.lock()
-        try {
-            if (smartTurnHandle != 0L && smartTurnLoadedPath == path) {
-                return smartTurnHandle
+    override fun <T> withSmartTurnHandle(block: (handle: Long) -> T): T {
+        val entry = acquireSmartTurnBorrow()
+        return if (entry == null) {
+            block(0L)
+        } else {
+            try {
+                block(entry.handle)
+            } finally {
+                releaseSmartTurnBorrow(entry)
             }
-        } finally {
-            lock.unlock()
         }
-        val opened = runCatching { backend.smartTurnLoad(path, nThreads.coerceIn(1, 4)) }.getOrDefault(0L)
-        if (opened == 0L) return 0L
-        var oldToClose = 0L
-        lock.lock()
+    }
+
+    private fun acquireSmartTurnBorrow(nThreads: Int = 2): SmartTurnEntry? {
+        if (!backend.isAvailable) return null
+        // O(1) lock-only fast path when Smart Turn v3 is already open (0 directory scans / 0 FileInputStream reads!)
+        val observedGen: Long
+        smartTurnLock.lock()
         try {
-            if (smartTurnHandle != 0L && smartTurnLoadedPath == path) {
-                oldToClose = opened
-                return smartTurnHandle
+            val cur = activeSmartTurn
+            if (cur != null && !cur.closeRequested && !cur.closed) {
+                cur.refCount++
+                return cur
             }
-            oldToClose = smartTurnHandle
-            smartTurnHandle = opened
-            smartTurnLoadedPath = path
-            return opened
+            observedGen = smartTurnGeneration
         } finally {
-            lock.unlock()
-            if (oldToClose != 0L) {
-                runCatching { backend.smartTurnUnload(oldToClose) }
+            smartTurnLock.unlock()
+        }
+        val stFile = AudioModelCatalog.findValidSmartTurnModel(audioModelsDir) ?: return null
+        val path = stFile.absolutePath
+        val opened = runCatching { backend.smartTurnLoad(path, nThreads.coerceIn(1, 4)) }.getOrDefault(0L)
+        if (opened == 0L) return null
+        var staleToClose = 0L
+        var replacedToClose: SmartTurnEntry? = null
+        var borrowed: SmartTurnEntry? = null
+        smartTurnLock.lock()
+        try {
+            if (smartTurnGeneration != observedGen) {
+                staleToClose = opened
+            } else {
+                val existing = activeSmartTurn
+                if (existing != null && !existing.closeRequested && !existing.closed && existing.path == path) {
+                    existing.refCount++
+                    borrowed = existing
+                    staleToClose = opened
+                } else {
+                    if (existing != null && !existing.closed) {
+                        existing.closeRequested = true
+                        if (existing.refCount == 0) {
+                            existing.closed = true
+                            replacedToClose = existing
+                        } else {
+                            retiringSmartTurns += existing
+                        }
+                    }
+                    val fresh = SmartTurnEntry(handle = opened, path = path, refCount = 1)
+                    activeSmartTurn = fresh
+                    borrowed = fresh
+                }
+            }
+        } finally {
+            smartTurnLock.unlock()
+        }
+        if (staleToClose != 0L) {
+            runCatching { backend.smartTurnUnload(staleToClose) }
+        }
+        if (replacedToClose != null) {
+            runCatching { backend.smartTurnUnload(replacedToClose.handle) }
+        }
+        return borrowed
+    }
+
+    private fun releaseSmartTurnBorrow(entry: SmartTurnEntry) {
+        var shouldClose = false
+        smartTurnLock.lock()
+        try {
+            entry.refCount = (entry.refCount - 1).coerceAtLeast(0)
+            if (entry.refCount == 0 && entry.closeRequested && !entry.closed) {
+                entry.closed = true
+                shouldClose = true
+            }
+        } finally {
+            smartTurnLock.unlock()
+        }
+        if (shouldClose) {
+            try {
+                runCatching { backend.smartTurnUnload(entry.handle) }
+            } finally {
+                smartTurnLock.lock()
+                try {
+                    retiringSmartTurns.remove(entry)
+                } finally {
+                    smartTurnLock.unlock()
+                }
             }
         }
     }
 
     fun releaseSmartTurn() {
-        var handleToClose = 0L
-        lock.lock()
+        var toCloseNow: SmartTurnEntry? = null
+        smartTurnLock.lock()
         try {
-            handleToClose = smartTurnHandle
-            smartTurnHandle = 0L
-            smartTurnLoadedPath = ""
+            smartTurnGeneration++
+            val cur = activeSmartTurn
+            if (cur != null) {
+                activeSmartTurn = null
+                cur.closeRequested = true
+                if (cur.refCount == 0 && !cur.closed) {
+                    cur.closed = true
+                    toCloseNow = cur
+                } else if (!cur.closed) {
+                    retiringSmartTurns += cur
+                }
+            }
         } finally {
-            lock.unlock()
+            smartTurnLock.unlock()
         }
-        if (handleToClose != 0L) {
-            runCatching { backend.smartTurnUnload(handleToClose) }
+        if (toCloseNow != null) {
+            runCatching { backend.smartTurnUnload(toCloseNow.handle) }
         }
     }
 
@@ -840,6 +941,7 @@ class OfflineAudioOrchestrator(
         speed: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE,
         isArabicUi: Boolean = false,
         voicePreset: NeuralVoicePreset = NeuralVoicePreset.DEFAULT,
+        supertonic3StepsOverride: Int? = null,
         onFallbackToSystemTts: (cleanedText: String) -> Unit,
     ): SpeechSynthesisOutcome {
         val cleaned = OfflineTtsController.stripMarkdownForSpeech(text)
@@ -870,26 +972,59 @@ class OfflineAudioOrchestrator(
             )
         }
 
-        scratchDir.mkdirs()
-        val outWav = File(scratchDir, "neural_tts_${UUID.randomUUID().toString().take(8)}.wav")
+        val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
         val ttsText = if (packs.isSupertonic3Tts) {
             HarmonyAudioNative.sanitizeTextForSupertonic3(cleaned)
         } else {
             cleaned
         }
+        val effectiveSt3Steps = HarmonyAudioNative.clampSupertonic3Steps(
+            supertonic3StepsOverride ?: this.supertonic3Steps,
+        )
         val turnTaking = isTurnTakingSingleComponentMode
         val asrPath = if (turnTaking) "" else packs.asrPackFile?.absolutePath.orEmpty()
-        val rc = withBorrowedHandle(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING) { handle ->
+
+        // For Supertonic-3 (model_kind=5, 44.1 kHz), synthesize via nativeSynthesizePcm16 so the
+        // Developer Options step knob (5 fast vs 8 HQ) is honored faithfully (nativeSynthesizeToWav
+        // hardcodes steps=0u -> 5 in C). Falls back to synthesizeToWav if PCM16 symbol is absent.
+        var outWav: File? = null
+        var wavBytes: ByteArray? = null
+        var rc = HarmonyAudioNative.RC_OK
+        withBorrowedHandle(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING) { handle ->
             if (handle == 0L) {
-                HarmonyAudioNative.RC_INVALID_HANDLE
+                rc = HarmonyAudioNative.RC_INVALID_HANDLE
             } else {
-                backend.synthesizeToWav(
-                    handle = handle,
-                    text = ttsText,
-                    langHint = langHint,
-                    outWavPath = outWav.absolutePath,
-                    speed = HarmonyPreferences.clampSpeechRate(speed),
-                )
+                var synthesizedViaPcm = false
+                if (packs.isSupertonic3Tts) {
+                    val pcm16 = runCatching {
+                        backend.synthesizePcm16(
+                            handle = handle,
+                            text = ttsText,
+                            langHint = langHint,
+                            speed = clampedSpeed,
+                            odeSteps = effectiveSt3Steps,
+                            useMidpoint = false,
+                            outSampleRate = packs.ttsSampleRateHz,
+                        )
+                    }.getOrNull()
+                    if (pcm16 != null && pcm16.isNotEmpty()) {
+                        wavBytes = encodePcm16MonoToWavBytes(pcm16, packs.ttsSampleRateHz)
+                        rc = HarmonyAudioNative.RC_OK
+                        synthesizedViaPcm = true
+                    }
+                }
+                if (!synthesizedViaPcm) {
+                    scratchDir.mkdirs()
+                    val tempWav = File(scratchDir, "neural_tts_${UUID.randomUUID().toString().take(8)}.wav")
+                    outWav = tempWav
+                    rc = backend.synthesizeToWav(
+                        handle = handle,
+                        text = ttsText,
+                        langHint = langHint,
+                        outWavPath = tempWav.absolutePath,
+                        speed = clampedSpeed,
+                    )
+                }
             }
         }
         if (turnTaking) {
@@ -897,31 +1032,33 @@ class OfflineAudioOrchestrator(
             // without tripping AudioTrack playback cancellation!
             releaseNativeWeightsOnly()
         }
-        if (rc != HarmonyAudioNative.RC_OK || !outWav.isFile) {
-            runCatching { outWav.delete() }
-            onFallbackToSystemTts(cleaned)
-            return SpeechSynthesisOutcome(
-                usedNeuralEngine = false,
-                fellBackToSystemTts = true,
-                languageHint = langHint,
-                error = "Neural TTS synthesis rc=$rc; fell back to system TTS",
-            )
+        if (wavBytes == null) {
+            val file = outWav
+            if (rc != HarmonyAudioNative.RC_OK || file == null || !file.isFile) {
+                file?.let { runCatching { it.delete() } }
+                onFallbackToSystemTts(cleaned)
+                return SpeechSynthesisOutcome(
+                    usedNeuralEngine = false,
+                    fellBackToSystemTts = true,
+                    languageHint = langHint,
+                    error = "Neural TTS synthesis rc=$rc; fell back to system TTS",
+                )
+            }
+            wavBytes = runCatching { file.readBytes() }.getOrNull()
         }
-
-        val wavBytes = runCatching { outWav.readBytes() }.getOrNull()
-        val parsed = wavBytes?.let { parsePcm16Wav(it) }
-        val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
+        val finalWavBytes = wavBytes
+        val parsed = finalWavBytes?.let { parsePcm16Wav(it) }
         requestedPlaybackSpeed.set(clampedSpeed)
         val played = try {
-            if (wavBytes != null && parsed != null) {
-                runCatching { pcmPlayer(parsed, wavBytes) }.getOrDefault(false)
+            if (finalWavBytes != null && parsed != null) {
+                runCatching { pcmPlayer(parsed, finalWavBytes) }.getOrDefault(false)
             } else {
                 false
             }
         } finally {
             requestedPlaybackSpeed.set(HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE)
         }
-        runCatching { outWav.delete() }
+        outWav?.let { runCatching { it.delete() } }
 
         if (!played) {
             if (wasLastPlaybackCancelled()) {
@@ -1342,6 +1479,32 @@ class OfflineAudioOrchestrator(
             lastTurnWasArabic = lastTurnWasArabic,
             verbatim = verbatim,
         )
+
+        /**
+         * Encodes mono PCM16 samples directly into an in-memory RIFF/WAVE container (zero temp disk I/O).
+         */
+        fun encodePcm16MonoToWavBytes(pcm16: ShortArray, sampleRateHz: Int): ByteArray {
+            val safeSr = sampleRateHz.coerceIn(8_000, 48_000)
+            val dataBytes = pcm16.size * 2
+            val buf = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+            buf.putInt(36 + dataBytes)
+            buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+            buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+            buf.putInt(16)
+            buf.putShort(1) // PCM
+            buf.putShort(1) // mono
+            buf.putInt(safeSr)
+            buf.putInt(safeSr * 2) // byteRate
+            buf.putShort(2) // blockAlign
+            buf.putShort(16) // bitsPerSample
+            buf.put("data".toByteArray(Charsets.US_ASCII))
+            buf.putInt(dataBytes)
+            for (s in pcm16) {
+                buf.putShort(s)
+            }
+            return buf.array()
+        }
 
         /**
          * Pure-JVM RIFF/WAVE PCM16 parser validating headers safely before zero-permission `AudioTrack` output.

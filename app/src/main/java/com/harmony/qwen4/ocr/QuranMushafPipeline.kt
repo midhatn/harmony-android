@@ -67,6 +67,21 @@ interface QuranTajweedEndpointClient {
         apiKey: String = "",
         maxBytes: Int = QuranMushafPipeline.DEFAULT_TAJWEED_MAX_BYTES,
     ): QuranTajweedAnnotationResult
+
+    companion object {
+        val Unavailable: QuranTajweedEndpointClient = object : QuranTajweedEndpointClient {
+            override suspend fun annotateUthmani(
+                uthmaniText: String,
+                port: Int,
+                apiKey: String,
+                maxBytes: Int,
+            ): QuranTajweedAnnotationResult = QuranTajweedAnnotationResult(
+                ok = false,
+                endpointAvailable = false,
+                error = "Local engine stopped",
+            )
+        }
+    }
 }
 
 /**

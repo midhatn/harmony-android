@@ -2,6 +2,7 @@
 package com.harmony.qwen4
 
 import com.harmony.qwen4.data.FullDuplexPlaybackSink
+import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexTurnCallbacks
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.HarmonyPreferences
@@ -51,6 +52,7 @@ import com.harmony.qwen4.ui.userNotesDrawerSubtitle
 import com.harmony.qwen4.ui.userNotesEmptyTitle
 import com.harmony.qwen4.ui.userNotesOpenBtn
 import com.harmony.qwen4.ui.userNotesPrivacyBadge
+import com.harmony.qwen4.ui.userNotesRetryBtn
 import com.harmony.qwen4.ui.userNotesScrubConfirmTitle
 import com.harmony.qwen4.ui.userNotesScrubEraseBtn
 import com.harmony.qwen4.ui.userNotesSearchPlaceholder
@@ -70,9 +72,12 @@ import java.io.File
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * Comprehensive verification suite for Harmony v4.0.0 (V8) Android Super-App Integration:
@@ -860,5 +865,400 @@ class V400V8SuperAppIntegrationUnitTest {
             assertNotEquals("AR string must differ from EN: $en", en, ar)
             assertTrue("AR string must contain Arabic script: $ar", OfflineTtsController.containsArabicScript(ar))
         }
+    }
+
+    // =========================================================================
+    // 6. Hardening & Regression Suite (Fallback Scrub, Smart Turn Lease & Hold,
+    //    Local Auth Isolation, Notes Schema/Fail-Closed, Supertonic-3 Steps, UI)
+    // =========================================================================
+
+    @Test
+    fun round2Fix1_localScrubbingNotesStorePersistsReloadsAndLeavesZeroTmpOrSecretBytes() {
+        val dir = tempFolder.newFolder("notes_round2_persist")
+        val backing = File(dir, UserNotesClient.FALLBACK_NOTES_FILENAME)
+        val tmp = File(dir, "${UserNotesClient.FALLBACK_NOTES_FILENAME}.tmp")
+
+        val store1 = LocalScrubbingNotesStore(backing)
+        val n1 = store1.add("Private Key", "SECRET_ALPHA_7731", "sec")
+        assertTrue("Backing notes file MUST exist after first save", backing.isFile)
+        assertFalse("Temp notes file MUST NOT linger after save", tmp.exists())
+
+        // Fresh cold-restart reload must recover exact saved note
+        val reloaded = LocalScrubbingNotesStore(backing).listAll()
+        assertEquals(1, reloaded.size)
+        assertEquals(n1.id, reloaded.single().id)
+        assertEquals("SECRET_ALPHA_7731", reloaded.single().body)
+
+        // Add second note, then edit first note -> old secret bytes must be scrubbed everywhere in dir
+        val n2 = store1.add("Keep", "KeepBody", "ok")
+        assertTrue(store1.edit(n1.id, "Private Key", "SAFE_REPLACED_VALUE", "sec"))
+        assertTrue(backing.isFile)
+        assertFalse(tmp.exists())
+        for (f in dir.listFiles().orEmpty()) {
+            val txt = f.readText(Charsets.UTF_8)
+            assertFalse("No file in notes dir may retain old secret bytes: ${f.name}", txt.contains("SECRET_ALPHA_7731"))
+        }
+
+        // Scrub-erase first note -> reload returns only second note
+        assertTrue(store1.scrubErase(n1.id))
+        assertFalse(tmp.exists())
+        assertEquals(listOf(n2.id), LocalScrubbingNotesStore(backing).listAll().map { it.id })
+
+        // Scrub-erase final note -> BOTH backing and tmp files are deleted cleanly
+        assertTrue(store1.scrubErase(n2.id))
+        assertFalse("Backing file must be removed when empty", backing.exists())
+        assertFalse("Tmp file must be removed when empty", tmp.exists())
+        assertTrue("Notes directory must have 0 leftover files", dir.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun round2Fix2_smartTurnRefCountedBorrowDefersUnloadUntilConcurrentPredictExits() {
+        val audioDir = tempFolder.newFolder("audio_st_lease")
+        val scratchDir = tempFolder.newFolder("audio_st_scratch")
+        File(audioDir, AudioModelCatalog.SMART_TURN_V3_FILENAME).apply {
+            writeBytes("Q4ST\u0001\u0000\u0000\u0000smartturnweights".toByteArray(Charsets.US_ASCII))
+        }
+
+        val enteredPredict = CountDownLatch(1)
+        val allowPredictFinish = CountDownLatch(1)
+        val loadCount = AtomicInteger(0)
+        val unloadCount = AtomicInteger(0)
+
+        val fakeBackend = object : HarmonyAudioBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+            override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long = 0L
+            override fun close(handle: Long) {}
+            override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String = "{}"
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int = 0
+            override fun getCapabilities(handle: Long): String = "{}"
+            override fun smartTurnLoad(modelPath: String, nThreads: Int): Long {
+                loadCount.incrementAndGet()
+                return 9001L
+            }
+            override fun smartTurnPredict(handle: Long, pcm16: ShortArray, sampleRate: Int, threshold: Float): Float {
+                enteredPredict.countDown()
+                allowPredictFinish.await(3, TimeUnit.SECONDS)
+                return 0.88f
+            }
+            override fun smartTurnUnload(handle: Long) {
+                unloadCount.incrementAndGet()
+            }
+        }
+
+        val orchestrator = OfflineAudioOrchestrator(
+            audioModelsDir = audioDir,
+            scratchDir = scratchDir,
+            backend = fakeBackend,
+        )
+
+        // Reuse check: consecutive borrows reuse the single loaded handle without reopening
+        val h1 = orchestrator.withSmartTurnHandle { it }
+        val h2 = orchestrator.withSmartTurnHandle { it }
+        assertEquals(9001L, h1)
+        assertEquals(9001L, h2)
+        assertEquals(1, loadCount.get())
+
+        // Concurrent release while predict is active must defer unload until borrow exits (0 UAF!)
+        val predResult = AtomicReference(-1f)
+        val worker = thread(name = "smart-turn-borrow-test") {
+            predResult.set(
+                orchestrator.withSmartTurnHandle { h ->
+                    fakeBackend.smartTurnPredict(h, ShortArray(320), 16_000, 0.5f)
+                },
+            )
+        }
+        assertTrue("Worker must enter smartTurnPredict", enteredPredict.await(3, TimeUnit.SECONDS))
+        orchestrator.releaseSmartTurn()
+        assertEquals("smartTurnUnload MUST NOT run while predict borrow is active (0 UAF)", 0, unloadCount.get())
+
+        allowPredictFinish.countDown()
+        worker.join(3_000L)
+        assertEquals(0.88f, predResult.get(), 0.001f)
+        assertEquals("Deferred smartTurnUnload MUST run immediately once borrow exits", 1, unloadCount.get())
+
+        // Production HarmonyViewModel must NOT wire raw unleased smartTurnHandleProvider
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertFalse(
+            "HarmonyViewModel must use refcounted audioHandleLease instead of raw smartTurnHandleProvider",
+            vmSrc.contains("smartTurnHandleProvider ="),
+        )
+    }
+
+    @Test
+    fun round2Fix3_localServiceAuthNeverLeaksCloudKeyToLoopbackNotesOrTajweed() = runBlocking {
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertFalse(
+            "HarmonyViewModel must NOT pass raw st.apiKey for local notes when localApiServerEnabled is true",
+            vmSrc.contains("if (st.localApiServerEnabled) st.apiKey else \"\""),
+        )
+        assertFalse(
+            "QuranMushafPipeline must NOT receive endpoint.apiKey (cloud secret leak to loopback)",
+            vmSrc.contains("engineApiKey = endpoint.apiKey"),
+        )
+        assertTrue(
+            "QuranMushafPipeline must use effectiveLocalServiceApiKey(state)",
+            vmSrc.contains("engineApiKey = effectiveLocalServiceApiKey(state)"),
+        )
+        assertTrue(
+            "UserNotes methods must use effectiveLocalServiceApiKey(st)",
+            Regex("effectiveLocalServiceApiKey\\(st\\)").findAll(vmSrc).count() >= 4,
+        )
+
+        val unavail = QuranTajweedEndpointClient.Unavailable.annotateUthmani("ٱللَّهُ", 8080, "", 4096)
+        assertFalse(unavail.ok)
+        assertFalse(unavail.endpointAvailable)
+    }
+
+    @Test
+    fun round2Fix4_userNotesClientParsesLiveEngineStatsAndFailsClosedWithoutSplitBrain() = runBlocking {
+        // 4A. Exact live C engine schema (src/q4_v8_endpoints.c): stats.live_notes, stats.journal_bytes, updated_sec
+        val liveJson = """{"notes":[{"id":7,"subject":"Tea","body":"Mint","tags":"ar","updated_sec":1798206000}],"stats":{"live_notes":3,"journal_bytes":1024}}"""
+        val parsed = UserNotesClient.parseNotesListJson(liveJson)
+        assertNotNull(parsed)
+        val liveParsed = parsed!!
+        assertTrue(liveParsed.fromEngine)
+        assertEquals(3, liveParsed.totalCount)
+        assertEquals(1024L, liveParsed.journalBytes)
+        assertEquals(1, liveParsed.notes.size)
+        assertEquals(1_798_206_000_000L, liveParsed.notes.single().updatedAtMs)
+
+        // 4B. Fail-closed on engine HTTP errors (401/403/413/500/507 and single-item 404): 0 local split-brain writes!
+        val fallbackFile = File(tempFolder.newFolder("notes_split_brain"), "fallback.json")
+        val fallbackStore = LocalScrubbingNotesStore(fallbackFile)
+        for (errCode in listOf(401, 403, 413, 500, 507)) {
+            val client = UserNotesClient(
+                transport = object : UserNotesHttpTransport {
+                    override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> =
+                        errCode to """{"error":"engine_error_$errCode"}"""
+                },
+                fallbackStore = fallbackStore,
+            )
+            val addRes = client.addNote(8080, "", "Sub", "Body", "tag")
+            assertFalse("HTTP $errCode addNote must fail closed", addRes.ok)
+            assertTrue("HTTP $errCode addNote must stay attributed to engine", addRes.fromEngine)
+            assertFalse("HTTP $errCode must NOT claim scrubbedOnDisk", addRes.scrubbedOnDisk)
+
+            val editRes = client.editNote(8080, "", 1L, "Sub", "Body", "tag")
+            assertFalse("HTTP $errCode editNote must fail closed", editRes.ok)
+            assertTrue(editRes.fromEngine)
+            assertFalse(editRes.scrubbedOnDisk)
+
+            val delRes = client.eraseNotePermanently(8080, "", 1L)
+            assertFalse("HTTP $errCode delete must fail closed", delRes.ok)
+            assertTrue(delRes.fromEngine)
+            assertFalse(delRes.scrubbedOnDisk)
+
+            val listRes = client.listNotes(8080, "")
+            assertTrue(listRes.fromEngine)
+            assertTrue("HTTP $errCode listNotes must surface error", listRes.error.isNotBlank())
+
+            val searchRes = client.searchNotes(8080, "", "Sub")
+            assertTrue(searchRes.fromEngine)
+            assertTrue("HTTP $errCode searchNotes must surface error", searchRes.error.isNotBlank())
+        }
+        assertTrue("Local fallback store MUST remain untouched on engine HTTP errors", fallbackStore.listAll().isEmpty())
+        assertFalse("Local fallback file MUST NOT be created on engine HTTP errors", fallbackFile.exists())
+
+        // Single-note 404 (note_not_found) MUST fail closed (never delete a colliding local note!)
+        val client404 = UserNotesClient(
+            transport = object : UserNotesHttpTransport {
+                override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> =
+                    404 to """{"error":"note_not_found"}"""
+            },
+            fallbackStore = fallbackStore,
+        )
+        val del404 = client404.eraseNotePermanently(8080, "", 99L)
+        assertFalse(del404.ok)
+        assertTrue(del404.fromEngine)
+        assertFalse(del404.scrubbedOnDisk)
+
+        // 503 (notes_db_disabled) gracefully falls back to local store
+        val client503 = UserNotesClient(
+            transport = object : UserNotesHttpTransport {
+                override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> =
+                    503 to """{"error":"notes_db_disabled"}"""
+            },
+            fallbackStore = fallbackStore,
+        )
+        val added503 = client503.addNote(8080, "", "Offline", "Fallback ok", "")
+        assertTrue(added503.ok)
+        assertFalse(added503.fromEngine)
+        assertEquals(1, fallbackStore.listAll().size)
+    }
+
+    @Test
+    fun round2Fix5_supertonic3EightStepHqAppliesInNonFullDuplexSpeakOrFallback() {
+        val audioDir = tempFolder.newFolder("audio_st3_8step")
+        val scratchDir = tempFolder.newFolder("audio_st3_scratch")
+        File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_FILENAME).apply {
+            writeBytes(buildSyntheticQ4auBytes(modelKind = 5, sampleRate = 44_100))
+        }
+
+        val capturedSteps = AtomicInteger(-1)
+        val capturedSr = AtomicInteger(-1)
+        val capturedText = AtomicReference("")
+        val wavFallbackCalls = AtomicInteger(0)
+        val playedSr = AtomicInteger(-1)
+
+        val fakeBackend = object : HarmonyAudioBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+            override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long = 555L
+            override fun close(handle: Long) {}
+            override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String = "{}"
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int {
+                wavFallbackCalls.incrementAndGet()
+                return 0
+            }
+            override fun synthesizePcm16(
+                handle: Long,
+                text: String,
+                langHint: String,
+                speed: Float,
+                odeSteps: Int,
+                useMidpoint: Boolean,
+                outSampleRate: Int,
+            ): ShortArray {
+                capturedSteps.set(odeSteps)
+                capturedSr.set(outSampleRate)
+                capturedText.set(text)
+                return ShortArray(441) { 1200 }
+            }
+            override fun getCapabilities(handle: Long): String = "{}"
+        }
+
+        val orchestrator = OfflineAudioOrchestrator(
+            audioModelsDir = audioDir,
+            scratchDir = scratchDir,
+            backend = fakeBackend,
+            pcmPlayer = { parsed, _ ->
+                playedSr.set(parsed.sampleRateHz)
+                true
+            },
+        )
+        orchestrator.setSupertonic3Steps(HarmonyPreferences.HQ_SUPERTONIC3_STEPS)
+        val outcome = orchestrator.speakOrFallback(
+            text = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ",
+            neuralVoiceEnabled = true,
+            isArabicUi = true,
+            onFallbackToSystemTts = { error("Should not fall back to system TTS") },
+        )
+        assertTrue(outcome.usedNeuralEngine)
+        assertFalse(outcome.fellBackToSystemTts)
+        assertEquals("Supertonic-3 8-step HQ MUST reach non-full-duplex synthesizePcm16", 8, capturedSteps.get())
+        assertEquals(44_100, capturedSr.get())
+        assertEquals(44_100, playedSr.get())
+        assertEquals("Supertonic-3 path must NOT silently fall through to hardcoded 5-step synthesizeToWav", 0, wavFallbackCalls.get())
+        assertFalse("Alif Wasla U+0671 must be folded safely", capturedText.get().contains('\u0671'))
+
+        // Verify HarmonyViewModel forwards setSupertonic3Steps into offlineAudioOrchestrator
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("offlineAudioOrchestrator.setSupertonic3Steps("))
+    }
+
+    @Test
+    fun round2Fix6_smartTurnV3EvaluatesOnlyOnPauseStrideOffLockAndHoldsMidThought() {
+        val smartTurnCalls = AtomicInteger(0)
+        val smartTurnProb = AtomicReference(0.18f)
+        val transcribed = AtomicReference("")
+
+        val fakeBackend = object : HarmonyAudioBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+            override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long = 77L
+            override fun close(handle: Long) {}
+            override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String = "{}"
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int = 0
+            override fun getCapabilities(handle: Long): String = "{}"
+            override fun vadStep(handle: Long, pcm16: ShortArray, sampleRate: Int): Float =
+                if (pcm16.firstOrNull()?.toInt() == 8000) 0.90f else 0.05f
+            override fun vadReset(handle: Long) {}
+            override fun transcribePcm16(handle: Long, pcm16: ShortArray, sampleRate: Int, langHint: String): String =
+                """{"ok":true,"text":"complete sentence","language":"en"}"""
+            override fun smartTurnPredict(handle: Long, pcm16: ShortArray, sampleRate: Int, threshold: Float): Float {
+                smartTurnCalls.incrementAndGet()
+                return smartTurnProb.get()
+            }
+        }
+        val sink = object : FullDuplexPlaybackSink {
+            override fun writePcm16(epoch: Long, pcm: ShortArray): Boolean = true
+            override fun pauseSoft() {}
+            override fun resumeSoft() {}
+            override fun flushImmediately() {}
+            override fun release() {}
+        }
+
+        val session = FullDuplexVoiceSession(
+            backend = fakeBackend,
+            playbackSink = sink,
+            callbacks = object : FullDuplexTurnCallbacks {
+                override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {}
+                override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {
+                    transcribed.set(transcript)
+                }
+                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {}
+            },
+            audioEngineHandleProvider = { 77L },
+            smartTurnHandleProvider = { 88L },
+            normalSilenceEndpointFrames = 20,
+            briefSpeechThresholdFrames = 8,
+            briefSpeechSilenceEndpointFrames = 25,
+            ttsDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            session.startFullDuplex(aecActive = true, noiseSuppressorActive = true)
+            val voiced = ShortArray(320) { 8000 }
+            val silent = ShortArray(320) { 0 }
+
+            // 12 voiced frames -> enters USER_SPEAKING (speechStartFrames=3, plus 9 active frames): 0 Smart Turn calls!
+            repeat(12) { session.processMicFrame(voiced) }
+            assertEquals(FullDuplexState.USER_SPEAKING, session.snapshot.value.state)
+            assertEquals("Smart Turn MUST NOT run during voiced speech", 0, smartTurnCalls.get())
+
+            // 9 silent frames (< SMART_TURN_MIN_SILENCE_FRAMES=10): still 0 Smart Turn calls!
+            repeat(9) { session.processMicFrame(silent) }
+            assertEquals("Smart Turn MUST NOT run before 200 ms pause", 0, smartTurnCalls.get())
+
+            // 11 more silent frames (total silence = 20 == normalSilenceEndpointFrames) while Smart Turn says mid-thought (0.18 < 0.50)
+            repeat(11) { session.processMicFrame(silent) }
+            assertEquals("Smart Turn must run strictly on 10, 15, 20 stride (3 calls, not 50 Hz)", 3, smartTurnCalls.get())
+            assertEquals(
+                "Smart Turn prob < threshold MUST extend patience instead of prematurely cutting user off",
+                FullDuplexState.USER_SPEAKING,
+                session.snapshot.value.state,
+            )
+            assertEquals("", transcribed.get())
+
+            // Now user finishes thought -> Smart Turn predicts 0.91 on next stride (frame 25) -> clean endpoint!
+            smartTurnProb.set(0.91f)
+            repeat(5) { session.processMicFrame(silent) }
+            assertEquals("complete sentence", transcribed.get())
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    fun round2Fix7_userNotesSheetRemovesDuplicateLaunchRefreshAndSurfacesErrors() {
+        val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/UserNotesSheet.kt").readText()
+        assertFalse(
+            "UserNotesSheet must NOT duplicate openUserNotesSheet() refresh via LaunchedEffect(Unit)",
+            sheetSrc.contains("LaunchedEffect(Unit)"),
+        )
+        assertTrue("UserNotesSheet must render errorMessage banner", sheetSrc.contains("errorMessage.isNotBlank()"))
+        assertTrue("UserNotesSheet must offer Retry button", sheetSrc.contains("strings.userNotesRetryBtn"))
+
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue("HarmonyViewModel must serialize notes CRUD via userNotesMutex", vmSrc.contains("userNotesMutex.withLock"))
+        assertTrue("HarmonyViewModel must surface userNotesError in UiState", vmSrc.contains("val userNotesError: String"))
+
+        val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
+        assertTrue("HarmonyApp must pass state.userNotesError into UserNotesSheet", appSrc.contains("errorMessage = state.userNotesError"))
+
+        assertTrue(EnglishStrings.userNotesRetryBtn.isNotBlank())
+        assertTrue(ArabicStrings.userNotesRetryBtn.isNotBlank())
+        assertNotEquals(EnglishStrings.userNotesRetryBtn, ArabicStrings.userNotesRetryBtn)
+        assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.userNotesRetryBtn))
     }
 }
