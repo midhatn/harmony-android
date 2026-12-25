@@ -58,7 +58,16 @@ data class AudioEngineCapabilities(
     val backend: String = "unavailable",
     val streamingPcm50Hz: Boolean = false,
     val timestampedSegments: Boolean = false,
-)
+    val supertonic3Supported: Boolean = false,
+    val smartTurnV3Supported: Boolean = false,
+    val eagerDuplexSupported: Boolean = false,
+    val defaultStepsSupertonic3: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS,
+    val ttsModelName: String = "",
+) {
+    val isSupertonic3Active: Boolean
+        get() = ttsModelName.contains("supertonic", ignoreCase = true) ||
+            sampleRateTts == HarmonyAudioNative.SUPERTONIC3_SAMPLE_RATE_HZ
+}
 
 /**
  * Pure-Kotlin fallback spectral/energy VAD used cleanly when `libharmony_audio_engine.so` is not
@@ -191,35 +200,58 @@ interface HarmonyAudioBackend {
      * abort flag in C (`<= 20 ms` stop even mid-Audar LLM decode) on barge-in or session teardown.
      */
     fun abortTts(handle: Long) {}
+
+    // Additive V8 Smart Turn v3 (Q4ST v1 semantic end-of-turn detection) hooks
+    fun smartTurnLoad(modelPath: String, nThreads: Int = 2): Long = 0L
+
+    fun smartTurnPredict(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int = 16_000,
+        threshold: Float = HarmonyAudioNative.SMART_TURN_DEFAULT_THRESHOLD,
+    ): Float = -1f
+
+    fun smartTurnUnload(handle: Long) {}
 }
 
 /**
  * `UnsatisfiedLinkError`-safe JNI bridge to `libharmony_audio_engine.so` (`src_audio/q4_audio_jni.c`).
  *
- * Exact **9 frozen JNI exports + 2 additive streaming/abort exports (11 total)** synced 1:1 with
- * `src_audio/harmony_audio_jni.map`:
- * 1. [nativeOpen]
- * 2. [nativeClose]
- * 3. [nativeTranscribeWav]
- * 4. [nativeSynthesizeToWav]
- * 5. [nativeGetCapabilities]
- * 6. [nativeVadStep]
- * 7. [nativeVadReset]
- * 8. [nativeTranscribePcm16]
- * 9. [nativeSynthesizePcm16]
+ * Exact **11 frozen legacy JNI exports (`LEGACY_JNI_SIG_DIFF = 0`) + 3 additive V8 Smart Turn v3
+ * exports (14 total)** synced 1:1 with `src_audio/harmony_audio_jni.map`:
+ * 1.  [nativeOpen] (auto-detects Supertonic-3 `model_kind=5`, Audar `4`, SILMA `2`, Cohere `3`)
+ * 2.  [nativeClose]
+ * 3.  [nativeTranscribeWav]
+ * 4.  [nativeSynthesizeToWav]
+ * 5.  [nativeGetCapabilities]
+ * 6.  [nativeVadStep]
+ * 7.  [nativeVadReset]
+ * 8.  [nativeTranscribePcm16]
+ * 9.  [nativeSynthesizePcm16]
  * 10. [nativeSynthesizePcm16Streaming]
  * 11. [nativeTtsAbort]
+ * 12. [nativeSmartTurnLoad]    (V8 additive Smart Turn v3 `Q4ST`)
+ * 13. [nativeSmartTurnPredict] (V8 additive Smart Turn v3 semantic EoT probability `[0..1]`, `-1f` on error)
+ * 14. [nativeSmartTurnUnload]  (V8 additive Smart Turn v3 release)
  *
  * Gracefully degrades with zero crashes (and pure-Kotlin [FallbackEnergyVad]) whenever the native
- * `.so` is not yet staged or an older library lacks the v3.0/v3.1 symbols.
+ * `.so` is not yet staged or an older library lacks the v3.0/v4.0 symbols.
  */
 object HarmonyAudioNative {
     const val NATIVE_LIB_NAME: String = "harmony_audio_engine"
     const val FROZEN_JNI_EXPORT_COUNT: Int = 9
     const val ADDITIVE_STREAMING_JNI_EXPORT_COUNT: Int = 1
     const val ADDITIVE_ABORT_JNI_EXPORT_COUNT: Int = 1
-    const val TOTAL_JNI_EXPORT_COUNT: Int =
+    const val LEGACY_JNI_EXPORT_COUNT: Int =
         FROZEN_JNI_EXPORT_COUNT + ADDITIVE_STREAMING_JNI_EXPORT_COUNT + ADDITIVE_ABORT_JNI_EXPORT_COUNT
+    const val ADDITIVE_SMART_TURN_JNI_EXPORT_COUNT: Int = 3
+    const val TOTAL_JNI_EXPORT_COUNT: Int =
+        LEGACY_JNI_EXPORT_COUNT + ADDITIVE_SMART_TURN_JNI_EXPORT_COUNT
+    const val SUPERTONIC3_MODEL_KIND: Int = 5
+    const val SUPERTONIC3_SAMPLE_RATE_HZ: Int = 44_100
+    const val SUPERTONIC3_DEFAULT_STEPS: Int = 5
+    const val SUPERTONIC3_HQ_STEPS: Int = 8
+    const val SMART_TURN_DEFAULT_THRESHOLD: Float = 0.50f
     const val STREAMING_CHUNK_HZ: Int = 50
     const val DEFAULT_CONVERSATIONAL_ODE_STEPS: Int = 10
     const val DEFAULT_STUDIO_ODE_STEPS: Int = 16
@@ -411,10 +443,46 @@ object HarmonyAudioNative {
 
     /**
      * Additive 11th JNI export (`GAP-A01`): atomically signals the active native TTS synthesis
-     * loop (`Audar-TTS-V1-Flash` / `SILMA`) to abort immediately on barge-in (`<= 20 ms`).
+     * loop (`Audar-TTS-V1-Flash` / `Supertonic-3` / `SILMA`) to abort immediately on barge-in (`<= 20 ms`).
      */
     @JvmStatic
     external fun nativeTtsAbort(handle: Long)
+
+    /**
+     * Additive 12th JNI export (V8 Smart Turn v3 `Q4ST`): loads semantic end-of-turn detector
+     * into memory and returns a native handle (`0L` on error).
+     */
+    @JvmStatic
+    external fun nativeSmartTurnLoad(modelPath: String, nThreads: Int): Long
+
+    /**
+     * Additive 13th JNI export (V8 Smart Turn v3 `Q4ST`): returns end-of-turn probability in
+     * `[0f, 1f]` for the trailing PCM16 utterance (`-1f` on error/unavailable).
+     */
+    @JvmStatic
+    external fun nativeSmartTurnPredict(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int,
+        threshold: Float,
+    ): Float
+
+    /**
+     * Additive 14th JNI export (V8 Smart Turn v3 `Q4ST`): releases the Smart Turn v3 handle.
+     */
+    @JvmStatic
+    external fun nativeSmartTurnUnload(handle: Long)
+
+    /**
+     * Supertonic-3 (`model_kind = 5`) maps Uthmani Alif Wasla (`U+0671`, `ٱ`) to OOV (`-1`).
+     * Folds `U+0671` -> standard Arabic Alif (`U+0627`, `ا`) cleanly while preserving all other
+     * Arabic script, Harakat, and punctuation verbatim.
+     */
+    fun sanitizeTextForSupertonic3(text: String): String =
+        if (text.indexOf('\u0671') >= 0) text.replace('\u0671', '\u0627') else text
+
+    fun clampSupertonic3Steps(steps: Int): Int =
+        if (steps >= SUPERTONIC3_HQ_STEPS) SUPERTONIC3_HQ_STEPS else SUPERTONIC3_DEFAULT_STEPS
 
     fun chunkSamplesForRate(sampleRate: Int): Int =
         (sampleRate.coerceAtLeast(8_000) / STREAMING_CHUNK_HZ).coerceAtLeast(160)
@@ -673,6 +741,49 @@ object HarmonyAudioNative {
         }
     }
 
+    fun safeSmartTurnLoad(modelPath: String, nThreads: Int = 2): Long {
+        if (isRunningOnAndroidMainThread()) return 0L
+        if (modelPath.isBlank() || !ensureLoaded()) return 0L
+        return try {
+            nativeSmartTurnLoad(modelPath, nThreads.coerceIn(1, 4))
+        } catch (_: UnsatisfiedLinkError) {
+            0L
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    fun safeSmartTurnPredict(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int = 16_000,
+        threshold: Float = SMART_TURN_DEFAULT_THRESHOLD,
+    ): Float {
+        if (!isNativeLoaded || handle == 0L || pcm16.isEmpty()) return -1f
+        val safeThresh = if (threshold.isFinite() && threshold > 0f && threshold < 1f) {
+            threshold
+        } else {
+            SMART_TURN_DEFAULT_THRESHOLD
+        }
+        return try {
+            val prob = nativeSmartTurnPredict(handle, pcm16, sampleRate, safeThresh)
+            if (prob.isFinite() && prob in 0f..1f) prob else -1f
+        } catch (_: UnsatisfiedLinkError) {
+            -1f
+        } catch (_: Throwable) {
+            -1f
+        }
+    }
+
+    fun safeSmartTurnUnload(handle: Long) {
+        if (!isNativeLoaded || handle == 0L) return
+        try {
+            nativeSmartTurnUnload(handle)
+        } catch (_: Throwable) {
+            // Safe teardown
+        }
+    }
+
     fun safeGetCapabilities(handle: Long): String {
         if (!isNativeLoaded) {
             return """{"native_loaded":false,"asr_ready":false,"tts_ready":false,"full_duplex_vad":false,"sway_sampling":false,"jni_exports":0,"backend":"unavailable"}"""
@@ -755,6 +866,12 @@ object HarmonyAudioNative {
                 backend = obj.optString("backend", if (nativeLoadedFallback) "neon_cpu" else "unavailable"),
                 streamingPcm50Hz = obj.optBoolean("streaming_pcm_50hz", false),
                 timestampedSegments = obj.optBoolean("timestamped_segments", false),
+                supertonic3Supported = obj.optBoolean("supertonic3", false),
+                smartTurnV3Supported = obj.optBoolean("smart_turn_v3", false),
+                eagerDuplexSupported = obj.optBoolean("eager_duplex", false),
+                defaultStepsSupertonic3 = obj.optInt("default_steps_st3", SUPERTONIC3_DEFAULT_STEPS)
+                    .coerceIn(1, 32),
+                ttsModelName = obj.optString("tts_model", "").trim(),
             )
         }.getOrElse {
             AudioEngineCapabilities(nativeLoaded = nativeLoadedFallback)
@@ -853,4 +970,16 @@ object NativeHarmonyAudioBackend : HarmonyAudioBackend {
     )
 
     override fun abortTts(handle: Long) = HarmonyAudioNative.safeTtsAbort(handle)
+
+    override fun smartTurnLoad(modelPath: String, nThreads: Int): Long =
+        HarmonyAudioNative.safeSmartTurnLoad(modelPath, nThreads)
+
+    override fun smartTurnPredict(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int,
+        threshold: Float,
+    ): Float = HarmonyAudioNative.safeSmartTurnPredict(handle, pcm16, sampleRate, threshold)
+
+    override fun smartTurnUnload(handle: Long) = HarmonyAudioNative.safeSmartTurnUnload(handle)
 }

@@ -864,6 +864,15 @@ class ModelRepository(private val context: Context) {
         val effStateEnabled = cacheBudget.effectiveEnabled
         val effStateDir = if (effStateEnabled) stateCacheDir.absolutePath else ""
         val effStateMaxMb = if (effStateEnabled) cacheBudget.maxMb else HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB
+        val effV8AutoEffort = HarmonyPreferences.resolveEffectiveV8AutoEffort(
+            reasoningEffort = prefs.reasoningEffort,
+            prefAutoEffortEnabled = prefs.v8AutoEffortEnabled,
+        )
+        val effNotesDbPath = if (prefs.v8NotesDbEnabled) {
+            File(context.filesDir, com.harmony.qwen4.data.UserNotesClient.NOTES_DB_FILENAME).absolutePath
+        } else {
+            ""
+        }
         val localApiCfg = com.harmony.qwen4.data.LocalApiServerConfig(
             enabled = prefs.localApiServerEnabled,
             lanAccessEnabled = prefs.localApiLanAccess,
@@ -903,6 +912,10 @@ class ModelRepository(private val context: Context) {
                 stateCacheMaxMb = effStateMaxMb,
                 twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
                 twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
+                v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
+                v8AutoEffortEnabled = effV8AutoEffort,
+                v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
+                notesDbPath = effNotesDbPath,
             )
         }
         val paired = resolvePairedLocalArtifacts(
@@ -943,6 +956,10 @@ class ModelRepository(private val context: Context) {
             stateCacheMaxMb = effStateMaxMb,
             twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
             twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
+            v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
+            v8AutoEffortEnabled = effV8AutoEffort,
+            v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
+            notesDbPath = effNotesDbPath,
         )
     }
 

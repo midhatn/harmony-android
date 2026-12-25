@@ -1359,6 +1359,10 @@ class HarmonyEngineService : Service() {
         val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
         val twoPassKSuper: Int = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
         val localApiServerEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
+        val v8ReflexFastpathEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
+        val v8AutoEffortEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
+        val v8NoiseGateEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
+        val notesDbPath: String = "",
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -1380,6 +1384,10 @@ class HarmonyEngineService : Service() {
                     .takeIf { ModelRepository.isOverlayReady(it) }
                     ?.absolutePath
                     ?: ""
+                val defaultNotesDbPath = File(
+                    context.filesDir,
+                    com.harmony.qwen4.data.UserNotesClient.NOTES_DB_FILENAME,
+                ).absolutePath
 
                 return StartConfig(
                     modelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel,
@@ -1432,6 +1440,23 @@ class HarmonyEngineService : Service() {
                         EXTRA_LOCAL_API_ENABLED,
                         HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
                     ) ?: HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
+                    v8ReflexFastpathEnabled = intent?.getBooleanExtra(
+                        EXTRA_V8_REFLEX_FASTPATH,
+                        HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
+                    ) ?: HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
+                    v8AutoEffortEnabled = intent?.getBooleanExtra(
+                        EXTRA_V8_AUTO_EFFORT,
+                        HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
+                    ) ?: HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
+                    v8NoiseGateEnabled = intent?.getBooleanExtra(
+                        EXTRA_V8_NOISE_GATE,
+                        HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
+                    ) ?: HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
+                    notesDbPath = if (intent != null && intent.hasExtra(EXTRA_V8_NOTES_DB_PATH)) {
+                        intent.getStringExtra(EXTRA_V8_NOTES_DB_PATH).orEmpty().trim()
+                    } else {
+                        defaultNotesDbPath
+                    },
                 )
             }
         }
@@ -1565,6 +1590,10 @@ class HarmonyEngineService : Service() {
         const val EXTRA_STATE_CACHE_MAX_MB = "extra_state_cache_max_mb"
         const val EXTRA_TWO_PASS_PREFILL_ENABLED = "extra_two_pass_prefill_enabled"
         const val EXTRA_TWO_PASS_K_SUPER = "extra_two_pass_k_super"
+        const val EXTRA_V8_REFLEX_FASTPATH = "extra_v8_reflex_fastpath"
+        const val EXTRA_V8_AUTO_EFFORT = "extra_v8_auto_effort"
+        const val EXTRA_V8_NOISE_GATE = "extra_v8_noise_gate"
+        const val EXTRA_V8_NOTES_DB_PATH = "extra_v8_notes_db_path"
         const val EXTRA_STATE_JSON = "extra_state_json"
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
@@ -1578,6 +1607,10 @@ class HarmonyEngineService : Service() {
         const val ENV_STATE_CACHE_MAX_MB = "HARMONY_STATE_CACHE_MAX_MB"
         const val ENV_PREFILL_MODE = "HARMONY_PREFILL_MODE"
         const val ENV_K_SUPER = "HARMONY_K_SUPER"
+        const val ENV_V8_REFLEX_FASTPATH = "HARMONY_V8_REFLEX_FASTPATH"
+        const val ENV_V8_AUTO_EFFORT = "HARMONY_V8_AUTO_EFFORT"
+        const val ENV_V8_NOISE_GATE = "HARMONY_V8_NOISE_GATE"
+        const val ENV_NOTES_DB = "HARMONY_NOTES_DB"
 
         /**
          * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
@@ -1624,6 +1657,8 @@ class HarmonyEngineService : Service() {
                 null
             }
 
+            val cleanNotesDbPath = cfg.notesDbPath.trim().takeIf { it.isNotEmpty() }
+
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
                 ENV_LM_HEAD_W2_PATH to validLmHeadW2,
@@ -1635,11 +1670,15 @@ class HarmonyEngineService : Service() {
                 ENV_STATE_CACHE_MAX_MB to stateMaxMbVal,
                 ENV_PREFILL_MODE to prefillModeVal,
                 ENV_K_SUPER to kSuperVal,
+                ENV_V8_REFLEX_FASTPATH to if (cfg.v8ReflexFastpathEnabled) "1" else "0",
+                ENV_V8_AUTO_EFFORT to if (cfg.v8AutoEffortEnabled) "1" else "0",
+                ENV_V8_NOISE_GATE to if (cfg.v8NoiseGateEnabled) "1" else "0",
+                ENV_NOTES_DB to cleanNotesDbPath,
             )
         }
 
         /**
-         * Equivalent native CLI flags (`src/cli_main.c`) for diagnostics & parity verification.
+         * Equivalent Wave 13–15 native CLI flags (`src/cli_main.c`) for diagnostics & parity verification.
          */
         fun buildWaveCliFlagsPreview(cfg: StartConfig): List<String> {
             val flags = mutableListOf<String>()
@@ -1659,7 +1698,46 @@ class HarmonyEngineService : Service() {
             return flags
         }
 
+        /**
+         * Equivalent Harmony v4.0.0 (V8) native CLI flags (`src/cli_main.c`):
+         * `--v8-reflex-fastpath`, `--auto-effort`, `--v8-noise-gate`, `--notes-db <path>`.
+         */
+        fun buildV8CliFlagsPreview(cfg: StartConfig): List<String> {
+            val flags = mutableListOf<String>()
+            if (cfg.v8ReflexFastpathEnabled) {
+                flags += "--v8-reflex-fastpath"
+            }
+            if (cfg.v8AutoEffortEnabled) {
+                flags += "--auto-effort"
+            }
+            if (cfg.v8NoiseGateEnabled) {
+                flags += "--v8-noise-gate"
+            }
+            val cleanNotesDb = cfg.notesDbPath.trim()
+            if (cleanNotesDb.isNotEmpty()) {
+                flags += "--notes-db"
+                flags += cleanNotesDb
+            }
+            return flags
+        }
+
+        /**
+         * Complete native CLI launch flag preview combining Wave 13–15 and Harmony V8 flags.
+         */
+        fun buildFullCliFlagsPreview(cfg: StartConfig): List<String> =
+            buildWaveCliFlagsPreview(cfg) + buildV8CliFlagsPreview(cfg)
+
         private fun applyV11Environment(cfg: StartConfig, memTotalMb: Long) {
+            val cleanNotesPath = cfg.notesDbPath.trim()
+            if (cleanNotesPath.isNotEmpty()) {
+                runCatching {
+                    val notesFile = File(cleanNotesPath)
+                    notesFile.parentFile?.mkdirs()
+                    if (notesFile.isFile) {
+                        Os.chmod(notesFile.absolutePath, 384) // 0600 owner rw only
+                    }
+                }
+            }
             val plan = buildV11EnvPlan(cfg, memTotalMb)
             for ((key, value) in plan) {
                 runCatching {
@@ -1675,9 +1753,13 @@ class HarmonyEngineService : Service() {
                 val gpuPassB = plan[ENV_GPU_PASS_B]
                 android.util.Log.i(
                     "HarmonyEngineService",
-                    "v3.0 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
+                    "v4.0 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
                         "Q4_GPU_PASS_B=$gpuPassB, prefill=${plan[ENV_PREFILL_MODE] ?: "single"}, " +
-                        "k_super=${plan[ENV_K_SUPER] ?: "off"}",
+                        "k_super=${plan[ENV_K_SUPER] ?: "off"}, " +
+                        "v8_reflex=${plan[ENV_V8_REFLEX_FASTPATH]}, " +
+                        "v8_auto_effort=${plan[ENV_V8_AUTO_EFFORT]}, " +
+                        "v8_noise_gate=${plan[ENV_V8_NOISE_GATE]}, " +
+                        "notes_db=${if (plan[ENV_NOTES_DB] != null) "0600" else "off"}",
                 )
             }
         }
@@ -1710,6 +1792,10 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_TWO_PASS_PREFILL_ENABLED, cfg.twoPassPrefillEnabled)
                 putExtra(EXTRA_TWO_PASS_K_SUPER, cfg.twoPassKSuper)
                 putExtra(EXTRA_LOCAL_API_ENABLED, cfg.localApiServerEnabled)
+                putExtra(EXTRA_V8_REFLEX_FASTPATH, cfg.v8ReflexFastpathEnabled)
+                putExtra(EXTRA_V8_AUTO_EFFORT, cfg.v8AutoEffortEnabled)
+                putExtra(EXTRA_V8_NOISE_GATE, cfg.v8NoiseGateEnabled)
+                putExtra(EXTRA_V8_NOTES_DB_PATH, cfg.notesDbPath)
             }
         }
 

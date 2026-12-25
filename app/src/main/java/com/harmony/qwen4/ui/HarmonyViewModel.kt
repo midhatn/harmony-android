@@ -131,7 +131,11 @@ import com.harmony.qwen4.data.SecureKeyVault
 import com.harmony.qwen4.data.SentenceSpeechQueue
 import com.harmony.qwen4.data.SerialAgentRunner
 import com.harmony.qwen4.data.SpeculativeAttachmentPrewarmer
+import com.harmony.qwen4.data.LocalScrubbingNotesStore
+import com.harmony.qwen4.data.Supertonic3StepMode
 import com.harmony.qwen4.data.TtsVoiceQualityMode
+import com.harmony.qwen4.data.UserNoteEntry
+import com.harmony.qwen4.data.UserNotesClient
 import com.harmony.qwen4.data.StoredMessage
 import com.harmony.qwen4.data.StreamingThinkTracker
 import com.harmony.qwen4.data.ThemeMode
@@ -241,6 +245,9 @@ import com.harmony.qwen4.models.Q4pcCacheManager
 import com.harmony.qwen4.models.StorageSummary
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.ocr.WaraqaOcrService
+import com.harmony.qwen4.ocr.OkHttpQuranTajweedClient
+import com.harmony.qwen4.ocr.QuranMushafPipeline
+import com.harmony.qwen4.ocr.WaraqaNativeBridge
 import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
 import com.harmony.qwen4.ocr.WaraqaPageResult
 import com.harmony.qwen4.ocr.WaraqaVisionGrounder
@@ -569,10 +576,21 @@ data class HarmonyUiState(
     val pendingCrossDeviceConfirmation: PendingCrossDeviceConfirmation? = null,
     // v3.0 Full-Duplex Barge-In + Clause-Streamed Neural TTS + Local LSC
     val ttsVoiceQualityMode: TtsVoiceQualityMode = TtsVoiceQualityMode.CONVERSATIONAL_10,
+    val supertonic3Steps: Int = HarmonyPreferences.DEFAULT_SUPERTONIC3_STEPS,
     val neuralVoicePreset: NeuralVoicePreset = NeuralVoicePreset.DEFAULT,
     val fullDuplexMicConsentAccepted: Boolean = false,
     val mediaFriendlyMicMode: Boolean = false,
     val fullDuplexSnapshot: FullDuplexSnapshot = FullDuplexSnapshot(),
+    // v4.0.0 (V8) Engine Intelligence, Fastpath & Editable Personal Notes
+    val v8ReflexFastpathEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
+    val v8AutoEffortEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
+    val v8NoiseGateEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
+    val v8NotesDbEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_NOTES_DB,
+    val userNotes: List<UserNoteEntry> = emptyList(),
+    val userNotesSearchQuery: String = "",
+    val userNotesFromEngine: Boolean = false,
+    val userNotesLoading: Boolean = false,
+    val showUserNotesSheet: Boolean = false,
 ) {
     /**
      * Records user typing from `TextFieldState` without bumping [composerExternalVersion], so
@@ -761,6 +779,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
         playbackSink = fullDuplexDriver,
         audioHandleLease = offlineAudioOrchestrator,
+        smartTurnHandleProvider = { offlineAudioOrchestrator.getOrLoadSmartTurnHandle() },
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
                 completeActiveFullDuplexTtsLease()
@@ -820,8 +839,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ).apply {
         setSpeechRate(prefs.ttsSpeechRate)
         setQualityMode(TtsVoiceQualityMode.fromWire(prefs.ttsVoiceQualityModeWire))
+        setSupertonic3StepMode(Supertonic3StepMode.fromSteps(prefs.supertonic3Steps))
         setVoicePreset(NeuralVoicePreset.fromId(prefs.neuralVoicePresetId))
     }
+    private val userNotesClient = UserNotesClient(
+        fallbackStore = LocalScrubbingNotesStore(
+            File(appContext.filesDir, UserNotesClient.FALLBACK_NOTES_FILENAME),
+        ),
+    )
+    private val quranTajweedClient = OkHttpQuranTajweedClient()
+    private var userNotesSearchJob: Job? = null
     private val crossDeviceWorkflowEngine = CrossDeviceWorkflowEngine(parallelOrchestrator)
     private var neuralTtsJob: Job? = null
     private var searchDebounceJob: Job? = null
@@ -927,10 +954,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 neuralVoiceTtsEnabled = prefs.neuralVoiceTtsEnabled,
                 audioNoteVerbatimMode = prefs.audioNoteVerbatimMode,
                 ttsVoiceQualityMode = TtsVoiceQualityMode.fromWire(prefs.ttsVoiceQualityModeWire),
+                supertonic3Steps = prefs.supertonic3Steps,
                 neuralVoicePreset = NeuralVoicePreset.fromId(prefs.neuralVoicePresetId),
                 fullDuplexMicConsentAccepted = prefs.fullDuplexMicConsentAccepted,
                 mediaFriendlyMicMode = prefs.mediaFriendlyMicMode,
                 appFunctionsEnabled = prefs.appFunctionsEnabled,
+                v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
+                v8AutoEffortEnabled = prefs.v8AutoEffortEnabled,
+                v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
+                v8NotesDbEnabled = prefs.v8NotesDbEnabled,
             )
         },
     )
@@ -2654,6 +2686,124 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(ttsVoiceQualityMode = mode) }
     }
 
+    fun setSupertonic3Steps(steps: Int) {
+        val clamped = HarmonyPreferences.clampSupertonic3Steps(steps)
+        prefs.supertonic3Steps = clamped
+        fullDuplexSession.setSupertonic3StepMode(Supertonic3StepMode.fromSteps(clamped))
+        _ui.update { it.copy(supertonic3Steps = clamped) }
+    }
+
+    fun setV8ReflexFastpathEnabled(enabled: Boolean) {
+        prefs.v8ReflexFastpathEnabled = enabled
+        _ui.update { it.copy(v8ReflexFastpathEnabled = enabled) }
+    }
+
+    fun setV8AutoEffortEnabled(enabled: Boolean) {
+        prefs.v8AutoEffortEnabled = enabled
+        _ui.update { it.copy(v8AutoEffortEnabled = enabled) }
+    }
+
+    fun setV8NoiseGateEnabled(enabled: Boolean) {
+        prefs.v8NoiseGateEnabled = enabled
+        _ui.update { it.copy(v8NoiseGateEnabled = enabled) }
+    }
+
+    fun setV8NotesDbEnabled(enabled: Boolean) {
+        prefs.v8NotesDbEnabled = enabled
+        _ui.update { it.copy(v8NotesDbEnabled = enabled) }
+    }
+
+    fun openUserNotesSheet() {
+        _ui.update { it.copy(showUserNotesSheet = true) }
+        refreshUserNotes()
+    }
+
+    fun dismissUserNotesSheet() {
+        _ui.update { it.copy(showUserNotesSheet = false) }
+    }
+
+    fun refreshUserNotes(queryOverride: String? = null) {
+        val st = _ui.value
+        val query = (queryOverride ?: st.userNotesSearchQuery).trim()
+        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        val port = st.port
+        _ui.update { it.copy(userNotesLoading = true) }
+        userNotesSearchJob?.cancel()
+        userNotesSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            if (query.isEmpty()) {
+                val res = userNotesClient.listNotes(port = port, apiKey = apiKey)
+                _ui.update {
+                    it.copy(
+                        userNotes = res.notes,
+                        userNotesFromEngine = res.fromEngine,
+                        userNotesLoading = false,
+                    )
+                }
+            } else {
+                val res = userNotesClient.searchNotes(port = port, apiKey = apiKey, query = query)
+                _ui.update {
+                    it.copy(
+                        userNotes = res.notes,
+                        userNotesFromEngine = res.fromEngine,
+                        userNotesLoading = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun setUserNotesSearchQuery(query: String) {
+        _ui.update { it.copy(userNotesSearchQuery = query) }
+        refreshUserNotes(queryOverride = query)
+    }
+
+    fun addUserNote(subject: String, body: String, tags: String) {
+        val st = _ui.value
+        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        viewModelScope.launch(Dispatchers.IO) {
+            userNotesClient.addNote(
+                port = st.port,
+                apiKey = apiKey,
+                subject = subject,
+                body = body,
+                tags = tags,
+            )
+            refreshUserNotes()
+        }
+    }
+
+    fun editUserNote(id: Long, subject: String, body: String, tags: String) {
+        val st = _ui.value
+        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        viewModelScope.launch(Dispatchers.IO) {
+            userNotesClient.editNote(
+                port = st.port,
+                apiKey = apiKey,
+                id = id,
+                subject = subject,
+                body = body,
+                tags = tags,
+            )
+            refreshUserNotes()
+        }
+    }
+
+    fun eraseUserNotePermanently(id: Long, onDone: (Boolean) -> Unit = {}) {
+        val st = _ui.value
+        val apiKey = if (st.localApiServerEnabled) st.apiKey else ""
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = userNotesClient.eraseNotePermanently(
+                port = st.port,
+                apiKey = apiKey,
+                id = id,
+            )
+            refreshUserNotes()
+            withContext(Dispatchers.Main) {
+                onDone(res.ok)
+            }
+        }
+    }
+
     fun acceptFullDuplexMicConsent() {
         prefs.fullDuplexMicConsentAccepted = true
         _ui.update { it.copy(fullDuplexMicConsentAccepted = true) }
@@ -2677,6 +2827,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexSession.setLanguageHint(hint)
         fullDuplexSession.setSpeechRate(_ui.value.ttsSpeechRate)
         fullDuplexSession.setQualityMode(_ui.value.ttsVoiceQualityMode)
+        fullDuplexSession.setSupertonic3StepMode(Supertonic3StepMode.fromSteps(_ui.value.supertonic3Steps))
         fullDuplexSession.setVoicePreset(_ui.value.neuralVoicePreset)
         val mediaFriendly = _ui.value.mediaFriendlyMicMode
         fullDuplexSession.setMediaFriendlyMicMode(mediaFriendly)
@@ -2694,6 +2845,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             // applying P0-3 RAM-tier voice leasing (8 GB turn-taking ASR-only / 12 GB elastic shrink / 16 GB+ NONE).
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val installed = offlineAudioOrchestrator.inspectPacks()
+                    fullDuplexSession.setActiveTtsModelKind(installed.ttsModelKind)
+                }
                 val decision = runCatching {
                     leaseScheduler.prepareForVoicePhase(
                         phase = VoiceTurnPhase.ASR_LISTENING,
@@ -5905,51 +6060,110 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     if (imageRefs.isNotEmpty()) {
-                        val decision = runCatching {
-                            if (!WaraqaOcrService.isAvailable(appContext)) {
-                                WaraqaVisionGrounder.GroundingDecision(
-                                    triggered = false,
-                                    skipReason = "ocr_unavailable",
+                        // V8 2-Stage Quran Mushaf Photo Pipeline (Q4VLOCR Nuqta-0.8B -> /v1/harmony/quran/tajweed)
+                        var mushafTriggered = false
+                        val vlocrModelFile = runCatching { WaraqaOcrService.findInstalledVlocrModel(appContext) }.getOrNull()
+                        val userPromptForMushaf = lastUserMsg?.content.orEmpty()
+                        if (vlocrModelFile != null && WaraqaNativeBridge.isNativeAvailable) {
+                            val firstRef = imageRefs.first()
+                            val mushafRes = runCatching {
+                                val bmp = MediaCache.loadFullBitmapAsync(appContext, firstRef, maxDim = 2048)
+                                    ?: return@runCatching null
+                                try {
+                                    if (!QuranMushafPipeline.shouldAttemptMushafVlocr(bmp.width, bmp.height, userPromptForMushaf)) {
+                                        return@runCatching null
+                                    }
+                                    val w = bmp.width
+                                    val h = bmp.height
+                                    val pixels = IntArray(w * h)
+                                    bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                                    val rgba = WaraqaOcrSessionManager.argbPixelsToRgbaBytes(
+                                        pixels = pixels,
+                                        width = w,
+                                        height = h,
+                                        compositeAlphaOnWhite = true,
+                                    )
+                                    QuranMushafPipeline.runTwoStagePipeline(
+                                        vlocrModelPath = vlocrModelFile.absolutePath,
+                                        rgbaBytes = rgba,
+                                        width = w,
+                                        height = h,
+                                        userPrompt = userPromptForMushaf,
+                                        enginePort = state.port,
+                                        engineApiKey = endpoint.apiKey,
+                                        tajweedClient = quranTajweedClient,
+                                    )
+                                } finally {
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                            }.getOrNull()
+                            if (mushafRes != null && mushafRes.triggered && activeTurnId.get() == turnId) {
+                                mushafTriggered = true
+                                finalWireMsgs = QuranMushafPipeline.enrichWireMessages(finalWireMsgs, mushafRes)
+                                val isArUi = resolveIsArabic(state.appLanguage)
+                                val badge = stringsForLanguage(isArUi).quranMushafStatusPill(
+                                    elapsedMs = mushafRes.ocrElapsedMs,
+                                    tajweedVerified = mushafRes.tajweedEndpointUsed,
                                 )
-                            } else {
-                                val ocrResults = ArrayList<WaraqaPageResult>(imageRefs.size)
-                                for (ref in imageRefs) {
-                                    val ocrKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref)
-                                    val prewarmed = attachmentPrewarmer.awaitOrCompute(ocrKey) {
-                                        val bmp = MediaCache.loadFullBitmapAsync(appContext, ref, maxDim = 2048)
-                                            ?: return@awaitOrCompute null
-                                        val pageRes = try {
-                                            WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
-                                        } finally {
-                                            if (!bmp.isRecycled) bmp.recycle()
-                                        }
-                                        PrewarmedAttachmentPayload.OcrPayload(pageRes)
-                                    } as? PrewarmedAttachmentPayload.OcrPayload
-                                    if (prewarmed != null) {
-                                        ocrResults += prewarmed.pageResult
+                                val targetUserId = lastUserMsg?.id
+                                if (targetUserId != null) {
+                                    _ui.update { cur ->
+                                        cur.copy(
+                                            messages = cur.messages.map { m ->
+                                                if (m.id == targetUserId) m.copy(visionGroundingBadge = badge) else m
+                                            },
+                                        )
                                     }
                                 }
-                                WaraqaVisionGrounder.evaluateMultiPage(
-                                    results = ocrResults,
-                                    enabled = state.hybridArabicVisionGrounding,
-                                )
                             }
-                        }.getOrNull()
-                        if (decision != null && decision.triggered && activeTurnId.get() == turnId) {
-                            finalWireMsgs = WaraqaVisionGrounder.enrichWireMessages(finalWireMsgs, decision)
-                            val isArUi = resolveIsArabic(state.appLanguage)
-                            val badge = WaraqaVisionGrounder.formatStatusPill(
-                                elapsedMs = decision.elapsedMs,
-                                isArabic = isArUi,
-                            )
-                            val targetUserId = lastUserMsg?.id
-                            if (targetUserId != null) {
-                                _ui.update { cur ->
-                                    cur.copy(
-                                        messages = cur.messages.map { m ->
-                                            if (m.id == targetUserId) m.copy(visionGroundingBadge = badge) else m
-                                        },
+                        }
+                        if (!mushafTriggered) {
+                            val decision = runCatching {
+                                if (!WaraqaOcrService.isAvailable(appContext)) {
+                                    WaraqaVisionGrounder.GroundingDecision(
+                                        triggered = false,
+                                        skipReason = "ocr_unavailable",
                                     )
+                                } else {
+                                    val ocrResults = ArrayList<WaraqaPageResult>(imageRefs.size)
+                                    for (ref in imageRefs) {
+                                        val ocrKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref)
+                                        val prewarmed = attachmentPrewarmer.awaitOrCompute(ocrKey) {
+                                            val bmp = MediaCache.loadFullBitmapAsync(appContext, ref, maxDim = 2048)
+                                                ?: return@awaitOrCompute null
+                                            val pageRes = try {
+                                                WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
+                                            } finally {
+                                                if (!bmp.isRecycled) bmp.recycle()
+                                            }
+                                            PrewarmedAttachmentPayload.OcrPayload(pageRes)
+                                        } as? PrewarmedAttachmentPayload.OcrPayload
+                                        if (prewarmed != null) {
+                                            ocrResults += prewarmed.pageResult
+                                        }
+                                    }
+                                    WaraqaVisionGrounder.evaluateMultiPage(
+                                        results = ocrResults,
+                                        enabled = state.hybridArabicVisionGrounding,
+                                    )
+                                }
+                            }.getOrNull()
+                            if (decision != null && decision.triggered && activeTurnId.get() == turnId) {
+                                finalWireMsgs = WaraqaVisionGrounder.enrichWireMessages(finalWireMsgs, decision)
+                                val isArUi = resolveIsArabic(state.appLanguage)
+                                val badge = WaraqaVisionGrounder.formatStatusPill(
+                                    elapsedMs = decision.elapsedMs,
+                                    isArabic = isArUi,
+                                )
+                                val targetUserId = lastUserMsg?.id
+                                if (targetUserId != null) {
+                                    _ui.update { cur ->
+                                        cur.copy(
+                                            messages = cur.messages.map { m ->
+                                                if (m.id == targetUserId) m.copy(visionGroundingBadge = badge) else m
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -6214,6 +6428,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                     toolsJson = combinedOpenAiTools,
                     stopSequences = toolHallucinatedResultStops,
+                    v8ReflexFastpath = if (endpoint.mode == EndpointMode.LOCAL_NPU) state.v8ReflexFastpathEnabled else null,
+                    v8AutoEffort = if (endpoint.mode == EndpointMode.LOCAL_NPU) {
+                        HarmonyPreferences.resolveEffectiveV8AutoEffort(
+                            reasoningEffort = if (voiceMode) ThinkingMode.FAST.wireEffort else state.thinkingMode.wireEffort,
+                            prefAutoEffortEnabled = state.v8AutoEffortEnabled,
+                        )
+                    } else {
+                        null
+                    },
+                    v8NoiseGate = if (endpoint.mode == EndpointMode.LOCAL_NPU) state.v8NoiseGateEnabled else null,
+                    v8UseNotes = if (endpoint.mode == EndpointMode.LOCAL_NPU) {
+                        !state.isIncognito && state.v8NotesDbEnabled && state.memoryEnabled
+                    } else {
+                        null
+                    },
                 ).collect { ev ->
                     val now = SystemClock.elapsedRealtime()
                     when (ev) {

@@ -292,6 +292,10 @@ fun HarmonyApp(
                 onUndoDelete = { vm.undoDeleteConversation() },
                 onDismissUndoDelete = { vm.dismissUndoDelete() },
                 onSearchChange = { vm.setHistorySearchQuery(it) },
+                onOpenUserNotes = {
+                    if (!permanent) scope.launch { drawerState.close() }
+                    vm.openUserNotesSheet()
+                },
                 onOpenModels = {
                     if (!permanent) scope.launch { drawerState.close() }
                     modelsReturnDest = AppDestination.CHAT
@@ -571,6 +575,25 @@ fun HarmonyApp(
                         renamingConversation = null
                         vm.renameConversation(target.id, newTitle)
                     },
+                )
+            }
+
+            if (state.showUserNotesSheet) {
+                UserNotesSheet(
+                    notes = state.userNotes,
+                    searchQuery = state.userNotesSearchQuery,
+                    fromEngine = state.userNotesFromEngine,
+                    isLoading = state.userNotesLoading,
+                    onSearchQueryChange = { vm.setUserNotesSearchQuery(it) },
+                    onRefresh = { vm.refreshUserNotes() },
+                    onAddNote = { subject, body, tags -> vm.addUserNote(subject, body, tags) },
+                    onEditNote = { id, subject, body, tags -> vm.editUserNote(id, subject, body, tags) },
+                    onScrubEraseNote = { id ->
+                        vm.eraseUserNotePermanently(id) { ok ->
+                            if (ok) showToast(strings.userNotesScrubbedToast)
+                        }
+                    },
+                    onDismiss = { vm.dismissUserNotesSheet() },
                 )
             }
 

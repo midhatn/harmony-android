@@ -15,6 +15,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
 import androidx.compose.runtime.Immutable
+import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
 import com.harmony.qwen4.service.NativeHarmonyAudioBackend
@@ -58,6 +59,26 @@ enum class TtsVoiceQualityMode(
     }
 }
 
+/**
+ * V8 `Supertonic-3` (`model_kind = 5`, `44.1 kHz`) flow-matching step preset (configurable in
+ * Developer Options; default `5` steps for ultra-fast mobile synthesis, `8` steps for HQ studio).
+ */
+enum class Supertonic3StepMode(
+    val wire: String,
+    val steps: Int,
+) {
+    FAST_5("fast_5", HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS),
+    HQ_8("hq_8", HarmonyAudioNative.SUPERTONIC3_HQ_STEPS);
+
+    companion object {
+        fun fromSteps(steps: Int): Supertonic3StepMode =
+            if (steps >= HarmonyAudioNative.SUPERTONIC3_HQ_STEPS) HQ_8 else FAST_5
+
+        fun fromWire(raw: String?): Supertonic3StepMode =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: FAST_5
+    }
+}
+
 enum class FullDuplexState {
     IDLE,
     LISTENING,
@@ -78,6 +99,9 @@ data class FullDuplexSnapshot(
     val isHeadsetRoute: Boolean = false,
     val vadProbability: Float = 0f,
     val qualityMode: TtsVoiceQualityMode = TtsVoiceQualityMode.CONVERSATIONAL_10,
+    val supertonic3StepMode: Supertonic3StepMode = Supertonic3StepMode.FAST_5,
+    val smartTurnActive: Boolean = false,
+    val lastSmartTurnProb: Float = -1f,
     val usingFullDuplex: Boolean = false,
     val permissionDeclinedFallback: Boolean = false,
     val lastInterruptedContext: String = "",
@@ -149,6 +173,8 @@ class FullDuplexVoiceSession(
     private val maxUtteranceFrames: Int = DEFAULT_MAX_UTTERANCE_FRAMES,
     private val ttsDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val audioHandleLease: AudioHandleLease? = null,
+    private val smartTurnHandleProvider: () -> Long = { 0L },
+    private val smartTurnThreshold: Float = HarmonyAudioNative.SMART_TURN_DEFAULT_THRESHOLD,
 ) {
     private sealed interface TtsQueueItem {
         val epoch: Long
@@ -184,6 +210,12 @@ class FullDuplexVoiceSession(
     @Volatile
     private var mediaFriendlyMicMode: Boolean = false
 
+    @Volatile
+    private var supertonic3StepMode: Supertonic3StepMode = Supertonic3StepMode.FAST_5
+
+    @Volatile
+    private var activeTtsModelKind: AudioModelKind? = null
+
     private val _snapshot = MutableStateFlow(FullDuplexSnapshot())
     val snapshot: StateFlow<FullDuplexSnapshot> = _snapshot.asStateFlow()
 
@@ -192,6 +224,15 @@ class FullDuplexVoiceSession(
 
     fun setQualityMode(mode: TtsVoiceQualityMode) {
         _snapshot.value = _snapshot.value.copy(qualityMode = mode)
+    }
+
+    fun setSupertonic3StepMode(mode: Supertonic3StepMode) {
+        supertonic3StepMode = mode
+        _snapshot.value = _snapshot.value.copy(supertonic3StepMode = mode)
+    }
+
+    fun setActiveTtsModelKind(kind: AudioModelKind?) {
+        activeTtsModelKind = kind
     }
 
     /**
@@ -505,14 +546,34 @@ class FullDuplexVoiceSession(
                     } else {
                         consecutiveSilenceFrames++
                     }
-                    // Adaptive endpointing: tolerate longer (~950 ms) mid-thought pauses when speech so far < 1.2s
+                    // Adaptive endpointing + optional V8 Smart Turn v3 semantic EoT check
                     val activeSpeechFrames = (capturedUtterance.size - consecutiveSilenceFrames).coerceAtLeast(0)
                     val requiredSilence = if (activeSpeechFrames < briefSpeechThresholdFrames) {
                         briefSpeechSilenceEndpointFrames
                     } else {
                         normalSilenceEndpointFrames
                     }
-                    val shouldEndpoint = consecutiveSilenceFrames >= requiredSilence ||
+                    var smartTurnComplete = false
+                    var smartTurnProb = _snapshot.value.lastSmartTurnProb
+                    var smartTurnActive = false
+                    val stHandle = runCatching { smartTurnHandleProvider() }.getOrDefault(0L)
+                    if (stHandle != 0L &&
+                        consecutiveSilenceFrames >= SMART_TURN_MIN_SILENCE_FRAMES &&
+                        consecutiveSilenceFrames % SMART_TURN_EVAL_STRIDE_FRAMES == 0 &&
+                        activeSpeechFrames >= speechStartFrames
+                    ) {
+                        smartTurnActive = true
+                        val mergedTail = flattenShortFrames(capturedUtterance)
+                        val predicted = runCatching {
+                            backend.smartTurnPredict(stHandle, mergedTail, sampleRate, smartTurnThreshold)
+                        }.getOrDefault(-1f)
+                        if (predicted in 0f..1f) {
+                            smartTurnProb = predicted
+                            smartTurnComplete = predicted >= smartTurnThreshold
+                        }
+                    }
+                    val shouldEndpoint = smartTurnComplete ||
+                        consecutiveSilenceFrames >= requiredSilence ||
                         capturedUtterance.size >= maxUtteranceFrames
                     if (shouldEndpoint) {
                         val merged = flattenShortFrames(capturedUtterance)
@@ -526,10 +587,16 @@ class FullDuplexVoiceSession(
                             state = FullDuplexState.TRANSCRIBING,
                             epoch = ep,
                             vadProbability = prob,
+                            smartTurnActive = smartTurnActive,
+                            lastSmartTurnProb = smartTurnProb,
                         )
                         utteranceToTranscribe = ep to merged
                     } else {
-                        _snapshot.value = _snapshot.value.copy(vadProbability = prob)
+                        _snapshot.value = _snapshot.value.copy(
+                            vadProbability = prob,
+                            smartTurnActive = smartTurnActive || _snapshot.value.smartTurnActive,
+                            lastSmartTurnProb = smartTurnProb,
+                        )
                     }
                 }
 
@@ -769,8 +836,20 @@ class FullDuplexVoiceSession(
     private fun synthesizeAndPlayClause(epoch: Long, clause: String) {
         if (epoch != turnEpoch.get() || clause.isBlank()) return
         val mode = _snapshot.value.qualityMode
+        val isSupertonic3 = activeTtsModelKind == AudioModelKind.SUPERTONIC3_TTS
+        val effectiveClause = if (isSupertonic3) {
+            HarmonyAudioNative.sanitizeTextForSupertonic3(clause)
+        } else {
+            clause
+        }
+        val effectiveSteps = OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
+            ttsKind = activeTtsModelKind,
+            legacyQualityMode = mode,
+            supertonic3Steps = supertonic3StepMode.steps,
+        )
+        val effectiveMidpoint = if (isSupertonic3) false else mode.useMidpoint
         val ttsLangHint = OfflineAudioOrchestrator.buildTtsLangHint(
-            text = clause,
+            text = effectiveClause,
             isArabicUi = langHint == "ar" || langHint.startsWith("auto:ar"),
             voicePreset = voicePreset,
         )
@@ -782,11 +861,11 @@ class FullDuplexVoiceSession(
                 if (handle != 0L) {
                     backend.synthesizePcm16Streaming(
                         handle = handle,
-                        text = clause,
+                        text = effectiveClause,
                         langHint = ttsLangHint,
                         speed = speechRate,
-                        odeSteps = mode.odeSteps,
-                        useMidpoint = mode.useMidpoint,
+                        odeSteps = effectiveSteps,
+                        useMidpoint = effectiveMidpoint,
                         outSampleRate = targetRate,
                         callback = PcmChunkCallback { chunk, _, _ ->
                             // <= 20 ms barge-in stop latency: return false immediately on epoch bump or non-speaking state!
@@ -841,7 +920,10 @@ class FullDuplexVoiceSession(
         const val CAPTURE_SAMPLE_RATE: Int = 16_000
         const val AEC_MATCHED_SAMPLE_RATE: Int = 16_000
         const val HEADSET_HIFI_SAMPLE_RATE: Int = 24_000
+        const val SUPERTONIC3_NATIVE_SAMPLE_RATE: Int = HarmonyAudioNative.SUPERTONIC3_SAMPLE_RATE_HZ
         const val FRAME_SAMPLES_20MS: Int = 320 // 20 ms @ 16 kHz
+        const val SMART_TURN_MIN_SILENCE_FRAMES: Int = 10 // 200 ms pause before invoking Smart Turn v3
+        const val SMART_TURN_EVAL_STRIDE_FRAMES: Int = 5 // Re-evaluate every 100 ms of pause
 
         const val DEFAULT_LISTENING_VAD_THRESHOLD: Float = 0.50f
         const val DEFAULT_SPEAKING_VAD_THRESHOLD: Float = 0.72f // Echo guard while speaking

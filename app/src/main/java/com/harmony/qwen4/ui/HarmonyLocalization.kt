@@ -2132,3 +2132,145 @@ fun AppStrings.poetryCoupletContentDescription(
         "Verse $baytIndex: $verseSpoken$brokenNote"
     }
 }
+
+// =========================================================================
+// Harmony v4.0.0 (V8) Bilingual EN + AR Localization
+// (QuranMushafPipeline, UserNotesSheet, V8 Developer Options Controls)
+// =========================================================================
+
+// 2-Stage Quran Mushaf Photo Pipeline (Nuqta-0.8B Q4VLOCR -> /v1/harmony/quran/tajweed)
+fun AppStrings.quranMushafStatusPill(elapsedMs: Double, tajweedVerified: Boolean): String {
+    val sec = com.harmony.qwen4.ocr.WaraqaOcrSessionManager.formatElapsedSeconds(elapsedMs)
+    return if (isArabic) {
+        val secAr = sec.replace(" s", " ث")
+        if (tajweedVerified) "مصحف · نقطة OCR + تجويد ($secAr)" else "مصحف · نقطة OCR ($secAr)"
+    } else {
+        if (tajweedVerified) "Mushaf · Nuqta OCR + Tajweed ($sec)" else "Mushaf · Nuqta OCR ($sec)"
+    }
+}
+
+val AppStrings.quranMushafPipelineLabel: String get() = if (isArabic) {
+    "مسار المصحف العثماني (نقطة 0.8B + تجويد)"
+} else {
+    "Uthmani Mushaf Pipeline (Nuqta-0.8B + Tajweed)"
+}
+
+// User-Editable Bilingual Personal Memory UI (UserNotesSheet)
+val AppStrings.userNotesTitle: String get() = if (isArabic) "ملاحظاتي الشخصية" else "Personal Notes"
+val AppStrings.userNotesDrawerSubtitle: String get() = if (isArabic) {
+    "ذاكرة محلية قابلة للتعديل والمسح النهائي"
+} else {
+    "Editable local memory · permanent scrub-erase"
+}
+val AppStrings.userNotesPrivacyBadge: String get() = if (isArabic) {
+    "محفوظ محلياً فقط — الحذف يمسح البيانات من القرص نهائياً"
+} else {
+    "Stored locally only — erase permanently overwrites disk"
+}
+val AppStrings.userNotesEngineConnectedStatus: String get() = if (isArabic) {
+    "متصل بقاعدة الملاحظات المحلية للمحرك (0600)"
+} else {
+    "Connected to local engine notes database (0600)"
+}
+val AppStrings.userNotesLocalFallbackStatus: String get() = if (isArabic) {
+    "وضع التخزين المحلي الخاص (المحرك متوقف)"
+} else {
+    "Private local storage mode (engine stopped)"
+}
+val AppStrings.userNotesSearchPlaceholder: String get() = if (isArabic) {
+    "ابحث في ملاحظاتك بالعربية أو الإنجليزية…"
+} else {
+    "Search personal notes (English or Arabic)…"
+}
+val AppStrings.userNotesAddBtn: String get() = if (isArabic) "إضافة" else "Add"
+val AppStrings.userNotesAddDialogTitle: String get() = if (isArabic) "إضافة ملاحظة شخصية" else "Add Personal Note"
+val AppStrings.userNotesEditDialogTitle: String get() = if (isArabic) "تعديل الملاحظة" else "Edit Personal Note"
+val AppStrings.userNotesSubjectLabel: String get() = if (isArabic) "العنوان" else "Subject"
+val AppStrings.userNotesBodyLabel: String get() = if (isArabic) "المحتوى" else "Note"
+val AppStrings.userNotesTagsLabel: String get() = if (isArabic) "الوسوم (اختياري، مفصولة بفاصلة)" else "Tags (optional, comma-separated)"
+val AppStrings.userNotesEmptyTitle: String get() = if (isArabic) "لا توجد ملاحظات شخصية بعد" else "No personal notes yet"
+val AppStrings.userNotesEmptySubtitle: String get() = if (isArabic) {
+    "أضف تفضيلاتك أو حقائقك المهمة ليستخدمها المساعد محلياً دون أي سحابة."
+} else {
+    "Add preferences or facts you want Harmony to remember privately on this device."
+}
+val AppStrings.userNotesNoSearchHits: String get() = if (isArabic) "لا توجد ملاحظات مطابقة للبحث" else "No matching notes found"
+val AppStrings.userNotesEditDesc: String get() = if (isArabic) "تعديل الملاحظة" else "Edit note"
+val AppStrings.userNotesScrubEraseDesc: String get() = if (isArabic) "مسح نهائي من القرص" else "Permanently scrub-erase note"
+val AppStrings.userNotesScrubConfirmTitle: String get() = if (isArabic) "مسح الملاحظة نهائياً؟" else "Permanently Erase Note?"
+val AppStrings.userNotesScrubConfirmBody: String get() = if (isArabic) {
+    "سيتم الكتابة فوق بيانات هذه الملاحظة بالأصفار على القرص وإزالتها نهائياً دون إمكانية الاسترجاع."
+} else {
+    "This permanently overwrites the note bytes with zeros on disk and compacts storage. It cannot be undone."
+}
+val AppStrings.userNotesScrubEraseBtn: String get() = if (isArabic) "مسح نهائي" else "Erase Permanently"
+val AppStrings.userNotesScrubbedToast: String get() = if (isArabic) {
+    "تم مسح الملاحظة نهائياً من القرص"
+} else {
+    "Note permanently scrubbed from disk"
+}
+val AppStrings.userNotesOpenBtn: String get() = if (isArabic) "إدارة الملاحظات الشخصية" else "Manage Personal Notes"
+
+// V8 Developer Options Controls (Supertonic-3 Steps, Reflex Fastpath, Auto-Effort, Noise Gate, Notes DB)
+val AppStrings.devV8SectionTitle: String get() = if (isArabic) {
+    "ذكاء المحرك V8 والمسار السريع"
+} else {
+    "V8 Engine Intelligence & Fastpath"
+}
+val AppStrings.devV8SectionSubtitle: String get() = if (isArabic) {
+    "خيارات متقدمة لمحرك Harmony v4.0.0 — أعد تشغيل المحرك لتطبيق تغييرات البدء."
+} else {
+    "Advanced Harmony v4.0.0 runtime flags — restart :engine to apply launch changes."
+}
+val AppStrings.devSupertonic3StepsTitle: String get() = if (isArabic) {
+    "خطوات صوت Supertonic-3 (44.1 kHz)"
+} else {
+    "Supertonic-3 TTS Steps (44.1 kHz)"
+}
+val AppStrings.devSupertonic3StepsSubtitle: String get() = if (isArabic) {
+    "5 خطوات للسرعة الافتراضية أو 8 خطوات لدقة استوديو أعلى (مع معالجة آمنة لألف الوصل)."
+} else {
+    "5 steps for fast mobile synthesis (default) or 8 steps for higher fidelity (Alif Wasla safe)."
+}
+val AppStrings.devSupertonic3Fast5Label: String get() = if (isArabic) "5 خطوات · سريع" else "5 steps · Fast"
+val AppStrings.devSupertonic3Hq8Label: String get() = if (isArabic) "8 خطوات · جودة عالية" else "8 steps · HQ"
+val AppStrings.devV8ReflexFastpathTitle: String get() = if (isArabic) {
+    "مسار Reflex الفوري (Tier-0 Fastpath)"
+} else {
+    "Tier-0 Reflex Fastpath"
+}
+val AppStrings.devV8ReflexFastpathSubtitle: String get() = if (isArabic) {
+    "يُجيب عن التحيات والأسئلة السريعة فورياً قبل إيقاظ NPU (--v8-reflex-fastpath)."
+} else {
+    "Routes greetings and trivial turns through the instant Tier-0 fastpath (--v8-reflex-fastpath)."
+}
+val AppStrings.devV8AutoEffortTitle: String get() = if (isArabic) {
+    "جهد التفكير التلقائي (Auto Effort)"
+} else {
+    "Auto Reasoning Effort"
+}
+val AppStrings.devV8AutoEffortSubtitle: String get() = if (isArabic) {
+    "يضبط ميزانية التفكير تلقائياً حسب صعوبة السؤال (--auto-effort)."
+} else {
+    "Automatically scales thinking budget per prompt complexity (--auto-effort)."
+}
+val AppStrings.devV8NoiseGateTitle: String get() = if (isArabic) {
+    "بوابة إزالة الضوضاء للسياق (Noise Gate)"
+} else {
+    "Ambient Context Noise Gate"
+}
+val AppStrings.devV8NoiseGateSubtitle: String get() = if (isArabic) {
+    "تضغط السجلات والبيانات العشوائية تلقائياً قبل NPU دون مساس بالنص العربي أو الكود (--v8-noise-gate)."
+} else {
+    "Compacts Base64/log floods before NPU prefill with 0% false shedding on EN/AR/Quran/code (--v8-noise-gate)."
+}
+val AppStrings.devV8NotesDbTitle: String get() = if (isArabic) {
+    "قاعدة الملاحظات الشخصية المحلية (0600)"
+} else {
+    "Local Personal Notes DB (0600)"
+}
+val AppStrings.devV8NotesDbSubtitle: String get() = if (isArabic) {
+    "تُشغّل ذاكرة الملاحظات القابلة للتعديل والمسح النهائي في مجلد التطبيق الخاص (--notes-db)."
+} else {
+    "Enables editable zero-scrubbing personal notes inside app-private storage (--notes-db)."
+}

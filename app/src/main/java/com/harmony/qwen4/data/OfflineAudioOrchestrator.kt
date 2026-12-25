@@ -313,6 +313,60 @@ class OfflineAudioOrchestrator(
     private var openingInProgress: Boolean = false
     private var sessionGeneration: Long = 0L
     private val threadBorrowDepth = ThreadLocal.withInitial { 0 }
+    private var smartTurnHandle: Long = 0L
+    private var smartTurnLoadedPath: String = ""
+
+    /**
+     * Lazily loads V8 `Smart Turn v3` (`Q4ST`) if installed in [audioModelsDir], returning `0L`
+     * cleanly when unavailable so Full-Duplex Voice degrades seamlessly to adaptive silence VAD.
+     */
+    fun getOrLoadSmartTurnHandle(nThreads: Int = 2): Long {
+        if (!backend.isAvailable) return 0L
+        val stFile = inspectPacks().smartTurnModelFile ?: return 0L
+        val path = stFile.absolutePath
+        lock.lock()
+        try {
+            if (smartTurnHandle != 0L && smartTurnLoadedPath == path) {
+                return smartTurnHandle
+            }
+        } finally {
+            lock.unlock()
+        }
+        val opened = runCatching { backend.smartTurnLoad(path, nThreads.coerceIn(1, 4)) }.getOrDefault(0L)
+        if (opened == 0L) return 0L
+        var oldToClose = 0L
+        lock.lock()
+        try {
+            if (smartTurnHandle != 0L && smartTurnLoadedPath == path) {
+                oldToClose = opened
+                return smartTurnHandle
+            }
+            oldToClose = smartTurnHandle
+            smartTurnHandle = opened
+            smartTurnLoadedPath = path
+            return opened
+        } finally {
+            lock.unlock()
+            if (oldToClose != 0L) {
+                runCatching { backend.smartTurnUnload(oldToClose) }
+            }
+        }
+    }
+
+    fun releaseSmartTurn() {
+        var handleToClose = 0L
+        lock.lock()
+        try {
+            handleToClose = smartTurnHandle
+            smartTurnHandle = 0L
+            smartTurnLoadedPath = ""
+        } finally {
+            lock.unlock()
+        }
+        if (handleToClose != 0L) {
+            runCatching { backend.smartTurnUnload(handleToClose) }
+        }
+    }
 
     val configuredThreads: Int
         get() = nThreads.coerceIn(1, 8)
@@ -818,6 +872,11 @@ class OfflineAudioOrchestrator(
 
         scratchDir.mkdirs()
         val outWav = File(scratchDir, "neural_tts_${UUID.randomUUID().toString().take(8)}.wav")
+        val ttsText = if (packs.isSupertonic3Tts) {
+            HarmonyAudioNative.sanitizeTextForSupertonic3(cleaned)
+        } else {
+            cleaned
+        }
         val turnTaking = isTurnTakingSingleComponentMode
         val asrPath = if (turnTaking) "" else packs.asrPackFile?.absolutePath.orEmpty()
         val rc = withBorrowedHandle(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING) { handle ->
@@ -826,7 +885,7 @@ class OfflineAudioOrchestrator(
             } else {
                 backend.synthesizeToWav(
                     handle = handle,
-                    text = cleaned,
+                    text = ttsText,
                     langHint = langHint,
                     outWavPath = outWav.absolutePath,
                     speed = HarmonyPreferences.clampSpeechRate(speed),
@@ -937,6 +996,7 @@ class OfflineAudioOrchestrator(
         if (toCloseNow != null) {
             runCatching { backend.close(toCloseNow.handle) }
         }
+        releaseSmartTurn()
         HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = false, threads = 0)
     }
 
@@ -1212,6 +1272,22 @@ class OfflineAudioOrchestrator(
             text.any { it in 'A'..'Z' || it in 'a'..'z' } -> "en"
             isArabicUi -> "ar"
             else -> "en"
+        }
+
+        /**
+         * Resolves effective ODE step count for TTS synthesis:
+         * - `Supertonic-3` (`model_kind = 5`, `44.1 kHz`): uses `5` steps (Fast default) or `8` steps (HQ)
+         * - Legacy `SILMA TTS v1` (`model_kind = 2`): uses `10` or `16` Sway Sampling steps
+         * - `Audar-TTS-V1-Flash` (`model_kind = 4`): ignores ODE steps (autoregressive codec)
+         */
+        fun resolveEffectiveTtsSteps(
+            ttsKind: AudioModelKind?,
+            legacyQualityMode: TtsVoiceQualityMode,
+            supertonic3Steps: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS,
+        ): Int = if (ttsKind == AudioModelKind.SUPERTONIC3_TTS) {
+            HarmonyAudioNative.clampSupertonic3Steps(supertonic3Steps)
+        } else {
+            legacyQualityMode.odeSteps
         }
 
         /**
