@@ -1109,8 +1109,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         override suspend fun shrinkEngineForLease(reason: String, targetReclaimMb: Long): Boolean {
             val st = _ui.value
             if (st.endpointMode != EndpointMode.LOCAL_NPU || !st.telemetry.running) return false
-            val shrinkRes = api.shrinkEngineElastic(port = st.port, apiKey = st.apiKey)
-            val trimRes = api.trimEngineMemory(port = st.port, apiKey = st.apiKey, level = "moderate")
+            val key = effectiveLocalServiceApiKey(st)
+            val shrinkRes = api.shrinkEngineElastic(port = st.port, apiKey = key)
+            val trimRes = api.trimEngineMemory(port = st.port, apiKey = key, level = "moderate")
             return shrinkRes.ok || trimRes.ok
         }
 
@@ -1125,7 +1126,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 swapFreeMb = live.swapFreeMb,
             )
             if (!canRegrow.allowed) return false
-            return api.reclaimEngineElastic(port = st.port, apiKey = st.apiKey).ok
+            return api.reclaimEngineElastic(port = st.port, apiKey = effectiveLocalServiceApiKey(st)).ok
         }
 
         override suspend fun releaseVoiceWeightsForTurnTaking(reason: String) {
@@ -1142,7 +1143,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         override suspend fun probeEngineHealthForReconcile(): Pair<Boolean, Long> {
             val st = _ui.value
             if (st.endpointMode != EndpointMode.LOCAL_NPU) return true to 0L
-            val health = api.fetchHealth(st.port, st.apiKey) ?: return false to 0L
+            val health = api.fetchHealth(st.port, effectiveLocalServiceApiKey(st)) ?: return false to 0L
             val ok = health.running && (health.ownerEpoch > 0L || health.backend != "stopped")
             return ok to health.ownerEpoch
         }
@@ -1158,11 +1159,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         ): String {
             val st = _ui.value
             if (st.endpointMode != EndpointMode.LOCAL_NPU) return ""
+            val effKey = effectiveLocalServiceApiKey(st)
             // After `:engine` resumes, wait briefly for loopback `/v1/health` if needed (no stale telemetry poll!)
             val healthy = withTimeoutOrNull(4_000L) {
                 var ok = false
                 repeat(16) {
-                    if (api.fetchHealth(st.port, st.apiKey) != null) {
+                    if (api.fetchHealth(st.port, effKey) != null) {
                         ok = true
                         return@repeat
                     }
@@ -1177,7 +1179,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val endpoint = EndpointConfig(
                 mode = EndpointMode.LOCAL_NPU,
                 localPort = st.port,
-                apiKey = st.apiKey,
+                apiKey = effKey,
             )
             val stageThinkingBudget = 0
             val stageReasoningEffort = if (stageThinkingBudget == 0) {
@@ -1887,7 +1889,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val st = _ui.value
         if (st.endpointMode == EndpointMode.LOCAL_NPU && st.telemetry.running) {
             val port = st.port
-            val apiKey = st.apiKey
+            val apiKey = effectiveLocalServiceApiKey(st)
             val tier = DeviceMemoryTierPolicy.classifyRamTier(st.memTotalMb)
             val shouldElasticShrink = level == ElasticTrimLevel.CRITICAL_RELEASE ||
                 (level == ElasticTrimLevel.MODERATE_KV && tier != DeviceRamTier.TIER_16GB_PLUS)
@@ -2011,8 +2013,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 if (cur.endpointMode == EndpointMode.LOCAL_NPU) {
-                    val stats = api.fetchStats(cur.port, cur.apiKey)
-                    val health = stats ?: api.fetchHealth(cur.port, cur.apiKey)
+                    val effKey = effectiveLocalServiceApiKey(cur)
+                    val stats = api.fetchStats(cur.port, effKey)
+                    val health = stats ?: api.fetchHealth(cur.port, effKey)
                     val liveThermal = readCurrentThermalStatus()
                     if (health != null) {
                         _ui.update { s ->
@@ -2020,7 +2023,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 telemetry = health.copy(
                                     running = true,
                                     port = s.port,
-                                    bindHost = if (s.lanEnabled) "0.0.0.0" else "127.0.0.1",
+                                    bindHost = effectiveLocalBindHost(s),
                                     memTotalMb = if (health.memTotalMb > 0.0) health.memTotalMb else liveMem.memTotalMb.toDouble(),
                                     memAvailMb = if (health.memAvailMb > 0.0) health.memAvailMb else liveMem.effectiveAvailMb.toDouble(),
                                 ),
@@ -2328,23 +2331,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 draftText
             }
+            val prewarmApiKey = effectiveLocalServiceApiKey(s)
             prewarmController.onDraftChanged(
                 eligible = true,
                 snapshot = TypingPrewarmSnapshot(
                     port = s.port,
-                    apiKey = s.apiKey,
+                    apiKey = prewarmApiKey,
                     messages = wireMsgs,
                     draftText = prewarmDraftText,
                     reasoningEffort = s.thinkingMode.wireEffort,
                 ),
             )
         } else {
+            val prewarmApiKey = effectiveLocalServiceApiKey(s)
             prewarmController.onDraftChanged(eligible = false, snapshot = null)
             typingStartPrewarmer.onTypingChanged(
                 eligible = true,
                 snapshot = TypingPrewarmSnapshot(
                     port = s.port,
-                    apiKey = s.apiKey,
+                    apiKey = prewarmApiKey,
                     messages = wireMsgs,
                     draftText = draftText,
                     reasoningEffort = s.thinkingMode.wireEffort,
@@ -3062,7 +3067,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             "You are Harmony on-device research synthesizer. Produce a concise executive Markdown brief with Key Findings, Analysis, and Recommended Next Steps."
                     }
                     val out = StringBuilder()
-                    val ep = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = st.port, apiKey = st.apiKey)
+                    val ep = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = st.port, apiKey = effectiveLocalServiceApiKey(st))
                     runCatching {
                         withTimeoutOrNull(45_000L) {
                             api.streamChatCompletion(
@@ -4772,7 +4777,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         mode = state.endpointMode,
                         localPort = state.port,
                         customBaseUrl = state.customEndpointUrl,
-                        apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) state.customEndpointApiKey else state.apiKey,
+                        apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) state.customEndpointApiKey else effectiveLocalServiceApiKey(state),
                     )
                     val acc = StringBuilder()
                     runCatching {
@@ -5822,7 +5827,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) {
                     hydratedState.customEndpointApiKey
                 } else {
-                    hydratedState.apiKey
+                    effectiveLocalServiceApiKey(hydratedState)
                 },
             )
             var completedPreparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
@@ -6316,7 +6321,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         modelLoaded = ev.telemetry.modelLoaded || cur.telemetry.modelLoaded,
                                         modelProfile = ev.telemetry.modelProfile.ifBlank { cur.telemetry.modelProfile },
                                         port = cur.port,
-                                        bindHost = if (cur.lanEnabled) "0.0.0.0" else "127.0.0.1",
+                                        bindHost = effectiveLocalBindHost(cur),
                                     ),
                                 )
                             }
@@ -6710,7 +6715,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val endpoint = EndpointConfig(
                 mode = EndpointMode.LOCAL_NPU,
                 localPort = cur.port,
-                apiKey = cur.apiKey,
+                apiKey = effectiveLocalServiceApiKey(cur),
             )
             val outBuf = StringBuilder()
             runCatching {
@@ -6889,8 +6894,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         streamJob?.cancel()
         _ui.update { it.copy(isGenerating = false) }
         if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
+            val st = _ui.value
             viewModelScope.launch {
-                api.abortGeneration(_ui.value.port, _ui.value.apiKey)
+                api.abortGeneration(st.port, effectiveLocalServiceApiKey(st))
             }
         }
     }
@@ -8360,6 +8366,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         reconfigureRunningEngineLocalApi()
     }
 
+    private fun effectiveLocalServiceApiKey(s: HarmonyUiState): String =
+        if (s.localApiServerEnabled) s.apiKey.ifEmpty { prefs.apiKey } else ""
+
+    private fun effectiveLocalBindHost(s: HarmonyUiState): String =
+        if (s.localApiServerEnabled && s.lanEnabled) {
+            LocalApiServerConfig.LAN_BIND_HOST
+        } else {
+            LocalApiServerConfig.LOOPBACK_HOST
+        }
+
     fun buildLocalApiServerConfig(): LocalApiServerConfig {
         val s = _ui.value
         return LocalApiServerConfig(
@@ -8912,8 +8928,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             val s = _ui.value
-            val bindHost = if (s.lanEnabled) "0.0.0.0" else "127.0.0.1"
-            val token = if (s.lanEnabled) prefs.ensureApiKeyForLan() else s.apiKey
+            val bindHost = effectiveLocalBindHost(s)
+            val token = if (s.localApiServerEnabled && s.lanEnabled) prefs.ensureApiKeyForLan() else effectiveLocalServiceApiKey(s)
             val desiredPort = s.mcpLocalServerPort.takeIf { it != s.port } ?: (s.port + 1).coerceIn(1024, 65535)
             try {
                 val actualPort = mcpLocalServer.start(
@@ -8952,7 +8968,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val ep = EndpointConfig(
                 mode = EndpointMode.LOCAL_NPU,
                 localPort = s.port,
-                apiKey = s.apiKey,
+                apiKey = effectiveLocalServiceApiKey(s),
             )
             val msgs = buildList {
                 if (!systemPrompt.isNullOrBlank()) add(WireChatMessage("system", systemPrompt))
@@ -9405,7 +9421,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         val ep = EndpointConfig(
                             mode = EndpointMode.LOCAL_NPU,
                             localPort = s.port,
-                            apiKey = if (s.localApiServerEnabled) s.apiKey.ifEmpty { prefs.apiKey } else "",
+                            apiKey = effectiveLocalServiceApiKey(s),
                         )
                         val out = StringBuilder()
                         var streamErr: String? = null
@@ -9683,7 +9699,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 val ep = EndpointConfig(
                                     mode = EndpointMode.LOCAL_NPU,
                                     localPort = st.port,
-                                    apiKey = st.apiKey,
+                                    apiKey = effectiveLocalServiceApiKey(st),
                                 )
                                 runCatching {
                                     withTimeoutOrNull(45_000L) {
