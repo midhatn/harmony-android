@@ -97,7 +97,9 @@ import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
@@ -228,6 +230,7 @@ import com.harmony.qwen4.image.ArabicTypographyPreset
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.office.OfficeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -829,6 +832,41 @@ fun ChatScreen(
                                             isIncognito = state.isIncognito,
                                             onToast = onToast,
                                         )
+                                    },
+                                    hasSafWorkspace = state.safWorkspace.isConfigured,
+                                    onShareOfficeFile = { path ->
+                                        val file = File(path)
+                                        val fmt = OfficeFormat.fromFileName(file.name)
+                                        if (file.isFile && fmt != null) {
+                                            runCatching {
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    file,
+                                                )
+                                                val send = Intent(Intent.ACTION_SEND).apply {
+                                                    type = fmt.mimeType
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(send, file.name))
+                                            }.onFailure {
+                                                onToast(strings.files.officeDocShareFailedToast)
+                                            }
+                                        } else {
+                                            onToast(strings.files.officeDocShareFailedToast)
+                                        }
+                                    },
+                                    onSaveOfficeFileToWorkspace = { path ->
+                                        val file = File(path)
+                                        val fmt = OfficeFormat.fromFileName(file.name)
+                                        if (file.isFile && fmt != null) {
+                                            vm.saveStudioFileToSafWorkspace(file, fmt.mimeType) { _, message ->
+                                                onToast(message)
+                                            }
+                                        } else {
+                                            onToast(strings.files.officeDocShareFailedToast)
+                                        }
                                     },
                                     onOpenSource = { src -> previewSource = src },
                                     onFollowUpClick = { prompt ->
@@ -3871,6 +3909,9 @@ private fun ChatMessageCard(
     onAdjustArabicTypography: (ref: String, text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit = { _, _, _, _, _ -> },
     onPreviewArtifact: (WebArtifact) -> Unit,
     onShareArtifact: (WebArtifact) -> Unit,
+    hasSafWorkspace: Boolean = false,
+    onShareOfficeFile: (String) -> Unit = {},
+    onSaveOfficeFileToWorkspace: (String) -> Unit = {},
     onOpenSource: (WebSource) -> Unit,
     onFollowUpClick: (String) -> Unit,
 ) {
@@ -4225,6 +4266,17 @@ private fun ChatMessageCard(
                             onAdjustArabicTypography(ref, newText, newPreset, dx, dy)
                         },
                         onReportImage = onFlag,
+                    )
+                }
+            }
+
+            if (msg.officeArtifactPaths.isNotEmpty()) {
+                msg.officeArtifactPaths.forEach { filePath ->
+                    OfficeDocumentArtifactCard(
+                        filePath = filePath,
+                        hasSafWorkspace = hasSafWorkspace,
+                        onShare = { onShareOfficeFile(filePath) },
+                        onSaveToWorkspace = { onSaveOfficeFileToWorkspace(filePath) },
                     )
                 }
             }
@@ -5231,5 +5283,86 @@ private fun WelcomeOnboardingCard(
                 .fillMaxWidth()
                 .widthIn(max = 560.dp),
         )
+    }
+}
+
+@Composable
+private fun OfficeDocumentArtifactCard(
+    filePath: String,
+    hasSafWorkspace: Boolean,
+    onShare: () -> Unit,
+    onSaveToWorkspace: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val file = remember(filePath) { File(filePath) }
+    val fmt = remember(filePath) { OfficeFormat.fromFileName(file.name) }
+    val sizeKb = remember(filePath) { (file.length().coerceAtLeast(1L) + 1023L) / 1024L }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Description,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = file.name,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${fmt?.label ?: "OFFICE"} · ${sizeKb} KB · ${strings.files.officeDocReadyLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (hasSafWorkspace) {
+                IconButton(
+                    onClick = onSaveToWorkspace,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = strings.files.officeDocSaveFolderBtn,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onShare,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Share,
+                    contentDescription = strings.files.officeDocShareBtn,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
     }
 }

@@ -50,6 +50,12 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
                Harmony Android's local `@me` 11-tool MCP server for resumable
                cross-device workflows.
 
+3b. Pure-Kotlin OOXML Office Document Engine (`com.harmony.qwen4.office`)
+   - Design inspiration: iOfficeAI/OfficeCLI (Apache License, Version 2.0,
+               https://github.com/iOfficeAI/OfficeCLI)
+   - License:  Apache License, Version 2.0 (clean-room pure-Kotlin OOXML
+               ZIP/XML implementation with zero third-party Office binaries)
+
 4. Upstream Open-Weight LLM, Drafter & Reflex Checkpoints
    - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
    - Qwen/Qwen3.5-0.8B (Tier-0 Reflex router — Apache License, Version 2.0)

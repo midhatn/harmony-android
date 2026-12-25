@@ -68,6 +68,10 @@ data class FileReaderStrings(
     val artifactShareLabel: String,
     val artifactSavedPrefix: String,
     val artifactCopiedToast: String,
+    val officeDocReadyLabel: String,
+    val officeDocShareBtn: String,
+    val officeDocSaveFolderBtn: String,
+    val officeDocShareFailedToast: String,
 )
 
 @Immutable
@@ -1063,6 +1067,10 @@ val EnglishStrings = AppStrings(
         artifactShareLabel = "Share",
         artifactSavedPrefix = "Saved",
         artifactCopiedToast = "Copied to clipboard",
+        officeDocReadyLabel = "Office Document Ready",
+        officeDocShareBtn = "Share",
+        officeDocSaveFolderBtn = "Save to Folder",
+        officeDocShareFailedToast = "Unable to share Office document",
     ),
     voicePrivacy = VoicePrivacyStrings(
         offlinePackNeededTitle = "Offline Speech Pack Needed",
@@ -1581,6 +1589,10 @@ val ArabicStrings = AppStrings(
         artifactShareLabel = "مشاركة",
         artifactSavedPrefix = "تم الحفظ",
         artifactCopiedToast = "تم النسخ إلى الحافظة",
+        officeDocReadyLabel = "مستند أوفيس جاهز",
+        officeDocShareBtn = "مشاركة",
+        officeDocSaveFolderBtn = "حفظ في المجلد",
+        officeDocShareFailedToast = "تعذّرت مشاركة مستند أوفيس",
     ),
     voicePrivacy = VoicePrivacyStrings(
         offlinePackNeededTitle = "يلزم تنزيل حزمة الصوت دون اتصال",
