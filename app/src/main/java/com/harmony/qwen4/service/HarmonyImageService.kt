@@ -470,6 +470,14 @@ class HarmonyImageService : Service() {
         const val KEY_ENABLE_GPU_VAE = "enable_gpu_vae"
         const val KEY_STEP = "step"
 
+        /**
+         * Forward-compatible `:image` runtime environment variables (zero JNI ABI breaks).
+         *
+         * Scope note: `ENGINE_VERSION.json` in `harmony-android` is currently pinned to `v3.0.1`
+         * (`9c089387`), whose `src_img/q4_img_jni.c` does not yet read these env vars directly.
+         * Exporting them in `:image` before JNI invocation establishes the Android contract ready
+         * for the `v3.0.2` native `.so` sync (`q4_img_jni.c` `getenv` wiring).
+         */
         const val ENV_IMG_DIT_CACHE_MB = "HARMONY_IMG_DIT_CACHE_MB"
         const val ENV_IMG_DISABLE_GPU_VAE = "HARMONY_IMG_DISABLE_GPU_VAE"
 
@@ -493,7 +501,8 @@ class HarmonyImageService : Service() {
         }
 
         /**
-         * Pure JVM-testable `:image` environment plan (0 JNI ABI breaks):
+         * Pure JVM-testable `:image` environment plan (forward-compatible contract awaiting
+         * `v3.0.2` native `.so` sync / `q4_img_jni.c` env-var wiring; 0 JNI ABI breaks):
          * - `ditCacheMb < 0` -> `HARMONY_IMG_DIT_CACHE_MB="-1"` (Path-A-strict 2-slab UFS streaming)
          * - `ditCacheMb > 0` -> `HARMONY_IMG_DIT_CACHE_MB="<mb>"`
          * - `ditCacheMb == 0` -> unset (`null`, auto lmkd-safe RAM cache)

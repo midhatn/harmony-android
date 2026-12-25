@@ -45,6 +45,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -263,6 +264,43 @@ class MoonshotInstantUxUnitTest {
         assertEquals(0, prewarmer.stats().cachedEntries)
     }
 
+    @Test
+    fun speculativeAttachmentPrewarmerHasZeroInFlightLeakOnUnconfinedDispatcher() = runTest {
+        val unconfined = UnconfinedTestDispatcher(testScheduler)
+        val prewarmer = SpeculativeAttachmentPrewarmer(
+            scope = this,
+            ioDispatcher = unconfined,
+            maxCacheEntries = 2,
+        )
+        val key = AttachmentCacheKey(
+            uriString = "content://docs/instant_unconfined.docx",
+            sizeBytes = 8_192L,
+            lastModifiedMs = 1_740_000_999L,
+            variant = AttachmentCacheKey.VARIANT_DOCUMENT,
+        )
+        val computeCount = AtomicInteger(0)
+
+        prewarmer.prewarm(key) {
+            computeCount.incrementAndGet()
+            sampleDocPayload("instant_unconfined.docx", "fast body")
+        }
+
+        // Synchronous completion on UnconfinedTestDispatcher must cleanly remove inFlight entry and populate LRU cache!
+        assertEquals("inFlight map must have zero leaked entries after unconfined completion", 0, prewarmer.stats().activeJobs)
+        assertEquals("Payload must be cached cleanly on unconfined completion", 1, prewarmer.stats().cachedEntries)
+        assertEquals(1, computeCount.get())
+
+        val hit = prewarmer.awaitOrCompute(key) {
+            computeCount.incrementAndGet()
+            sampleDocPayload("fallback.docx", "never")
+        } as? PrewarmedAttachmentPayload.DocumentPayload
+        assertEquals("instant_unconfined.docx", hit?.document?.displayName)
+        assertEquals("Cache hit must not recompute", 1, computeCount.get())
+        assertEquals(0, prewarmer.stats().activeJobs)
+        assertEquals(1, prewarmer.stats().hits)
+        assertEquals(0, prewarmer.stats().misses)
+    }
+
     // ---- 2. Speculative Typing-Start Engine & Prefix Pre-Warm ----
 
     @Test
@@ -465,6 +503,115 @@ class MoonshotInstantUxUnitTest {
         advanceTimeBy(500L)
         runCurrent()
         assertEquals("Cancelled pending prewarm must never fire", 2, dispatched.size)
+    }
+
+    @Test
+    fun typingStartPrewarmerProtectsInFlightWakePingFromSelfCancelAndPreservesContiguousMultimodalPrefix() = runTest {
+        // 1. Contiguous prefix invariant: MUST stop at first media-bearing turn instead of deleting
+        // middle image turns and fabricating a corrupted [system, assistant_after_photo] prefix!
+        val sysMsg = WireChatMessage(role = "system", content = "You are Harmony.")
+        val userText = WireChatMessage(role = "user", content = "Hi there")
+        val photoTurn = WireChatMessage(
+            role = "user",
+            content = "What is in this photo?",
+            attachments = listOf(MediaAttachment(MediaAttachment.Kind.IMAGE, "Photo", listOf("data:image/jpeg;base64,AA"))),
+        )
+        val assistantAfterPhoto = WireChatMessage(role = "assistant", content = "It shows a cat.")
+        val mixedSnap = TypingPrewarmSnapshot(
+            port = 8080,
+            apiKey = "",
+            messages = listOf(sysMsg, userText, photoTurn, assistantAfterPhoto),
+            draftText = "Follow-up",
+            reasoningEffort = "low",
+        )
+        val pingSnap = TypingStartPrefixPrewarmPolicy.toLightweightPrefixPingSnapshot(mixedSnap)
+        assertEquals(
+            "Lightweight prefix ping must stop strictly before first media-bearing message",
+            listOf(sysMsg, userText),
+            pingSnap.messages,
+        )
+        assertEquals("", pingSnap.draftText)
+
+        // When first message itself has media, prefix is empty -> short wake draft is kept safely
+        val photoFirstSnap = mixedSnap.copy(messages = listOf(photoTurn, assistantAfterPhoto))
+        val photoFirstPing = TypingStartPrefixPrewarmPolicy.toLightweightPrefixPingSnapshot(photoFirstSnap)
+        assertTrue(photoFirstPing.messages.isEmpty())
+        assertEquals("Follow-up", photoFirstPing.draftText)
+
+        // 2. Non-self-cancelling in-flight wake ping: continued eligible typing while dispatch() is
+        // in flight MUST NOT cancel the wake ping and burn the 30 s cooldown!
+        var clockMs = 200_000L
+        val dispatchEntered = CompletableDeferred<Unit>()
+        val dispatchGate = CompletableDeferred<Unit>()
+        val dispatchCancelled = AtomicInteger(0)
+        val dispatchCompleted = AtomicInteger(0)
+        val prewarmer = TypingStartPrefixPrewarmer(
+            scope = this,
+            debounceMs = TypingStartPrefixPrewarmPolicy.DEFAULT_DEBOUNCE_MS,
+            minIntervalMs = TypingStartPrefixPrewarmPolicy.DEFAULT_RATE_LIMIT_MS,
+            clockMs = { clockMs },
+            dispatch = {
+                dispatchEntered.complete(Unit)
+                try {
+                    dispatchGate.await()
+                    dispatchCompleted.incrementAndGet()
+                    PrewarmResult(httpCode = 200, status = "ok", warmedTokens = 16)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    dispatchCancelled.incrementAndGet()
+                    throw ce
+                }
+            },
+        )
+
+        prewarmer.onTypingChanged(true, mixedSnap.copy(draftText = "Hel"))
+        clockMs += 400L
+        advanceTimeBy(400L)
+        runCurrent()
+        assertTrue("Wake ping must have entered dispatch()", dispatchEntered.isCompleted)
+        assertTrue(prewarmer.isDispatchInFlight)
+
+        // User keeps typing while wake ping is in flight -> MUST NOT cancel!
+        prewarmer.onTypingChanged(true, mixedSnap.copy(draftText = "Hello world"))
+        runCurrent()
+        assertEquals("Continued eligible typing must NOT self-cancel in-flight wake ping", 0, dispatchCancelled.get())
+        assertTrue(prewarmer.isDispatchInFlight)
+
+        // Release gate -> in-flight wake ping completes cleanly!
+        dispatchGate.complete(Unit)
+        runCurrent()
+        assertEquals(1, dispatchCompleted.get())
+        assertFalse(prewarmer.isDispatchInFlight)
+
+        // Conversely, ineligibility (Send / background / screen-off) MUST cancel an in-flight ping immediately!
+        clockMs += 31_000L
+        val entered2 = CompletableDeferred<Unit>()
+        val gate2 = CompletableDeferred<Unit>()
+        val cancelled2 = AtomicInteger(0)
+        val prewarmer2 = TypingStartPrefixPrewarmer(
+            scope = this,
+            debounceMs = TypingStartPrefixPrewarmPolicy.DEFAULT_DEBOUNCE_MS,
+            minIntervalMs = TypingStartPrefixPrewarmPolicy.DEFAULT_RATE_LIMIT_MS,
+            clockMs = { clockMs },
+            dispatch = {
+                entered2.complete(Unit)
+                try {
+                    gate2.await()
+                    PrewarmResult(httpCode = 200, status = "ok", warmedTokens = 16)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    cancelled2.incrementAndGet()
+                    throw ce
+                }
+            },
+        )
+        prewarmer2.onTypingChanged(true, mixedSnap.copy(draftText = "Hey"))
+        clockMs += 400L
+        advanceTimeBy(400L)
+        runCurrent()
+        assertTrue(entered2.isCompleted)
+        prewarmer2.onTypingChanged(eligible = false, snapshot = null)
+        runCurrent()
+        assertEquals("Ineligible transition (Send/background) must cancel in-flight wake ping immediately", 1, cancelled2.get())
+        assertFalse(prewarmer2.isDispatchInFlight)
     }
 
     // ---- 3. 8 GB Image Generation Automatic Unlock + Auto Path-A-Strict (< 10 GB vs >= 10 GB vs < 8 GB) ----
@@ -760,6 +907,31 @@ class MoonshotInstantUxUnitTest {
         assertTrue(vmSrc.contains("attachmentPrewarmer.cancelForUri("))
         assertTrue(vmSrc.contains("attachmentPrewarmer.cancelAll(clearCache = true)"))
         assertTrue(vmSrc.contains("ditCacheMb = effectiveDitCacheMb"))
+        // P0/P1/P2 audit regression guards:
+        assertTrue(
+            "pendingAttachmentSourceUris must use compact SHA-256 digest keys, never raw base64 data URIs",
+            vmSrc.contains("val compactDigestKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref).keyHash") &&
+                !vmSrc.contains("pendingAttachmentSourceUris[ref]"),
+        )
+        assertTrue(
+            "attachDocumentUri must reset readingDocumentName/waraqaOcrProgressLabel in finally on cancellation",
+            vmSrc.contains("var clearedReadingIndicator = false") &&
+                vmSrc.contains("if (!clearedReadingIndicator)"),
+        )
+        assertTrue(
+            "sendMessageInternal must join in-flight document chunking via attachmentPrewarmer.awaitOrCompute off main thread",
+            vmSrc.contains("val payload = attachmentPrewarmer.awaitOrCompute(chunkKey)"),
+        )
+        assertTrue(
+            "Typing prewarm PowerManager/battery/thermal Binder checks must run on Dispatchers.IO, never per keystroke on Main",
+            vmSrc.contains("private suspend fun isDeviceReadyForTypingPrewarmIo(): Boolean = withContext(Dispatchers.IO)"),
+        )
+        val schedStart = vmSrc.indexOf("private fun scheduleTypingPrewarm(draftText: String)")
+        val schedEnd = vmSrc.indexOf("fun cancelTypingPrewarm(", startIndex = schedStart)
+        assertTrue("scheduleTypingPrewarm must exist", schedStart > 0 && schedEnd > schedStart)
+        val schedBody = vmSrc.substring(schedStart, schedEnd)
+        assertFalse("scheduleTypingPrewarm must NOT invoke readThermalAndBatterySnapshot on Main thread", schedBody.contains("readThermalAndBatterySnapshot"))
+        assertFalse("scheduleTypingPrewarm must NOT invoke PowerManager Binder IPC on Main thread", schedBody.contains("Context.POWER_SERVICE"))
 
         val engineSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
         assertTrue(engineSrc.contains("DeviceMemoryTierPolicy.resolveImageGenExecutionProfile("))
@@ -769,6 +941,7 @@ class MoonshotInstantUxUnitTest {
         val imgSvcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/service/HarmonyImageService.kt").readText()
         assertTrue(imgSvcSrc.contains("ENV_IMG_DIT_CACHE_MB"))
         assertTrue(imgSvcSrc.contains("applyImageRuntimeEnvironment("))
+        assertTrue(imgSvcSrc.contains("v3.0.2"))
 
         // Zero extra consumer buttons or toggles added to ModelsScreen or normal Settings!
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()

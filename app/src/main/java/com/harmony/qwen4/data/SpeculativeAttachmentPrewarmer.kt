@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -186,6 +187,7 @@ class SpeculativeAttachmentPrewarmer(
         work: suspend () -> PrewarmedAttachmentPayload?,
     ): Job {
         val toCancel = ArrayList<Deferred<*>>()
+        var newlyCreated: Deferred<PrewarmedAttachmentPayload?>? = null
         val resultJob: Job = synchronized(lock) {
             val now = clockMs()
             invalidateStaleForSlotLocked(key, toCancel)
@@ -198,22 +200,23 @@ class SpeculativeAttachmentPrewarmer(
                     cache.remove(key.keyHash)
                     staleInvalidationsCount++
                     val active = inFlight[key.keyHash]
-                    if (active != null && active.deferred.isActive) {
+                    if (active != null && !active.deferred.isCompleted && !active.deferred.isCancelled) {
                         active.deferred
                     } else {
-                        launchTrackedDeferredLocked(key, work)
+                        createTrackedDeferredLocked(key, work).also { newlyCreated = it }
                     }
                 }
             } else {
                 val active = inFlight[key.keyHash]
-                if (active != null && active.deferred.isActive) {
+                if (active != null && !active.deferred.isCompleted && !active.deferred.isCancelled) {
                     active.deferred
                 } else {
-                    launchTrackedDeferredLocked(key, work)
+                    createTrackedDeferredLocked(key, work).also { newlyCreated = it }
                 }
             }
         }
         toCancel.forEach { it.cancel() }
+        newlyCreated?.start()
         return resultJob
     }
 
@@ -228,6 +231,7 @@ class SpeculativeAttachmentPrewarmer(
         fallbackCompute: suspend () -> PrewarmedAttachmentPayload?,
     ): PrewarmedAttachmentPayload? {
         val toCancel = ArrayList<Deferred<*>>()
+        var newlyCreated: Deferred<PrewarmedAttachmentPayload?>? = null
         var joinedExisting = false
         var immediateHit: PrewarmedAttachmentPayload? = null
         val targetDeferred: Deferred<PrewarmedAttachmentPayload?>? = synchronized(lock) {
@@ -244,28 +248,29 @@ class SpeculativeAttachmentPrewarmer(
                     cache.remove(key.keyHash)
                     staleInvalidationsCount++
                     val active = inFlight[key.keyHash]
-                    if (active != null && active.deferred.isActive) {
+                    if (active != null && !active.deferred.isCompleted && !active.deferred.isCancelled) {
                         joinedExisting = true
                         inFlightJoinsCount++
                         active.deferred
                     } else {
                         missesCount++
-                        launchTrackedDeferredLocked(key, fallbackCompute)
+                        createTrackedDeferredLocked(key, fallbackCompute).also { newlyCreated = it }
                     }
                 }
             } else {
                 val active = inFlight[key.keyHash]
-                if (active != null && active.deferred.isActive) {
+                if (active != null && !active.deferred.isCompleted && !active.deferred.isCancelled) {
                     joinedExisting = true
                     inFlightJoinsCount++
                     active.deferred
                 } else {
                     missesCount++
-                    launchTrackedDeferredLocked(key, fallbackCompute)
+                    createTrackedDeferredLocked(key, fallbackCompute).also { newlyCreated = it }
                 }
             }
         }
         toCancel.forEach { it.cancel() }
+        newlyCreated?.start()
         if (immediateHit != null) return immediateHit
 
         val result = try {
@@ -360,12 +365,12 @@ class SpeculativeAttachmentPrewarmer(
         }
     }
 
-    private fun launchTrackedDeferredLocked(
+    private fun createTrackedDeferredLocked(
         key: AttachmentCacheKey,
         work: suspend () -> PrewarmedAttachmentPayload?,
     ): Deferred<PrewarmedAttachmentPayload?> {
-        var holder: InFlightEntry? = null
-        val deferred = scope.async(ioDispatcher) {
+        lateinit var holder: InFlightEntry
+        val deferred = scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
             try {
                 coroutineContext.ensureActive()
                 val payload = work()

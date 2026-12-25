@@ -4,6 +4,7 @@ package com.harmony.qwen4.data
 import android.os.PowerManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -94,15 +95,18 @@ object TypingStartPrefixPrewarmPolicy {
     }
 
     /**
-     * Strips any raw media attachments from [snapshot] so the lightweight typing-start prefix ping
-     * strictly warms CDSP + text-only system prompt / prior history (`0` visual token work).
+     * Retains strictly the contiguous leading text-only prefix of [snapshot] before any
+     * media-bearing turn so the lightweight typing-start prefix ping warms an exact KV prefix
+     * without deleting middle multimodal turns (`0` visual token work, `0` corrupted prefixes).
      */
     fun toLightweightPrefixPingSnapshot(snapshot: TypingPrewarmSnapshot): TypingPrewarmSnapshot {
-        val textOnlyMsgs = snapshot.messages.filter { it.attachments.isEmpty() && it.content.isNotBlank() }
-        // Keep short wake text ONLY when no system/history messages exist so /api/prewarm always has >=1 token.
-        val wakeDraft = if (textOnlyMsgs.isEmpty()) snapshot.draftText.trim().take(64) else ""
+        val contiguousTextPrefix = snapshot.messages
+            .takeWhile { it.attachments.isEmpty() }
+            .filter { it.content.isNotBlank() }
+        // Keep short wake text ONLY when no text-only system/history prefix exists so /api/prewarm always has >=1 token.
+        val wakeDraft = if (contiguousTextPrefix.isEmpty()) snapshot.draftText.trim().take(64) else ""
         return snapshot.copy(
-            messages = textOnlyMsgs,
+            messages = contiguousTextPrefix,
             draftText = wakeDraft,
         )
     }
@@ -110,7 +114,8 @@ object TypingStartPrefixPrewarmPolicy {
 
 /**
  * Debounced (`400 ms`) and monotonic-clock rate-limited (`30 s`) speculative typing-start engine &
- * prefix pre-warmer. Never fires in background/screen-off and cancels immediately on Send.
+ * prefix pre-warmer. Never fires in background/screen-off, never self-cancels an already-dispatched
+ * wake ping on continued eligible typing, and cancels immediately on Send/background/ineligibility.
  */
 class TypingStartPrefixPrewarmer(
     private val scope: CoroutineScope,
@@ -122,10 +127,14 @@ class TypingStartPrefixPrewarmer(
 ) {
     private val lock = Any()
     private var activeJob: Job? = null
+    private var dispatchedInFlight: Boolean = false
     private var lastFiredAtMs: Long = Long.MIN_VALUE
 
     val isActiveOrPending: Boolean
         get() = synchronized(lock) { activeJob?.isActive == true }
+
+    val isDispatchInFlight: Boolean
+        get() = synchronized(lock) { dispatchedInFlight && activeJob?.isActive == true }
 
     fun remainingCooldownMs(nowMs: Long = clockMs()): Long = synchronized(lock) {
         remainingCooldownMsLocked(nowMs)
@@ -151,44 +160,64 @@ class TypingStartPrefixPrewarmer(
         eligible: Boolean,
         snapshot: TypingPrewarmSnapshot?,
     ) {
-        val prevJob: Job? = synchronized(lock) {
-            val prev = activeJob
+        var prevJob: Job? = null
+        var newJob: Job? = null
+        synchronized(lock) {
+            // Once the debounce has fired and the lightweight prefix wake ping is in flight,
+            // continued eligible typing MUST NOT cancel it and burn the 30 s rate-limit window.
+            if (eligible && dispatchedInFlight && activeJob?.isActive == true) {
+                return
+            }
+            prevJob = activeJob
             activeJob = null
+            dispatchedInFlight = false
             if (eligible && snapshot != null && remainingCooldownMsLocked(clockMs()) <= 0L) {
                 val pingSnap = TypingStartPrefixPrewarmPolicy.toLightweightPrefixPingSnapshot(snapshot)
                 if (pingSnap.messages.isNotEmpty() || pingSnap.draftText.isNotBlank()) {
-                    activeJob = scope.launch {
-                        delay(debounceMs.coerceAtLeast(0L))
-                        val allowed = synchronized(lock) {
-                            val nowAtFire = clockMs()
-                            if (remainingCooldownMsLocked(nowAtFire) > 0L) {
-                                false
-                            } else {
-                                lastFiredAtMs = nowAtFire
-                                true
-                            }
-                        }
-                        if (!allowed) return@launch
+                    lateinit var selfJob: Job
+                    selfJob = scope.launch(start = CoroutineStart.LAZY) {
                         try {
+                            delay(debounceMs.coerceAtLeast(0L))
+                            val allowed = synchronized(lock) {
+                                val nowAtFire = clockMs()
+                                if (activeJob !== selfJob || remainingCooldownMsLocked(nowAtFire) > 0L) {
+                                    false
+                                } else {
+                                    lastFiredAtMs = nowAtFire
+                                    dispatchedInFlight = true
+                                    true
+                                }
+                            }
+                            if (!allowed) return@launch
                             val res = dispatch(pingSnap)
                             onResult(res)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
                             // Strictly silent best-effort CDSP/prefix wake ping
+                        } finally {
+                            synchronized(lock) {
+                                if (activeJob === selfJob) {
+                                    activeJob = null
+                                    dispatchedInFlight = false
+                                }
+                            }
                         }
                     }
+                    activeJob = selfJob
+                    newJob = selfJob
                 }
             }
-            prev
         }
         prevJob?.cancel()
+        newJob?.start()
     }
 
     fun cancelActive(resetRateLimit: Boolean = false) {
         val toCancel = synchronized(lock) {
             val prev = activeJob
             activeJob = null
+            dispatchedInFlight = false
             if (resetRateLimit) {
                 lastFiredAtMs = Long.MIN_VALUE
             }
