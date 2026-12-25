@@ -616,8 +616,8 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Legacy SILMA ODE step pill shown ONLY when a legacy SILMA pack is installed without Audar-TTS
-                        if (showLegacyOdePill) {
+                        // Legacy SILMA ODE step pill shown ONLY when Developer HUD is active and legacy SILMA is installed without Audar-TTS
+                        if (state.showPerformanceStats && showLegacyOdePill) {
                             val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
                             val stepDesc = strings.voiceQualityStepDesc(
                                 if (isStudioMode) aw.voiceQualityStudio else aw.voiceQualityConversational,
@@ -665,34 +665,36 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Speech speed cycler (1.0x -> 1.25x -> 1.5x -> 0.85x) — isolated strictly LTR so 1.25x never wraps or reverses!
-                        val formattedRate = HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate)
-                        val speedDesc = strings.speechSpeedDesc(formattedRate)
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clip(RoundedCornerShape(50))
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription = speedDesc
-                                }
-                                .clickable(role = Role.Button) { vm.cycleTtsSpeechRate() },
-                        ) {
-                            Surface(
-                                color = Color(0xFF14171F),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                        // Speech speed fine-tuning cycler lives in Developer Options -> Voice & Audio Tuning (inline pill shown when Developer HUD is active)
+                        if (state.showPerformanceStats) {
+                            val formattedRate = HarmonyPreferences.formatSpeechRate(state.ttsSpeechRate)
+                            val speedDesc = strings.speechSpeedDesc(formattedRate)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription = speedDesc
+                                    }
+                                    .clickable(role = Role.Button) { vm.cycleTtsSpeechRate() },
                             ) {
-                                Text(
-                                    text = isolateLtr(formattedRate),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = Color(0xFFE2E8F0),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                                )
+                                Surface(
+                                    color = Color(0xFF14171F),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                                ) {
+                                    Text(
+                                        text = isolateLtr(formattedRate),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color(0xFFE2E8F0),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -714,7 +716,9 @@ fun LiveVoiceDialog(
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         ) {
                             val rateStr = isolateLtr("${fdSnap.playbackSampleRateHz / 1000}kHz")
-                            val aecLabel = if (fdSnap.aecActive) {
+                            val aecLabel = if (!state.showPerformanceStats) {
+                                ""
+                            } else if (fdSnap.aecActive) {
                                 " · ${aw.hardwareAecBadge} $rateStr"
                             } else {
                                 " · $rateStr"

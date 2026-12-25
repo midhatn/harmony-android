@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.ContentCopy
@@ -49,7 +50,9 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -133,14 +136,406 @@ import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
+/**
+ * The exact 5 bare-minimum sections exposed to normal users in Settings.
+ * Every technical, engine, API, MCP, voice fine-tuning, memory, search-provider, BYOM, and
+ * diagnostic control lives strictly inside [DeveloperOptionsScreen] (zero lost functionality).
+ */
+enum class NormalSettingsSection {
+    AI_MODELS,
+    LANGUAGE,
+    APPEARANCE,
+    ABOUT_AND_STORAGE,
+    DEVELOPER_OPTIONS,
+}
+
+object SettingsSurfaceSpec {
+    val NORMAL_USER_SECTIONS: List<NormalSettingsSection> = NormalSettingsSection.entries
+    const val NORMAL_USER_SECTION_COUNT: Int = 5
+}
+
+/**
+ * Ultra-simple normal-user Settings screen containing ONLY the 5 bare-minimum essentials:
+ * 1. **AI Models** (direct link to the clean 3-pack 1-click screen)
+ * 2. **Language** (System / English / العربية)
+ * 3. **Appearance** (System / Dark / Light)
+ * 4. **About & Storage** (1-line storage & privacy summary + Clear Chats + Privacy Policy)
+ * 5. **Developer Options** (single clean entry row to [DeveloperOptionsScreen])
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ApiIntegrationsScreen(
+    state: HarmonyUiState,
+    vm: HarmonyViewModel,
+    onRequestNotifications: () -> Unit,
+    onToast: (String) -> Unit,
+    onBack: () -> Unit = {},
+    onOpenModels: () -> Unit = {},
+    onOpenDeveloperOptions: (() -> Unit)? = null,
+    onOpenApiHub: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val strings = LocalAppStrings.current
+    var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
+    var showInlineDevOptions by rememberSaveable { mutableStateOf(false) }
+
+    if (onOpenDeveloperOptions == null && showInlineDevOptions) {
+        DeveloperOptionsScreen(
+            state = state,
+            vm = vm,
+            onRequestNotifications = onRequestNotifications,
+            onToast = onToast,
+            onBack = { showInlineDevOptions = false },
+            onOpenApiHub = onOpenApiHub,
+        )
+        return
+    }
+
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
+        val hasCustom = state.activeCustomProfileId.isNotBlank() &&
+            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+        hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+    }
+    val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
+    val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
+    val storageLine = formatModelsStorageSummary(usedGb, freeGb, strings.isArabic)
+    val openDeveloperOptionsAction: () -> Unit = {
+        if (onOpenDeveloperOptions != null) {
+            onOpenDeveloperOptions()
+        } else {
+            showInlineDevOptions = true
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Clean Top Bar (Back | Settings)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.backToChatDesc)
+            }
+            Text(
+                text = strings.settingsTitle,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp)
+                    .semantics { heading() },
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 1. AI Models (direct link to the 3-pack 1-click Models screen)
+            item(key = "settings_ai_models") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable(onClick = onOpenModels)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Storage,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = strings.settingsAiModelsTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            Text(
+                                text = if (hasTrunk) {
+                                    "${strings.modelsReadySubtitle} · $storageLine"
+                                } else {
+                                    strings.modelsNeededSubtitle
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            // 2 & 3. Language & Appearance (General Essentials)
+            item(key = "settings_language_appearance") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text(
+                            text = strings.generalSectionTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
+                        )
+
+                        // Language (System / English / العربية — instant reactive RTL flip!)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.languageTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                AppLanguage.entries.forEach { lang ->
+                                    FilterChip(
+                                        selected = state.appLanguage == lang,
+                                        onClick = { vm.setAppLanguage(lang) },
+                                        label = {
+                                            Text(
+                                                strings.localizeAppLanguage(lang),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // Appearance (System / Dark / Light)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = strings.appearanceTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ThemeMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = state.themeMode == mode,
+                                        onClick = { vm.setThemeMode(mode) },
+                                        label = {
+                                            Text(
+                                                strings.localizeThemeMode(mode),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. About & Storage (1-line summary + privacy note + Clear Chats + Privacy Policy)
+            item(key = "settings_about_storage") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = strings.settingsAboutStorageTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(
+                            text = "${isolateLtr("v${BuildConfig.VERSION_NAME}")} · $storageLine",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = strings.settingsPrivateOnDeviceLine,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { showConfirmDeleteAllDialog = true },
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error,
+                                ),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(strings.settingsClearChatsBtn)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(FeatureConsent.PRIVACY_POLICY_URL)),
+                                        )
+                                    }.onFailure {
+                                        onToast(
+                                            if (strings.isArabic) "تعذّر فتح سياسة الخصوصية" else "Unable to open Privacy Policy",
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(strings.openPrivacyPolicyBtn)
+                            }
+                        }
+                        Text(
+                            text = strings.disclosureNonAffiliation,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            // 5. Developer Options (single clean entry row — all technical & power-user settings live here)
+            item(key = "settings_developer_options") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 18.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable(onClick = openDeveloperOptionsAction)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = strings.developerOptionsTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            Text(
+                                text = strings.developerOptionsSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showConfirmDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmDeleteAllDialog = false },
+            title = { Text(strings.clearAllDialogTitle) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(strings.clearAllDialogBody)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showConfirmDeleteAllDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.cancelLabel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmDeleteAllDialog = false
+                        vm.clearAllLocalChatsAndMedia()
+                        onToast(strings.clearAllDataBtn)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.deleteAllConfirm, color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Dedicated Developer Options sub-screen housing 100% of Harmony's power-user, engine, local API,
+ * MCP server, BYOM, voice fine-tuning, personalization/memory, search provider, and diagnostic
+ * controls so normal user Settings stays radically clean without losing a single capability.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DeveloperOptionsScreen(
     state: HarmonyUiState,
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
@@ -167,7 +562,6 @@ fun ApiIntegrationsScreen(
     var tavilyKeyInput by remember { mutableStateOf("") }
     var showAdvancedSearchProviders by rememberSaveable { mutableStateOf(false) }
     var showWebConsentDialog by rememberSaveable { mutableStateOf(false) }
-    var showDevTools by rememberSaveable { mutableStateOf(false) }
     var revealDevApiKeyInSnippets by rememberSaveable { mutableStateOf(false) }
     var selectedMemoryCategoryWire by rememberSaveable { mutableStateOf("ALL") }
     var memoryDisplayLimit by rememberSaveable { mutableIntStateOf(25) }
@@ -211,7 +605,7 @@ fun ApiIntegrationsScreen(
     val totalSessionMb = pcBytesMb + stBytesMb
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Clean Top Bar (Back | Settings)
+        // Clean Top Bar (Back | Developer Options)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -219,10 +613,10 @@ fun ApiIntegrationsScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.backToChatDesc)
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.backToSettingsDesc)
             }
             Text(
-                text = strings.settingsTitle,
+                text = strings.developerOptionsTitle,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
@@ -239,7 +633,31 @@ fun ApiIntegrationsScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Everyday Settings (Clean Consumer M3 Tonal Card — placed FIRST at top of Settings!)
+            // 1. Dedicated API Hub & Custom Models (BYOM) & Storage Maintenance
+            item {
+                OutlinedButton(
+                    onClick = onOpenApiHub,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.api_hub_settings_card_cta))
+                }
+            }
+
+            item {
+                DeveloperByomStorageCard(
+                    state = state,
+                    vm = vm,
+                    onRequestNotifications = onRequestNotifications,
+                    onToast = onToast,
+                )
+            }
+
+            // 2. Chat Engine Runtime, Swift Mode & Export Controls
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -252,79 +670,14 @@ fun ApiIntegrationsScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Text(
-                            text = strings.generalSectionTitle,
+                            text = strings.answerStyleTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.semantics { heading() },
                         )
 
-                        // Appearance (System / Dark / Light)
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.appearanceTitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                ThemeMode.entries.forEach { mode ->
-                                    FilterChip(
-                                        selected = state.themeMode == mode,
-                                        onClick = { vm.setThemeMode(mode) },
-                                        label = {
-                                            Text(
-                                                strings.localizeThemeMode(mode),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        // Language (System / English / العربية — instant reactive RTL flip!)
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.languageTitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                AppLanguage.entries.forEach { lang ->
-                                    FilterChip(
-                                        selected = state.appLanguage == lang,
-                                        onClick = { vm.setAppLanguage(lang) },
-                                        label = {
-                                            Text(
-                                                strings.localizeAppLanguage(lang),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
                         // Answer Style pills (Instant / Balanced / Deep Think)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.answerStyleTitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
                             val styleOptions = listOf(
                                 ThinkingMode.FAST to strings.styleInstantTitle,
                                 ThinkingMode.THINK to strings.styleBalancedTitle,
@@ -1714,19 +2067,7 @@ fun ApiIntegrationsScreen(
                 }
             }
 
-            // 1D. Dedicated API Hub, Bidirectional MCP Servers, Sideload CUA & Optional Workspace Folder
-            item {
-                OutlinedButton(
-                    onClick = onOpenApiHub,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.api_hub_settings_card_cta))
-                }
-            }
-
+            // Bidirectional MCP Servers, Sideload CUA & Optional Workspace Folder
             item {
                 McpServersSettingsSection(
                     state = state,
@@ -1991,96 +2332,54 @@ fun ApiIntegrationsScreen(
                 }
             }
 
-            // 2. Collapsible Developer & Engine Tools Toggle Card (collapsed by default!)
+            // 2a. Display, Telemetry HUD, Photo Detail Level, OCR, Image Studio & Context Memory Length
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .semantics {
-                                stateDescription = if (showDevTools) strings.expandedStateDesc else strings.collapsedStateDesc
-                            }
-                            .clickable(onClickLabel = strings.toggleDevToolsDesc) { showDevTools = !showDevTools }
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = strings.devEngineToolsTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                            Text(
-                                text = strings.devEngineToolsSubtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Icon(
-                            if (showDevTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = "Display, Vision & Context",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
                         )
-                    }
-                }
-            }
 
-            if (showDevTools) {
-                // 2a. Telemetry HUD, Photo Detail Level & Context Memory Length
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(
-                                text = "Display, Vision & Context",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.semantics { heading() },
-                            )
-
-                            // Opt-in Live Performance HUD toggle (default OFF!)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .toggleable(
-                                        value = state.showPerformanceStats,
-                                        role = Role.Switch,
-                                        onValueChange = { enabled ->
-                                            vm.setShowPerformanceStats(enabled)
-                                            onToast("Live performance HUD ${if (enabled) "shown" else "hidden"}")
-                                        },
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Show live performance stats",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = "Displays NPU speed (tok/s), TTFT, context & adaptive telemetry in Chat.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = state.showPerformanceStats,
-                                    onCheckedChange = null,
+                        // Opt-in Live Performance HUD toggle (default OFF!)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.showPerformanceStats,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        vm.setShowPerformanceStats(enabled)
+                                        onToast("Live performance HUD ${if (enabled) "shown" else "hidden"}")
+                                    },
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Show live performance stats",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = strings.devDebugOverlaysHint,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            Switch(
+                                checked = state.showPerformanceStats,
+                                onCheckedChange = null,
+                            )
+                        }
 
                             // Photo Detail Level (Fast / Standard / High Detail — tucked away from Chat!)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -3275,7 +3574,6 @@ fun ApiIntegrationsScreen(
                         }
                     }
                 }
-            }
         }
     }
 

@@ -1183,6 +1183,7 @@ fun ChatScreen(
                 thinkingMode = state.thinkingMode,
                 overlayReady = overlayReady,
                 swiftOverlayEnabled = state.swiftOverlayEnabled,
+                showDeveloperControls = state.showPerformanceStats,
                 canCompactMemory = state.messages.size >= 8 && !state.isGenerating,
                 isCompacting = state.isCompacting,
                 onSelectMode = { mode ->
@@ -1906,7 +1907,7 @@ private fun MinimalChatTopBar(
         state.isIncognito -> strings.tempChatTag
         state.endpointMode == EndpointMode.DEMO_REPLAY -> strings.previewTag
         state.endpointMode == EndpointMode.CUSTOM_URL -> strings.remoteTag
-        swiftActive -> "Qwen4 · Swift"
+        swiftActive && state.showPerformanceStats -> "Qwen4 · Swift"
         else -> "Qwen4"
     }
     val pillBg = if (isDark) Color(0xFF121419) else MaterialTheme.colorScheme.surface
@@ -2274,6 +2275,7 @@ private fun AnswerStyleSheetContent(
     thinkingMode: ThinkingMode,
     overlayReady: Boolean,
     swiftOverlayEnabled: Boolean,
+    showDeveloperControls: Boolean = false,
     canCompactMemory: Boolean,
     isCompacting: Boolean,
     onSelectMode: (ThinkingMode) -> Unit,
@@ -2356,8 +2358,8 @@ private fun AnswerStyleSheetContent(
             }
         }
 
-        // Clean Swift Mode toggle ONLY when an overlay is already installed on disk (zero extra download buttons!)
-        if (overlayReady) {
+        // Swift Mode engine toggle stays tucked in Developer Options (shown inline only when Developer HUD is enabled)
+        if (overlayReady && showDeveloperControls) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 shape = RoundedCornerShape(18.dp),
@@ -2463,7 +2465,7 @@ private fun AnswerStyleSheetContent(
                 onClick = onOpenEngineSettings,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             ) {
-                Text(strings.engineDevSettingsLink, fontSize = 12.sp)
+                Text(strings.settingsTitle, fontSize = 12.sp)
             }
         }
     }
@@ -3858,20 +3860,22 @@ internal fun ChatHistoryDrawerSheet(
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 DrawerFooterNavRow(
                                     icon = Icons.Default.Storage,
-                                    title = strings.modelsAndStorageTitle,
+                                    title = strings.settingsAiModelsTitle,
                                     subtitle = if (modelsReady) strings.modelsReadySubtitle else strings.modelsNeededSubtitle,
                                     onClick = onOpenModels,
                                 )
-                                DrawerFooterNavRow(
-                                    icon = Icons.Default.Terminal,
-                                    title = stringResource(R.string.api_hub_title),
-                                    subtitle = stringResource(R.string.api_hub_subtitle),
-                                    onClick = onOpenApiHub,
-                                )
+                                if (state.showPerformanceStats) {
+                                    DrawerFooterNavRow(
+                                        icon = Icons.Default.Terminal,
+                                        title = stringResource(R.string.api_hub_title),
+                                        subtitle = stringResource(R.string.api_hub_subtitle),
+                                        onClick = onOpenApiHub,
+                                    )
+                                }
                                 DrawerFooterNavRow(
                                     icon = Icons.Default.Settings,
                                     title = strings.settingsTitle,
-                                    subtitle = strings.settingsSubtitle,
+                                    subtitle = strings.settingsSimpleSubtitle,
                                     onClick = onOpenSettings,
                                 )
                             }
@@ -3928,23 +3932,25 @@ internal fun ChatHistoryDrawerSheet(
             if (!scrollFooterWithHistory) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                // Clean bottom navigation footer (replaces permanent bottom tab bar)
+                // Ultra-clean 2-item consumer footer (API Hub appears in drawer only when Developer HUD is active, and always inside Developer Options)
                 DrawerFooterNavRow(
                     icon = Icons.Default.Storage,
-                    title = strings.modelsAndStorageTitle,
+                    title = strings.settingsAiModelsTitle,
                     subtitle = if (modelsReady) strings.modelsReadySubtitle else strings.modelsNeededSubtitle,
                     onClick = onOpenModels,
                 )
-                DrawerFooterNavRow(
-                    icon = Icons.Default.Terminal,
-                    title = stringResource(R.string.api_hub_title),
-                    subtitle = stringResource(R.string.api_hub_subtitle),
-                    onClick = onOpenApiHub,
-                )
+                if (state.showPerformanceStats) {
+                    DrawerFooterNavRow(
+                        icon = Icons.Default.Terminal,
+                        title = stringResource(R.string.api_hub_title),
+                        subtitle = stringResource(R.string.api_hub_subtitle),
+                        onClick = onOpenApiHub,
+                    )
+                }
                 DrawerFooterNavRow(
                     icon = Icons.Default.Settings,
                     title = strings.settingsTitle,
-                    subtitle = strings.settingsSubtitle,
+                    subtitle = strings.settingsSimpleSubtitle,
                     onClick = onOpenSettings,
                 )
             }
@@ -4057,7 +4063,7 @@ private fun ChatMessageCard(
     val isUser = msg.role == "user"
     var userPinnedReasoning by remember(msg.id) { mutableStateOf<Boolean?>(null) }
     val showReasoning = userPinnedReasoning ?: (isStreaming && !msg.hasAnswerStarted && msg.reasoning.isNotBlank())
-    var showTools by remember(msg.id) { mutableStateOf(true) }
+    var showTools by remember(msg.id) { mutableStateOf(false) }
 
     if (isUser) {
         // Right-aligned sleek rounded user bubble with real rendered photo thumbnails (Light & Dark contrast verified)
@@ -4119,7 +4125,7 @@ private fun ChatMessageCard(
                             }
                         }
                     }
-                    if (msg.visionGroundingBadge.isNotBlank()) {
+                    if (showPerformanceStats && msg.visionGroundingBadge.isNotBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
                             shape = RoundedCornerShape(999.dp),

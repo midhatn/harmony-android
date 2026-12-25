@@ -56,9 +56,11 @@ import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.StorageSummary
+import com.harmony.qwen4.ui.ApiIntegrationsScreen
 import com.harmony.qwen4.ui.ArabicStrings
 import com.harmony.qwen4.ui.ChatMessage
 import com.harmony.qwen4.ui.ChatScreen
+import com.harmony.qwen4.ui.DeveloperOptionsScreen
 import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.FirstTimeModelSetupContent
 import com.harmony.qwen4.ui.HarmonyTheme
@@ -77,8 +79,11 @@ import com.harmony.qwen4.ui.OfflineSpeechGateDialogs
 import com.harmony.qwen4.ui.SystemSpeechNoticeBanner
 import com.harmony.qwen4.ui.addAttachmentDesc
 import com.harmony.qwen4.ui.backToChatDesc
+import com.harmony.qwen4.ui.backToSettingsDesc
 import com.harmony.qwen4.ui.branchHereDesc
 import com.harmony.qwen4.ui.computeAdaptiveSpec
+import com.harmony.qwen4.ui.developerOptionsSubtitle
+import com.harmony.qwen4.ui.developerOptionsTitle
 import com.harmony.qwen4.ui.editAndResendDesc
 import com.harmony.qwen4.ui.endLiveVoiceDesc
 import com.harmony.qwen4.ui.flagOutputDesc
@@ -99,6 +104,9 @@ import com.harmony.qwen4.ui.packsOverviewCaption
 import com.harmony.qwen4.ui.readAloudDesc
 import com.harmony.qwen4.ui.rememberOfflineSpeechGate
 import com.harmony.qwen4.ui.retryDesc
+import com.harmony.qwen4.ui.settingsAboutStorageTitle
+import com.harmony.qwen4.ui.settingsAiModelsTitle
+import com.harmony.qwen4.ui.settingsClearChatsBtn
 import com.harmony.qwen4.ui.showCaptionsDesc
 import com.harmony.qwen4.ui.snapPhotoAndAskDesc
 import com.harmony.qwen4.ui.startLiveVoiceDesc
@@ -926,16 +934,139 @@ class HarmonyUiInstrumentedTest {
         assertTrue(EnglishStrings.packBadgeOptional.isNotBlank())
         assertTrue(EnglishStrings.packImageLowRamBadge.isNotBlank())
 
-        // Expand collapsed Advanced BYOM section to reveal BYOM .q4img import control
+        // Normal ModelsScreen stays strictly 3 clean packs — BYOM & advanced import live strictly in Developer Options!
+        composeRule.onNodeWithText(EnglishStrings.advancedByomTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(EnglishStrings.imageGen.importByomImagePackBtn).assertDoesNotExist()
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Ultra-Simple Settings & Dedicated Developer Options Split
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun settings_normalUserSeesOnlyFiveMinimalEssentialsAndZeroTechnicalClutter() {
+        val state = tier1ReadyState(freeGiB = 80L, totalGiB = 256L)
+        var modelsOpened = false
+        var devOptionsOpened = false
+
+        composeRule.setContent {
+            HarmonyTestHost(isArabic = false) {
+                ApiIntegrationsScreen(
+                    state = state,
+                    vm = viewModel,
+                    onRequestNotifications = {},
+                    onToast = {},
+                    onOpenModels = { modelsOpened = true },
+                    onOpenDeveloperOptions = { devOptionsOpened = true },
+                )
+            }
+        }
+
+        val list = composeRule.onNode(hasScrollToIndexAction())
+        // 1. AI Models row
+        composeRule.onNodeWithText(EnglishStrings.settingsAiModelsTitle)
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue("Expected AI Models row to invoke onOpenModels", modelsOpened)
+
+        // 2 & 3. Language & Appearance essentials
+        list.performScrollToNode(hasText(EnglishStrings.languageTitle))
+        composeRule.onNodeWithText(EnglishStrings.languageTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(EnglishStrings.appearanceTitle).assertIsDisplayed()
+
+        // 4. About & Storage (Clear Chats + Privacy Policy)
+        list.performScrollToNode(hasText(EnglishStrings.settingsAboutStorageTitle))
+        composeRule.onNodeWithText(EnglishStrings.settingsAboutStorageTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(EnglishStrings.settingsClearChatsBtn).assertIsDisplayed()
+        composeRule.onNodeWithText(EnglishStrings.openPrivacyPolicyBtn).assertIsDisplayed()
+
+        // 5. Developer Options entry row
+        list.performScrollToNode(hasText(EnglishStrings.developerOptionsTitle))
+        composeRule.onNodeWithText(EnglishStrings.developerOptionsTitle)
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue("Expected Developer Options row to invoke onOpenDeveloperOptions", devOptionsOpened)
+
+        // Zero technical/power-user clutter on normal Settings screen
+        composeRule.onNodeWithText("Engine Accelerators (Waves 12–15)").assertDoesNotExist()
+        composeRule.onNodeWithText("Display, Vision & Context").assertDoesNotExist()
+        composeRule.onNodeWithText("Shared Local OpenAI API (:engine)").assertDoesNotExist()
+        composeRule.onNodeWithText(EnglishStrings.personalizeSectionTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(EnglishStrings.memorySectionTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(EnglishStrings.webResearchSectionTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(EnglishStrings.advancedByomTitle).assertDoesNotExist()
+    }
+
+    @Test
+    fun settings_developerOptionsExposesAllPowerUserToolsAndByomAndReturnsCleanly() {
+        val state = tier1ReadyState(freeGiB = 80L, totalGiB = 256L)
+        var backPressed = false
+
+        composeRule.setContent {
+            HarmonyTestHost(isArabic = false) {
+                DeveloperOptionsScreen(
+                    state = state,
+                    vm = viewModel,
+                    onRequestNotifications = {},
+                    onToast = {},
+                    onBack = { backPressed = true },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText(EnglishStrings.developerOptionsTitle).assertIsDisplayed()
+        val list = composeRule.onNode(hasScrollToIndexAction())
+
+        // BYOM & storage tools live inside Developer Options
         list.performScrollToNode(hasText(EnglishStrings.advancedByomTitle))
         composeRule.onNodeWithText(EnglishStrings.advancedByomTitle)
-            .performScrollTo()
             .assertIsDisplayed()
             .performClick()
         list.performScrollToNode(hasText(EnglishStrings.imageGen.importByomImagePackBtn))
-        composeRule.onNodeWithText(EnglishStrings.imageGen.importByomImagePackBtn)
-            .performScrollTo()
+        composeRule.onNodeWithText(EnglishStrings.imageGen.importByomImagePackBtn).assertIsDisplayed()
+
+        // Key power-user sections remain 100% accessible
+        list.performScrollToNode(hasText("Display, Vision & Context"))
+        composeRule.onNodeWithText("Display, Vision & Context").assertIsDisplayed()
+        list.performScrollToNode(hasText("Engine Accelerators (Waves 12–15)"))
+        composeRule.onNodeWithText("Engine Accelerators (Waves 12–15)").assertIsDisplayed()
+        list.performScrollToNode(hasText("Hardware Diagnostics & Background Survival"))
+        composeRule.onNodeWithText("Hardware Diagnostics & Background Survival").assertIsDisplayed()
+
+        composeRule.onNodeWithContentDescription(EnglishStrings.backToSettingsDesc)
             .assertIsDisplayed()
+            .performClick()
+        assertTrue("Expected Back button to return to Settings", backPressed)
+    }
+
+    @Test
+    fun arabicRtl_ultraSimpleSettingsMirrorsAndLocalizesAllFiveEssentials() {
+        var observedDirection: LayoutDirection? = null
+        val state = tier1ReadyState(freeGiB = 80L, totalGiB = 256L)
+
+        composeRule.setContent {
+            HarmonyTestHost(isArabic = true) {
+                observedDirection = LocalLayoutDirection.current
+                ApiIntegrationsScreen(
+                    state = state,
+                    vm = viewModel,
+                    onRequestNotifications = {},
+                    onToast = {},
+                )
+            }
+        }
+
+        assertEquals(LayoutDirection.Rtl, observedDirection)
+        val list = composeRule.onNode(hasScrollToIndexAction())
+        composeRule.onNodeWithText(ArabicStrings.settingsAiModelsTitle).assertIsDisplayed()
+        list.performScrollToNode(hasText(ArabicStrings.languageTitle))
+        composeRule.onNodeWithText(ArabicStrings.languageTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(ArabicStrings.appearanceTitle).assertIsDisplayed()
+        list.performScrollToNode(hasText(ArabicStrings.settingsAboutStorageTitle))
+        composeRule.onNodeWithText(ArabicStrings.settingsAboutStorageTitle).assertIsDisplayed()
+        list.performScrollToNode(hasText(ArabicStrings.developerOptionsTitle))
+        composeRule.onNodeWithText(ArabicStrings.developerOptionsTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(ArabicStrings.developerOptionsSubtitle).assertIsDisplayed()
     }
 
     @Test

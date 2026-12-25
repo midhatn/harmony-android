@@ -135,15 +135,10 @@ fun ModelsScreen(
     var pendingMobileDataPackWire by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~22.4 GiB") }
     var pendingDeletion by remember { mutableStateOf<PendingModelDeletion?>(null) }
-    var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
-    var showAdvanced by rememberSaveable { mutableStateOf(false) }
 
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val networkStatus = rememberLiveNetworkStatus()
-    val clipboard = LocalClipboard.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     val installedSizesByName = remember(state.localFiles) {
         state.localFiles.filter { !it.isPartial }.associate { it.file.name to it.sizeBytes }
@@ -222,82 +217,8 @@ fun ModelsScreen(
         }
     }
 
-    val safPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            vm.importModelFromSaf(uri)
-        }
-    }
-
-    // Dedicated local BYOM .q4img SAF importer (kept strictly inside collapsed Advanced BYOM section)
-    val byomImagePackPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val (ok, msg) = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val cr = context.contentResolver
-                        var rawName = "custom_byom_${System.currentTimeMillis()}.q4img"
-                        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                            if (c.moveToFirst()) {
-                                val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                                if (col >= 0) {
-                                    val candidate = c.getString(col).orEmpty().trim()
-                                    if (candidate.isNotBlank()) rawName = candidate
-                                }
-                            }
-                        }
-                        val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                        val finalName = if (safeBase.endsWith(".q4img", ignoreCase = true)) safeBase else "$safeBase.q4img"
-                        val dir = ImageModelCatalog.imageModelsDir(context)
-                        val tmpFile = File(dir, "$finalName.importing.tmp")
-                        val destFile = File(dir, finalName)
-                        cr.openInputStream(uri)?.use { input ->
-                            tmpFile.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
-                        } ?: return@runCatching false to (
-                            if (strings.isArabic) "تعذر قراءة الملف المحدد" else "Could not open selected .q4img file"
-                        )
-                        val validation = ImageModelCatalog.validateByomPack(tmpFile)
-                        if (!validation.valid) {
-                            tmpFile.delete()
-                            return@runCatching false to validation.errorMessage.ifBlank {
-                                if (strings.isArabic) "ملف .q4img غير صالح" else "Invalid .q4img pack header"
-                            }
-                        }
-                        if (destFile.exists()) destFile.delete()
-                        if (!tmpFile.renameTo(destFile)) {
-                            tmpFile.copyTo(destFile, overwrite = true)
-                            tmpFile.delete()
-                        }
-                        true to (
-                            if (strings.isArabic) {
-                                "تم استيراد حزمة الصور \u2066$finalName\u2069 بنجاح"
-                            } else {
-                                "Imported image pack $finalName"
-                            }
-                        )
-                    }.getOrElse { err ->
-                        false to (
-                            if (strings.isArabic) {
-                                "فشل استيراد ملف .q4img"
-                            } else {
-                                "Failed to import .q4img: ${err.message ?: "I/O error"}"
-                            }
-                        )
-                    }
-                }
-                if (ok) vm.refreshLocalModels()
-                onToast(msg)
-            }
-        }
-    }
-
     val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
     val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
-    val totalSessionFiles = state.prefixCacheSummary.fileCount + state.stateCacheSummary.fileCount
-    val totalSessionBytes = state.prefixCacheSummary.totalBytes + state.stateCacheSummary.totalBytes
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Clean Top Bar (Back | Models & Storage | Refresh)
@@ -547,195 +468,11 @@ fun ModelsScreen(
                 )
             }
 
-            // 3. Collapsed-by-Default Storage Cleanup & Local BYOM Card (zero extra official download options!)
-            item(key = "advanced_storage_byom") {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 18.dp),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .semantics {
-                                    stateDescription = if (showAdvanced) strings.expandedStateDesc else strings.collapsedStateDesc
-                                }
-                                .clickable { showAdvanced = !showAdvanced },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = strings.advancedByomTitle,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                                Text(
-                                    text = strings.advancedByomSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Icon(
-                                if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-
-                        if (showAdvanced) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                            Text(
-                                text = "${state.socProfile.badgeLabel} · ${ModelCatalog.HF_REPO_ID}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = socTierColor(state.socProfile.tier, isDark = isDark),
-                            )
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                OutlinedButton(
-                                    onClick = { safPicker.launch(arrayOf("*/*")) },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Icon(Icons.Default.FolderOpen, contentDescription = null)
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (strings.isArabic) "استيراد ملف" else "Import File")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
-                                            .onFailure {
-                                                onToast(
-                                                    if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
-                                                )
-                                            }
-                                    },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(strings.imageGen.importByomImagePackBtn)
-                                }
-                                if (state.storageSummary.orphanTempCount > 0) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            vm.cleanOrphanTempFiles()
-                                            onToast("Cleaning temporary files…")
-                                        },
-                                        modifier = Modifier.heightIn(min = 48.dp),
-                                    ) {
-                                        Text("Clean ${state.storageSummary.orphanTempCount} Temp")
-                                    }
-                                }
-                            }
-
-                            if (totalSessionFiles > 0) {
-                                OutlinedButton(
-                                    onClick = {
-                                        vm.clearSessionCache()
-                                        onToast("Clearing saved session caches…")
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
-                                ) {
-                                    Text("Clear Session Cache ($totalSessionFiles files · ${formatBytes(totalSessionBytes)})")
-                                }
-                            }
-
-                            CustomModelsSectionCard(
-                                profiles = state.customProfiles,
-                                activeCustomProfileId = state.activeCustomProfileId,
-                                engineRunning = state.telemetry.running,
-                                onOpenLoadDialog = { showCustomModelDialog = true },
-                                onActivateProfile = { profile ->
-                                    vm.activateCustomProfile(profile.id)
-                                    onToast(
-                                        if (state.telemetry.running) {
-                                            "Selected BYOM '${profile.displayName}' — restart engine in Settings to apply"
-                                        } else {
-                                            "Active BYOM: ${profile.displayName} (Locked Harmony Engine)"
-                                        },
-                                    )
-                                },
-                                onSwitchToOfficial = {
-                                    vm.switchToOfficialHarmonyModel()
-                                    onToast(
-                                        if (state.telemetry.running) {
-                                            "Switched to Official Harmony — restart engine to apply"
-                                        } else {
-                                            "Switched to Official Harmony Catalog"
-                                        },
-                                    )
-                                },
-                                onDeleteProfile = { profile ->
-                                    vm.deleteCustomProfile(profile.id)
-                                    onToast("Deleted BYOM profile '${profile.displayName}'")
-                                },
-                            )
-
-                            if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE) {
-                                var extPath by remember(state.customExternalModelDir) {
-                                    mutableStateOf(state.customExternalModelDir)
-                                }
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = "Sideload Flavor: Zero-Copy External Model Folder",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        OutlinedTextField(
-                                            value = extPath,
-                                            onValueChange = { extPath = it },
-                                            label = { Text("Optional external directory path") },
-                                            singleLine = true,
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        Button(onClick = {
-                                            vm.setCustomExternalDir(extPath)
-                                            onToast("Updated external scan directory")
-                                        }) {
-                                            Text("Scan External Folder")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            // Bottom breathing room above navigation bar (BYOM & storage tools live strictly in Developer Options!)
+            item(key = "models_bottom_spacer") {
+                Spacer(Modifier.height(14.dp))
             }
         }
-    }
-
-    if (showCustomModelDialog) {
-        LoadCustomModelDialog(
-            state = state,
-            vm = vm,
-            onRequestNotifications = onRequestNotifications,
-            onCopyText = { label, text ->
-                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-                onToast("Copied $label")
-            },
-            onToast = onToast,
-            onDismiss = { showCustomModelDialog = false },
-        )
     }
 
     pendingMobileDataPackWire?.let { wire ->
@@ -826,6 +563,281 @@ fun ModelsScreen(
                     Text(if (strings.isArabic) "إبقاء Wi-Fi فقط" else "Keep Wi-Fi Only")
                 }
             },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DeveloperByomStorageCard(
+    state: HarmonyUiState,
+    vm: HarmonyViewModel,
+    onRequestNotifications: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val isDark = LocalHarmonyDarkTheme.current
+    val clipboard = LocalClipboard.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+
+    val safPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.importModelFromSaf(uri)
+        }
+    }
+
+    val byomImagePackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val (ok, msg) = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val cr = context.contentResolver
+                        var rawName = "custom_byom_${System.currentTimeMillis()}.q4img"
+                        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) {
+                                val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (col >= 0) {
+                                    val candidate = c.getString(col).orEmpty().trim()
+                                    if (candidate.isNotBlank()) rawName = candidate
+                                }
+                            }
+                        }
+                        val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        val finalName = if (safeBase.endsWith(".q4img", ignoreCase = true)) safeBase else "$safeBase.q4img"
+                        val dir = ImageModelCatalog.imageModelsDir(context)
+                        val tmpFile = File(dir, "$finalName.importing.tmp")
+                        val destFile = File(dir, finalName)
+                        cr.openInputStream(uri)?.use { input ->
+                            tmpFile.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                        } ?: return@runCatching false to (
+                            if (strings.isArabic) "تعذر قراءة الملف المحدد" else "Could not open selected .q4img file"
+                        )
+                        val validation = ImageModelCatalog.validateByomPack(tmpFile)
+                        if (!validation.valid) {
+                            tmpFile.delete()
+                            return@runCatching false to validation.errorMessage.ifBlank {
+                                if (strings.isArabic) "ملف .q4img غير صالح" else "Invalid .q4img pack header"
+                            }
+                        }
+                        if (destFile.exists()) destFile.delete()
+                        if (!tmpFile.renameTo(destFile)) {
+                            tmpFile.copyTo(destFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        true to (
+                            if (strings.isArabic) {
+                                "تم استيراد حزمة الصور \u2066$finalName\u2069 بنجاح"
+                            } else {
+                                "Imported image pack $finalName"
+                            }
+                        )
+                    }.getOrElse { err ->
+                        false to (
+                            if (strings.isArabic) {
+                                "فشل استيراد ملف .q4img"
+                            } else {
+                                "Failed to import .q4img: ${err.message ?: "I/O error"}"
+                            }
+                        )
+                    }
+                }
+                if (ok) vm.refreshLocalModels()
+                onToast(msg)
+            }
+        }
+    }
+
+    val totalSessionFiles = state.prefixCacheSummary.fileCount + state.stateCacheSummary.fileCount
+    val totalSessionBytes = state.prefixCacheSummary.totalBytes + state.stateCacheSummary.totalBytes
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .semantics {
+                        stateDescription = if (showAdvanced) strings.expandedStateDesc else strings.collapsedStateDesc
+                    }
+                    .clickable { showAdvanced = !showAdvanced },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = strings.advancedByomTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = strings.advancedByomSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (showAdvanced) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    text = "${state.socProfile.badgeLabel} · ${ModelCatalog.HF_REPO_ID}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = socTierColor(state.socProfile.tier, isDark = isDark),
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    OutlinedButton(
+                        onClick = { safPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (strings.isArabic) "استيراد ملف" else "Import File")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
+                                .onFailure {
+                                    onToast(
+                                        if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
+                                    )
+                                }
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.imageGen.importByomImagePackBtn)
+                    }
+                    if (state.storageSummary.orphanTempCount > 0) {
+                        OutlinedButton(
+                            onClick = {
+                                vm.cleanOrphanTempFiles()
+                                onToast("Cleaning temporary files…")
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("Clean ${state.storageSummary.orphanTempCount} Temp")
+                        }
+                    }
+                }
+
+                if (totalSessionFiles > 0) {
+                    OutlinedButton(
+                        onClick = {
+                            vm.clearSessionCache()
+                            onToast("Clearing saved session caches…")
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Clear Session Cache ($totalSessionFiles files · ${formatBytes(totalSessionBytes)})")
+                    }
+                }
+
+                CustomModelsSectionCard(
+                    profiles = state.customProfiles,
+                    activeCustomProfileId = state.activeCustomProfileId,
+                    engineRunning = state.telemetry.running,
+                    onOpenLoadDialog = { showCustomModelDialog = true },
+                    onActivateProfile = { profile ->
+                        vm.activateCustomProfile(profile.id)
+                        onToast(
+                            if (state.telemetry.running) {
+                                "Selected BYOM '${profile.displayName}' — restart engine in Developer Options to apply"
+                            } else {
+                                "Active BYOM: ${profile.displayName} (Locked Harmony Engine)"
+                            },
+                        )
+                    },
+                    onSwitchToOfficial = {
+                        vm.switchToOfficialHarmonyModel()
+                        onToast(
+                            if (state.telemetry.running) {
+                                "Switched to Official Harmony — restart engine to apply"
+                            } else {
+                                "Switched to Official Harmony Catalog"
+                            },
+                        )
+                    },
+                    onDeleteProfile = { profile ->
+                        vm.deleteCustomProfile(profile.id)
+                        onToast("Deleted BYOM profile '${profile.displayName}'")
+                    },
+                )
+
+                if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE) {
+                    var extPath by remember(state.customExternalModelDir) {
+                        mutableStateOf(state.customExternalModelDir)
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Sideload Flavor: Zero-Copy External Model Folder",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            OutlinedTextField(
+                                value = extPath,
+                                onValueChange = { extPath = it },
+                                label = { Text("Optional external directory path") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(onClick = {
+                                vm.setCustomExternalDir(extPath)
+                                onToast("Updated external scan directory")
+                            }) {
+                                Text("Scan External Folder")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCustomModelDialog) {
+        LoadCustomModelDialog(
+            state = state,
+            vm = vm,
+            onRequestNotifications = onRequestNotifications,
+            onCopyText = { label, text ->
+                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+                onToast("Copied $label")
+            },
+            onToast = onToast,
+            onDismiss = { showCustomModelDialog = false },
         )
     }
 }
