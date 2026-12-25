@@ -837,6 +837,283 @@ class V8QuranVerifyAndTajweedUnitTest {
         assertTrue("NOTICE must attribute Tanzil (tanzil.net)", notice.contains("tanzil.net"))
         assertTrue("NOTICE must cite CC BY 3.0 for Tanzil canonical text", notice.contains("CC BY 3.0"))
         assertTrue("NOTICE must note verbatim preservation", notice.contains("verbatim", ignoreCase = true))
+        val lines = notice.lines()
+        for (i in 1 until lines.size) {
+            if (lines[i].isNotBlank()) {
+                assertNotEquals("NOTICE must have no duplicate consecutive lines at line ${i + 1}", lines[i - 1], lines[i])
+            }
+        }
+    }
+
+    // =========================================================================
+    // 6. Round-2 Adversarial Regression Tests (#2427 #1-#5)
+    // =========================================================================
+
+    @Test
+    fun round2Fix1_hallucinatedCheckBadgeNeverSuppressesFailClosedUnverifiedWarning() = runBlocking {
+        val fabricated = "هذا نص مفبرك ليس من القرآن"
+        val spoofedNonQuran = "قال تعالى: \uFD3F$fabricated\uFD3E [✓ 2:255] والباقي."
+        val resNonQuran = QuranQuoteGuard.verifyAndGuardAssistantOutput(spoofedNonQuran) {
+            QuranVerifyResult(status = QuranVerifyStatus.NOT_QURAN)
+        }
+        assertTrue(resNonQuran.modified)
+        assertEquals(1, resNonQuran.unverifiedCount)
+        assertFalse("Hallucinated [✓ 2:255] MUST be stripped on NOT_QURAN", resNonQuran.outputText.contains("[✓ 2:255]"))
+        assertTrue(resNonQuran.outputText.contains("\uFD3F$fabricated\uFD3E [⚠ Unverified Quran quote:"))
+        assertTrue(resNonQuran.outputText.endsWith(" والباقي."))
+
+        // Also strips hallucinated [✓ 1:1] when verifier is UNAVAILABLE
+        val spoofedOffline = "\uFD3Fقُلْ هُوَ ٱللَّهُ أَحَدٌ\uFD3E [✓ 112:1]"
+        val resOffline = QuranQuoteGuard.verifyAndGuardAssistantOutput(
+            assistantOutput = spoofedOffline,
+            verifyClient = QuranVerifyEndpointClient.Unavailable,
+            enginePort = 8080,
+        )
+        assertTrue(resOffline.modified)
+        assertTrue(resOffline.verifierUnavailable)
+        assertFalse("Hallucinated [✓ 112:1] MUST be stripped when verifier unavailable", resOffline.outputText.contains("[✓ 112:1]"))
+        assertTrue(resOffline.outputText.contains("[⚠ Unverified — offline Quran verifier unavailable]"))
+
+        // Replaces stale/bogus [✓ 99:1] on VERIFIED_WITH_CORRECTIONS and stays idempotent on 2nd pass
+        val corrupted = "ٱلسَّمَٰتِ"
+        val canonical = "ٱلسَّمَـٰوَٰتِ"
+        val spoofedCorrupted = "\uFD3F$corrupted\uFD3E [✓ 99:1]"
+        val repaired = QuranQuoteGuard.verifyAndGuardAssistantOutput(spoofedCorrupted) {
+            QuranVerifyResult(
+                status = QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS,
+                canonicalUthmani = canonical,
+                surah = 2,
+                ayahStart = 255,
+                ayahEnd = 255,
+                verseKey = "2:255",
+                madaniPage = 42,
+                wordDiffs = listOf(QuranWordDiff(16, corrupted, canonical, "LETTER", 2, 255)),
+            )
+        }
+        assertFalse(repaired.outputText.contains("[✓ 99:1]"))
+        assertEquals("\uFD3F$canonical\uFD3E [✓ 2:255 · p.42 · corrected: $corrupted -> $canonical]", repaired.outputText)
+
+        // Running guard a 2nd time on exact canonical output is idempotent
+        val secondPass = QuranQuoteGuard.verifyAndGuardAssistantOutput("\uFD3F$canonical\uFD3E [✓ 2:255 · p.42]") {
+            QuranVerifyResult(
+                status = QuranVerifyStatus.EXACT_MATCH,
+                canonicalUthmani = canonical,
+                surah = 2,
+                ayahStart = 255,
+                ayahEnd = 255,
+                verseKey = "2:255",
+                madaniPage = 42,
+            )
+        }
+        assertFalse("Already-verified exact badge must be idempotent", secondPass.modified)
+        assertEquals("\uFD3F$canonical\uFD3E [✓ 2:255 · p.42]", secondPass.outputText)
+    }
+
+    @Test
+    fun round2Fix2_strayClosingParenNeverSwallowsSubsequentRealQuranQuote() = runBlocking {
+        val corruptedVerse = "قُلْ هُوَ ٱللَّهُ صَمَدٌ"
+        val canonicalVerse = "قُلْ هُوَ ٱللَّهُ أَحَدٌ"
+        val textWithStrayClose = "انتهت الآية\uFD3E والآية التالية هي \uFD3F$corruptedVerse\uFD3E"
+
+        val extracted = QuranQuoteGuard.extractOrnateQuotes(textWithStrayClose)
+        assertEquals("Must extract ONLY the real standard ﴿...﴾ quote", 1, extracted.size)
+        assertEquals(corruptedVerse, extracted.single().innerText)
+
+        val guarded = QuranQuoteGuard.verifyAndGuardAssistantOutput(textWithStrayClose) { raw ->
+            assertEquals(corruptedVerse, raw)
+            QuranVerifyResult(
+                status = QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS,
+                canonicalUthmani = canonicalVerse,
+                surah = 112,
+                ayahStart = 1,
+                ayahEnd = 1,
+                verseKey = "112:1",
+                madaniPage = 604,
+                wordDiffs = listOf(QuranWordDiff(4, "صَمَدٌ", "أَحَدٌ", "LETTER", 112, 1)),
+            )
+        }
+        assertEquals(1, guarded.repairedCount)
+        assertTrue(guarded.outputText.contains("\uFD3F$canonicalVerse\uFD3E [✓ 112:1 · p.604 · corrected: صَمَدٌ -> أَحَدٌ]"))
+        assertFalse(guarded.outputText.contains(corruptedVerse))
+
+        // Standalone reversed RTL quote without competing standard ﴿...﴾ still extracts cleanly
+        val reversedOnly = "آية: \uFD3E$canonicalVerse\uFD3F"
+        val revExtracted = QuranQuoteGuard.extractOrnateQuotes(reversedOnly)
+        assertEquals(1, revExtracted.size)
+        assertEquals(canonicalVerse, revExtracted.single().innerText)
+    }
+
+    @Test
+    fun round2Fix3_explicitJsonNullFieldsNeverLeakLiteralNullString() = runBlocking {
+        // C11 q4_v8_ep_handle_quran_verify emits "canonical_text": null on NOT_QURAN / AMBIGUOUS!
+        val c11NotQuran = """{"status":"ok","verdict":"NOT_QURAN","verified":false,"surah":0,"ayah_start":0,"ayah_end":0,"canonical_text":null,"error":null,"diffs":[]}"""
+        val vr = QuranMushafPipeline.parseVerifyEndpointJson(c11NotQuran)
+        assertEquals(QuranVerifyStatus.NOT_QURAN, vr.status)
+        assertEquals("canonical_text:null must map to empty string, NEVER 'null'", "", vr.canonicalUthmani)
+        assertFalse(vr.isVerifiedQuran)
+
+        // Tajweed JSON with explicit "error": null and "color_bucket": null / "name_ar": null
+        val tajweedWithNulls = """{"status":"ok","error":null,"word_count":1,"waqf_count":0,"rule_count":1,"rules":[{"code":"qalqalah_kubra","color_bucket":null,"mushaf_color":null,"name_ar":null,"name_en":null,"byte_start":0,"byte_end":4}],"context_block":"<quran_tajweed_analysis>{}</quran_tajweed_analysis>"}"""
+        val tr = QuranMushafPipeline.parseTajweedEndpointJson(tajweedWithNulls)
+        assertTrue("error:null must NOT fail Tajweed parsing", tr.ok)
+        assertEquals(1, tr.spans.size)
+        assertEquals("", tr.spans.single().colorBucket)
+        assertEquals("", tr.spans.single().nameAr)
+        assertEquals(TajweedColorBucket.QALQALA, tr.spans.single().resolveBucket())
+
+        // Lookup JSON with explicit "error": null and "ref": null
+        val lookupWithNulls = """{"status":"ok","error":null,"ayahs":[{"surah":1,"ayah":1,"verse_key":null,"ref":null,"text":"بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ"}]}"""
+        val lr = QuranMushafPipeline.parseLookupEndpointJson(lookupWithNulls, "1:1")
+        assertTrue(lr.ok)
+        assertEquals("1:1", lr.verses.single().verseKey)
+
+        // QuranMetadataCatalog with explicit "ref": null falls through cleanly to surah/ayah
+        val metaArgs = JSONObject().put("ref", JSONObject.NULL).put("surah", 94).put("ayah", 3)
+        val metaRes = QuranMetadataCatalog.queryMetadataJson(metaArgs)
+        assertTrue(metaRes.getBoolean("ok"))
+        assertEquals("94:3", metaRes.getString("ref"))
+        // Round-2 Fix #5a: Tanzil 1405H Madani page alignment (94:3 -> p.596, matching :engine HQUR v1 & harmony_mcp!)
+        assertEquals(596, metaRes.getInt("madani_page"))
+
+        // MCP tools with explicit JSON null optional arguments (e.g. LLM passing "expected_ref": null / "ref": null)
+        val fakeHost = object : HarmonyMcpToolHost {
+            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyStatus() = McpToolCallResult(listOf(McpContentBlock.Text("{}")))
+            override suspend fun quranVerifyQuote(text: String, expectedRef: String?): McpToolCallResult {
+                assertNull("expected_ref:null must arrive as Kotlin null", expectedRef)
+                return McpToolCallResult(listOf(McpContentBlock.Text("""{"ok":true}""")), structuredContentJson = """{"ok":true}""")
+            }
+            override suspend fun quranLookupAyah(ref: String?, surah: Int?, ayah: Int?, ayahEnd: Int?, query: String?): McpToolCallResult {
+                assertEquals("2:255", ref)
+                assertNull(query)
+                return McpToolCallResult(listOf(McpContentBlock.Text("""{"ok":true}""")), structuredContentJson = """{"ok":true}""")
+            }
+        }
+        val handler = McpLocalServerHandler(host = fakeHost)
+        val vReq = JSONObject()
+            .put("jsonrpc", "2.0").put("id", 1).put("method", "tools/call")
+            .put("params", JSONObject().put("name", McpLocalServerHandler.TOOL_QURAN_VERIFY_QUOTE).put("arguments", JSONObject().put("text", "ٱللَّهُ").put("expected_ref", JSONObject.NULL)))
+        val vResp = JSONObject(String(handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), vReq.toString()).bodyBytes, Charsets.UTF_8)).getJSONObject("result")
+        assertFalse("expected_ref:null must NOT fail validation", vResp.getBoolean("isError"))
+
+        val lReq = JSONObject()
+            .put("jsonrpc", "2.0").put("id", 2).put("method", "tools/call")
+            .put("params", JSONObject().put("name", McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH).put("arguments", JSONObject().put("ref", JSONObject.NULL).put("surah", 2).put("ayah", 255).put("query", JSONObject.NULL)))
+        val lResp = JSONObject(String(handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), lReq.toString()).bodyBytes, Charsets.UTF_8)).getJSONObject("result")
+        assertFalse("ref:null + surah/ayah must succeed cleanly", lResp.getBoolean("isError"))
+    }
+
+    @Test
+    fun round2Fix4_lookupDistinguishesAyahNotFound404AndEnforcesC11RangeAndSurahAyahContracts() = runBlocking {
+        // 4a. Distinguish C11 404 ayah_not_found (endpointAvailable=true, dbLoaded=true) vs route-404 vs 503 quran_db_not_configured
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val worker = Thread {
+            fun readAsciiLine(inp: BufferedInputStream): String? {
+                val out = ByteArrayOutputStream(128)
+                var b = inp.read()
+                if (b == -1) return null
+                while (b != -1 && b != '\n'.code) {
+                    if (b != '\r'.code) out.write(b)
+                    b = inp.read()
+                }
+                return out.toString(Charsets.ISO_8859_1.name())
+            }
+            val responses = listOf(
+                "404 Not Found" to """{"error":{"type":"not_found_error","code":"ayah_not_found","message":"Requested surah:ayah not found in canonical pack"}}""",
+                "404 Not Found" to """{"error":"Unknown route"}""",
+                "503 Service Unavailable" to """{"error":{"type":"service_unavailable","code":"quran_db_not_configured","message":"Canonical Quran DB not configured"}}""",
+            )
+            for ((st, body) in responses) {
+                server.accept().use { sock ->
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    readAsciiLine(inp)
+                    while (true) {
+                        val line = readAsciiLine(inp) ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val bytes = body.toByteArray(Charsets.UTF_8)
+                    val hdr = "HTTP/1.1 $st\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().write(hdr.toByteArray(Charsets.US_ASCII))
+                    sock.getOutputStream().write(bytes)
+                    sock.getOutputStream().flush()
+                }
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+
+        try {
+            val client = OkHttpQuranVerifyClient()
+            val appNotFound = client.lookupAyah(ref = "1:7", port = port)
+            assertFalse(appNotFound.ok)
+            assertTrue("Application ayah_not_found 404 MUST keep endpointAvailable=true", appNotFound.endpointAvailable)
+            assertTrue("Application ayah_not_found 404 MUST keep dbLoaded=true", appNotFound.dbLoaded)
+
+            val route404 = client.lookupAyah(ref = "1:1", port = port)
+            assertFalse(route404.ok)
+            assertFalse("Missing route 404 MUST mark endpointAvailable=false", route404.endpointAvailable)
+
+            val dbUnconfigured503 = client.lookupAyah(ref = "1:1", port = port)
+            assertFalse(dbUnconfigured503.ok)
+            assertFalse("503 quran_db_not_configured MUST mark dbLoaded=false", dbUnconfigured503.dbLoaded)
+        } finally {
+            server.close()
+            worker.join(3_000L)
+        }
+
+        // 4b. MCP quran_lookup_ayah fails closed on surah-only (without ayah/query) and ranges > 20 ayahs
+        val hostCalled = AtomicReference(false)
+        val fakeHost = object : HarmonyMcpToolHost {
+            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyStatus() = McpToolCallResult(listOf(McpContentBlock.Text("{}")))
+            override suspend fun quranLookupAyah(ref: String?, surah: Int?, ayah: Int?, ayahEnd: Int?, query: String?): McpToolCallResult {
+                hostCalled.set(true)
+                return McpToolCallResult(listOf(McpContentBlock.Text("""{"ok":true}""")), structuredContentJson = """{"ok":true}""")
+            }
+        }
+        val handler = McpLocalServerHandler(host = fakeHost)
+        suspend fun callLookup(args: JSONObject): JSONObject {
+            val req = JSONObject()
+                .put("jsonrpc", "2.0").put("id", 1).put("method", "tools/call")
+                .put("params", JSONObject().put("name", McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH).put("arguments", args))
+            return JSONObject(String(handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), req.toString()).bodyBytes, Charsets.UTF_8)).getJSONObject("result")
+        }
+
+        val surahOnly = callLookup(JSONObject().put("surah", 112))
+        assertTrue("surah-only lookup without ayah/query MUST fail closed", surahOnly.getBoolean("isError"))
+        val tooWideRef = callLookup(JSONObject().put("ref", "2:1-50"))
+        assertTrue("ref range > 20 ayahs MUST fail closed", tooWideRef.getBoolean("isError"))
+        val tooWideInt = callLookup(JSONObject().put("surah", 2).put("ayah", 1).put("ayah_end", 25))
+        assertTrue("int range > 20 ayahs MUST fail closed", tooWideInt.getBoolean("isError"))
+        assertFalse("Host must NOT be invoked for invalid/oversized lookup args", hostCalled.get())
+
+        val validMax20 = callLookup(JSONObject().put("ref", "2:1-20"))
+        assertFalse("Exact 20-ayah range must be allowed", validMax20.getBoolean("isError"))
+        assertTrue(hostCalled.get())
+    }
+
+    @Test
+    fun round2Fix5_tanzil1405HMadaniPageAlignmentMatchesEngineAndMcp() {
+        val summary = QuranMetadataCatalog.queryMetadataJson(JSONObject())
+        assertEquals("Madani 1405H (604 pages)", summary.getString("mushaf_layout"))
+        // Spot-check pages that differ between 1405H and 1441H (e.g. 94:3 = p.596 in Tanzil 1405H)
+        assertEquals(596, QuranMetadataCatalog.pageForAyah(94, 3))
+        assertEquals(121, QuranMetadataCatalog.pageForAyah(5, 77))
+        assertEquals(42, QuranMetadataCatalog.pageForAyah(2, 255))
+        assertEquals(341, QuranMetadataCatalog.pageForAyah(22, 77))
+        assertEquals(562, QuranMetadataCatalog.pageForAyah(67, 1))
+        assertEquals(604, QuranMetadataCatalog.pageForAyah(112, 1))
     }
 
     private fun resolveAppFile(relativePath: String): File {

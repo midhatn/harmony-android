@@ -265,12 +265,18 @@ class OkHttpQuranVerifyClient(
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
+                    val (errCode, _, errMsg) = extractErrorInfo(raw)
+                    val dbNotLoaded = resp.code == 503 ||
+                        errCode.equals("quran_db_not_configured", ignoreCase = true) ||
+                        errCode.equals("db_not_loaded", ignoreCase = true) ||
+                        raw.contains("db_not_loaded", ignoreCase = true) ||
+                        raw.contains("quran_db_not_configured", ignoreCase = true)
                     val unavailable = resp.code == 404 || resp.code == 501 || resp.code == 503
                     return@withContext QuranVerifyResult(
                         status = QuranVerifyStatus.UNAVAILABLE,
                         endpointAvailable = !unavailable,
-                        dbLoaded = resp.code != 503 && !raw.contains("db_not_loaded", ignoreCase = true),
-                        error = extractErrorMessage(raw).ifBlank { "HTTP ${resp.code}" },
+                        dbLoaded = !dbNotLoaded,
+                        error = errMsg.ifBlank { "HTTP ${resp.code}" },
                     )
                 }
                 QuranMushafPipeline.parseVerifyEndpointJson(raw)
@@ -368,27 +374,55 @@ class OkHttpQuranVerifyClient(
         queryLabel: String,
     ): QuranLookupResult {
         if (!isSuccessful) {
-            val unavailable = httpCode == 404 || httpCode == 501 || httpCode == 503
+            val (errCode, errType, errMsg) = extractErrorInfo(raw)
+            // C11 q4_v8_ep_handle_quran_lookup returns HTTP 404 + {"error":{"type":"not_found_error","code":"ayah_not_found"}}
+            // when the endpoint & canonical DB are LIVE, distinct from a missing route 404 or 503 DB-unconfigured!
+            val isApplicationNotFound = httpCode == 404 && (
+                errCode.equals("ayah_not_found", ignoreCase = true) ||
+                    errType.equals("not_found_error", ignoreCase = true)
+                )
+            if (isApplicationNotFound) {
+                return QuranLookupResult(
+                    ok = false,
+                    query = queryLabel,
+                    endpointAvailable = true,
+                    dbLoaded = true,
+                    error = errMsg.ifBlank { "Requested surah:ayah not found" },
+                )
+            }
+            val dbNotLoaded = httpCode == 503 ||
+                errCode.equals("quran_db_not_configured", ignoreCase = true) ||
+                errCode.equals("db_not_loaded", ignoreCase = true) ||
+                raw.contains("db_not_loaded", ignoreCase = true) ||
+                raw.contains("quran_db_not_configured", ignoreCase = true)
+            val routeUnavailable = httpCode == 404 || httpCode == 501 || httpCode == 503
             return QuranLookupResult(
                 ok = false,
                 query = queryLabel,
-                endpointAvailable = !unavailable,
-                dbLoaded = httpCode != 503 && !raw.contains("db_not_loaded", ignoreCase = true),
-                error = extractErrorMessage(raw).ifBlank { "HTTP $httpCode" },
+                endpointAvailable = !routeUnavailable,
+                dbLoaded = !dbNotLoaded,
+                error = errMsg.ifBlank { "HTTP $httpCode" },
             )
         }
         return QuranMushafPipeline.parseLookupEndpointJson(raw, queryLabel)
     }
 
-    private fun extractErrorMessage(raw: String): String = runCatching {
-        val obj = JSONObject(raw.trim())
-        val errAny = obj.opt("error")
-        when (errAny) {
-            is JSONObject -> errAny.optString("message", errAny.optString("code", "")).trim()
-            is String -> errAny.trim()
-            else -> ""
+    private fun extractErrorInfo(raw: String): Triple<String, String, String> = runCatching {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return@runCatching Triple("", "", "")
+        val obj = JSONObject(trimmed)
+        if (!obj.has("error") || obj.isNull("error")) return@runCatching Triple("", "", "")
+        when (val errAny = obj.opt("error")) {
+            is JSONObject -> {
+                val code = errAny.optNonNullString("code").trim()
+                val type = errAny.optNonNullString("type").trim()
+                val msg = errAny.optNonNullString("message", code).trim()
+                Triple(code, type, msg)
+            }
+            is String -> Triple("", "", errAny.trim())
+            else -> Triple("", "", "")
         }
-    }.getOrDefault("")
+    }.getOrDefault(Triple("", "", ""))
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -629,15 +663,17 @@ object QuranMushafPipeline {
         }
         return try {
             val root = JSONObject(trimmed)
-            val errObj = root.opt("error")
+            val errObj = if (root.has("error") && !root.isNull("error")) root.opt("error") else null
             if (errObj != null && errObj != JSONObject.NULL) {
                 val errMsg = when (errObj) {
-                    is JSONObject -> errObj.optString("message", errObj.optString("code", "Verify error")).trim()
+                    is JSONObject -> errObj.optNonNullString("message", errObj.optNonNullString("code", "Verify error")).trim()
+                    is String -> errObj.trim()
                     else -> errObj.toString().trim()
                 }
                 if (errMsg.isNotEmpty()) {
                     val dbMissing = errMsg.contains("db", ignoreCase = true) ||
                         errMsg.contains("not loaded", ignoreCase = true) ||
+                        errMsg.contains("not configured", ignoreCase = true) ||
                         errMsg.contains("unavailable", ignoreCase = true)
                     return QuranVerifyResult(
                         status = QuranVerifyStatus.UNAVAILABLE,
@@ -653,7 +689,7 @@ object QuranMushafPipeline {
                     status = QuranVerifyStatus.UNAVAILABLE,
                     endpointAvailable = true,
                     dbLoaded = false,
-                    error = root.optString("message", "Offline Quran verification DB is not loaded").trim(),
+                    error = root.optNonNullString("message", "Offline Quran verification DB is not loaded").trim(),
                 )
             }
 
@@ -664,35 +700,32 @@ object QuranMushafPipeline {
             if (diffsArr != null) {
                 for (i in 0 until diffsArr.length()) {
                     val item = diffsArr.optJSONObject(i) ?: continue
-                    val observed = item.optString("observed", "").ifBlank {
-                        item.optString("input", item.optString("ocr", item.optString("actual", item.optString("got", item.optString("from", "")))))
-                    }.trim()
-                    val canonical = item.optString("canonical", "").ifBlank {
-                        item.optString("expected", item.optString("uthmani", item.optString("to", "")))
-                    }.trim()
+                    val observed = item.optFirstNonNullString("observed", "input", "ocr", "actual", "got", "from").trim()
+                    val canonical = item.optFirstNonNullString("canonical", "expected", "uthmani", "to").trim()
                     if (observed.isEmpty() && canonical.isEmpty()) continue
                     diffs += QuranWordDiff(
                         wordIndex = item.optInt("word_index", item.optInt("index", item.optInt("position", i + 1))).coerceAtLeast(0),
                         observed = observed,
                         canonical = canonical,
-                        diffKind = item.optString("kind", item.optString("type", item.optString("diff_kind", "word_mismatch"))).trim(),
+                        diffKind = item.optFirstNonNullString("kind", "type", "diff_kind").ifBlank { "word_mismatch" }.trim(),
                         surah = item.optInt("surah", 0).coerceAtLeast(0),
                         ayah = item.optInt("ayah", 0).coerceAtLeast(0),
                     )
                 }
             }
 
-            val canonicalText = root.optString("canonical_uthmani", "").ifBlank {
-                root.optString(
-                    "canonical_text",
-                    root.optString("uthmani", root.optString("text_uthmani", root.optString("canonical", ""))),
-                )
-            }.trim()
+            val canonicalText = root.optFirstNonNullString(
+                "canonical_uthmani",
+                "canonical_text",
+                "uthmani",
+                "text_uthmani",
+                "canonical",
+            ).trim()
 
             val surah = root.optInt("surah", root.optInt("chapter", 0)).coerceAtLeast(0)
             val ayahStart = root.optInt("ayah_start", root.optInt("ayah", root.optInt("verse", 0))).coerceAtLeast(0)
             val ayahEnd = root.optInt("ayah_end", ayahStart).coerceAtLeast(ayahStart)
-            val verseKey = root.optString("verse_key", root.optString("ref", "")).trim().ifBlank {
+            val verseKey = root.optFirstNonNullString("verse_key", "ref").trim().ifBlank {
                 if (surah > 0 && ayahStart > 0) {
                     if (ayahEnd > ayahStart) "$surah:$ayahStart-$ayahEnd" else "$surah:$ayahStart"
                 } else {
@@ -709,9 +742,7 @@ object QuranMushafPipeline {
                 root.optInt("total_word_count", root.optInt("canonical_word_count", 0)),
             ).coerceAtLeast(0)
 
-            val rawVerdict = root.optString("verdict", "").ifBlank {
-                root.optString("match_status", root.optString("status", ""))
-            }
+            val rawVerdict = root.optFirstNonNullString("verdict", "match_status", "status")
             var parsedStatus = QuranVerifyStatus.fromWire(rawVerdict)
             if (parsedStatus == null) {
                 val verifiedFlag = root.optBoolean("verified", root.optBoolean("matched", false))
@@ -779,15 +810,17 @@ object QuranMushafPipeline {
         }
         return try {
             val root = JSONObject(trimmed)
-            val errObj = root.opt("error")
+            val errObj = if (root.has("error") && !root.isNull("error")) root.opt("error") else null
             if (errObj != null && errObj != JSONObject.NULL) {
                 val errMsg = when (errObj) {
-                    is JSONObject -> errObj.optString("message", errObj.optString("code", "Lookup error")).trim()
+                    is JSONObject -> errObj.optNonNullString("message", errObj.optNonNullString("code", "Lookup error")).trim()
+                    is String -> errObj.trim()
                     else -> errObj.toString().trim()
                 }
                 if (errMsg.isNotEmpty()) {
                     val dbMissing = errMsg.contains("db", ignoreCase = true) ||
-                        errMsg.contains("not loaded", ignoreCase = true)
+                        errMsg.contains("not loaded", ignoreCase = true) ||
+                        errMsg.contains("not configured", ignoreCase = true)
                     return QuranLookupResult(
                         ok = false,
                         query = queryLabel,
@@ -815,13 +848,11 @@ object QuranMushafPipeline {
                 ?: root.optJSONArray("matches")
 
             fun parseVerseObj(obj: JSONObject): QuranLookupVerse? {
-                val text = obj.optString("text_uthmani", "").ifBlank {
-                    obj.optString("canonical_uthmani", obj.optString("uthmani", obj.optString("text", "")))
-                }.trim()
+                val text = obj.optFirstNonNullString("text_uthmani", "canonical_uthmani", "uthmani", "text").trim()
                 if (text.isEmpty()) return null
                 var surah = obj.optInt("surah", obj.optInt("chapter", 0)).coerceAtLeast(0)
                 var ayah = obj.optInt("ayah", obj.optInt("verse", 0)).coerceAtLeast(0)
-                val vk = obj.optString("verse_key", obj.optString("ref", "")).trim().ifBlank {
+                val vk = obj.optFirstNonNullString("verse_key", "ref").trim().ifBlank {
                     if (surah > 0 && ayah > 0) "$surah:$ayah" else ""
                 }
                 if ((surah == 0 || ayah == 0) && vk.isNotEmpty()) {
@@ -894,7 +925,15 @@ object QuranMushafPipeline {
         }
         return try {
             val root = JSONObject(trimmed)
-            val err = root.optString("error", "").trim()
+            val err = if (root.has("error") && !root.isNull("error")) {
+                when (val errAny = root.opt("error")) {
+                    is JSONObject -> errAny.optNonNullString("message", errAny.optNonNullString("code")).trim()
+                    is String -> errAny.trim()
+                    else -> errAny?.toString()?.trim().orEmpty()
+                }
+            } else {
+                ""
+            }
             if (err.isNotEmpty()) {
                 return QuranTajweedAnnotationResult(ok = false, error = err)
             }
@@ -906,7 +945,7 @@ object QuranMushafPipeline {
             val ruleCount = root.optInt("rule_count", rulesArr?.length() ?: 0).coerceAtLeast(0)
             val spans = QuranTajweedRenderer.parseByteSpansFromJsonArray(rulesArr)
 
-            val explicitBlock = root.optString("context_block", "").trim()
+            val explicitBlock = root.optNonNullString("context_block").trim()
             val formattedBlock = when {
                 explicitBlock.isNotEmpty() -> ensureWrappedBlock(explicitBlock)
                 wordsArr != null || waqfArr != null || rulesArr != null ->
@@ -1320,4 +1359,19 @@ object QuranMushafPipeline {
             .replace(CLOSE_TAG, "(/quran_tajweed_analysis)")
             .replace(VERIFY_OPEN_TAG, "(quran_verification)")
             .replace(VERIFY_CLOSE_TAG, "(/quran_verification)")
+}
+
+/**
+ * Android AOSP `org.json.JSONObject.optString(key, fallback)` returns literal `"null"` when the
+ * JSON field is explicitly `null`. Always gate with `isNull(key)` so JSON `null` never leaks.
+ */
+private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+    if (!has(key) || isNull(key)) fallback else optString(key, fallback)
+
+private fun JSONObject.optFirstNonNullString(vararg keys: String): String {
+    for (k in keys) {
+        val v = optNonNullString(k)
+        if (v.isNotBlank()) return v
+    }
+    return ""
 }

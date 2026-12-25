@@ -79,12 +79,12 @@ data class ParsedVerseRef(
 
 /**
  * Clean-room, 100%-offline compact static metadata catalog of the Holy Quran (Hafs 'an 'Asim,
- * 1441H Madani Mushaf):
+ * Tanzil 1405H Madani Mushaf — 100% aligned with `:engine` `HQUR` v1 & `harmony_mcp`):
  * - All 114 Surahs (Arabic + English names, exact ayah counts summing to 6,236, Makki/Madani,
  *   `bismillahPre = false` strictly for Surahs 1 & 9, Tanzil revelation order).
  * - All 30 Juz exact verse boundaries (contiguous `1..6236`).
- * - All 604 Madani Mushaf pages stored as a compact 604-entry `IntArray` (~2.4 KB, contiguous `1..6236`)
- *   plus center-aligned Madani page/line coordinates.
+ * - All 604 Tanzil 1405H Madani Mushaf pages stored as a compact 604-entry `IntArray` (~2.4 KB,
+ *   contiguous `1..6236`) plus center-aligned Madani page/line coordinates.
  * - All 15 Sajdah positions (explicitly including `22:77` which carries `U+06E9` `۩`).
  */
 object QuranMetadataCatalog {
@@ -219,8 +219,9 @@ object QuranMetadataCatalog {
     )
 
     /**
-     * Compact 604-entry table storing the first global ayah ID (`1..6236`) on each Madani Mushaf
-     * page (`index = page - 1`, `page in 1..604`). Contiguous across all 6,236 ayahs.
+     * Compact 604-entry table storing the first global ayah ID (`1..6236`) on each Tanzil 1405H
+     * Madani Mushaf page (`index = page - 1`, `page in 1..604`). Contiguous across all 6,236 ayahs
+     * and 100% aligned (0/604 diffs) with `:engine` `HQUR` v1 and `harmony_mcp`.
      */
     val MADANI_PAGE_START_GLOBAL_AYAH: IntArray = intArrayOf(
         1, 8, 13, 24, 32, 37, 45, 56, 65, 69, 77, 84, 91, 96, 101, 109,
@@ -230,9 +231,9 @@ object QuranMetadataCatalog {
         409, 415, 426, 434, 442, 447, 451, 459, 467, 474, 480, 488, 494, 500, 505, 508,
         513, 517, 520, 527, 531, 538, 545, 553, 559, 568, 573, 580, 585, 588, 595, 599,
         607, 615, 621, 628, 634, 641, 648, 656, 664, 669, 672, 675, 679, 683, 687, 693,
-        701, 706, 711, 715, 720, 727, 734, 740, 747, 753, 760, 765, 773, 778, 783, 790,
+        701, 706, 711, 715, 720, 727, 734, 740, 746, 752, 759, 765, 773, 778, 783, 790,
         798, 808, 817, 825, 834, 842, 849, 858, 863, 871, 880, 884, 891, 900, 908, 914,
-        920, 927, 932, 936, 941, 947, 955, 966, 977, 985, 992, 998, 1006, 1012, 1022, 1028,
+        921, 927, 932, 936, 941, 947, 955, 966, 977, 985, 992, 998, 1006, 1012, 1022, 1028,
         1036, 1042, 1050, 1059, 1075, 1085, 1092, 1098, 1104, 1110, 1114, 1118, 1125, 1133, 1142, 1150,
         1161, 1169, 1177, 1186, 1194, 1201, 1206, 1213, 1222, 1230, 1236, 1242, 1249, 1256, 1262, 1267,
         1272, 1276, 1283, 1290, 1297, 1304, 1308, 1315, 1322, 1329, 1335, 1342, 1347, 1353, 1358, 1365,
@@ -256,11 +257,11 @@ object QuranMetadataCatalog {
         4257, 4265, 4273, 4283, 4288, 4295, 4304, 4317, 4324, 4336, 4348, 4359, 4373, 4386, 4399, 4415,
         4433, 4454, 4474, 4487, 4496, 4506, 4516, 4525, 4531, 4539, 4546, 4557, 4565, 4575, 4584, 4593,
         4599, 4607, 4612, 4617, 4624, 4631, 4646, 4666, 4682, 4706, 4727, 4750, 4767, 4785, 4811, 4829,
-        4853, 4874, 4896, 4920, 4943, 4971, 4996, 5030, 5056, 5079, 5087, 5094, 5100, 5105, 5111, 5116,
+        4853, 4874, 4896, 4918, 4942, 4969, 4996, 5030, 5056, 5079, 5087, 5094, 5100, 5105, 5111, 5116,
         5126, 5130, 5136, 5143, 5151, 5156, 5162, 5169, 5178, 5186, 5193, 5200, 5209, 5218, 5223, 5230,
-        5237, 5242, 5254, 5268, 5288, 5314, 5332, 5359, 5386, 5416, 5430, 5448, 5461, 5476, 5495, 5514,
-        5543, 5571, 5597, 5617, 5642, 5673, 5703, 5729, 5759, 5799, 5830, 5853, 5882, 5909, 5932, 5959,
-        5990, 6016, 6042, 6068, 6093, 6119, 6136, 6152, 6177, 6194, 6208, 6222,
+        5237, 5242, 5254, 5268, 5287, 5314, 5332, 5358, 5386, 5415, 5430, 5448, 5461, 5476, 5495, 5513,
+        5543, 5571, 5597, 5617, 5642, 5673, 5703, 5728, 5759, 5801, 5830, 5855, 5883, 5910, 5932, 5964,
+        5994, 6017, 6044, 6073, 6099, 6126, 6138, 6156, 6177, 6194, 6208, 6222,
     )
 
     val JUZ_BOUNDARIES: List<JuzMetadata> = listOf(
@@ -455,7 +456,7 @@ object QuranMetadataCatalog {
      * or empty args (global summary + all 15 Sajdahs). Fails closed on out-of-range coordinates.
      */
     fun queryMetadataJson(args: JSONObject): JSONObject {
-        val rawRef = args.optString("ref", "").trim()
+        val rawRef = if (!args.has("ref") || args.isNull("ref")) "" else args.optString("ref", "").trim()
         val hasSurah = args.has("surah") && !args.isNull("surah")
         val hasAyah = args.has("ayah") && !args.isNull("ayah")
         val hasJuz = args.has("juz") && !args.isNull("juz")
@@ -560,7 +561,7 @@ object QuranMetadataCatalog {
             put("ok", true)
             put("query_type", if (includeSajdahs) "sajdahs" else "summary")
             put("riwayah", "Hafs 'an 'Asim")
-            put("mushaf_layout", "Madani 1441H (604 pages)")
+            put("mushaf_layout", "Madani 1405H (604 pages)")
             put("total_surahs", TOTAL_SURAHS)
             put("total_ayahs", TOTAL_AYAHS)
             put("total_juz", TOTAL_JUZ)

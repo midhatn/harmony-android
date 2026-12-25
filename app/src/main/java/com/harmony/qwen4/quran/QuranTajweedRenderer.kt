@@ -457,23 +457,22 @@ object QuranTajweedRenderer {
                 else -> -1
             }
             if (byteStart < 0 || byteEnd <= byteStart) continue
-            val code = item.optString("code", "").ifBlank {
-                item.optString("rule", "")
-            }.trim()
+            val code = item.optFirstNonNullString("code", "rule").trim()
             if (code.isEmpty()) continue
-            val bucket = item.optString("color_bucket", "").ifBlank {
-                item.optString(
-                    "mushaf_color",
-                    item.optString("palette_key", item.optString("color_class", item.optString("color", ""))),
-                )
-            }.trim()
+            val bucket = item.optFirstNonNullString(
+                "color_bucket",
+                "mushaf_color",
+                "palette_key",
+                "color_class",
+                "color",
+            ).trim()
             out += QuranTajweedByteSpan(
                 ruleCode = code,
                 byteStart = byteStart,
                 byteEnd = byteEnd,
                 colorBucket = bucket,
-                nameAr = item.optString("name_ar", "").trim(),
-                nameEn = item.optString("name_en", "").trim(),
+                nameAr = item.optNonNullString("name_ar").trim(),
+                nameEn = item.optNonNullString("name_en").trim(),
                 wordIndex = item.optInt("word_index", item.optInt("word_idx", 0)).coerceAtLeast(0),
                 harakatMin = item.optInt("harakat_min", 0).coerceAtLeast(0),
                 harakatMax = item.optInt("harakat_max", 0).coerceAtLeast(0),
@@ -503,6 +502,17 @@ object QuranTajweedRenderer {
         cp <= 0x7FF -> 2
         cp <= 0xFFFF -> 3
         else -> 4
+    }
+
+    private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+        if (!has(key) || isNull(key)) fallback else optString(key, fallback)
+
+    private fun JSONObject.optFirstNonNullString(vararg keys: String): String {
+        for (k in keys) {
+            val v = optNonNullString(k)
+            if (v.isNotBlank()) return v
+        }
+        return ""
     }
 }
 

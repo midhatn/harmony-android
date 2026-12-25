@@ -1232,8 +1232,9 @@ class McpLocalServerHandler(
 
     private suspend fun executeQuranVerifyQuote(args: JSONObject): McpToolCallResult {
         // Sanitize while explicitly preserving U+06DD (۝) via McpContentSanitizer carve-out!
-        val text = McpContentSanitizer.sanitize(args.optString("text", "")).sanitizedText.trim()
-        val expectedRef = args.optString("expected_ref", "").trim().ifBlank { null }
+        // Use null-safe JSON string reads so Android AOSP org.json never returns literal "null".
+        val text = McpContentSanitizer.sanitize(optNonNullString(args, "text")).sanitizedText.trim()
+        val expectedRef = optNonNullString(args, "expected_ref").trim().ifBlank { null }
         if (text.isEmpty()) {
             return McpToolCallResult(
                 content = listOf(McpContentBlock.Text("Missing required parameter 'text' for quran_verify_quote.")),
@@ -1250,12 +1251,12 @@ class McpLocalServerHandler(
     }
 
     private suspend fun executeQuranLookupAyah(args: JSONObject): McpToolCallResult {
-        val rawRef = args.optString("ref", "").trim().ifBlank { null }
+        val rawRef = optNonNullString(args, "ref").trim().ifBlank { null }
         val surah = if (args.has("surah") && !args.isNull("surah")) args.optInt("surah", -1) else null
         val ayah = if (args.has("ayah") && !args.isNull("ayah")) args.optInt("ayah", -1) else null
         val ayahEnd = if (args.has("ayah_end") && !args.isNull("ayah_end")) args.optInt("ayah_end", -1) else null
-        val query = McpContentSanitizer.sanitize(args.optString("query", "")).sanitizedText.trim().ifBlank { null }
-        val rawNonce = sanitizeGroundingNonce(args.optString("grounding_nonce", ""))
+        val query = McpContentSanitizer.sanitize(optNonNullString(args, "query")).sanitizedText.trim().ifBlank { null }
+        val rawNonce = sanitizeGroundingNonce(optNonNullString(args, "grounding_nonce"))
 
         var normRef = rawRef
         var normSurah = surah
@@ -1268,6 +1269,12 @@ class McpLocalServerHandler(
                     content = listOf(McpContentBlock.Text("Invalid or out-of-range Quran reference '$rawRef' (valid: 1..114 and exact Surah ayah bounds).")),
                     isError = true,
                 )
+            if (parsed.ayahEnd - parsed.ayahStart + 1 > MAX_QURAN_LOOKUP_AYAH_RANGE) {
+                return McpToolCallResult(
+                    content = listOf(McpContentBlock.Text("Quran ayah range '$rawRef' exceeds max $MAX_QURAN_LOOKUP_AYAH_RANGE ayahs per lookup.")),
+                    isError = true,
+                )
+            }
             normRef = parsed.verseKey
             normSurah = parsed.surah
             normAyah = parsed.ayahStart
@@ -1278,11 +1285,24 @@ class McpLocalServerHandler(
                     content = listOf(McpContentBlock.Text("Surah $surah is out of range (valid: 1..${QuranMetadataCatalog.TOTAL_SURAHS}).")),
                     isError = true,
                 )
-            if (ayah != null) {
+            if (ayah == null) {
+                if (query == null) {
+                    return McpToolCallResult(
+                        content = listOf(McpContentBlock.Text("Provide 'ayah' alongside 'surah' (e.g., surah=$surah, ayah=1) or pass 'ref' / Arabic 'query'.")),
+                        isError = true,
+                    )
+                }
+            } else {
                 val endA = ayahEnd ?: ayah
                 if (ayah !in 1..sm.ayahCount || endA !in ayah..sm.ayahCount) {
                     return McpToolCallResult(
                         content = listOf(McpContentBlock.Text("Ayah range $surah:$ayah-$endA is out of range for Surah ${sm.nameEnglish} (${sm.ayahCount} ayahs).")),
+                        isError = true,
+                    )
+                }
+                if (endA - ayah + 1 > MAX_QURAN_LOOKUP_AYAH_RANGE) {
+                    return McpToolCallResult(
+                        content = listOf(McpContentBlock.Text("Quran ayah range $surah:$ayah-$endA exceeds max $MAX_QURAN_LOOKUP_AYAH_RANGE ayahs per lookup.")),
                         isError = true,
                     )
                 }
@@ -1354,6 +1374,9 @@ class McpLocalServerHandler(
             .removeSuffix("</grounding_nonce>")
             .removePrefix("GROUNDING_NONCE:")
             .trim()
+
+    private fun optNonNullString(obj: JSONObject, key: String): String =
+        if (!obj.has(key) || obj.isNull(key)) "" else obj.optString(key, "")
 
     private suspend fun requireLocalControlConfirmation(
         toolName: String,
@@ -1464,6 +1487,7 @@ class McpLocalServerHandler(
         const val MAX_ACTIVE_SESSIONS = 64
         const val MAX_TRACKED_TASKS = 256
         const val MAX_ISSUED_GROUNDING_NONCES = 256
+        const val MAX_QURAN_LOOKUP_AYAH_RANGE = 20
         const val MAX_SESSION_ID_LENGTH = 128
         const val DEFAULT_SESSION_TTL_MS = 30L * 60L * 1000L // 30 minutes
         private val SINGLE_VALUE_SECURITY_HEADERS = setOf(
