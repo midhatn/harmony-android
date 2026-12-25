@@ -353,6 +353,7 @@ fun HarmonyApp(
                                     modelsReturnDest = AppDestination.CHAT
                                     dest = AppDestination.MODELS
                                 },
+                                onOpenCustomModels = { dest = AppDestination.DEVELOPER_OPTIONS },
                                 onOpenSettings = { dest = AppDestination.SETTINGS },
                             )
                             AppDestination.MODELS -> ModelsScreen(
@@ -361,6 +362,11 @@ fun HarmonyApp(
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
                                 onBack = { dest = resolveBackDestination(AppDestination.MODELS, modelsReturnDest, apiHubReturnDest) },
+                                backContentDescription = if (modelsReturnDest == AppDestination.SETTINGS) {
+                                    strings.backToSettingsDesc
+                                } else {
+                                    strings.backToChatDesc
+                                },
                             )
                             AppDestination.API_HUB -> ApiHubScreen(
                                 state = state,
@@ -368,6 +374,11 @@ fun HarmonyApp(
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
                                 onBack = { dest = resolveBackDestination(AppDestination.API_HUB, modelsReturnDest, apiHubReturnDest) },
+                                backContentDescription = if (apiHubReturnDest == AppDestination.DEVELOPER_OPTIONS) {
+                                    strings.backToDeveloperOptionsDesc
+                                } else {
+                                    null
+                                },
                             )
                             AppDestination.SETTINGS -> ApiIntegrationsScreen(
                                 state = state,

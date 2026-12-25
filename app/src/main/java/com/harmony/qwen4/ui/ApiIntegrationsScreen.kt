@@ -3445,7 +3445,7 @@ fun DeveloperOptionsScreen(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 18.dp),
+                            .padding(bottom = 24.dp),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(

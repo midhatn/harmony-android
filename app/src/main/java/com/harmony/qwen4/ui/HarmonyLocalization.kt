@@ -2032,6 +2032,7 @@ val AppStrings.developerOptionsSubtitle: String get() = if (isArabic) {
     "Engine, local API, MCP servers, voice tuning, BYOM & diagnostics"
 }
 val AppStrings.backToSettingsDesc: String get() = if (isArabic) "العودة إلى الإعدادات" else "Back to settings"
+val AppStrings.backToDeveloperOptionsDesc: String get() = if (isArabic) "العودة إلى خيارات المطور" else "Back to Developer Options"
 val AppStrings.devVoiceAudioTitle: String get() = if (isArabic) "ضبط الصوت والميكروفون" else "Voice & Audio Tuning"
 val AppStrings.devApiMcpWorkspaceTitle: String get() = if (isArabic) {
     "الواجهة البرمجية المحلية وMCP ومساحة العمل"

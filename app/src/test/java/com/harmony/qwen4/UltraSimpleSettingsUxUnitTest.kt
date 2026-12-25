@@ -7,6 +7,7 @@ import com.harmony.qwen4.ui.ArabicStrings
 import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.NormalSettingsSection
 import com.harmony.qwen4.ui.SettingsSurfaceSpec
+import com.harmony.qwen4.ui.backToDeveloperOptionsDesc
 import com.harmony.qwen4.ui.backToSettingsDesc
 import com.harmony.qwen4.ui.devApiMcpWorkspaceTitle
 import com.harmony.qwen4.ui.devByomStorageTitle
@@ -220,6 +221,26 @@ class UltraSimpleSettingsUxUnitTest {
 
         val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
         assertTrue(appSrc.contains("AppDestination.DEVELOPER_OPTIONS -> DeveloperOptionsScreen("))
+        assertTrue(appSrc.contains("onOpenCustomModels = { dest = AppDestination.DEVELOPER_OPTIONS }"))
+        assertTrue(appSrc.contains("strings.backToSettingsDesc"))
+        assertTrue(appSrc.contains("strings.backToDeveloperOptionsDesc"))
+
+        val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("onOpenCustomModels = onOpenCustomModels"))
+        assertFalse(
+            "ChatScreen WelcomeOnboardingCard must not route custom models to BYOM-free ModelsScreen",
+            chatSrc.contains("onOpenCustomModels = onOpenModels,"),
+        )
+
+        val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
+        assertTrue(modelsSrc.contains("backContentDescription: String? = null"))
+        assertTrue(modelsSrc.contains("backContentDescription ?: strings.backToChatDesc"))
+        assertFalse(modelsSrc.contains("Restart :engine in Settings if switching models while running."))
+        assertTrue(modelsSrc.contains("Restart :engine in Developer Options if switching models while running."))
+
+        val apiHubSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ApiHubScreen.kt").readText()
+        assertTrue(apiHubSrc.contains("backContentDescription: String? = null"))
+        assertTrue(apiHubSrc.contains("backContentDescription ?: stringResource(R.string.api_hub_back_cd)"))
     }
 
     @Test
@@ -233,6 +254,7 @@ class UltraSimpleSettingsUxUnitTest {
             EnglishStrings.developerOptionsTitle to ArabicStrings.developerOptionsTitle,
             EnglishStrings.developerOptionsSubtitle to ArabicStrings.developerOptionsSubtitle,
             EnglishStrings.backToSettingsDesc to ArabicStrings.backToSettingsDesc,
+            EnglishStrings.backToDeveloperOptionsDesc to ArabicStrings.backToDeveloperOptionsDesc,
             EnglishStrings.devVoiceAudioTitle to ArabicStrings.devVoiceAudioTitle,
             EnglishStrings.devApiMcpWorkspaceTitle to ArabicStrings.devApiMcpWorkspaceTitle,
             EnglishStrings.devByomStorageTitle to ArabicStrings.devByomStorageTitle,

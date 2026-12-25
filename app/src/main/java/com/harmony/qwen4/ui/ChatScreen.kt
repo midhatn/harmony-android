@@ -257,6 +257,7 @@ fun ChatScreen(
     showHistoryButton: Boolean = true,
     onOpenHistory: () -> Unit = {},
     onOpenModels: () -> Unit = {},
+    onOpenCustomModels: () -> Unit = onOpenModels,
     onOpenSettings: () -> Unit = {},
 ) {
     val clipboard = LocalClipboard.current
@@ -703,7 +704,7 @@ fun ChatScreen(
                             state = state,
                             vm = vm,
                             onRequestNotifications = onRequestNotifications,
-                            onOpenCustomModels = onOpenModels,
+                            onOpenCustomModels = onOpenCustomModels,
                             onToast = onToast,
                             modifier = Modifier
                                 .fillMaxSize()

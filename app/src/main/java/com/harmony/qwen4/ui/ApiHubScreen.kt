@@ -110,6 +110,7 @@ fun ApiHubScreen(
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
     onBack: () -> Unit = {},
+    backContentDescription: String? = null,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
@@ -200,7 +201,7 @@ fun ApiHubScreen(
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = stringResource(R.string.api_hub_back_cd),
+                    contentDescription = backContentDescription ?: stringResource(R.string.api_hub_back_cd),
                 )
             }
             Column(

@@ -130,6 +130,7 @@ fun ModelsScreen(
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
     onBack: () -> Unit = {},
+    backContentDescription: String? = null,
 ) {
     var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataPackWire by rememberSaveable { mutableStateOf<String?>(null) }
@@ -229,7 +230,10 @@ fun ModelsScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.backToChatDesc)
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = backContentDescription ?: strings.backToChatDesc,
+                )
             }
             Text(
                 text = strings.modelsAndStorageTitle,
@@ -1313,7 +1317,7 @@ private fun CustomModelsSectionCard(
                             }
                             if (isActive && engineRunning) {
                                 Text(
-                                    text = "Restart :engine in Settings if switching models while running.",
+                                    text = "Restart :engine in Developer Options if switching models while running.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
