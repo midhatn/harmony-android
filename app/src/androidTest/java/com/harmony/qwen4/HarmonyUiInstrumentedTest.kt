@@ -28,7 +28,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -50,6 +50,8 @@ import com.harmony.qwen4.data.OfflinePackState
 import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.HardwareCompatibility
 import com.harmony.qwen4.models.EngramChoice
+import com.harmony.qwen4.models.HarmonyPackCatalog
+import com.harmony.qwen4.models.HarmonyPackId
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRole
@@ -74,12 +76,26 @@ import com.harmony.qwen4.ui.OfflineSpeechDialogStep
 import com.harmony.qwen4.ui.OfflineSpeechGateDialogs
 import com.harmony.qwen4.ui.SystemSpeechNoticeBanner
 import com.harmony.qwen4.ui.addAttachmentDesc
+import com.harmony.qwen4.ui.backToChatDesc
 import com.harmony.qwen4.ui.branchHereDesc
 import com.harmony.qwen4.ui.computeAdaptiveSpec
 import com.harmony.qwen4.ui.editAndResendDesc
 import com.harmony.qwen4.ui.endLiveVoiceDesc
 import com.harmony.qwen4.ui.flagOutputDesc
 import com.harmony.qwen4.ui.hideCaptionsDesc
+import com.harmony.qwen4.ui.onboardingOptionalLaterBadge
+import com.harmony.qwen4.ui.packActionDownload
+import com.harmony.qwen4.ui.packActionRemove
+import com.harmony.qwen4.ui.packBadgeInstalled
+import com.harmony.qwen4.ui.packBadgeOptional
+import com.harmony.qwen4.ui.packBadgeRequired
+import com.harmony.qwen4.ui.packCoreDownloadCta
+import com.harmony.qwen4.ui.packCoreTitle
+import com.harmony.qwen4.ui.packImageLowRamBadge
+import com.harmony.qwen4.ui.packImageSubtitle
+import com.harmony.qwen4.ui.packImageTitle
+import com.harmony.qwen4.ui.packVoiceTitle
+import com.harmony.qwen4.ui.packsOverviewCaption
 import com.harmony.qwen4.ui.readAloudDesc
 import com.harmony.qwen4.ui.rememberOfflineSpeechGate
 import com.harmony.qwen4.ui.retryDesc
@@ -100,11 +116,11 @@ import java.util.Locale
 
 /**
  * Deterministic, offline-safe Jetpack Compose UI instrumentation tests for Harmony:
- *  1. Onboarding / Model Setup (`23.36 GiB` core pack list, lazy Image Studio separation, storage & RAM gates)
+ *  1. Onboarding / Model Setup (3-Pack Core AI bundle, optional Image/Voice separation, storage & 6 GB/8 GB/12 GB RAM gates)
  *  2. Main Chat screen (message rendering, composer input, send/stop semantics & TalkBack `contentDescription`s)
  *  3. Arabic RTL layout (`LocalLayoutDirection.Rtl`, mirrored top-bar geometry, localized Compose & XML strings)
  *  4. Voice / Mic permission entry UI, first-time disclosures, offline-pack vs Incognito hard-lock & Live Voice controls
- *  5. Image Studio lazy pack download prompt, shimmer progress card & ModelsScreen on-demand controls
+ *  5. Image Generation lazy pack download prompt, shimmer progress card & 3-Pack ModelsScreen controls
  */
 @RunWith(AndroidJUnit4::class)
 class HarmonyUiInstrumentedTest {
@@ -181,18 +197,20 @@ class HarmonyUiInstrumentedTest {
     @Test
     fun onboarding_verifies2336GiBCorePackListLazyImageStudioAndStorageOk() {
         val coreBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals("Expected exactly 10 Day-1 core artifacts", 10, coreBundle.size)
+        assertEquals("Expected exactly 8 Core AI artifacts", 8, coreBundle.size)
         assertFalse(
-            "Day-1 core pack list must exclude lazy Image Studio artifacts",
+            "Core AI pack list must exclude optional Image Generation artifacts",
             coreBundle.any { it.role == ModelRole.IMAGE_PACK },
         )
-        val coreBytes = coreBundle.sumOf { it.sizeBytes }
-        val coreGiBFormatted = String.format(
-            Locale.US,
-            "%.2f",
-            coreBytes.toDouble() / (1024.0 * 1024.0 * 1024.0),
+        assertFalse(
+            "Core AI pack list must exclude optional Voice artifacts",
+            coreBundle.any { it.role == ModelRole.AUDIO_PACK },
         )
-        assertEquals("Day-1 core bundle must total 23.36 GiB", "23.36", coreGiBFormatted)
+        val coreBytes = coreBundle.sumOf { it.sizeBytes }
+        val coreGibLabel = HarmonyPackCatalog.formatPackGib(coreBytes)
+        val coreGib = coreBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        val coreDecimalGb = coreBytes.toDouble() / 1_000_000_000.0
+        val expectedStorageNeeded = String.format(Locale.US, "%.1f GiB (%.1f GB)", coreGib, coreDecimalGb)
 
         val fullWithLazyImage = ModelCatalog.defaultBundleArtifacts(
             engramChoice = EngramChoice.Q4_FAST,
@@ -219,13 +237,12 @@ class HarmonyUiInstrumentedTest {
         }
 
         composeRule.onNodeWithText(EnglishStrings.onboardingTitle).assertIsDisplayed()
-        composeRule.onNodeWithText("23.4 GiB / 25.1 GB Day-1 Core", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText(EnglishStrings.onboardingSubtitle).assertIsDisplayed()
 
-        // Primary CTA must reflect the ~23.4 GiB Day-1 core size and be enabled when 80 GiB is free
+        // Primary CTA reflects the 1-click Core AI pack size and is enabled when 80 GiB is free
         composeRule
             .onNode(
-                hasText("Set Up All-In-One Harmony", substring = true) and
-                    hasText("23.4 GiB (25.1 GB)", substring = true) and
+                hasText(EnglishStrings.packCoreDownloadCta("~$coreGibLabel"), substring = false) and
                     hasClickAction(),
             )
             .performScrollTo()
@@ -238,7 +255,7 @@ class HarmonyUiInstrumentedTest {
             .assertIsEnabled()
 
         // Storage preflight status line
-        composeRule.onNodeWithText("80.0 GiB available · 23.4 GiB (25.1 GB) needed")
+        composeRule.onNodeWithText("80.0 GiB available · $expectedStorageNeeded needed")
             .performScrollTo()
             .assertIsDisplayed()
 
@@ -248,29 +265,28 @@ class HarmonyUiInstrumentedTest {
             .assertIsDisplayed()
             .assertIsOn()
 
-        // Built-in Day-1 core chips + explicit On-Demand lazy Image Studio separation chip
-        composeRule.onNodeWithText(EnglishStrings.includedAutomaticallyLabel)
+        // Clean 3-pack overview badges (Core AI required; Image Generation & Voice optional anytime)
+        composeRule.onNodeWithText(EnglishStrings.packsOverviewCaption)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.includedCoreAiChip)
+        composeRule.onNodeWithText("${EnglishStrings.packCoreTitle} (${EnglishStrings.packBadgeRequired})")
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.includedVoiceChip)
+        composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (${EnglishStrings.onboardingOptionalLaterBadge})")
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.includedVisionChip)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.includedFastBoostChip)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText("Harmony Image Studio (On-Demand · ~16.1 GiB)")
+        composeRule.onNodeWithText("${EnglishStrings.packVoiceTitle} (${EnglishStrings.onboardingOptionalLaterBadge})")
             .performScrollTo()
             .assertIsDisplayed()
     }
 
     @Test
     fun onboarding_tightStorageShowsWarningAndDisablesDownloadCta() {
+        val coreBytes = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).sumOf { it.sizeBytes }
+        val coreGib = coreBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        val coreDecimalGb = coreBytes.toDouble() / 1_000_000_000.0
+        val expectedStorageNeeded = String.format(Locale.US, "%.1f GiB (%.1f GB)", coreGib, coreDecimalGb)
+
         val state = tier1ReadyState(freeGiB = 10L, totalGiB = 128L)
         composeRule.setContent {
             HarmonyTestHost(isArabic = false) {
@@ -289,12 +305,12 @@ class HarmonyUiInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithText("Storage is tight: 10.0 GiB available · 23.4 GiB (25.1 GB) needed")
+        composeRule.onNodeWithText("Storage is tight: 10.0 GiB available · $expectedStorageNeeded needed")
             .performScrollTo()
             .assertIsDisplayed()
 
         composeRule
-            .onNode(hasText("Set Up All-In-One Harmony", substring = true) and hasClickAction())
+            .onNode(hasText("Download Core AI", substring = true) and hasClickAction())
             .performScrollTo()
             .assertIsDisplayed()
             .assertIsNotEnabled()
@@ -308,9 +324,19 @@ class HarmonyUiInstrumentedTest {
     @Test
     fun onboarding_insufficientRamBlocks35bDownloadAndRoutesToDemoOrCustomModel() {
         val gib = 1024L * 1024L * 1024L
+        // 8 GB phones run automatic 8 GB elastic Core AI (while gating Image Generation < 10 GB);
+        // <= 6 GB phones (< 6,144 MiB kernel totalMem) are blocked as INSUFFICIENT_RAM.
+        val eightGbCompat = HardwareCompatibility.classify(
+            totalRamBytes = 8L * gib,
+            socTier = DspSkelExtractor.SupportTier.VERIFIED_SM8850,
+            detectedSoc = "SM8850",
+        )
+        assertTrue("8 GB Tier-1 device must allow Core AI elastic mode", eightGbCompat.allowsDirectDownload)
+        assertFalse("8 GB device must gate local Image Generation", HarmonyPackCatalog.isImageGenerationSupportedForRam(8L * gib))
+
         val lowRamState = tier1ReadyState().copy(
             hardwareCompatibility = HardwareCompatibility.classify(
-                totalRamBytes = 8L * gib,
+                totalRamBytes = 5L * gib,
                 socTier = DspSkelExtractor.SupportTier.VERIFIED_SM8850,
                 detectedSoc = "SM8850",
             ),
@@ -337,7 +363,7 @@ class HarmonyUiInstrumentedTest {
         }
 
         composeRule.onNodeWithText(EnglishStrings.hwRamRequiredTitle).assertIsDisplayed()
-        composeRule.onNode(hasText("Set Up All-In-One Harmony", substring = true)).assertDoesNotExist()
+        composeRule.onNode(hasText("Download Core AI", substring = true)).assertDoesNotExist()
         composeRule.onNodeWithText(EnglishStrings.hwTryInteractiveDemoCta)
             .assertIsDisplayed()
             .performClick()
@@ -583,6 +609,8 @@ class HarmonyUiInstrumentedTest {
 
     @Test
     fun arabicRtl_onboardingRendersArabicCoreSuiteAndOnDemandImageStudioChip() {
+        val coreBytes = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).sumOf { it.sizeBytes }
+        val coreGibLabel = HarmonyPackCatalog.formatPackGib(coreBytes)
         val state = tier1ReadyState(freeGiB = 80L, totalGiB = 256L)
         composeRule.setContent {
             HarmonyTestHost(isArabic = true) {
@@ -604,8 +632,8 @@ class HarmonyUiInstrumentedTest {
         composeRule.onNodeWithText(ArabicStrings.onboardingTitle, substring = false).assertIsDisplayed()
         composeRule
             .onNode(
-                hasText(ArabicStrings.onboardingTitle, substring = true) and
-                    hasText("23.4 GiB", substring = true) and
+                hasText(ArabicStrings.packCoreTitle, substring = true) and
+                    hasText(coreGibLabel, substring = true) and
                     hasClickAction(),
             )
             .performScrollTo()
@@ -619,14 +647,10 @@ class HarmonyUiInstrumentedTest {
             .performScrollTo()
             .assertIsDisplayed()
             .assertIsOn()
-        composeRule.onNodeWithText(ArabicStrings.includedAutomaticallyLabel)
+        composeRule.onNodeWithText(ArabicStrings.packsOverviewCaption)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule
-            .onNode(
-                hasText(ArabicStrings.imageGen.onboardingImagePackTitle, substring = true) and
-                    hasText("عند الطلب", substring = true),
-            )
+        composeRule.onNodeWithText("${ArabicStrings.packImageTitle} (${ArabicStrings.onboardingOptionalLaterBadge})")
             .performScrollTo()
             .assertIsDisplayed()
     }
@@ -835,22 +859,18 @@ class HarmonyUiInstrumentedTest {
                 }
             }
 
-            composeRule.onNodeWithText("Harmony Image Studio (+16.1 GB)").assertIsDisplayed()
-            composeRule.onNodeWithText("Ming-Image-0.2-Design", substring = true).assertIsDisplayed()
+            composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (+16.1 GB)").assertIsDisplayed()
+            composeRule.onNodeWithText(EnglishStrings.packImageSubtitle).assertIsDisplayed()
             composeRule.onNodeWithText("Recommended over Wi-Fi (~16.1 GB, SHA-256 verified)")
                 .assertIsDisplayed()
             composeRule.onNodeWithText(EnglishStrings.imageGen.ram12Vs16TransparencyNote)
                 .assertIsDisplayed()
 
-            composeRule.onNodeWithText("Download Image Studio (+16.1 GB)")
+            composeRule.onNodeWithText("${EnglishStrings.packActionDownload} ${EnglishStrings.packImageTitle} (+16.1 GB)")
                 .performScrollTo()
                 .assertIsDisplayed()
                 .performClick()
-            composeRule.onNodeWithText(EnglishStrings.imageGen.importByomImagePackBtn)
-                .performScrollTo()
-                .assertIsDisplayed()
-                .performClick()
-            assertEquals(2, openModelsClicks)
+            assertEquals(1, openModelsClicks)
 
             composeRule.onNodeWithText("Creating image (step 4/12)…")
                 .performScrollTo()
@@ -887,44 +907,32 @@ class HarmonyUiInstrumentedTest {
         }
 
         val list = composeRule.onNode(hasScrollToIndexAction())
-        list.performScrollToNode(hasText(EnglishStrings.imageGen.modelsImageStudioSectionTitle))
+        composeRule.onNodeWithText(EnglishStrings.packsOverviewCaption).assertIsDisplayed()
 
-        composeRule.onNodeWithText(EnglishStrings.imageGen.modelsImageStudioSectionTitle)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText("On-Demand · +16.1 GB")
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText("Ming-Image-0.2-Design · Flagship · 16.1 GB")
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText("+16.1 GB", substring = false)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText("Recommended over Wi-Fi (~16.1 GB, SHA-256 verified)")
-            .performScrollTo()
-            .assertIsDisplayed()
+        // Verify all 3 simplified 1-click pack cards render cleanly
+        list.performScrollToNode(hasText(EnglishStrings.packCoreTitle))
+        composeRule.onNodeWithText(EnglishStrings.packCoreTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(EnglishStrings.packBadgeRequired).assertIsDisplayed()
 
-        // Image Studio controls (Prompt Enhance, Transparent RGBA, HarfBuzz Arabic Typography)
-        composeRule.onNodeWithText(EnglishStrings.imageGen.mingPromptEnhanceTitle)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.imageGen.transparentRgbaTitle)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.imageGen.arabicTypographyToggleTitle)
-            .performScrollTo()
-            .assertIsDisplayed()
+        list.performScrollToNode(hasText(EnglishStrings.packImageTitle))
+        composeRule.onNodeWithText(EnglishStrings.packImageTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(EnglishStrings.packImageSubtitle).assertIsDisplayed()
 
-        // Expand "More Packs & Custom Import" to reveal Multi-Layer RGBA & BYOM .q4img controls
-        composeRule.onNodeWithText(EnglishStrings.imageGen.morePacksExpanderTitle)
+        list.performScrollToNode(hasText(EnglishStrings.packVoiceTitle))
+        composeRule.onNodeWithText(EnglishStrings.packVoiceTitle).assertIsDisplayed()
+        composeRule.onAllNodesWithContentDescription(EnglishStrings.backToChatDesc).assertCountEquals(1)
+        assertEquals(3, HarmonyPackCatalog.USER_VISIBLE_PACKS.size)
+        assertTrue(HarmonyPackCatalog.USER_VISIBLE_PACKS.any { it.id == HarmonyPackId.IMAGE_GENERATION })
+        assertTrue(EnglishStrings.packBadgeOptional.isNotBlank())
+        assertTrue(EnglishStrings.packImageLowRamBadge.isNotBlank())
+
+        // Expand collapsed Advanced BYOM section to reveal BYOM .q4img import control
+        list.performScrollToNode(hasText(EnglishStrings.advancedByomTitle))
+        composeRule.onNodeWithText(EnglishStrings.advancedByomTitle)
             .performScrollTo()
             .assertIsDisplayed()
             .performClick()
         list.performScrollToNode(hasText(EnglishStrings.imageGen.importByomImagePackBtn))
-        composeRule.onNodeWithText(ImageModelCatalog.MING_IMAGE_02_LAYER_PACK.displayName)
-            .performScrollTo()
-            .assertIsDisplayed()
         composeRule.onNodeWithText(EnglishStrings.imageGen.importByomImagePackBtn)
             .performScrollTo()
             .assertIsDisplayed()
@@ -952,15 +960,15 @@ class HarmonyUiInstrumentedTest {
         }
 
         val list = composeRule.onNode(hasScrollToIndexAction())
-        list.performScrollToNode(hasText(EnglishStrings.imageGen.modelsImageStudioSectionTitle))
+        list.performScrollToNode(hasText(EnglishStrings.packImageTitle))
 
-        composeRule.onNodeWithText("Installed · Offline", substring = true)
+        composeRule.onNodeWithText(EnglishStrings.packImageTitle)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.imageGen.packStatusActive)
+        composeRule.onNodeWithText(EnglishStrings.packBadgeInstalled)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.imageGen.packActionRemove)
+        composeRule.onNodeWithText(EnglishStrings.packActionRemove)
             .performScrollTo()
             .assertIsDisplayed()
     }
