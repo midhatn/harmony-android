@@ -122,4 +122,11 @@
     <string name="creative_studio_title">الاستوديو الإبداعي</string>
     <string name="creative_studio_slide_to_pptx">شريحة ← \u2066PowerPoint\u2069 قابل للتعديل (\u2066.pptx\u2069)</string>
     <string name="creative_studio_picture_to_code">صورة ← كود ويب تفاعلي (HTML/CSS/JS)</string>
+    <string name="office_doc_ready_label">مستند أوفيس جاهز</string>
+    <string name="office_doc_share_btn">مشاركة</string>
+    <string name="office_doc_save_folder_btn">حفظ في المجلد</string>
+    <string name="office_doc_word_label">وورد (\u2066.docx\u2069)</string>
+    <string name="office_doc_excel_label">إكسل (\u2066.xlsx\u2069)</string>
+    <string name="office_doc_powerpoint_label">باوربوينت (\u2066.pptx\u2069)</string>
+    <string name="office_doc_share_failed_toast">تعذّرت مشاركة مستند أوفيس</string>
 </resources>
