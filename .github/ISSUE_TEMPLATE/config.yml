@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+blank_issues_enabled: true
+contact_links:
+  - name: Supported Tier-1 Devices & 12+ GB RAM Matrix
+    url: https://github.com/midhatn/harmony-android/blob/main/docs/TIER1_ALL_DEVICES.md
+    about: Check the full Tier-1 Snapdragon device roster, regional lookalike warnings, and physical RAM guidance.
+  - name: Bare-Metal Engine & Hexagon DSP Issues (harmony-hexagon-v81)
+    url: https://github.com/midhatn/harmony-hexagon-v81/issues
+    about: Report C11 engine, Hexagon v79/v81/v85 DSP skeleton, or CLI issues in the engine repository.
