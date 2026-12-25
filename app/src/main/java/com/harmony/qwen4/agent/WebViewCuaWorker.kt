@@ -685,12 +685,15 @@ class AndroidSandboxedWebViewDriver(
             "Blocked navigation outside TaskCapabilityEnvelope: $url"
         }
         val deferred = CompletableDeferred<RawWebTabExtract>()
+        val cancelledBeforeInit = AtomicBoolean(false)
         mainHandler.post {
+            if (cancelledBeforeInit.get() || deferred.isCompleted) return@post
             try {
                 val wv = createHardenedWebView(
                     tabId = tabId,
                     envelope = envelope,
                     onPageReady = { loadedUrl, webView ->
+                        if (cancelledBeforeInit.get() || deferred.isCompleted) return@createHardenedWebView
                         webView.evaluateJavascript(WebViewCuaSecurity.SET_OF_MARK_EXTRACT_JS) { raw ->
                             val parsed = parseJsResult(raw, loadedUrl)
                             deferred.complete(parsed)
@@ -700,6 +703,10 @@ class AndroidSandboxedWebViewDriver(
                         deferred.completeExceptionally(err)
                     },
                 )
+                if (cancelledBeforeInit.get() || deferred.isCompleted) {
+                    destroyWebViewOnMain(wv)
+                    return@post
+                }
                 activeTabs.put(tabId, wv)?.let { destroyWebViewOnMain(it) }
                 wv.loadUrl(url)
             } catch (t: Throwable) {
@@ -709,6 +716,7 @@ class AndroidSandboxedWebViewDriver(
         return try {
             withTimeout(TAB_LOAD_TIMEOUT_MS) { deferred.await() }
         } finally {
+            cancelledBeforeInit.set(true)
             cancelTab(tabId)
         }
     }
@@ -726,17 +734,27 @@ class AndroidSandboxedWebViewDriver(
             "Blocked action outside TaskCapabilityEnvelope: $url"
         }
         val deferred = CompletableDeferred<RawWebTabExtract>()
+        val cancelledBeforeInit = AtomicBoolean(false)
         val actionJs = WebViewCuaSecurity.buildActionDispatchJs(actionKind, element, textValue)
         mainHandler.post {
+            if (cancelledBeforeInit.get() || deferred.isCompleted) return@post
             try {
                 val wv = createHardenedWebView(
                     tabId = tabId,
                     envelope = envelope,
                     onPageReady = { loadedUrl, webView ->
-                        webView.evaluateJavascript(actionJs) {
+                        if (cancelledBeforeInit.get() || deferred.isCompleted) return@createHardenedWebView
+                        webView.evaluateJavascript(actionJs) { actionRaw ->
+                            val failureReason = parseActionFailureReason(actionRaw)
+                            if (failureReason != null) {
+                                deferred.completeExceptionally(
+                                    IllegalStateException("WebView action failed: $failureReason"),
+                                )
+                                return@evaluateJavascript
+                            }
                             mainHandler.postDelayed(
                                 {
-                                    if (!deferred.isCompleted && activeTabs[tabId] === webView) {
+                                    if (!cancelledBeforeInit.get() && !deferred.isCompleted && activeTabs[tabId] === webView) {
                                         val currentUrl = webView.url?.takeIf { it.isNotBlank() } ?: loadedUrl
                                         if (!WebViewCuaSecurity.isSafeWebUrl(currentUrl, envelope)) {
                                             deferred.complete(
@@ -761,6 +779,10 @@ class AndroidSandboxedWebViewDriver(
                         deferred.completeExceptionally(err)
                     },
                 )
+                if (cancelledBeforeInit.get() || deferred.isCompleted) {
+                    destroyWebViewOnMain(wv)
+                    return@post
+                }
                 activeTabs.put(tabId, wv)?.let { destroyWebViewOnMain(it) }
                 wv.loadUrl(url)
             } catch (t: Throwable) {
@@ -770,6 +792,7 @@ class AndroidSandboxedWebViewDriver(
         return try {
             withTimeout(TAB_LOAD_TIMEOUT_MS) { deferred.await() }
         } finally {
+            cancelledBeforeInit.set(true)
             cancelTab(tabId)
         }
     }
@@ -926,6 +949,25 @@ class AndroidSandboxedWebViewDriver(
     companion object {
         private const val TAB_LOAD_TIMEOUT_MS = 15_000L
         private const val POST_ACTION_SETTLE_MS = 350L
+
+        internal fun parseActionFailureReason(rawEvaluated: String?): String? {
+            val s = rawEvaluated?.trim().orEmpty()
+            if (s.isEmpty() || s == "null") return null
+            val unquoted = runCatching {
+                if (s.startsWith("\"") && s.endsWith("\"")) {
+                    JSONObject("{\"v\":$s}").getString("v")
+                } else {
+                    s
+                }
+            }.getOrDefault("")
+            val obj = runCatching { JSONObject(unquoted) }.getOrNull() ?: return null
+            if (!obj.has("ok")) return null
+            return if (obj.optBoolean("ok", true)) {
+                null
+            } else {
+                obj.optString("reason", "").trim().ifBlank { "action_rejected" }
+            }
+        }
     }
 }
 
@@ -957,13 +999,23 @@ class WebViewCuaWorker(
             val raw = withContext(Dispatchers.IO) {
                 driver.loadAndExtract(tabId, url, envelope)
             }
-            // Re-verify final redirected URL against Task Capability Envelope!
-            if (!WebViewCuaSecurity.isSafeWebUrl(raw.finalUrl, envelope)) {
+            // Re-verify final redirected URL against full action policy (blocks envelope escapes AND /login /checkout redirects!)
+            val (postDecision, postReason) = WebViewCuaSecurity.evaluateActionPolicy(
+                actionKind = WebCuaActionKind.NAVIGATE_READ,
+                url = raw.finalUrl,
+                envelope = envelope,
+            )
+            if (postDecision == WebCuaPolicyDecision.HARD_BLOCK) {
+                val blockedCode = if (postReason == "url_outside_capability_envelope_or_unsafe_scheme") {
+                    "redirect_outside_capability_envelope"
+                } else {
+                    postReason
+                }
                 return@withPermit WebCuaActionResult(
                     tabId = tabId,
                     url = raw.finalUrl,
                     allowed = false,
-                    blockedReason = "redirect_outside_capability_envelope",
+                    blockedReason = blockedCode,
                 )
             }
             val elements = WebViewCuaSecurity.parseExtractedElementsJson(raw.elementsJson)
@@ -1152,14 +1204,24 @@ class WebViewCuaWorker(
             val raw = withContext(Dispatchers.IO) {
                 driver.performAction(tabId, url, actionKind, element, textValue, envelope)
             }
-            // Re-verify post-action final URL against Task Capability Envelope (prevents redirect escape!)
-            if (!WebViewCuaSecurity.isSafeWebUrl(raw.finalUrl, envelope)) {
-                val state = loopBreaker.recordTurnOutcome(taskId, succeeded = false, reason = "redirect_outside_capability_envelope")
+            // Re-verify post-action final URL against full action policy (blocks redirect escape & /login /checkout!)
+            val (postDecision, postReason) = WebViewCuaSecurity.evaluateActionPolicy(
+                actionKind = WebCuaActionKind.NAVIGATE_READ,
+                url = raw.finalUrl,
+                envelope = envelope,
+            )
+            if (postDecision == WebCuaPolicyDecision.HARD_BLOCK) {
+                val blockedCode = if (postReason == "url_outside_capability_envelope_or_unsafe_scheme") {
+                    "redirect_outside_capability_envelope"
+                } else {
+                    postReason
+                }
+                val state = loopBreaker.recordTurnOutcome(taskId, succeeded = false, reason = blockedCode)
                 return@withPermit WebCuaActionResult(
                     tabId = tabId,
                     url = raw.finalUrl,
                     allowed = false,
-                    blockedReason = if (state.isTripped) CuaRefusalLoopBreaker.BLOCKED_REASON_CODE else "redirect_outside_capability_envelope",
+                    blockedReason = if (state.isTripped) CuaRefusalLoopBreaker.BLOCKED_REASON_CODE else blockedCode,
                     loopBreakerTripped = state.isTripped,
                     consecutiveRefusals = state.consecutiveRefusals,
                     userExplanationEn = state.explanationEn,

@@ -578,12 +578,12 @@ internal fun DeveloperByomStorageCard(
     vm: HarmonyViewModel,
     onRequestNotifications: () -> Unit,
     onToast: (String) -> Unit,
+    onLaunchSafImport: (() -> Unit)? = null,
+    onLaunchByomImagePackImport: (() -> Unit)? = null,
 ) {
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val clipboard = LocalClipboard.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
 
@@ -599,60 +599,7 @@ internal fun DeveloperByomStorageCard(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                val (ok, msg) = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val cr = context.contentResolver
-                        var rawName = "custom_byom_${System.currentTimeMillis()}.q4img"
-                        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                            if (c.moveToFirst()) {
-                                val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                                if (col >= 0) {
-                                    val candidate = c.getString(col).orEmpty().trim()
-                                    if (candidate.isNotBlank()) rawName = candidate
-                                }
-                            }
-                        }
-                        val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                        val finalName = if (safeBase.endsWith(".q4img", ignoreCase = true)) safeBase else "$safeBase.q4img"
-                        val dir = ImageModelCatalog.imageModelsDir(context)
-                        val tmpFile = File(dir, "$finalName.importing.tmp")
-                        val destFile = File(dir, finalName)
-                        cr.openInputStream(uri)?.use { input ->
-                            tmpFile.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
-                        } ?: return@runCatching false to (
-                            if (strings.isArabic) "تعذر قراءة الملف المحدد" else "Could not open selected .q4img file"
-                        )
-                        val validation = ImageModelCatalog.validateByomPack(tmpFile)
-                        if (!validation.valid) {
-                            tmpFile.delete()
-                            return@runCatching false to validation.errorMessage.ifBlank {
-                                if (strings.isArabic) "ملف .q4img غير صالح" else "Invalid .q4img pack header"
-                            }
-                        }
-                        if (destFile.exists()) destFile.delete()
-                        if (!tmpFile.renameTo(destFile)) {
-                            tmpFile.copyTo(destFile, overwrite = true)
-                            tmpFile.delete()
-                        }
-                        true to (
-                            if (strings.isArabic) {
-                                "تم استيراد حزمة الصور \u2066$finalName\u2069 بنجاح"
-                            } else {
-                                "Imported image pack $finalName"
-                            }
-                        )
-                    }.getOrElse { err ->
-                        false to (
-                            if (strings.isArabic) {
-                                "فشل استيراد ملف .q4img"
-                            } else {
-                                "Failed to import .q4img: ${err.message ?: "I/O error"}"
-                            }
-                        )
-                    }
-                }
-                if (ok) vm.refreshLocalModels()
+            vm.importByomImagePackFromSaf(uri = uri, isArabic = strings.isArabic) { _, msg ->
                 onToast(msg)
             }
         }
@@ -713,7 +660,13 @@ internal fun DeveloperByomStorageCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     OutlinedButton(
-                        onClick = { safPicker.launch(arrayOf("*/*")) },
+                        onClick = {
+                            if (onLaunchSafImport != null) {
+                                onLaunchSafImport()
+                            } else {
+                                safPicker.launch(arrayOf("*/*"))
+                            }
+                        },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null)
@@ -722,12 +675,16 @@ internal fun DeveloperByomStorageCard(
                     }
                     OutlinedButton(
                         onClick = {
-                            runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
-                                .onFailure {
-                                    onToast(
-                                        if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
-                                    )
-                                }
+                            if (onLaunchByomImagePackImport != null) {
+                                onLaunchByomImagePackImport()
+                            } else {
+                                runCatching { byomImagePackPicker.launch(arrayOf("*/*")) }
+                                    .onFailure {
+                                        onToast(
+                                            if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
+                                        )
+                                    }
+                            }
                         },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
@@ -752,13 +709,26 @@ internal fun DeveloperByomStorageCard(
                     OutlinedButton(
                         onClick = {
                             vm.clearSessionCache()
-                            onToast("Clearing saved session caches…")
+                            onToast(
+                                if (strings.isArabic) {
+                                    "جارٍ مسح ذاكرة الجلسات المحفوظة…"
+                                } else {
+                                    "Clearing saved session caches…"
+                                },
+                            )
                         },
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
                     ) {
-                        Text("Clear Session Cache ($totalSessionFiles files · ${formatBytes(totalSessionBytes)})")
+                        val sizeText = formatBytes(totalSessionBytes, isArabic = strings.isArabic)
+                        Text(
+                            if (strings.isArabic) {
+                                "مسح ذاكرة الجلسات (${isolateLtr("$totalSessionFiles")} ملفات · $sizeText)"
+                            } else {
+                                "Clear Session Cache ($totalSessionFiles files · $sizeText)"
+                            },
+                        )
                     }
                 }
 
@@ -983,11 +953,11 @@ private fun HarmonyThreePackCard(
                         .clip(RoundedCornerShape(3.dp)),
                 )
                 val speedMb = progress.speedBps / (1024.0 * 1024.0)
-                val etaText = formatDownloadEta(progress.etaSeconds)
+                val etaText = formatDownloadEta(progress.etaSeconds, isArabic = strings.isArabic)
                 val etaSuffix = if (etaText.isNotEmpty()) " · $etaText" else ""
                 Text(
                     text = if (strings.isArabic) {
-                        "جارٍ التنزيل… \u2066${progress.percent}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)}$etaSuffix\u2069"
+                        "جارٍ التنزيل… \u2066${progress.percent}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)}\u2069$etaSuffix"
                     } else {
                         String.format(Locale.US, "Downloading… %d%% · %.1f MB/s%s", progress.percent, speedMb, etaSuffix)
                     },
@@ -1150,12 +1120,19 @@ internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = 
     else -> artifact.name
 }
 
-internal fun formatDownloadEta(etaSeconds: Long): String {
+internal fun formatDownloadEta(etaSeconds: Long, isArabic: Boolean = false): String {
     if (etaSeconds < 0L) return ""
     val totalMinutes = etaSeconds / 60L
     val hours = totalMinutes / 60L
     val minutes = totalMinutes % 60L
     val seconds = etaSeconds % 60L
+    if (isArabic) {
+        return when {
+            hours > 0L -> "متبقي ${isolateLtr("${hours}س ${minutes}د")}"
+            totalMinutes > 0L -> "متبقي ${isolateLtr("${totalMinutes}د ${seconds}ث")}"
+            else -> "متبقي ${isolateLtr("${seconds}ث")}"
+        }
+    }
     return when {
         hours > 0L -> "${hours}h ${minutes}m left"
         totalMinutes > 0L -> "${totalMinutes}m ${seconds}s left"

@@ -3,6 +3,7 @@ package com.harmony.qwen4
 
 import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -150,13 +151,15 @@ class MainActivity : ComponentActivity() {
         val parsed = IncomingIntentParser.parse(
             action = action,
             mimeType = intent.type,
-            processText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT),
-            processTextReadOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true),
-            extraText = intent.getStringExtra(Intent.EXTRA_TEXT),
-            extraSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT),
-            singleUriString = extractStreamUri(intent)?.toString(),
-            multipleUriStrings = extractMultipleStreamUris(intent).map { it.toString() },
-            assistPackage = intent.getStringExtra(Intent.EXTRA_ASSIST_PACKAGE),
+            processText = runCatching { intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT) }.getOrNull(),
+            processTextReadOnly = runCatching { intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true) }.getOrDefault(true),
+            extraText = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull(),
+            extraSubject = runCatching { intent.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull(),
+            singleUriString = extractStreamUri(intent)?.toString()?.takeIf { isSafeIncomingShareUri(it, packageName) },
+            multipleUriStrings = extractMultipleStreamUris(intent)
+                .map { it.toString() }
+                .filter { isSafeIncomingShareUri(it, packageName) },
+            assistPackage = runCatching { intent.getStringExtra(Intent.EXTRA_ASSIST_PACKAGE) }.getOrNull(),
             // Never allow third-party apps to silently trigger microphone capture via ACTION_ASSIST.
             assistLaunchVoice = false,
         )
@@ -201,6 +204,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val outerMime = parsed.mimeType
                 for (uriStr in parsed.uriStrings) {
+                    if (!isSafeIncomingShareUri(uriStr, packageName)) continue
                     val uri = Uri.parse(uriStr)
                     val resolvedMime = runCatching { contentResolver.getType(uri) }
                         .getOrNull()
@@ -225,35 +229,94 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun isUntrustedExternalCaller(): Boolean {
-        val ref = runCatching { referrer }.getOrNull() ?: return false
-        val host = ref.host.orEmpty()
-        if (host.isBlank() || host == packageName) return false
-        // Allow trusted Android home launchers for pinned app shortcuts, block arbitrary 3rd-party apps.
-        val isHomeLauncher = runCatching {
+        val kernelCallingPkg = runCatching { callingPackage }.getOrNull()?.trim().orEmpty()
+        val launchedFromPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { launchedFromPackage }.getOrNull()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val refHost = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { referrer?.host }.getOrNull()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val resolvedHome = runCatching {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            val resolvedHome = packageManager.resolveActivity(homeIntent, 0)?.activityInfo?.packageName
-            resolvedHome != null && resolvedHome == host
-        }.getOrDefault(false)
-        return !isHomeLauncher
+            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo
+                ?.packageName
+        }.getOrNull()
+        return evaluateUntrustedExternalCaller(
+            callingPackage = kernelCallingPkg,
+            launchedFromPackage = launchedFromPkg,
+            fallbackReferrerHost = refHost,
+            ownPackageName = packageName,
+            defaultHomeLauncherPackage = resolvedHome,
+        )
     }
 
     @Suppress("DEPRECATION")
-    private fun extractStreamUri(intent: Intent): Uri? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun extractStreamUri(intent: Intent): Uri? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
             intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
-    }
+    }.getOrNull()
 
     @Suppress("DEPRECATION")
     private fun extractMultipleStreamUris(intent: Intent): List<Uri> {
         if (intent.action != Intent.ACTION_SEND_MULTIPLE) return emptyList()
-        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-        }
+        val list = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+        }.getOrNull()
         return list?.filterNotNull().orEmpty()
+    }
+
+    companion object {
+        /**
+         * Pure JVM-testable caller trust verification (fail-closed on null/unverified callers):
+         * trusts only kernel-verified `callingPackage` / API 34+ `launchedFromPackage` matching
+         * Harmony itself or the default Android home launcher (`MATCH_DEFAULT_ONLY`).
+         */
+        fun evaluateUntrustedExternalCaller(
+            callingPackage: String?,
+            launchedFromPackage: String?,
+            fallbackReferrerHost: String?,
+            ownPackageName: String,
+            defaultHomeLauncherPackage: String?,
+        ): Boolean {
+            val verifiedCaller = callingPackage?.trim().orEmpty()
+                .ifBlank { launchedFromPackage?.trim().orEmpty() }
+                .ifBlank { fallbackReferrerHost?.trim().orEmpty() }
+            if (verifiedCaller.isEmpty()) return true // fail closed!
+            if (verifiedCaller == ownPackageName) return false
+            val home = defaultHomeLauncherPackage?.trim().orEmpty()
+            return !(home.isNotEmpty() && verifiedCaller == home)
+        }
+
+        /**
+         * Pure JVM-testable incoming `ACTION_SEND` URI guard: accepts strictly `content://` URIs
+         * and rejects `file://` or self-`FileProvider` URIs to prevent confused-deputy exfiltration.
+         */
+        fun isSafeIncomingShareUri(uriString: String, ownPackageName: String): Boolean {
+            val clean = uriString.trim()
+            if (clean.isEmpty() || !clean.startsWith("content://", ignoreCase = true)) return false
+            val afterScheme = clean.substring("content://".length)
+            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+                .substringAfter('@')
+                .trim()
+                .lowercase(Locale.ROOT)
+            if (authority.isEmpty()) return false
+            val own = ownPackageName.trim().lowercase(Locale.ROOT)
+            if (own.isNotEmpty() && (authority == own || authority == "$own.fileprovider" || authority.startsWith("$own."))) {
+                return false
+            }
+            return true
+        }
     }
 }

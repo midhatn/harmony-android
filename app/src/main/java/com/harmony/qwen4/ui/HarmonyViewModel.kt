@@ -257,6 +257,7 @@ import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
 import com.harmony.qwen4.ocr.WaraqaPageResult
 import com.harmony.qwen4.ocr.WaraqaVisionGrounder
 import com.harmony.qwen4.reflex.ReflexNativeEngine
+import com.harmony.qwen4.service.HarmonyImageService
 import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.AssetObjectFit
 import com.harmony.qwen4.studio.MaterialRasterRegion
@@ -271,10 +272,13 @@ import com.harmony.qwen4.studio.PreImplementationAnalysis
 import com.harmony.qwen4.studio.PreviewViewportPreset
 import com.harmony.qwen4.studio.SlideToPptxEngine
 import com.harmony.qwen4.studio.UiAssetCropper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -702,18 +706,37 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         },
     )
-    @Volatile
-    private var mcpApprovalDeferred: CompletableDeferred<McpApprovalChoice>? = null
-    @Volatile
-    private var mcpElicitationDeferred: CompletableDeferred<McpElicitationResponse>? = null
+    private data class PendingMcpApprovalEntry(
+        val request: McpToolApprovalRequest,
+        val deferred: CompletableDeferred<McpApprovalChoice>,
+    )
+
+    private data class PendingMcpElicitationEntry(
+        val request: McpElicitationRequest,
+        val deferred: CompletableDeferred<McpElicitationResponse>,
+    )
+
+    private val mcpApprovalQueueLock = Any()
+    private val pendingMcpApprovals = ArrayDeque<PendingMcpApprovalEntry>()
+    private val mcpElicitationQueueLock = Any()
+    private val pendingMcpElicitations = ArrayDeque<PendingMcpElicitationEntry>()
+    private val mcpServerReconfigMutex = Mutex()
+    private var mcpServerReconfigJob: Job? = null
+    private val engineStartOrRunning = AtomicBoolean(false)
+    private val chatSessionEpoch = AtomicLong(0L)
+    private var pendingSendPrepJob: Job? = null
+    private val userMutatedApiKey = AtomicBoolean(false)
+    private val userMutatedCustomEndpointKey = AtomicBoolean(false)
+    private val userMutatedMcpServers = AtomicBoolean(false)
+    private val userMutatedSafWorkspace = AtomicBoolean(false)
     private var voiceNotePlaybackJob: Job? = null
-    private val mcpLocalServer: McpLocalHttpServer by lazy {
+    private val mcpLocalServerLazy = lazy {
         McpLocalHttpServer(
             handler = McpLocalServerHandler(
                 host = buildLocalMcpToolHost(),
                 bearerTokenProvider = { _ui.value.apiKey.ifEmpty { prefs.apiKey } },
-                requireAuthProvider = { _ui.value.lanEnabled || _ui.value.localApiServerEnabled },
-                lanExposureProvider = { _ui.value.lanEnabled && _ui.value.localApiServerEnabled },
+                requireAuthProvider = { _ui.value.lanEnabled || _ui.value.localApiServerEnabled || isMcpBoundToLan() },
+                lanExposureProvider = { (_ui.value.lanEnabled && _ui.value.localApiServerEnabled) || isMcpBoundToLan() },
                 serverVersion = BuildConfig.VERSION_NAME,
                 localControlConfirmCallback = { toolName, summary ->
                     val choice = requestMcpToolApproval(
@@ -733,6 +756,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             ),
         )
     }
+    private val mcpLocalServer: McpLocalHttpServer
+        get() = mcpLocalServerLazy.value
+
+    private fun isMcpBoundToLan(): Boolean =
+        mcpLocalServerLazy.isInitialized() && mcpLocalServerLazy.value.isLanBound
     private val repo = ModelRepository(appContext)
     private val api = HarmonyApiClient()
     private val historyStore = ChatHistoryStore(appContext).apply {
@@ -789,6 +817,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
         playbackSink = fullDuplexDriver,
         audioHandleLease = offlineAudioOrchestrator,
+        asrExecutor = { task ->
+            viewModelScope.launch(Dispatchers.IO) {
+                task()
+            }
+        },
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
                 completeActiveFullDuplexTtsLease()
@@ -1323,11 +1356,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ?: imgProfile.ditCacheMb
             val effectiveEnableGpuVae = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_ENABLE_GPU_VAE] as? Boolean)
                 ?: imgProfile.enableGpuVae
-            val effectiveRequiredMb = if (effectiveDitCacheMb < 0) {
-                minOf(pack.requiredRamMb, imgProfile.requiredMemMb)
-            } else {
-                pack.requiredRamMb
-            }
+            val effectiveRequiredMb = HarmonyImageService.resolveEffectiveImageRequiredMb(
+                requestedRequiredMb = pack.requiredRamMb,
+                isImageWorker = true,
+                ditCacheMb = effectiveDitCacheMb,
+                profileRequiredMemMb = imgProfile.requiredMemMb,
+            )
+            // Release hybrid HMX OCR session before handing off Hexagon VTCM to :image (#154 [APK-2]).
+            runCatching { WaraqaOcrService.releaseHmxIfActive() }
             val intent = HarmonyEngineService.buildRunImageGenerationIntent(
                 context = appContext,
                 jobId = jobId,
@@ -1365,7 +1401,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                 }
 
-                withTimeoutOrNull(185_000L) { deferred.await() }
+                val imageWaitTimeoutMs = if (firstJob.steps >= 8) 325_000L else 185_000L
+                withTimeoutOrNull(imageWaitTimeoutMs) { deferred.await() }
             } finally {
                 pendingEphemeralBatch = null
                 applyReflexLeasePacing(HardwareLeaseState.IDLE, isVaePhase = false)
@@ -1462,6 +1499,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 HarmonyEngineService.ACTION_ENGINE_STATE_BROADCAST -> {
                     val json = intent.getStringExtra(HarmonyEngineService.EXTRA_STATE_JSON) ?: return
                     val parsed = EngineTelemetry.fromJson(json, fallbackPort = prefs.port, fallbackHost = prefs.bindHost)
+                    engineStartOrRunning.set(parsed.running || parsed.loadStage.isNotBlank())
                     _ui.update { cur ->
                         cur.copy(
                             telemetry = if (parsed.running) {
@@ -1709,12 +1747,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         startupHydrationJob?.takeIf { !it.isCompleted }?.join()
     }
 
-    private fun hydrateDeferredStartupState(): Job =
+    private fun hydrateDeferredStartupState(): Job {
+        // Decouple cold-start filesystem sweeps from secret hydration so awaitDeferredStartupHydration()
+        // never stalls on directory traversal (#156 [PR152-2]).
         viewModelScope.launch(Dispatchers.IO) {
-            // Cold-start Incognito zero-disk sweep
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
-
+        }
+        return viewModelScope.launch(Dispatchers.IO) {
             val loadedApiKey = runCatching { prefs.apiKey }.getOrDefault("")
             val loadedCustomKey = runCatching { prefs.customEndpointApiKey }.getOrDefault("")
             val loadedMcpServers = runCatching { mcpServerStore.loadServers() }.getOrDefault(emptyList())
@@ -1733,10 +1773,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
             _ui.update { cur ->
                 cur.copy(
-                    apiKey = cur.apiKey.ifEmpty { loadedApiKey },
-                    customEndpointApiKey = cur.customEndpointApiKey.ifEmpty { loadedCustomKey },
-                    mcpServers = if (cur.mcpServers.isEmpty()) loadedMcpServers else cur.mcpServers,
-                    safWorkspace = if (cur.safWorkspace.isConfigured) cur.safWorkspace else loadedSafWorkspace,
+                    apiKey = if (userMutatedApiKey.get()) cur.apiKey else cur.apiKey.ifEmpty { loadedApiKey },
+                    customEndpointApiKey = if (userMutatedCustomEndpointKey.get()) {
+                        cur.customEndpointApiKey
+                    } else {
+                        cur.customEndpointApiKey.ifEmpty { loadedCustomKey }
+                    },
+                    mcpServers = if (userMutatedMcpServers.get()) {
+                        cur.mcpServers
+                    } else if (cur.mcpServers.isEmpty()) {
+                        loadedMcpServers
+                    } else {
+                        cur.mcpServers
+                    },
+                    safWorkspace = if (userMutatedSafWorkspace.get()) {
+                        cur.safWorkspace
+                    } else if (cur.safWorkspace.isConfigured) {
+                        cur.safWorkspace
+                    } else {
+                        loadedSafWorkspace
+                    },
                     ignoringBatteryOpt = loadedBatteryOpt,
                     siliconSanityResult = cur.siliconSanityResult ?: loadedSanity,
                     siliconSanityBanner = cur.siliconSanityBanner.ifEmpty { sanityBanner },
@@ -1744,6 +1800,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+    }
 
     private fun registerEngineReceiver() {
         val filter = IntentFilter().apply {
@@ -1885,8 +1942,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 parallelOrchestrator.onScreenLockChanged(true)
             }
             cancelTypingPrewarm(resetFingerprint = false)
-            attachmentPrewarmer.cancelAll(clearCache = true)
-            clearPendingAttachmentSourceTracking()
+            // Cancel only speculative background prewarms on Activity stop (e.g., SAF/Photo picker),
+            // preserving cached attachment payloads and pending source URI tracking (#160 [PR157-4]).
+            attachmentPrewarmer.cancelSpeculativePrewarms(clearCache = false)
             pollJob?.cancel()
             pollJob = null
         }
@@ -1924,25 +1982,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             ElasticTrimLevel.MODERATE_KV -> ComponentCallbacks2.TRIM_MEMORY_MODERATE
             else -> ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
         }
-        WaraqaOcrService.onTrimMemory(androidLevel)
-        if (!_ui.value.isLiveVoiceActive) {
-            offlineAudioOrchestrator.releaseNativeSession()
-        }
-        // Propagate Android onTrimMemory / MemAvailable / SwapFree pressure directly into `:engine`
-        // elastic shrink (`POST /v1/harmony/shrink` + `POST /api/trim`) off the Main thread.
-        val st = _ui.value
-        if (st.endpointMode == EndpointMode.LOCAL_NPU && st.telemetry.running) {
-            val port = st.port
-            val apiKey = effectiveLocalServiceApiKey(st)
-            val tier = DeviceMemoryTierPolicy.classifyRamTier(st.memTotalMb)
-            val shouldElasticShrink = level == ElasticTrimLevel.CRITICAL_RELEASE ||
-                (level == ElasticTrimLevel.MODERATE_KV && tier != DeviceRamTier.TIER_16GB_PLUS)
-            val trimWire = when (level) {
-                ElasticTrimLevel.CRITICAL_RELEASE -> "critical"
-                ElasticTrimLevel.MODERATE_KV -> "moderate"
-                else -> "moderate"
+        val liveVoiceActive = _ui.value.isLiveVoiceActive
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { WaraqaOcrService.onTrimMemory(androidLevel) }
+            if (!liveVoiceActive && !_ui.value.isLiveVoiceActive) {
+                runCatching { offlineAudioOrchestrator.releaseNativeSession() }
             }
-            viewModelScope.launch(Dispatchers.IO) {
+            awaitDeferredStartupHydration()
+            val st = _ui.value
+            if (st.endpointMode == EndpointMode.LOCAL_NPU && st.telemetry.running) {
+                val port = st.port
+                val apiKey = effectiveLocalServiceApiKey(st)
+                val tier = DeviceMemoryTierPolicy.classifyRamTier(st.memTotalMb)
+                val shouldElasticShrink = level == ElasticTrimLevel.CRITICAL_RELEASE ||
+                    (level == ElasticTrimLevel.MODERATE_KV && tier != DeviceRamTier.TIER_16GB_PLUS)
+                val trimWire = when (level) {
+                    ElasticTrimLevel.CRITICAL_RELEASE -> "critical"
+                    ElasticTrimLevel.MODERATE_KV -> "moderate"
+                    else -> "moderate"
+                }
                 if (shouldElasticShrink) {
                     api.shrinkEngineElastic(port = port, apiKey = apiKey)
                 }
@@ -2329,7 +2387,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             else -> ""
         }
         val compactable = s.messages
-            .filter { !it.redacted && it.attachments.isEmpty() && it.content.isNotBlank() }
+            .takeWhile { !it.redacted && it.attachments.isEmpty() && it.mediaRefs.isEmpty() }
             .map {
                 ConversationCompactor.CompactableMessage(
                     seq = it.seq,
@@ -2532,6 +2590,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setCustomEndpoint(url: String, apiKey: String) {
+        userMutatedCustomEndpointKey.set(true)
         prefs.customEndpointUrl = url
         prefs.customEndpointApiKey = apiKey
         _ui.update { it.copy(customEndpointUrl = url.trim(), customEndpointApiKey = apiKey.trim()) }
@@ -2975,10 +3034,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob?.cancel()
         fullDuplexWarmupJob = null
         fullDuplexSession.stop()
-        fullDuplexDriver.stopAndRelease()
         completeActiveFullDuplexTtsLease()
-        // 8/12 GB RAM coexistence: munmap audio .q4aud files strictly off the Main UI thread -> 0 MB RAM overhead!
+        // 8/12 GB RAM coexistence & zero Main-thread AudioRecord.join/munmap ANR (#154 [APK-9]).
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { fullDuplexDriver.stopAndRelease() }
             runCatching { offlineAudioOrchestrator.releaseNativeSession() }
         }
     }
@@ -3078,13 +3137,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun markFullDuplexPermissionDeclined() {
         fullDuplexWarmupJob?.cancel()
         fullDuplexWarmupJob = null
-        fullDuplexDriver.stopAndRelease()
         fullDuplexSession.markPermissionDeclined()
         completeActiveFullDuplexTtsLease()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { fullDuplexDriver.stopAndRelease() }
+        }
     }
 
     fun triggerFullDuplexManualOverride() {
-        fullDuplexSession.triggerManualInterruptOrSend()
+        viewModelScope.launch(Dispatchers.IO) {
+            fullDuplexSession.triggerManualInterruptOrSend()
+        }
     }
 
     fun searchLocalLsc(query: String, limit: Int = 8): List<LscSearchHit> =
@@ -3608,6 +3671,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearAllLocalChatsAndMedia() {
+        chatSessionEpoch.incrementAndGet()
+        pendingSendPrepJob?.cancel()
+        pendingSendPrepJob = null
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
@@ -3696,6 +3762,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleIncognitoChat() {
         val next = !_ui.value.isIncognito
+        chatSessionEpoch.incrementAndGet()
+        pendingSendPrepJob?.cancel()
+        pendingSendPrepJob = null
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
@@ -4120,9 +4189,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun cacheAttachmentAsync(att: MediaAttachment) {
+    private fun cacheAttachmentAsync(att: MediaAttachment, isIncognitoOverride: Boolean = false) {
+        if (isIncognitoOverride) return
         if (_ui.value.isIncognito) return
         viewModelScope.launch(Dispatchers.IO) {
+            if (isIncognitoOverride || _ui.value.isIncognito) return@launch
             for (uri in att.dataUris) {
                 MediaCache.saveDataUriToDisk(appContext, uri)
             }
@@ -4160,6 +4231,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun attachImageUri(uri: Uri) {
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = _ui.value.isIncognito
         val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
             val (sizeBytes, lastModifiedMs) = withContext(Dispatchers.IO) {
@@ -4172,7 +4245,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 variant = AttachmentCacheKey.imageVariant(maxDim),
             )
             var encodeError: Throwable? = null
-            val payload = attachmentPrewarmer.awaitOrCompute(imgKey) {
+            // retainInCache = false so final image decode never evicts speculative OCR/chunk cache slots (#160 [PR157-9]).
+            val payload = attachmentPrewarmer.awaitOrCompute(imgKey, retainInCache = false) {
                 val res = MediaEncoder.encodeImageUri(appContext, uri, maxDim = maxDim)
                 res.onFailure { encodeError = it }
                 res.getOrNull()?.let { att ->
@@ -4183,14 +4257,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }
             } as? PrewarmedAttachmentPayload.ImagePayload
 
+            if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                return@launch
+            }
             val att = payload?.attachment
             if (att != null) {
                 att.dataUris.firstOrNull()?.let { ref ->
                     val compactDigestKey = SpeculativeAttachmentPrewarmer.buildOcrKeyForMediaRef(ref).keyHash
                     pendingAttachmentSourceUris[compactDigestKey] = uri.toString()
                 }
-                cacheAttachmentAsync(att)
+                cacheAttachmentAsync(att, isIncognitoOverride = launchIncognito)
                 _ui.update {
+                    if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) return@update it
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
                         engineStatusBanner = resolveBannerAfterAttachmentSuccess(it.engineStatusBanner),
@@ -4214,12 +4292,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun attachCameraFile(file: File) {
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = _ui.value.isIncognito
         val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
             val res = MediaEncoder.encodeCameraFile(appContext, file, maxDim = maxDim)
+            if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                return@launch
+            }
             res.onSuccess { att ->
-                cacheAttachmentAsync(att)
+                cacheAttachmentAsync(att, isIncognitoOverride = launchIncognito)
                 _ui.update {
+                    if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) return@update it
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
                         engineStatusBanner = resolveBannerAfterAttachmentSuccess(it.engineStatusBanner),
@@ -4243,12 +4327,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun attachCameraBitmap(bitmap: Bitmap) {
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = _ui.value.isIncognito
         val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
         viewModelScope.launch {
             val res = MediaEncoder.encodeBitmap(bitmap, label = "Photo", maxDim = maxDim)
+            if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                return@launch
+            }
             res.onSuccess { att ->
-                cacheAttachmentAsync(att)
+                cacheAttachmentAsync(att, isIncognitoOverride = launchIncognito)
                 _ui.update {
+                    if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) return@update it
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
                         engineStatusBanner = resolveBannerAfterAttachmentSuccess(it.engineStatusBanner),
@@ -4272,6 +4362,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun attachVideoUri(uri: Uri) {
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = _ui.value.isIncognito
         val preset = _ui.value.visionPreset
         viewModelScope.launch {
             val extractingMsg = if (resolveIsArabic(_ui.value.appLanguage)) {
@@ -4281,9 +4373,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
             _ui.update { it.copy(engineStatusBanner = extractingMsg) }
             val res = MediaEncoder.encodeVideoFrames(appContext, uri, preset = preset, maxDim = preset.maxDim)
+            if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                _ui.update { cur ->
+                    if (cur.engineStatusBanner == extractingMsg) cur.copy(engineStatusBanner = "") else cur
+                }
+                return@launch
+            }
             res.onSuccess { att ->
-                cacheAttachmentAsync(att)
+                cacheAttachmentAsync(att, isIncognitoOverride = launchIncognito)
                 _ui.update {
+                    if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) return@update it
                     it.copy(
                         pendingAttachments = it.pendingAttachments + att,
                         engineStatusBanner = "",
@@ -4329,6 +4428,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
      * Scanned PDF pages automatically route into `pendingAttachments` for Qwen4's 27L ViT!
      */
     fun attachDocumentUri(uri: Uri, mimeHint: String = "") {
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = _ui.value.isIncognito
         val tentativeName = uri.lastPathSegment?.substringAfterLast('/')?.take(48) ?: "file"
         viewModelScope.launch {
             val (resolvedMime, resolvedName) = withContext(Dispatchers.IO) {
@@ -4395,7 +4496,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             var readError: Throwable? = null
             var clearedReadingIndicator = false
             try {
-                val payload = attachmentPrewarmer.awaitOrCompute(docKey) {
+                // retainInCache = false so final document read preserves speculative cache slots (#160 [PR157-9]).
+                val payload = attachmentPrewarmer.awaitOrCompute(docKey, retainInCache = false) {
                     val res = DocumentReader.readFromUri(
                         context = appContext,
                         uri = uri,
@@ -4412,6 +4514,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     res.getOrNull()?.let { PrewarmedAttachmentPayload.DocumentPayload(it) }
                 } as? PrewarmedAttachmentPayload.DocumentPayload
 
+                if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                    return@launch
+                }
                 val rawDoc = payload?.document
                 if (rawDoc != null) {
                     val doc = if (rawDoc.kind in setOf(DocumentKind.DOCX, DocumentKind.XLSX, DocumentKind.PPTX)) {
@@ -4419,12 +4524,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             runCatching {
                                 appContext.contentResolver.openInputStream(uri)?.use { stream ->
                                     OfficeDocumentToolset.stageInputStreamIntoWorkspace(
-                                        workspaceDir = officeWorkspaceDir(_ui.value.isIncognito),
+                                        workspaceDir = officeWorkspaceDir(launchIncognito),
                                         displayName = rawDoc.displayName,
                                         input = stream,
                                     )
                                 }
                             }.getOrNull()
+                        }
+                        if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                            if (staged != null) {
+                                withContext(Dispatchers.IO) { runCatching { staged.delete() } }
+                            }
+                            return@launch
                         }
                         if (staged != null) rawDoc.copy(stagedOfficePath = staged.absolutePath) else rawDoc
                     } else {
@@ -4432,11 +4543,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                     pendingDocSourceUris[doc.id] = uri.toString()
                     for (img in doc.scannedPageImages) {
-                        cacheAttachmentAsync(img)
+                        cacheAttachmentAsync(img, isIncognitoOverride = launchIncognito)
                         speculativelyPrewarmImageOcr(img)
                     }
                     var keptDocIds: Set<String> = emptySet()
                     _ui.update { cur ->
+                        if (chatSessionEpoch.get() != launchEpoch || cur.isIncognito != launchIncognito) {
+                            return@update cur.copy(readingDocumentName = null, waraqaOcrProgressLabel = "")
+                        }
                         val nextDocs = (cur.pendingDocuments + doc).takeLast(4)
                         keptDocIds = nextDocs.map { it.id }.toSet()
                         val nextMedia = if (doc.scannedPageImages.isNotEmpty()) {
@@ -4700,6 +4814,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun newChat() {
+        chatSessionEpoch.incrementAndGet()
+        pendingSendPrepJob?.cancel()
+        pendingSendPrepJob = null
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
@@ -4754,6 +4871,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun clearChat() = newChat()
 
     fun selectConversation(convId: String) {
+        chatSessionEpoch.incrementAndGet()
+        pendingSendPrepJob?.cancel()
+        pendingSendPrepJob = null
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
@@ -4977,11 +5097,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (state.isGenerating || state.isCompacting) return
         val convId = state.activeConversationId
         if (convId.isBlank() && state.messages.size <= ConversationCompactor.DEFAULT_KEEP_RECENT_COUNT + 1) return
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = state.isIncognito
 
         _ui.update { it.copy(isCompacting = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val allStored = if (convId.isNotBlank()) {
+                awaitDeferredStartupHydration()
+                if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                    _ui.update { it.copy(isCompacting = false) }
+                    return@launch
+                }
+                val hydrated = _ui.value
+                val allStored = if (!launchIncognito && convId.isNotBlank()) {
                     runCatching { historyStore.loadMessages(convId) }.getOrDefault(emptyList())
                 } else {
                     emptyList()
@@ -5031,22 +5159,33 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         mode = state.endpointMode,
                         localPort = state.port,
                         customBaseUrl = state.customEndpointUrl,
-                        apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) state.customEndpointApiKey else effectiveLocalServiceApiKey(state),
+                        apiKey = if (state.endpointMode == EndpointMode.CUSTOM_URL) {
+                            hydrated.customEndpointApiKey
+                        } else {
+                            effectiveLocalServiceApiKey(hydrated)
+                        },
                     )
                     val acc = StringBuilder()
-                    runCatching {
-                        api.streamChatCompletion(
-                            endpoint = endpoint,
-                            model = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
-                            messages = listOf(WireChatMessage(role = "user", content = prompt)),
-                            reasoningEffort = ThinkingMode.FAST.wireEffort,
-                            thinkingBudget = 0,
-                            maxTokens = 320,
-                        ).collect { ev ->
-                            if (ev is ChatStreamEvent.ContentDelta) acc.append(ev.text)
+                    withTimeoutOrNull(45_000L) {
+                        runCatching {
+                            api.streamChatCompletion(
+                                endpoint = endpoint,
+                                model = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                                messages = listOf(WireChatMessage(role = "user", content = prompt)),
+                                reasoningEffort = ThinkingMode.FAST.wireEffort,
+                                thinkingBudget = 0,
+                                maxTokens = 320,
+                            ).collect { ev ->
+                                if (ev is ChatStreamEvent.ContentDelta) acc.append(ev.text)
+                            }
                         }
                     }
-                    generatedSummary = acc.toString().trim()
+                    generatedSummary = stripThinkTagsForSummary(acc.toString())
+                }
+
+                if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito || _ui.value.activeConversationId != convId) {
+                    _ui.update { it.copy(isCompacting = false) }
+                    return@launch
                 }
 
                 val finalSummary = generatedSummary.ifBlank {
@@ -5056,24 +5195,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
 
-                val refreshedMemorySnap = if (!state.isIncognito && state.memoryEnabled) {
+                val refreshedMemorySnap = if (!launchIncognito && state.memoryEnabled) {
                     val activeMems = runCatching { memoryRepo.listActive() }.getOrDefault(state.memories)
                     MemoryPromptComposer.buildSessionCoreSnapshot(activeMems).text
                 } else {
                     ""
                 }
-                if (!state.isIncognito && convId.isNotBlank()) {
+                if (!launchIncognito && convId.isNotBlank() && chatSessionEpoch.get() == launchEpoch) {
                     runCatching {
                         historyStore.saveCompaction(convId, finalSummary, split.upToSeq)
                         historyStore.saveMemorySnapshot(convId, refreshedMemorySnap)
                     }
                 }
-                val refreshed = if (state.isIncognito) {
-                    state.conversations
+                val refreshed = if (launchIncognito) {
+                    _ui.value.conversations
                 } else {
-                    runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(state.conversations)
+                    runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(_ui.value.conversations)
                 }
                 _ui.update { cur ->
+                    if (chatSessionEpoch.get() != launchEpoch || cur.activeConversationId != convId || cur.isIncognito != launchIncognito) {
+                        return@update cur.copy(isCompacting = false)
+                    }
                     val used = computeContextTokens(cur.messages, finalSummary, split.upToSeq)
                     cur.copy(
                         isCompacting = false,
@@ -5085,6 +5227,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                     )
                 }
+            } catch (ce: CancellationException) {
+                _ui.update { it.copy(isCompacting = false) }
+                throw ce
             } catch (_: Throwable) {
                 _ui.update { it.copy(isCompacting = false) }
             }
@@ -5230,7 +5375,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         allLoadedMessages: List<ChatMessage>,
         clearDraft: Boolean = false,
         memorySnapshotToSave: String? = null,
+        isIncognitoOverride: Boolean = false,
     ) {
+        if (isIncognitoOverride) return
         if (_ui.value.isIncognito || convId.isBlank()) return
         val now = System.currentTimeMillis()
         val modelProfile = _ui.value.telemetry.modelProfile
@@ -5238,6 +5385,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val lastPromptTok = allLoadedMessages.lastOrNull { it.promptTokens > 0 }?.promptTokens ?: 0
         val lastCompTok = allLoadedMessages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
         viewModelScope.launch(Dispatchers.IO) {
+            if (isIncognitoOverride) return@launch
             runCatching {
                 // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
                 val storedBatch = touchedMessages.map { m ->
@@ -5281,7 +5429,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun persistActiveConversation(convId: String, title: String, messages: List<ChatMessage>) {
+    private fun persistActiveConversation(
+        convId: String,
+        title: String,
+        messages: List<ChatMessage>,
+        isIncognitoOverride: Boolean = false,
+    ) {
+        if (isIncognitoOverride) return
         if (_ui.value.isIncognito || convId.isBlank()) return
         val now = System.currentTimeMillis()
         val modelProfile = _ui.value.telemetry.modelProfile
@@ -5289,6 +5443,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val lastPromptTok = messages.lastOrNull { it.promptTokens > 0 }?.promptTokens ?: 0
         val lastCompTok = messages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
         viewModelScope.launch(Dispatchers.IO) {
+            if (isIncognitoOverride) return@launch
             runCatching {
                 historyStore.upsertConversationActivity(
                     id = convId,
@@ -5381,7 +5536,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         // Join any in-flight speculative document chunking (or chunk off-main-thread on Dispatchers.IO)
         // so tapping Send early NEVER duplicates DocumentChunker.chunkDocument() on the Main thread!
         val initialConvId = state.activeConversationId
-        viewModelScope.launch {
+        val launchEpoch = chatSessionEpoch.get()
+        val launchIncognito = state.isIncognito
+        pendingSendPrepJob?.cancel()
+        pendingSendPrepJob = viewModelScope.launch {
             try {
                 val targetConvId = initialConvId.ifBlank { UUID.randomUUID().toString() }
                 for (doc in largeDocs) {
@@ -5396,7 +5554,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 val freshState = _ui.value
-                if (freshState.isGenerating || freshState.activeConversationId != initialConvId) {
+                if (
+                    chatSessionEpoch.get() != launchEpoch ||
+                    freshState.isIncognito != launchIncognito ||
+                    freshState.isGenerating ||
+                    freshState.activeConversationId != initialConvId
+                ) {
                     return@launch
                 }
                 completeSendMessageInternal(
@@ -5968,7 +6131,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         val turnId = activeTurnId.incrementAndGet()
         val state = _ui.value
-        val activeMemSnap = if (state.isIncognito || !state.memoryEnabled) "" else state.activeMemorySnapshot
+        val isIncognitoTurn = state.isIncognito
+        val launchEpoch = chatSessionEpoch.get()
+        val activeMemSnap = if (isIncognitoTurn || !state.memoryEnabled) "" else state.activeMemorySnapshot
         val composedDirective = Personalization.composeSystemDirective(
             style = state.responseStyle,
             customInstructions = state.customInstructions,
@@ -6672,11 +6837,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                         is ChatStreamEvent.UsageUpdate -> {
+                            val reported = contextTracker.recordServerUsage(ev.promptTokens, ev.completionTokens)
                             updateAssistantMessage(assistantMsgId) { m ->
                                 m.copy(
                                     promptTokens = ev.promptTokens,
                                     completionTokens = ev.completionTokens,
                                 )
+                            }
+                            if (reported > 0) {
+                                _ui.update { cur ->
+                                    cur.copy(
+                                        contextUsedTokens = reported,
+                                        showContextWarning = reported >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                                    )
+                                }
                             }
                         }
                         is ChatStreamEvent.Error -> {
@@ -6741,7 +6915,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             if (activeTurnId.get() != turnId) break
                             val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
                                 withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
-                            } else if (ArabicProsodyToolset.isProsodyTool(call.rawName)) {
+                            } else if (exposeProsodyTool && ArabicProsodyToolset.isProsodyTool(call.rawName)) {
                                 withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }
                             } else if (mcpSystemPrompt.isNotBlank()) {
                                 val mcpRes = mcpToolBridge.executeToolCall(call, convId = convId) { req ->
@@ -6772,15 +6946,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                         if (activeTurnId.get() != turnId) break
 
-                        // Optional Waraqa Arabic OCR grounding on returned PC screenshots
+                        // Optional Waraqa Arabic OCR grounding on returned PC screenshots (off Main thread #163 [C5-AND-5])
                         var ocrNote = ""
                         if (toolAttachments.isNotEmpty() && _ui.value.hybridArabicVisionGrounding && WaraqaOcrService.isAvailable(appContext)) {
                             val ocrPages = mutableListOf<WaraqaPageResult>()
                             for (att in toolAttachments) {
                                 val uri = att.dataUris.firstOrNull() ?: continue
-                                val bmp = decodeDataUriBitmap(uri) ?: continue
+                                val bmp = withContext(Dispatchers.Default) { decodeDataUriBitmap(uri) } ?: continue
                                 val res = try {
-                                    WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
+                                    withContext(Dispatchers.IO) {
+                                        WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
+                                    }
                                 } finally {
                                     if (!bmp.isRecycled) bmp.recycle()
                                 }
@@ -6792,7 +6968,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
 
-                        roundWire += WireChatMessage(role = "assistant", content = roundContent)
+                        val assistantToolWireContent = roundContent.ifBlank {
+                            serializeToolCallsAsQwenXml(parsedCalls)
+                        }
+                        roundWire += WireChatMessage(role = "assistant", content = assistantToolWireContent)
                         roundWire += WireChatMessage(
                             role = "user",
                             content = responseBlocks.joinToString("\n") + ocrNote,
@@ -6802,68 +6981,118 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         coalescer.clearContent(forceFlush = false)
                         roundStreamTools = emptyList()
                         val nextRoundTools = mutableListOf<ToolCallRecord>()
-                        api.streamChatCompletion(
-                            endpoint = endpoint,
-                            model = modelId,
-                            messages = roundWire,
-                            reasoningEffort = if (voiceMode) ThinkingMode.FAST.wireEffort else state.thinkingMode.wireEffort,
-                            thinkingBudget = if (voiceMode) 0 else state.thinkingMode.budgetTokens,
-                            visionMaxTokens = maxOf(state.visionPreset.maxTokens, VisionPreset.DETAILED.maxTokens),
-                            includeLogprobs = false,
-                            draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
-                            draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
-                            toolsJson = combinedOpenAiTools,
-                            stopSequences = toolHallucinatedResultStops,
-                        ).collect { ev ->
-                            val now2 = SystemClock.elapsedRealtime()
-                            when (ev) {
-                                is ChatStreamEvent.ReasoningDelta -> {
-                                    val rAdded = thinkTracker.onExplicitReasoning(ev.text, now2)
-                                    if (rAdded.isNotEmpty()) {
-                                        coalescer.append(reasoningDelta = rAdded)
+                        val roundBaseToolIdx = toolCallsAcc.size
+                        var roundFailed = false
+                        val roundVisionLease = if (toolAttachments.isNotEmpty() && endpoint.mode == EndpointMode.LOCAL_NPU) {
+                            runCatching { leaseScheduler.prepareForVisionTurn("tool_round_$round") }.getOrNull()
+                        } else {
+                            null
+                        }
+                        try {
+                            api.streamChatCompletion(
+                                endpoint = endpoint,
+                                model = modelId,
+                                messages = roundWire,
+                                reasoningEffort = if (voiceMode) ThinkingMode.FAST.wireEffort else state.thinkingMode.wireEffort,
+                                thinkingBudget = if (voiceMode) 0 else state.thinkingMode.budgetTokens,
+                                visionMaxTokens = maxOf(state.visionPreset.maxTokens, VisionPreset.DETAILED.maxTokens),
+                                includeLogprobs = false,
+                                draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
+                                draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
+                                toolsJson = combinedOpenAiTools,
+                                stopSequences = toolHallucinatedResultStops,
+                            ).collect { ev ->
+                                val now2 = SystemClock.elapsedRealtime()
+                                when (ev) {
+                                    is ChatStreamEvent.ReasoningDelta -> {
+                                        val rAdded = thinkTracker.onExplicitReasoning(ev.text, now2)
+                                        if (rAdded.isNotEmpty()) {
+                                            coalescer.append(reasoningDelta = rAdded)
+                                        }
                                     }
-                                }
-                                is ChatStreamEvent.ContentDelta -> {
-                                    val split = thinkTracker.onContentDelta(ev.text, now2)
-                                    if (split.reasoningDelta.isNotEmpty() || split.contentDelta.isNotEmpty()) {
+                                    is ChatStreamEvent.ContentDelta -> {
+                                        val split = thinkTracker.onContentDelta(ev.text, now2)
+                                        if (split.reasoningDelta.isNotEmpty() || split.contentDelta.isNotEmpty()) {
+                                            coalescer.append(
+                                                reasoningDelta = split.reasoningDelta,
+                                                contentDelta = split.contentDelta,
+                                            )
+                                        }
+                                    }
+                                    is ChatStreamEvent.ToolCallDelta -> {
+                                        val idx = nextRoundTools.indexOfFirst { it.index == ev.index }
+                                        val updatedRec = if (idx >= 0) {
+                                            val old = nextRoundTools[idx]
+                                            old.copy(
+                                                id = ev.id ?: old.id,
+                                                name = ev.name ?: old.name,
+                                                arguments = old.arguments + (ev.argumentsDelta ?: ""),
+                                            ).also { nextRoundTools[idx] = it }
+                                        } else {
+                                            ToolCallRecord(
+                                                index = ev.index,
+                                                id = ev.id ?: "",
+                                                name = ev.name ?: "",
+                                                arguments = ev.argumentsDelta ?: "",
+                                            ).also { nextRoundTools += it }
+                                        }
+                                        val accPos = if (idx >= 0) roundBaseToolIdx + idx else roundBaseToolIdx + nextRoundTools.lastIndex
+                                        if (accPos < toolCallsAcc.size) {
+                                            toolCallsAcc[accPos] = updatedRec
+                                        } else {
+                                            toolCallsAcc += updatedRec
+                                        }
+                                        coalescer.flushNow(emitIfClean = true)
+                                    }
+                                    is ChatStreamEvent.UsageUpdate -> {
+                                        val reported = contextTracker.recordServerUsage(ev.promptTokens, ev.completionTokens)
+                                        updateAssistantMessage(assistantMsgId) { m ->
+                                            m.copy(
+                                                promptTokens = ev.promptTokens,
+                                                completionTokens = ev.completionTokens,
+                                            )
+                                        }
+                                        if (reported > 0) {
+                                            _ui.update { cur ->
+                                                cur.copy(
+                                                    contextUsedTokens = reported,
+                                                    showContextWarning = reported >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    is ChatStreamEvent.Error -> {
+                                        roundFailed = true
+                                        streamEncounteredError = true
+                                        val tail2 = thinkTracker.flushTail(now2)
                                         coalescer.append(
-                                            reasoningDelta = split.reasoningDelta,
-                                            contentDelta = split.contentDelta,
+                                            reasoningDelta = tail2.reasoningDelta,
+                                            contentDelta = tail2.contentDelta + "\n\n[MCP follow-up error: ${ev.message}]",
+                                            forceImmediate = true,
                                         )
                                     }
-                                }
-                                is ChatStreamEvent.ToolCallDelta -> {
-                                    val idx = nextRoundTools.indexOfFirst { it.index == ev.index }
-                                    if (idx >= 0) {
-                                        val old = nextRoundTools[idx]
-                                        nextRoundTools[idx] = old.copy(
-                                            id = ev.id ?: old.id,
-                                            name = ev.name ?: old.name,
-                                            arguments = old.arguments + (ev.argumentsDelta ?: ""),
-                                        )
-                                    } else {
-                                        nextRoundTools += ToolCallRecord(
-                                            index = ev.index,
-                                            id = ev.id ?: "",
-                                            name = ev.name ?: "",
-                                            arguments = ev.argumentsDelta ?: "",
-                                        )
+                                    ChatStreamEvent.Done -> {
+                                        val tail2 = thinkTracker.flushTail(now2)
+                                        if (tail2.reasoningDelta.isNotEmpty() || tail2.contentDelta.isNotEmpty()) {
+                                            coalescer.append(
+                                                reasoningDelta = tail2.reasoningDelta,
+                                                contentDelta = tail2.contentDelta,
+                                                forceImmediate = true,
+                                            )
+                                        }
+                                        coalescer.flushNow(emitIfClean = true)
                                     }
-                                    toolCallsAcc += nextRoundTools.last()
-                                    coalescer.flushNow(emitIfClean = true)
+                                    else -> Unit
                                 }
-                                is ChatStreamEvent.Error -> {
-                                    coalescer.append(
-                                        contentDelta = "\n\n[MCP follow-up error: ${ev.message}]",
-                                        forceImmediate = true,
-                                    )
+                            }
+                        } finally {
+                            if (roundVisionLease != null) {
+                                withContext(kotlinx.coroutines.NonCancellable) {
+                                    leaseScheduler.completeVisionTurn(roundVisionLease)
                                 }
-                                ChatStreamEvent.Done -> {
-                                    coalescer.flushNow(emitIfClean = true)
-                                }
-                                else -> Unit
                             }
                         }
+                        if (roundFailed) break
                         roundContent = coalescer.currentContentString()
                         roundStreamTools = nextRoundTools
                     }
@@ -6953,6 +7182,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (activeTurnId.get() == turnId) {
                     coalescer.finish(emitIfClean = true)
                 } else {
+                    // Synchronously commit any buffered tokens before cancelling on abortGeneration()
+                    // so Stop loses 0 ms of trailing text when staying on the same chat (#156 [PR153-4]).
+                    if (_ui.value.activeConversationId == convId && chatSessionEpoch.get() == launchEpoch) {
+                        val bufferedReasoning = coalescer.currentReasoningString()
+                        val bufferedContent = coalescer.currentContentString()
+                        val elapsedThink = thinkTracker.elapsedThinkingMs(SystemClock.elapsedRealtime())
+                        val ansStarted = thinkTracker.hasFirstAnswerToken || bufferedContent.isNotBlank()
+                        val tcSnap = toolCallsAcc.toList()
+                        updateAssistantMessage(assistantMsgId) { m ->
+                            m.copy(
+                                reasoning = bufferedReasoning,
+                                content = bufferedContent,
+                                thinkingMs = elapsedThink,
+                                hasAnswerStarted = ansStarted,
+                                loopStopped = loopTriggered,
+                                toolCalls = tcSnap,
+                                ttftMs = m.ttftMs ?: firstTokMs,
+                            )
+                        }
+                    }
                     coalescer.cancel()
                 }
                 completedPreparedAgentTurn?.let { prep ->
@@ -6980,8 +7229,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val finalAssistant = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
                 if (finalAssistant != null) {
-                    persistIncrementalTurn(convId, convTitle, listOf(finalAssistant), _ui.value.messages)
-                    if (!_ui.value.isIncognito && finalAssistant.content.isNotBlank()) {
+                    persistIncrementalTurn(
+                        convId = convId,
+                        title = convTitle,
+                        touchedMessages = listOf(finalAssistant),
+                        allLoadedMessages = _ui.value.messages,
+                        isIncognitoOverride = isIncognitoTurn,
+                    )
+                    if (!isIncognitoTurn && !_ui.value.isIncognito && finalAssistant.content.isNotBlank()) {
                         viewModelScope.launch(Dispatchers.IO) {
                             localLscSearch.append(
                                 id = finalAssistant.id,
@@ -6992,13 +7247,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 } else {
-                    persistActiveConversation(convId, convTitle, _ui.value.messages)
+                    persistActiveConversation(
+                        convId = convId,
+                        title = convTitle,
+                        messages = _ui.value.messages,
+                        isIncognitoOverride = isIncognitoTurn,
+                    )
                 }
                 val finalContent = coalescer.currentContentString()
-                if (!uiForeground.value && finalContent.isNotBlank()) {
+                if (!isIncognitoTurn && !uiForeground.value && finalContent.isNotBlank()) {
                     postBackgroundReplyReadyNotification(convTitle, finalContent)
                 }
-                if (finalContent.isNotBlank() && !_ui.value.isIncognito) {
+                if (finalContent.isNotBlank() && !isIncognitoTurn && !_ui.value.isIncognito) {
                     turnsSinceLastReflection++
                     scheduleTier2IdleReflection(
                         convId = convId,
@@ -7261,8 +7521,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         streamJob?.cancel()
         _ui.update { it.copy(isGenerating = false) }
         if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
-            val st = _ui.value
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
+                awaitDeferredStartupHydration()
+                val st = _ui.value
                 api.abortGeneration(st.port, effectiveLocalServiceApiKey(st))
             }
         }
@@ -7701,7 +7962,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val runResult = leaseScheduler.run(
                     stages = stages,
                     blackboard = blackboard,
-                    totalBudgetMs = HardwareLeaseScheduler.DEFAULT_IMAGE_PIPELINE_BUDGET_MS,
+                    totalBudgetMs = HardwareLeaseScheduler.recommendedImagePipelineBudgetMs(
+                        steps = effectiveSteps,
+                        memTotalMb = _ui.value.memTotalMb,
+                    ),
                     onStepsUpdated = { stepList ->
                         updateAssistantMessage(assistantMsgId) { m ->
                             m.copy(agentSteps = stepList)
@@ -7736,12 +8000,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         },
                     )
                     val messageText = when {
-                        runResult.cancelled -> "Image generation cancelled."
+                        runResult.cancelled ->
+                            if (isArUi) "تم إلغاء إنشاء الصورة." else "Image generation cancelled."
                         runResult.deferredThermal -> strings.imageGen.thermalCooldownNotice
                         runResult.abortedPhase == ImageGenPhase.BLOCKED_SAFETY ->
                             runResult.errorMessage.ifBlank { strings.imageGen.safetyBlockedOutputNotice }
                         runResult.errorMessage.isNotBlank() -> runResult.errorMessage
-                        else -> "Could not generate image."
+                        else ->
+                            if (isArUi) "تعذّر إنشاء الصورة." else "Could not generate image."
                     }
                     updateAssistantMessage(assistantMsgId) { m ->
                         m.copy(
@@ -7872,8 +8138,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(engineStatusBanner = missingMsg) }
             return
         }
+        engineStartOrRunning.set(true)
         _ui.update { it.copy(engineStatusBanner = "1/4 Starting isolated :engine service…") }
         viewModelScope.launch(Dispatchers.IO) {
+            // Release hybrid HMX OCR session before starting :engine so Hexagon VTCM is free (#154 [APK-2]).
+            runCatching { WaraqaOcrService.releaseHmxIfActive() }
             val cfg = repo.buildStartConfig(prefs)
             val startIntent = HarmonyEngineService.buildStartIntent(appContext, cfg).apply {
                 putExtra(HarmonyEngineService.EXTRA_API_HUB_KEEP_AWAKE, prefs.apiHubKeepAwake)
@@ -7882,6 +8151,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 runCatching {
                     ContextCompat.startForegroundService(appContext, startIntent)
                 }.onFailure { launchErr ->
+                    engineStartOrRunning.set(false)
                     _ui.update {
                         it.copy(
                             engineStatusBanner = launchErr.message
@@ -7894,6 +8164,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopEngine() {
+        engineStartOrRunning.set(false)
         cancelTypingPrewarm(resetFingerprint = true)
         runCatching {
             appContext.stopService(Intent(appContext, HarmonyEngineService::class.java))
@@ -8185,7 +8456,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
         val partialSizesByName = cur.localFiles.filter { it.isPartial }
             .associate { it.file.name.removeSuffix(".part") to it.sizeBytes.coerceAtLeast(0L) }
-        val pending = bundle.filter { it.filename !in installedNames }
+        val pending = bundle.filter { art ->
+            art.filename !in installedNames ||
+                (art.companionFilename.isNotBlank() && art.companionFilename !in installedNames)
+        }
         if (pending.isEmpty()) {
             _ui.update {
                 it.copy(
@@ -8201,9 +8475,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return strings.packBadgeInstalled
         }
         val pendingBytes = pending.sumOf { art ->
-            val alreadyPartial = partialSizesByName[art.filename] ?: 0L
-            (art.sizeBytes.coerceAtLeast(0L) - alreadyPartial).coerceAtLeast(0L) +
-                art.companionSizeBytes.coerceAtLeast(0L)
+            val primaryMissingBytes = if (art.filename !in installedNames) {
+                val alreadyPartial = partialSizesByName[art.filename] ?: 0L
+                (art.sizeBytes.coerceAtLeast(0L) - alreadyPartial).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val companionMissingBytes = if (art.companionFilename.isNotBlank() && art.companionFilename !in installedNames) {
+                val alreadyCompPartial = partialSizesByName[art.companionFilename] ?: 0L
+                (art.companionSizeBytes.coerceAtLeast(0L) - alreadyCompPartial).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            primaryMissingBytes + companionMissingBytes
         }
         val storage = repo.getStorageSummary(cur.downloads.keys)
         if (!storage.hasRoomFor(pendingBytes)) {
@@ -8428,6 +8712,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removeVoicePack() {
+        pausePackDownload(HarmonyPackId.VOICE)
         viewModelScope.launch(Dispatchers.IO) {
             withContext(Dispatchers.Main) {
                 stopFullDuplexLiveVoice()
@@ -8439,12 +8724,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removeCorePack() {
+        pausePackDownload(HarmonyPackId.CORE_AI)
         viewModelScope.launch(Dispatchers.IO) {
             val cur = _ui.value
             if (cur.telemetry.running && !cur.telemetry.attachedExternal) {
                 withContext(Dispatchers.Main) { stopEngine() }
                 delay(600L)
             }
+            runCatching { reflexEngine.close() }
+            runCatching { WaraqaOcrService.close() }
             repo.deleteCorePackFiles(cur.catalog)
             prefs.selectedModelFile = ""
             prefs.selectedEngramFile = ""
@@ -8645,6 +8933,86 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Imports a user-selected BYOM `.q4img` pack strictly on `viewModelScope` (`Dispatchers.IO`),
+     * surviving `LazyColumn` scroll/disposal and always cleaning up `.importing.tmp` (#156 [PR152-1]).
+     */
+    fun importByomImagePackFromSaf(
+        uri: Uri,
+        isArabic: Boolean,
+        onComplete: (Boolean, String) -> Unit,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var tmpFile: File? = null
+            val (ok, msg) = try {
+                val cr = appContext.contentResolver
+                var rawName = "custom_byom_${System.currentTimeMillis()}.q4img"
+                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (col >= 0) {
+                            val candidate = c.getString(col).orEmpty().trim()
+                            if (candidate.isNotBlank()) rawName = candidate
+                        }
+                    }
+                }
+                val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val finalName = if (safeBase.endsWith(".q4img", ignoreCase = true)) safeBase else "$safeBase.q4img"
+                val dir = ImageModelCatalog.imageModelsDir(appContext)
+                val staging = File(dir, "$finalName.importing.tmp")
+                tmpFile = staging
+                val destFile = File(dir, finalName)
+                val opened = cr.openInputStream(uri)?.use { input ->
+                    staging.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                    true
+                } ?: false
+                if (!opened) {
+                    false to (if (isArabic) "تعذر قراءة الملف المحدد" else "Could not open selected .q4img file")
+                } else {
+                    val validation = ImageModelCatalog.validateByomPack(staging)
+                    if (!validation.valid) {
+                        false to validation.errorMessage.ifBlank {
+                            if (isArabic) "ملف .q4img غير صالح" else "Invalid .q4img pack header"
+                        }
+                    } else {
+                        if (destFile.exists()) destFile.delete()
+                        if (!staging.renameTo(destFile)) {
+                            staging.copyTo(destFile, overwrite = true)
+                            staging.delete()
+                        }
+                        true to (
+                            if (isArabic) {
+                                "تم استيراد حزمة الصور \u2066$finalName\u2069 بنجاح"
+                            } else {
+                                "Imported image pack $finalName"
+                            }
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                false to (
+                    if (isArabic) {
+                        "فشل استيراد ملف .q4img"
+                    } else {
+                        "Failed to import .q4img: ${err.message ?: "I/O error"}"
+                    }
+                )
+            } finally {
+                tmpFile?.let { staging ->
+                    if (staging.exists()) {
+                        runCatching { staging.delete() }
+                    }
+                }
+            }
+            if (ok) refreshLocalModels()
+            withContext(Dispatchers.Main) {
+                onComplete(ok, msg)
+            }
+        }
+    }
+
     fun verifyLocalArtifact(file: File, expectedSha256: String) {
         viewModelScope.launch {
             _ui.update { it.copy(verifyBanner = "Hashing ${file.name} (SHA-256)…") }
@@ -8689,10 +9057,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             prefs.port = parsed
             _ui.update { it.copy(port = parsed) }
             reconfigureRunningEngineLocalApi()
+            reconfigureRunningMcpLocalServer()
         }
     }
 
     fun setLocalApiServerEnabled(enabled: Boolean) {
+        userMutatedApiKey.set(true)
         if (enabled) {
             var key = prefs.apiKey
             if (!LocalApiServerConfig.isValidBearerToken(key)) {
@@ -8708,9 +9078,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(localApiServerEnabled = false, lanEnabled = false) }
         }
         reconfigureRunningEngineLocalApi()
+        reconfigureRunningMcpLocalServer()
     }
 
     fun setLanEnabled(enabled: Boolean) {
+        if (enabled && !ApiHubConfig.hasLocalNetworkPermission(appContext)) {
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
+            _ui.update {
+                it.copy(
+                    engineStatusBanner = if (isAr) {
+                        "يتطلب الوصول عبر الشبكة المحلية إذن الشبكة المحلية في إعدادات النظام."
+                    } else {
+                        "Local Network permission is required to enable LAN access on this Android version."
+                    },
+                )
+            }
+            return
+        }
+        userMutatedApiKey.set(true)
         var key = prefs.apiKey
         if (enabled && !LocalApiServerConfig.isValidBearerToken(key)) {
             key = LocalApiServerConfig.generateBearerToken256()
@@ -8731,6 +9116,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             refreshLanIpAddress()
         }
         reconfigureRunningEngineLocalApi()
+        reconfigureRunningMcpLocalServer()
     }
 
     private fun effectiveLocalServiceApiKey(s: HarmonyUiState): String =
@@ -8757,25 +9143,80 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private fun reconfigureRunningEngineLocalApi() {
         val s = _ui.value
-        if (!s.telemetry.running || s.telemetry.attachedExternal) return
+        val engineActiveOrTransitioning =
+            s.telemetry.running || s.isImageHandoffActive || engineStartOrRunning.get()
+        if (!engineActiveOrTransitioning || s.telemetry.attachedExternal) return
         val cfg = buildLocalApiServerConfig()
         runCatching {
             appContext.startService(HarmonyEngineService.buildReconfigureLocalApiIntent(appContext, cfg))
         }
     }
 
+    /**
+     * Atomically rebinds a running `/mcp` local server whenever LAN, Local API, port, or Bearer key
+     * changes — preventing stale `0.0.0.0` sockets after LAN/Local API toggle (#165 [PR162-1]).
+     */
+    private fun reconfigureRunningMcpLocalServer() {
+        if (!mcpLocalServerLazy.isInitialized()) return
+        mcpServerReconfigJob?.cancel()
+        mcpServerReconfigJob = viewModelScope.launch(Dispatchers.IO) {
+            mcpServerReconfigMutex.withLock {
+                if (!mcpLocalServer.isRunning) return@withLock
+                val s = _ui.value
+                val bindHost = effectiveLocalBindHost(s)
+                val token = if (s.localApiServerEnabled && s.lanEnabled) {
+                    prefs.ensureApiKeyForLan()
+                } else {
+                    effectiveLocalServiceApiKey(s)
+                }
+                val desiredPort = s.mcpLocalServerPort.takeIf { it != s.port }
+                    ?: (s.port + 1).coerceIn(1024, 65535)
+                try {
+                    val actualPort = mcpLocalServer.start(
+                        bindHost = bindHost,
+                        port = desiredPort,
+                        requireValidLanToken = token,
+                    )
+                    prefs.mcpServerPort = actualPort
+                    _ui.update {
+                        it.copy(
+                            apiKey = token.ifBlank { it.apiKey },
+                            mcpLocalServerRunning = true,
+                            mcpLocalServerPort = actualPort,
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    runCatching { mcpLocalServer.stop() }
+                    prefs.mcpServerEnabled = false
+                    _ui.update {
+                        it.copy(
+                            mcpLocalServerRunning = false,
+                            engineStatusBanner = err.message ?: "Stopped local /mcp server after rebind failure.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun regenerateApiKey() {
+        userMutatedApiKey.set(true)
         val fresh = LocalApiServerConfig.generateBearerToken256()
         prefs.apiKey = fresh
         _ui.update { it.copy(apiKey = fresh) }
         reconfigureRunningEngineLocalApi()
+        reconfigureRunningMcpLocalServer()
     }
 
     fun regenerateEphemeralLanToken() {
+        userMutatedApiKey.set(true)
         val fresh = LocalApiServerConfig.generateBearerToken256()
         prefs.apiKey = fresh
         _ui.update { it.copy(apiKey = fresh) }
         reconfigureRunningEngineLocalApi()
+        reconfigureRunningMcpLocalServer()
     }
 
     fun refreshLanIpAddress() {
@@ -8803,6 +9244,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         port: Int = kind.defaultPort,
         useHttps: Boolean = false,
     ): McpServerConfig {
+        userMutatedMcpServers.set(true)
         val preset = McpServerStore.createDevicePreset(
             kind = kind,
             host = host,
@@ -8830,6 +9272,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         bearerToken: String? = null,
         customHeaders: Map<String, String> = emptyMap(),
     ) {
+        userMutatedMcpServers.set(true)
         val updated = mcpServerStore.upsertServer(config)
         if (!bearerToken.isNullOrBlank()) {
             mcpServerStore.saveBearerToken(config.id, bearerToken)
@@ -8841,12 +9284,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun importMcpServersJson(rawJson: String): McpConfigImportResult {
+        userMutatedMcpServers.set(true)
         val result = McpConfigImporter.applyImportToStore(mcpServerStore, rawJson)
         _ui.update { it.copy(mcpServers = mcpServerStore.loadServers()) }
         return result
     }
 
     fun removeMcpServer(serverId: String) {
+        userMutatedMcpServers.set(true)
         val existing = mcpServerStore.getServer(serverId)
         val updated = mcpServerStore.removeServer(serverId)
         _ui.update { it.copy(mcpServers = updated) }
@@ -8858,21 +9303,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setMcpServerEnabled(serverId: String, enabled: Boolean) {
+        userMutatedMcpServers.set(true)
         val updated = mcpServerStore.setServerEnabled(serverId, enabled)
         _ui.update { it.copy(mcpServers = updated) }
     }
 
     fun setMcpServerPolicyProfile(serverId: String, profile: McpPolicyProfile) {
+        userMutatedMcpServers.set(true)
         val updated = mcpServerStore.setPolicyProfile(serverId, profile)
         _ui.update { it.copy(mcpServers = updated) }
     }
 
     fun saveMcpBearerToken(serverId: String, token: String) {
+        userMutatedMcpServers.set(true)
         mcpServerStore.saveBearerToken(serverId, token)
         _ui.update { it.copy(mcpServers = mcpServerStore.loadServers()) }
     }
 
     fun saveMcpCustomHeaders(serverId: String, headers: Map<String, String>) {
+        userMutatedMcpServers.set(true)
         mcpServerStore.saveCustomHeaders(serverId, headers)
         _ui.update { it.copy(mcpServers = mcpServerStore.loadServers()) }
     }
@@ -8966,6 +9415,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startMcpLanMdnsScan() {
+        if (!ApiHubConfig.hasLocalNetworkPermission(appContext)) {
+            _ui.update {
+                it.copy(
+                    mcpLanScanning = false,
+                    mcpLanStatusMessage = "Local Network permission required for LAN mDNS discovery.",
+                )
+            }
+            return
+        }
         mcpLanDiscovery.start(
             onServicesChanged = { list ->
                 _ui.update { it.copy(mcpLanDiscoveredServices = list) }
@@ -9182,40 +9640,57 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         return null
     }
 
-    fun resolveMcpApproval(choice: McpApprovalChoice) {
-        val deferred = mcpApprovalDeferred
-        mcpApprovalDeferred = null
-        _ui.update { it.copy(pendingMcpApproval = null) }
-        deferred?.complete(choice)
+    fun resolveMcpApproval(
+        choice: McpApprovalChoice,
+        expectedRequestId: String? = null,
+    ) {
+        val (resolvedEntry, nextRequest) = synchronized(mcpApprovalQueueLock) {
+            val head = pendingMcpApprovals.firstOrNull() ?: return
+            if (expectedRequestId != null && head.request.requestId != expectedRequestId) {
+                return
+            }
+            pendingMcpApprovals.removeFirst()
+            head to pendingMcpApprovals.firstOrNull()?.request
+        }
+        _ui.update { it.copy(pendingMcpApproval = nextRequest) }
+        resolvedEntry.deferred.complete(choice)
     }
 
-    fun resolveMcpElicitation(response: McpElicitationResponse) {
-        val deferred = mcpElicitationDeferred
-        mcpElicitationDeferred = null
-        _ui.update { it.copy(pendingMcpElicitation = null) }
-        deferred?.complete(response)
+    fun resolveMcpElicitation(
+        response: McpElicitationResponse,
+        expectedRequestId: String? = null,
+    ) {
+        val (resolvedEntry, nextRequest) = synchronized(mcpElicitationQueueLock) {
+            val head = pendingMcpElicitations.firstOrNull() ?: return
+            if (expectedRequestId != null && head.request.requestId != expectedRequestId) {
+                return
+            }
+            pendingMcpElicitations.removeFirst()
+            head to pendingMcpElicitations.firstOrNull()?.request
+        }
+        _ui.update { it.copy(pendingMcpElicitation = nextRequest) }
+        resolvedEntry.deferred.complete(response)
     }
 
     suspend fun requestMcpElicitation(request: McpElicitationRequest): McpElicitationResponse {
-        val deferred = CompletableDeferred<McpElicitationResponse>()
-        mcpElicitationDeferred?.complete(McpElicitationResponse(McpElicitationAction.CANCEL))
-        mcpElicitationDeferred = deferred
-        _ui.update { it.copy(pendingMcpElicitation = request) }
+        val entry = PendingMcpElicitationEntry(request, CompletableDeferred())
+        val shouldDisplayNow = synchronized(mcpElicitationQueueLock) {
+            pendingMcpElicitations.addLast(entry)
+            pendingMcpElicitations.size == 1
+        }
+        if (shouldDisplayNow) {
+            _ui.update { it.copy(pendingMcpElicitation = request) }
+        }
         return try {
-            deferred.await()
+            entry.deferred.await()
         } catch (_: Throwable) {
             McpElicitationResponse(McpElicitationAction.CANCEL)
         } finally {
-            if (mcpElicitationDeferred === deferred) {
-                mcpElicitationDeferred = null
+            val nextRequest = synchronized(mcpElicitationQueueLock) {
+                pendingMcpElicitations.remove(entry)
+                pendingMcpElicitations.firstOrNull()?.request
             }
-            _ui.update { cur ->
-                if (cur.pendingMcpElicitation?.requestId == request.requestId) {
-                    cur.copy(pendingMcpElicitation = null)
-                } else {
-                    cur
-                }
-            }
+            _ui.update { it.copy(pendingMcpElicitation = nextRequest) }
         }
     }
 
@@ -9260,25 +9735,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun requestMcpToolApproval(request: McpToolApprovalRequest): McpApprovalChoice {
-        val deferred = CompletableDeferred<McpApprovalChoice>()
-        mcpApprovalDeferred?.complete(McpApprovalChoice.DENY)
-        mcpApprovalDeferred = deferred
-        _ui.update { it.copy(pendingMcpApproval = request) }
+        val entry = PendingMcpApprovalEntry(request, CompletableDeferred())
+        val shouldDisplayNow = synchronized(mcpApprovalQueueLock) {
+            pendingMcpApprovals.addLast(entry)
+            pendingMcpApprovals.size == 1
+        }
+        if (shouldDisplayNow) {
+            _ui.update { it.copy(pendingMcpApproval = request) }
+        }
         return try {
-            deferred.await()
+            entry.deferred.await()
         } catch (_: Throwable) {
             McpApprovalChoice.DENY
         } finally {
-            if (mcpApprovalDeferred === deferred) {
-                mcpApprovalDeferred = null
+            val nextRequest = synchronized(mcpApprovalQueueLock) {
+                pendingMcpApprovals.remove(entry)
+                pendingMcpApprovals.firstOrNull()?.request
             }
-            _ui.update { cur ->
-                if (cur.pendingMcpApproval?.requestId == request.requestId) {
-                    cur.copy(pendingMcpApproval = null)
-                } else {
-                    cur
-                }
-            }
+            _ui.update { it.copy(pendingMcpApproval = nextRequest) }
         }
     }
 
@@ -9286,40 +9760,53 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         running: Boolean,
         onResult: (Boolean, String) -> Unit = { _, _ -> },
     ) {
+        mcpServerReconfigJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
-            if (!running) {
-                mcpLocalServer.stop()
-                prefs.mcpServerEnabled = false
-                _ui.update { it.copy(mcpLocalServerRunning = false) }
-                withContext(Dispatchers.Main) { onResult(true, "Local /mcp server stopped") }
-                return@launch
-            }
-            val s = _ui.value
-            val bindHost = effectiveLocalBindHost(s)
-            val token = if (s.localApiServerEnabled && s.lanEnabled) prefs.ensureApiKeyForLan() else effectiveLocalServiceApiKey(s)
-            val desiredPort = s.mcpLocalServerPort.takeIf { it != s.port } ?: (s.port + 1).coerceIn(1024, 65535)
-            try {
-                val actualPort = mcpLocalServer.start(
-                    bindHost = bindHost,
-                    port = desiredPort,
-                    requireValidLanToken = token,
-                )
-                prefs.mcpServerEnabled = true
-                prefs.mcpServerPort = actualPort
-                _ui.update {
-                    it.copy(
-                        apiKey = token,
-                        mcpLocalServerRunning = true,
-                        mcpLocalServerPort = actualPort,
+            awaitDeferredStartupHydration()
+            mcpServerReconfigMutex.withLock {
+                if (!running) {
+                    if (mcpLocalServerLazy.isInitialized()) {
+                        mcpLocalServer.stop()
+                    }
+                    prefs.mcpServerEnabled = false
+                    _ui.update { it.copy(mcpLocalServerRunning = false) }
+                    withContext(Dispatchers.Main) { onResult(true, "Local /mcp server stopped") }
+                    return@withLock
+                }
+                val s = _ui.value
+                val bindHost = effectiveLocalBindHost(s)
+                if (!McpLocalHttpServer.isLoopbackBindHost(bindHost) && !ApiHubConfig.hasLocalNetworkPermission(appContext)) {
+                    _ui.update { it.copy(mcpLocalServerRunning = false) }
+                    withContext(Dispatchers.Main) {
+                        onResult(false, "Local Network permission required to bind /mcp on LAN.")
+                    }
+                    return@withLock
+                }
+                val token = if (s.localApiServerEnabled && s.lanEnabled) prefs.ensureApiKeyForLan() else effectiveLocalServiceApiKey(s)
+                val desiredPort = s.mcpLocalServerPort.takeIf { it != s.port } ?: (s.port + 1).coerceIn(1024, 65535)
+                try {
+                    val actualPort = mcpLocalServer.start(
+                        bindHost = bindHost,
+                        port = desiredPort,
+                        requireValidLanToken = token,
                     )
+                    prefs.mcpServerEnabled = true
+                    prefs.mcpServerPort = actualPort
+                    _ui.update {
+                        it.copy(
+                            apiKey = token.ifBlank { it.apiKey },
+                            mcpLocalServerRunning = true,
+                            mcpLocalServerPort = actualPort,
+                        )
+                    }
+                    withContext(Dispatchers.Main) {
+                        onResult(true, "Local /mcp server listening on $bindHost:$actualPort/mcp")
+                    }
+                } catch (t: Throwable) {
+                    val msg = t.message ?: t.javaClass.simpleName
+                    _ui.update { it.copy(mcpLocalServerRunning = false) }
+                    withContext(Dispatchers.Main) { onResult(false, msg) }
                 }
-                withContext(Dispatchers.Main) {
-                    onResult(true, "Local /mcp server listening on $bindHost:$actualPort/mcp")
-                }
-            } catch (t: Throwable) {
-                val msg = t.message ?: t.javaClass.simpleName
-                _ui.update { it.copy(mcpLocalServerRunning = false) }
-                withContext(Dispatchers.Main) { onResult(false, msg) }
             }
         }
     }
@@ -9770,21 +10257,44 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun decodeDataUriBitmap(dataUri: String): Bitmap? = decodeBase64OrDataUriBitmap(dataUri)
 
     private fun decodeBase64OrDataUriBitmap(raw: String): Bitmap? = runCatching {
-        val b64 = raw.trim().substringAfter("base64,", raw.trim())
+        val trimmed = raw.trim()
+        val b64 = trimmed.substringAfter("base64,", trimmed)
             .replace("\n", "")
             .replace("\r", "")
+        // Reject oversized payloads before decoding base64 (#163 [C5-AND-5]: 12 MiB byte cap).
+        if (b64.isEmpty() || b64.length > MAX_BASE64_IMAGE_CHARS) return@runCatching null
         val bytes = Base64.getDecoder().decode(b64)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        if (bytes.isEmpty() || bytes.size > MAX_DECODED_IMAGE_BYTES) return@runCatching null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val sampleSize = computeSafeBitmapDecodeSampleSize(
+            rawWidth = bounds.outWidth,
+            rawHeight = bounds.outHeight,
+            maxDim = MAX_DECODED_IMAGE_DIM,
+            maxPixels = MAX_DECODED_IMAGE_PIXELS,
+        ) ?: return@runCatching null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }.getOrNull()
 
     fun clearApiKey() {
-        if (prefs.lanEnabled) {
-            _ui.update { it.copy(engineStatusBanner = "Disable LAN mode before clearing the Bearer API key.") }
+        val s = _ui.value
+        if (prefs.lanEnabled || prefs.localApiServerEnabled || s.lanEnabled || s.localApiServerEnabled || isMcpBoundToLan()) {
+            _ui.update {
+                it.copy(
+                    engineStatusBanner = "Disable Local OpenAI API and LAN mode before clearing the Bearer API key.",
+                )
+            }
             return
         }
+        userMutatedApiKey.set(true)
         prefs.apiKey = ""
         _ui.update { it.copy(apiKey = "") }
         reconfigureRunningEngineLocalApi()
+        reconfigureRunningMcpLocalServer()
     }
 
     fun setCustomExternalDir(path: String) {
@@ -9866,9 +10376,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             autoSanityInFlight = false
             return
         }
-        siliconSanityJob?.cancel()
-        if (!manual) autoSanityInFlight = true
+        val prevJob = siliconSanityJob
+        autoSanityInFlight = !manual
         siliconSanityJob = viewModelScope.launch(Dispatchers.IO) {
+            val myJob = coroutineContext[Job]
+            prevJob?.cancelAndJoin()
+            ensureActive()
             _ui.update { it.copy(siliconSanityRunning = true) }
             try {
                 val key = currentSiliconFingerprintKey()
@@ -9927,8 +10440,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             } finally {
-                if (!manual) autoSanityInFlight = false
-                _ui.update { it.copy(siliconSanityRunning = false) }
+                if (siliconSanityJob === myJob) {
+                    autoSanityInFlight = false
+                    _ui.update { it.copy(siliconSanityRunning = false) }
+                }
             }
         }
     }
@@ -9969,6 +10484,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setSafWorkspaceUri(treeUri: Uri): Boolean {
+        userMutatedSafWorkspace.set(true)
         val saved = safWorkspaceStore.saveWorkspaceUri(treeUri) ?: return false
         _ui.update { it.copy(safWorkspace = saved) }
         return true
@@ -10034,6 +10550,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearSafWorkspace() {
+        userMutatedSafWorkspace.set(true)
         safWorkspaceStore.clearWorkspace()
         _ui.update { it.copy(safWorkspace = SafWorkspaceInfo()) }
     }
@@ -10074,6 +10591,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         maxRiskTier: TaskRiskTier = TaskRiskTier.READ_ONLY,
         executionMode: CuaExecutionMode = parallelOrchestrator.cuaExecutionMode,
     ): String {
+        if (_ui.value.isIncognito) {
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
+            _ui.update {
+                it.copy(
+                    engineStatusBanner = if (isAr) {
+                        "لا يمكن تشغيل وكلاء الويب في وضع المحادثة المؤقتة."
+                    } else {
+                        "Background web agents are disabled in Temporary Chat."
+                    },
+                )
+            }
+            return ""
+        }
         val env = TaskCapabilityEnvelope.sealFromUserPrompt(
             userPrompt = "$userPrompt $url",
             maxRiskTier = maxRiskTier,
@@ -10095,6 +10625,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         sideEffecting: Boolean = false,
         maxRiskTier: TaskRiskTier = TaskRiskTier.READ_ONLY,
     ): String {
+        if (_ui.value.isIncognito) {
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
+            _ui.update {
+                it.copy(
+                    engineStatusBanner = if (isAr) {
+                        "لا يمكن تشغيل أدوات MCP البعيدة في وضع المحادثة المؤقتة."
+                    } else {
+                        "Background remote MCP tasks are disabled in Temporary Chat."
+                    },
+                )
+            }
+            return ""
+        }
         val env = TaskCapabilityEnvelope.sealFromUserPrompt(
             userPrompt = "$userPrompt $serverHandle",
             explicitMcpHandles = setOf(serverHandle),
@@ -10397,16 +10940,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         mimeType: String,
         onDone: (Boolean, String) -> Unit,
     ) {
-        val ws = _ui.value.safWorkspace
-        if (!ws.isConfigured) {
-            onDone(false, "Configure a Workspace Folder in API Hub first.")
-            return
-        }
         if (!file.isFile) {
             onDone(false, "Export file not found.")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
+            awaitDeferredStartupHydration()
+            val ws = _ui.value.safWorkspace
+            if (!ws.isConfigured) {
+                withContext(Dispatchers.Main) {
+                    onDone(false, "Configure a Workspace Folder in API Hub first.")
+                }
+                return@launch
+            }
             val safeName = file.name.replace(Regex("[^A-Za-z0-9._-]+"), "_").ifBlank { "harmony_export.bin" }
             val result = runCatching {
                 require(SafPathSecurity.resolveSafeChildDocumentId(ws, safeName) != null) {
@@ -10467,6 +11013,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
+        pendingSendPrepJob?.cancel()
+        pendingSendPrepJob = null
+        mcpServerReconfigJob?.cancel()
+        mcpServerReconfigJob = null
         searchDebounceJob?.cancel()
         draftDebounceJob?.cancel()
         ttsController.shutdown()
@@ -10475,33 +11025,48 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob = null
         activeFullDuplexTtsLease.set(null)
         fullDuplexSession.stop()
-        fullDuplexDriver.stopAndRelease()
-        offlineAudioOrchestrator.releaseNativeSession()
         pollJob?.cancel()
         streamJob?.cancel()
         siliconSanityJob?.cancel()
         siliconSanityJob = null
         autoSanityInFlight = false
-        mcpApprovalDeferred?.complete(McpApprovalChoice.DENY)
-        mcpApprovalDeferred = null
-        mcpElicitationDeferred?.complete(McpElicitationResponse(McpElicitationAction.CANCEL))
-        mcpElicitationDeferred = null
+        val approvalsToDeny = synchronized(mcpApprovalQueueLock) {
+            pendingMcpApprovals.toList().also { pendingMcpApprovals.clear() }
+        }
+        approvalsToDeny.forEach { it.deferred.complete(McpApprovalChoice.DENY) }
+        val elicitationsToCancel = synchronized(mcpElicitationQueueLock) {
+            pendingMcpElicitations.toList().also { pendingMcpElicitations.clear() }
+        }
+        elicitationsToCancel.forEach {
+            it.deferred.complete(McpElicitationResponse(McpElicitationAction.CANCEL))
+        }
         voiceNotePlaybackJob?.cancel()
         voiceNotePlaybackJob = null
-        clearIncognitoOfficeWorkspace()
-        _ui.value.activeVoiceNoteTranscript?.audioFilePath?.takeIf { it.isNotBlank() }?.let { path ->
-            runCatching { File(path).delete() }
-        }
-        runCatching { parallelOrchestrator.shutdown() }
-        runCatching { reflexEngine.close() }
+        val voiceNotePath = _ui.value.activeVoiceNoteTranscript?.audioFilePath
         if (mcpLanDiscoveryLazy.isInitialized()) {
             runCatching { mcpLanDiscoveryLazy.value.stop() }
         }
         for (call in pcControlCalls.values) runCatching { call.cancel() }
         pcControlCalls.clear()
-        runCatching { reflexEngine.close() }
-        runCatching { mcpLocalServer.stop() }
-        runCatching { historyStore.close() }
+        val stopMcpServer = mcpLocalServerLazy.isInitialized()
+        // Offload blocking native/AudioRecord/SQLite teardown off the Main thread (#154 [APK-9]).
+        Thread({
+            runCatching { fullDuplexDriver.stopAndRelease() }
+            runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+            runCatching { clearIncognitoOfficeWorkspace() }
+            voiceNotePath?.takeIf { it.isNotBlank() }?.let { path ->
+                runCatching { File(path).delete() }
+            }
+            runCatching { parallelOrchestrator.shutdown() }
+            runCatching { reflexEngine.close() }
+            if (stopMcpServer) {
+                runCatching { mcpLocalServerLazy.value.stop() }
+            }
+            runCatching { historyStore.close() }
+        }, "harmony-vm-cleanup").apply {
+            isDaemon = true
+            start()
+        }
         super.onCleared()
     }
 
@@ -10887,6 +11452,51 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             "List the most important key points and takeaways from this file."
         const val QUICK_DOC_TRANSLATE_PROMPT =
             "Translate the key content of this file clearly."
+
+        const val MAX_DECODED_IMAGE_BYTES = 12 * 1024 * 1024
+        const val MAX_BASE64_IMAGE_CHARS = ((MAX_DECODED_IMAGE_BYTES + 2) / 3) * 4 + 16
+        const val MAX_DECODED_IMAGE_DIM = 2048
+        const val MAX_DECODED_IMAGE_PIXELS = 36_000_000L
+
+        /**
+         * Pure-JVM helper for 2-pass BitmapFactory bounds screening (`#163 [C5-AND-5]`):
+         * rejects malformed dimensions or PNG decompression bombs (`> 36 MP`) and returns a
+         * power-of-2 `inSampleSize` bounding both dimensions to [maxDim].
+         */
+        internal fun computeSafeBitmapDecodeSampleSize(
+            rawWidth: Int,
+            rawHeight: Int,
+            maxDim: Int = MAX_DECODED_IMAGE_DIM,
+            maxPixels: Long = MAX_DECODED_IMAGE_PIXELS,
+        ): Int? {
+            if (rawWidth <= 0 || rawHeight <= 0) return null
+            val totalPixels = rawWidth.toLong() * rawHeight.toLong()
+            if (totalPixels > maxPixels) return null
+            var sample = 1
+            while ((rawWidth / sample) > maxDim || (rawHeight / sample) > maxDim) {
+                sample *= 2
+            }
+            return sample
+        }
+
+        /**
+         * Strips `<think>...</think>` and unclosed `<think>...` reasoning blocks from
+         * compaction summaries so internal chain-of-thought never leaks into saved summaries (`#163 [C5-AND-9]`).
+         */
+        internal fun stripThinkTagsForSummary(raw: String): String {
+            if (raw.isBlank()) return ""
+            val closedStripped = Regex("(?is)<think>.*?</think>").replace(raw, "")
+            val unclosedStripped = Regex("(?is)<think>.*$").replace(closedStripped, "")
+            return unclosedStripped.trim()
+        }
+
+        internal fun serializeToolCallsAsQwenXml(calls: List<com.harmony.qwen4.mcp.ParsedMcpToolCall>): String =
+            calls.joinToString("\n") { call ->
+                val obj = JSONObject()
+                    .put("name", call.rawName)
+                    .put("arguments", call.arguments)
+                "<tool_call>\n$obj\n</tool_call>"
+            }
 
         internal fun hasConversationOfficeContext(messages: List<ChatMessage>): Boolean =
             messages.any { msg ->

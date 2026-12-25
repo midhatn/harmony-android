@@ -154,7 +154,9 @@ class CrossDeviceWorkflowEngine(
     private val orchestrator: ParallelAgentOrchestrator,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val confirmationLock = Any()
     private val pendingConfirmations = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val confirmationQueue = ArrayDeque<PendingCrossDeviceConfirmation>()
     private val _activeConfirmation = MutableStateFlow<PendingCrossDeviceConfirmation?>(null)
     val activeConfirmation: StateFlow<PendingCrossDeviceConfirmation?> = _activeConfirmation.asStateFlow()
 
@@ -239,8 +241,17 @@ class CrossDeviceWorkflowEngine(
                             )
                             "Kept locally (remote push to $normHandle declined by user):\n$formatted"
                         } else {
-                            // Fail-closed in-flight marker BEFORE remote side-effecting call!
-                            markInFlightRemoteWrite(taskId, requestId)
+                            // Fail-closed in-flight marker + SQLite request ledger BEFORE remote side-effecting call!
+                            val began = markInFlightRemoteWrite(
+                                taskId = taskId,
+                                requestId = requestId,
+                                targetHandle = normHandle,
+                                toolName = template.remoteToolName,
+                                preview = formatted.take(200),
+                            )
+                            if (!began) {
+                                throw IllegalStateException("Duplicate or unresolved side-effecting request $requestId for $normHandle")
+                            }
                             try {
                                 val remoteReply = executors.pushToPairedDesktop(
                                     targetHandle = normHandle,
@@ -248,7 +259,7 @@ class CrossDeviceWorkflowEngine(
                                     formattedContent = formatted,
                                     requestId = requestId,
                                 )
-                                clearInFlightRemoteWrite(taskId)
+                                clearInFlightRemoteWrite(taskId, requestId, succeeded = true)
                                 "Pushed to $normHandle: $remoteReply"
                             } catch (t: Throwable) {
                                 // Keep uncertainCallId / escalate to RECONCILE_REQUIRED on interruption/network ambiguity
@@ -274,9 +285,11 @@ class CrossDeviceWorkflowEngine(
      * `approved = false` keeps the local result cleanly without touching the paired desktop).
      */
     fun resolveConfirmation(taskId: String, approved: Boolean): Boolean {
-        val deferred = pendingConfirmations.remove(taskId) ?: return false
-        if (_activeConfirmation.value?.taskId == taskId) {
-            _activeConfirmation.value = null
+        val deferred = synchronized(confirmationLock) {
+            val d = pendingConfirmations.remove(taskId) ?: return false
+            confirmationQueue.removeAll { it.taskId == taskId }
+            _activeConfirmation.value = confirmationQueue.firstOrNull()
+            d
         }
         deferred.complete(approved)
         return true
@@ -300,8 +313,12 @@ class CrossDeviceWorkflowEngine(
             createdAtMs = now,
         )
         val deferred = CompletableDeferred<Boolean>()
-        pendingConfirmations[taskId] = deferred
-        _activeConfirmation.value = req
+        synchronized(confirmationLock) {
+            pendingConfirmations[taskId] = deferred
+            confirmationQueue.removeAll { it.taskId == taskId }
+            confirmationQueue.addLast(req)
+            _activeConfirmation.value = confirmationQueue.firstOrNull()
+        }
         orchestrator.store.updateTaskStatus(taskId, AgentTaskStatus.WAITING_APPROVAL, nowMs = now)
         orchestrator.store.appendEvent(
             taskId,
@@ -315,29 +332,65 @@ class CrossDeviceWorkflowEngine(
             orchestrator.store.updateTaskStatus(taskId, AgentTaskStatus.RUNNING, nowMs = clockMs())
             ok
         } finally {
-            pendingConfirmations.remove(taskId)
-            if (_activeConfirmation.value?.taskId == taskId) {
-                _activeConfirmation.value = null
+            synchronized(confirmationLock) {
+                if (pendingConfirmations[taskId] === deferred) {
+                    pendingConfirmations.remove(taskId)
+                }
+                confirmationQueue.removeAll { it.taskId == taskId && it.requestId == requestId }
+                _activeConfirmation.value = confirmationQueue.firstOrNull()
             }
         }
     }
 
-    private fun markInFlightRemoteWrite(taskId: String, requestId: String) {
-        val existing = orchestrator.store.getTask(taskId) ?: return
+    private fun markInFlightRemoteWrite(
+        taskId: String,
+        requestId: String,
+        targetHandle: String,
+        toolName: String,
+        preview: String,
+    ): Boolean {
+        val now = clockMs()
+        val payloadJson = org.json.JSONObject()
+            .put("tool", toolName)
+            .put("preview_len", preview.length)
+            .toString()
+        val recorded = orchestrator.store.beginSideEffectingCall(
+            taskId = taskId,
+            stepId = "${taskId}_step_3",
+            callId = requestId,
+            target = targetHandle,
+            actionKind = toolName,
+            redactedPayloadJson = payloadJson,
+            nowMs = now,
+        )
+        if (!recorded) return false
+        val existing = orchestrator.store.getTask(taskId) ?: return true
         orchestrator.store.upsertTask(
             existing.copy(
                 uncertainCallId = requestId,
-                updatedAtMs = clockMs(),
+                updatedAtMs = now,
             ),
         )
+        return true
     }
 
-    private fun clearInFlightRemoteWrite(taskId: String) {
+    private fun clearInFlightRemoteWrite(
+        taskId: String,
+        requestId: String,
+        succeeded: Boolean,
+    ) {
+        val now = clockMs()
+        orchestrator.store.completeSideEffectingCall(
+            taskId = taskId,
+            callId = requestId,
+            succeeded = succeeded,
+            nowMs = now,
+        )
         val existing = orchestrator.store.getTask(taskId) ?: return
         orchestrator.store.upsertTask(
             existing.copy(
                 uncertainCallId = null,
-                updatedAtMs = clockMs(),
+                updatedAtMs = now,
             ),
         )
     }

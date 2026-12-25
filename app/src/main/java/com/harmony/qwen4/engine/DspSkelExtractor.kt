@@ -3,11 +3,16 @@ package com.harmony.qwen4.engine
 
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Detects Qualcomm Hexagon DSP architecture once at startup (zero per-token cost) and
@@ -37,6 +42,9 @@ object DspSkelExtractor {
     private const val STAMP_FILE_NAME = "skel.sha256"
     private const val STAMP_V85_FILE_NAME = "skel_v85.sha256"
     private const val IMG_STAMP_FILE_NAME = "img_skel.sha256"
+
+    private val extractLock = Any()
+    private val tmpFileSequence = AtomicLong(0L)
 
     enum class SupportTier(val wire: String) {
         BETA_SM8975("BETA_SM8975"),
@@ -481,13 +489,14 @@ object DspSkelExtractor {
         stampFileName: String,
         assetCandidates: List<String>,
         openAsset: (String) -> ByteArray?,
-    ): ExtractResult {
+    ): ExtractResult = synchronized(extractLock) {
         val outFile = File(outDir, skelFileName)
         val stampFile = File(outDir, stampFileName)
-        val tmpFile = File(outDir, "$skelFileName.tmp")
+        val tmpFile = uniqueTmpFile(outDir, skelFileName)
+        val stampTmpFile = uniqueTmpFile(outDir, stampFileName)
 
         if (!outDir.exists() && !outDir.mkdirs()) {
-            return ExtractResult(
+            return@synchronized ExtractResult(
                 dspDirPath = outDir.absolutePath,
                 skelFilePath = outFile.absolutePath,
                 skelPresent = false,
@@ -507,7 +516,7 @@ object DspSkelExtractor {
         if (assetBytes == null || assetBytes.isEmpty()) {
             // Remove any stale extracted skel so libcdsprpc never loads a wrong-arch binary
             clearStaleSkel(outFile, stampFile)
-            return ExtractResult(
+            return@synchronized ExtractResult(
                 dspDirPath = outDir.absolutePath,
                 skelFilePath = outFile.absolutePath,
                 skelPresent = false,
@@ -521,10 +530,10 @@ object DspSkelExtractor {
 
         val expectedSha = sha256Hex(assetBytes)
         val expectedStamp = "$archTag:$expectedSha"
-        val cachedStamp = if (stampFile.isFile) stampFile.readText().trim() else ""
+        val cachedStamp = if (stampFile.isFile) runCatching { stampFile.readText().trim() }.getOrDefault("") else ""
         if (outFile.isFile && outFile.length() == assetBytes.size.toLong() && cachedStamp == expectedStamp) {
             ensureWorldReadable0644(outFile)
-            return ExtractResult(
+            return@synchronized ExtractResult(
                 dspDirPath = outDir.absolutePath,
                 skelFilePath = outFile.absolutePath,
                 skelPresent = true,
@@ -535,21 +544,21 @@ object DspSkelExtractor {
             )
         }
 
-        return try {
+        try {
             FileOutputStream(tmpFile).use { fos ->
                 fos.write(assetBytes)
                 fos.fd.sync()
             }
             ensureWorldReadable0644(tmpFile)
-            if (outFile.exists() && !outFile.delete()) {
-                // Overwrite fallback
-            }
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
-            }
+            replaceFileAtomically(tmpFile, outFile)
             ensureWorldReadable0644(outFile)
-            stampFile.writeText(expectedStamp)
+
+            FileOutputStream(stampTmpFile).use { fos ->
+                fos.write(expectedStamp.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
+            replaceFileAtomically(stampTmpFile, stampFile)
+
             ExtractResult(
                 dspDirPath = outDir.absolutePath,
                 skelFilePath = outFile.absolutePath,
@@ -560,7 +569,8 @@ object DspSkelExtractor {
                 selectedArch = archTag,
             )
         } catch (t: Throwable) {
-            tmpFile.delete()
+            runCatching { tmpFile.delete() }
+            runCatching { stampTmpFile.delete() }
             ExtractResult(
                 dspDirPath = outDir.absolutePath,
                 skelFilePath = outFile.absolutePath,
@@ -571,6 +581,36 @@ object DspSkelExtractor {
                 selectedArch = null,
                 error = "Extraction failed: ${t.message}",
             )
+        }
+    }
+
+    internal fun uniqueTmpFile(outDir: File, baseFileName: String): File {
+        val pid = runCatching { Process.myPid() }.getOrDefault(0)
+        val tid = System.identityHashCode(Thread.currentThread())
+        val seq = tmpFileSequence.incrementAndGet()
+        return File(outDir, "$baseFileName.$pid.$tid.$seq.tmp")
+    }
+
+    private fun replaceFileAtomically(tmpFile: File, destFile: File) {
+        // Never unlink destFile before replacing so libcdsprpc.so never observes a missing skeleton gap!
+        try {
+            Files.move(
+                tmpFile.toPath(),
+                destFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                tmpFile.toPath(),
+                destFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: Throwable) {
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                runCatching { tmpFile.delete() }
+            }
         }
     }
 

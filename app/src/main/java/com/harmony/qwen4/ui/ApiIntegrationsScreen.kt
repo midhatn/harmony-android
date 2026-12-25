@@ -593,6 +593,23 @@ fun DeveloperOptionsScreen(
             onToast(safWorkspaceSavedToast)
         }
     }
+    // Hoisted above LazyColumn so scrolling DeveloperOptionsScreen never unregisters launchers (#156 [PR152-1]).
+    val devSafModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.importModelFromSaf(uri)
+        }
+    }
+    val devByomImagePackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.importByomImagePackFromSaf(uri = uri, isArabic = strings.isArabic) { _, msg ->
+                onToast(msg)
+            }
+        }
+    }
 
     val pairedLocal = remember(state.localFiles, state.selectedModelFile) {
         ModelRepository.resolvePairedLocalArtifacts(state.localFiles, state.selectedModelFile)
@@ -657,6 +674,15 @@ fun DeveloperOptionsScreen(
                     vm = vm,
                     onRequestNotifications = onRequestNotifications,
                     onToast = onToast,
+                    onLaunchSafImport = { devSafModelPicker.launch(arrayOf("*/*")) },
+                    onLaunchByomImagePackImport = {
+                        runCatching { devByomImagePackPicker.launch(arrayOf("*/*")) }
+                            .onFailure {
+                                onToast(
+                                    if (strings.isArabic) "تعذر فتح منتقي الملفات" else "File picker unavailable",
+                                )
+                            }
+                    },
                 )
             }
 
@@ -847,10 +873,22 @@ fun DeveloperOptionsScreen(
                                 OutlinedButton(
                                     onClick = {
                                         vm.clearSessionCache()
-                                        onToast("Clearing saved session cache…")
+                                        onToast(
+                                            if (strings.isArabic) {
+                                                "جارٍ مسح ذاكرة الجلسات المحفوظة…"
+                                            } else {
+                                                "Clearing saved session cache…"
+                                            },
+                                        )
                                     },
                                 ) {
-                                    Text(String.format("Clear Session Cache (%.0f MB)", totalSessionMb))
+                                    Text(
+                                        if (strings.isArabic) {
+                                            "مسح ذاكرة الجلسات (${isolateLtr(String.format(java.util.Locale.US, "%.0f MB", totalSessionMb))})"
+                                        } else {
+                                            String.format(java.util.Locale.US, "Clear Session Cache (%.0f MB)", totalSessionMb)
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -3707,7 +3745,7 @@ fun DeveloperOptionsScreen(
                                     OutlinedButton(onClick = { copyWithToast("Bearer API key", state.apiKey) }) {
                                         Text("Copy Key")
                                     }
-                                    if (!state.lanEnabled) {
+                                    if (!state.lanEnabled && !state.localApiServerEnabled) {
                                         OutlinedButton(onClick = { vm.clearApiKey() }) {
                                             Text("Clear")
                                         }

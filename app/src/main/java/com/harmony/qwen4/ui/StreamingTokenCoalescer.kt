@@ -39,9 +39,15 @@ class StreamingTokenCoalescer(
     )
 
     private val lock = Any()
+    private val emitLock = Any()
     private val reasoningBuf = StringBuilder()
     private val contentBuf = StringBuilder()
     private val finished = AtomicBoolean(false)
+
+    @Volatile
+    private var cancelled: Boolean = false
+    private var nextEmitSeq: Long = 0L
+    private var lastDeliveredSeq: Long = 0L
 
     private var hasEmittedFirst: Boolean = false
     private var lastFlushMs: Long = Long.MIN_VALUE
@@ -65,43 +71,40 @@ class StreamingTokenCoalescer(
     fun currentContentString(): String = synchronized(lock) { contentBuf.toString() }
 
     fun replaceReasoning(replacement: String, forceFlush: Boolean = false) {
-        val snapToEmit = synchronized(lock) {
-            if (finished.get()) return
+        val pending = synchronized(lock) {
+            if (finished.get() || cancelled) return
             reasoningBuf.setLength(0)
             reasoningBuf.append(replacement)
             dirty = true
             maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
         }
-        if (snapToEmit != null) {
-            _emitCount.incrementAndGet()
-            onFlush(snapToEmit)
+        if (pending != null) {
+            emitSerialized(pending.first, pending.second)
         }
     }
 
     fun replaceContent(replacement: String, forceFlush: Boolean = false) {
-        val snapToEmit = synchronized(lock) {
-            if (finished.get()) return
+        val pending = synchronized(lock) {
+            if (finished.get() || cancelled) return
             contentBuf.setLength(0)
             contentBuf.append(replacement)
             dirty = true
             maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
         }
-        if (snapToEmit != null) {
-            _emitCount.incrementAndGet()
-            onFlush(snapToEmit)
+        if (pending != null) {
+            emitSerialized(pending.first, pending.second)
         }
     }
 
     fun clearContent(forceFlush: Boolean = false) {
-        val snapToEmit = synchronized(lock) {
-            if (finished.get()) return
+        val pending = synchronized(lock) {
+            if (finished.get() || cancelled) return
             contentBuf.setLength(0)
             dirty = true
             maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
         }
-        if (snapToEmit != null) {
-            _emitCount.incrementAndGet()
-            onFlush(snapToEmit)
+        if (pending != null) {
+            emitSerialized(pending.first, pending.second)
         }
     }
 
@@ -111,8 +114,8 @@ class StreamingTokenCoalescer(
         forceImmediate: Boolean = false,
     ) {
         if (reasoningDelta.isEmpty() && contentDelta.isEmpty() && !forceImmediate) return
-        val snapToEmit = synchronized(lock) {
-            if (finished.get()) return
+        val pending = synchronized(lock) {
+            if (finished.get() || cancelled) return
             if (reasoningDelta.isNotEmpty()) {
                 reasoningBuf.append(reasoningDelta)
                 dirty = true
@@ -123,9 +126,8 @@ class StreamingTokenCoalescer(
             }
             maybeBuildFlushSnapshotLocked(forceImmediate = forceImmediate, isFinal = false)
         }
-        if (snapToEmit != null) {
-            _emitCount.incrementAndGet()
-            onFlush(snapToEmit)
+        if (pending != null) {
+            emitSerialized(pending.first, pending.second)
         }
     }
 
@@ -134,15 +136,14 @@ class StreamingTokenCoalescer(
      * buffers are unchanged, e.g., when tool calls or loop-break metadata updated).
      */
     fun flushNow(emitIfClean: Boolean = false) {
-        val snapToEmit = synchronized(lock) {
-            if (finished.get()) return
+        val pending = synchronized(lock) {
+            if (finished.get() || cancelled) return
             if (!dirty && !emitIfClean) return
             pendingTimerJob?.cancel()
             pendingTimerJob = null
-            buildSnapshotAndResetLocked(nowMs = clockMs(), isFinal = false)
+            buildSequencedSnapshotLocked(nowMs = clockMs(), isFinal = false)
         }
-        _emitCount.incrementAndGet()
-        onFlush(snapToEmit)
+        emitSerialized(pending.first, pending.second)
     }
 
     /**
@@ -150,32 +151,46 @@ class StreamingTokenCoalescer(
      * accumulated text once so no characters are ever lost.
      */
     fun finish(emitIfClean: Boolean = true) {
-        val snapToEmit = synchronized(lock) {
-            if (!finished.compareAndSet(false, true)) return
+        val pending = synchronized(lock) {
+            if (cancelled || !finished.compareAndSet(false, true)) return
             pendingTimerJob?.cancel()
             pendingTimerJob = null
             if (!dirty && !emitIfClean) return
-            buildSnapshotAndResetLocked(nowMs = clockMs(), isFinal = true)
+            buildSequencedSnapshotLocked(nowMs = clockMs(), isFinal = true)
         }
-        _emitCount.incrementAndGet()
-        onFlush(snapToEmit)
+        emitSerialized(pending.first, pending.second)
     }
 
     /**
      * Cancels any pending trailing flush without emitting further UI updates (e.g., turn superseded).
      */
     fun cancel() {
-        synchronized(lock) {
+        val timerToCancel = synchronized(lock) {
+            cancelled = true
             finished.set(true)
-            pendingTimerJob?.cancel()
+            val prev = pendingTimerJob
             pendingTimerJob = null
+            prev
+        }
+        timerToCancel?.cancel()
+        synchronized(emitLock) {
+            cancelled = true
+        }
+    }
+
+    private fun emitSerialized(seq: Long, snap: Snapshot) {
+        synchronized(emitLock) {
+            if (cancelled || seq <= lastDeliveredSeq) return
+            lastDeliveredSeq = seq
+            _emitCount.incrementAndGet()
+            onFlush(snap)
         }
     }
 
     private fun maybeBuildFlushSnapshotLocked(
         forceImmediate: Boolean,
         isFinal: Boolean,
-    ): Snapshot? {
+    ): Pair<Long, Snapshot>? {
         if (!dirty && !forceImmediate) return null
         val now = clockMs()
         val isFirstToken = !hasEmittedFirst && (reasoningBuf.isNotEmpty() || contentBuf.isNotEmpty())
@@ -183,7 +198,7 @@ class StreamingTokenCoalescer(
         if (forceImmediate || isFirstToken || intervalMs <= 0L || elapsed >= intervalMs) {
             pendingTimerJob?.cancel()
             pendingTimerJob = null
-            return buildSnapshotAndResetLocked(nowMs = now, isFinal = isFinal)
+            return buildSequencedSnapshotLocked(nowMs = now, isFinal = isFinal)
         }
         // Inside coalescing window: schedule ONE trailing timer so buffered tokens are never stranded
         if (pendingTimerJob == null || pendingTimerJob?.isActive != true) {
@@ -195,26 +210,26 @@ class StreamingTokenCoalescer(
                     if (pendingTimerJob === thisJob) {
                         pendingTimerJob = null
                     }
-                    if (finished.get() || !dirty) {
+                    if (finished.get() || cancelled || !dirty) {
                         null
                     } else {
-                        buildSnapshotAndResetLocked(nowMs = clockMs(), isFinal = false)
+                        buildSequencedSnapshotLocked(nowMs = clockMs(), isFinal = false)
                     }
                 }
                 if (trailing != null) {
-                    _emitCount.incrementAndGet()
-                    onFlush(trailing)
+                    emitSerialized(trailing.first, trailing.second)
                 }
             }
         }
         return null
     }
 
-    private fun buildSnapshotAndResetLocked(nowMs: Long, isFinal: Boolean): Snapshot {
+    private fun buildSequencedSnapshotLocked(nowMs: Long, isFinal: Boolean): Pair<Long, Snapshot> {
         dirty = false
         hasEmittedFirst = true
         lastFlushMs = nowMs
-        return Snapshot(
+        val seq = ++nextEmitSeq
+        return seq to Snapshot(
             reasoning = reasoningBuf.toString(),
             content = contentBuf.toString(),
             isFinal = isFinal,
@@ -236,10 +251,28 @@ class StreamingContextTokenTracker(
     private val basePriorTokens: Int,
     private val includePerMessageOverhead: Boolean,
 ) {
+    @Volatile
+    private var reportedUsageTotal: Int = -1
+
+    /**
+     * Records authoritative server-reported `usage` (`prompt_tokens + completion_tokens`) so live
+     * context metering and the 85% compaction warning reflect attached documents, vision/video
+     * tokens, and tool schemas instead of being overwritten by character-based estimates.
+     */
+    fun recordServerUsage(promptTokens: Int, completionTokens: Int): Int {
+        val total = (promptTokens.coerceAtLeast(0) + completionTokens.coerceAtLeast(0))
+        if (total > 0) {
+            reportedUsageTotal = total
+        }
+        return total
+    }
+
     fun estimateTotal(
         streamingContent: CharSequence,
         streamingReasoning: CharSequence,
     ): Int {
+        val reported = reportedUsageTotal
+        if (reported > 0) return reported
         val activeTokens = ContextMeter.estimateTokens(streamingContent) +
             ContextMeter.estimateTokens(streamingReasoning) +
             if (includePerMessageOverhead) 4 else 0

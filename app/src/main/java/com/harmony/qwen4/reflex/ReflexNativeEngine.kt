@@ -124,6 +124,8 @@ class ReflexNativeEngine(
     private val backend: ReflexBackend = NativeReflexBackend,
 ) {
     private val lock = Any()
+
+    @Volatile
     private var handle: Long = 0L
     private var loadedModelPath: String = ""
 
@@ -174,12 +176,12 @@ class ReflexNativeEngine(
         return cap
     }
 
-    fun applyTpsCap(maxTps: Float): Boolean = synchronized(lock) {
+    fun applyTpsCap(maxTps: Float): Boolean {
         val safeCap = if (maxTps.isNaN() || maxTps.isInfinite() || maxTps < 0f) 0f else maxTps
         currentTpsCap = safeCap
         val h = handle
-        if (h == 0L) return@synchronized false
-        runCatching { backend.setTpsCap(h, safeCap) == 0 }.getOrDefault(false)
+        if (h == 0L) return false
+        return runCatching { backend.setTpsCap(h, safeCap) == 0 }.getOrDefault(false)
     }
 
     fun createSlot(): Int = synchronized(lock) {
@@ -207,12 +209,12 @@ class ReflexNativeEngine(
     }
 
     fun cancel() {
-        val h = synchronized(lock) { handle }
+        val h = handle
         if (h != 0L) runCatching { backend.cancel(h) }
     }
 
     fun clearCancel() {
-        val h = synchronized(lock) { handle }
+        val h = handle
         if (h != 0L) runCatching { backend.clearCancel(h) }
     }
 
@@ -268,8 +270,15 @@ class ReflexNativeEngine(
         runCatching { backend.getStatsJson(h) }.getOrDefault("{}")
     }
 
-    fun close() = synchronized(lock) {
-        closeLocked()
+    fun close() {
+        // Cooperatively abort any active generate() call BEFORE waiting on lock
+        val activeHandle = handle
+        if (activeHandle != 0L) {
+            runCatching { backend.cancel(activeHandle) }
+        }
+        synchronized(lock) {
+            closeLocked()
+        }
     }
 
     private fun closeLocked() {

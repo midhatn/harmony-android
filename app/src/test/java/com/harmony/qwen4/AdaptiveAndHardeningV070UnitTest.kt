@@ -197,7 +197,7 @@ class AdaptiveAndHardeningV070UnitTest {
     @Test
     fun baselineAndStartupProfilesExistWithValidHrfRules() {
         val baseline = resolveAppFile("src/main/baseline-prof.txt")
-        val startup = resolveAppFile("src/main/startup-prof.txt")
+        val startup = resolveAppFile("src/main/baselineProfiles/startup-prof.txt")
         assertTrue(baseline.isFile)
         assertTrue(startup.isFile)
 

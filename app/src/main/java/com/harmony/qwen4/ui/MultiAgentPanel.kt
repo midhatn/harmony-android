@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +60,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -344,8 +347,11 @@ private fun CuaTeachGuideBanner(
             )
             if (step.normBoxSummary.isNotBlank()) {
                 Text(
-                    text = "${step.targetLabel} · ${step.normBoxSummary}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    text = "${step.targetLabel} · ${isolateLtr(step.normBoxSummary)}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        textDirection = TextDirection.Ltr,
+                    ),
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -526,8 +532,11 @@ private fun MultiAgentTaskCardItem(
                             }
                         }
                         Text(
-                            text = elapsedText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            text = isolateLtr(elapsedText),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = TextDirection.Ltr,
+                            ),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.CenterVertically),
                         )
@@ -593,7 +602,7 @@ private fun MultiAgentTaskCardItem(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "${strings.reconcileWarningPrefix} (${card.task.uncertainCallId})",
+                            text = "${strings.reconcileWarningPrefix} (${isolateLtr(card.task.uncertainCallId.orEmpty())})",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
@@ -634,7 +643,10 @@ private fun MultiAgentTaskCardItem(
                     Text(
                         text = "#${step.seq} [${step.status.wire}] ${step.label}" +
                             if (step.detail.isNotBlank()) " — ${step.detail}" else "",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            textDirection = TextDirection.Ltr,
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -667,6 +679,12 @@ fun AgentWebActionApprovalDialog(
     AlertDialog(
         onDismissRequest = { onResolve(false) },
         icon = {
+            // Tapjacking / clickjacking defense (#163): ignore obscured touches on approval dialog window.
+            val dialogView = LocalView.current
+            SideEffect {
+                dialogView.filterTouchesWhenObscured = true
+                (dialogView.parent as? DialogWindowProvider)?.window?.decorView?.filterTouchesWhenObscured = true
+            }
             Icon(
                 imageVector = Icons.Default.Security,
                 contentDescription = null,

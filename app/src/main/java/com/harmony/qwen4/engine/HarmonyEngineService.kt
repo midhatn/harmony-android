@@ -47,7 +47,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +59,7 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Isolated `android:process=":engine"` Foreground Service (`specialUse`) hosting
@@ -85,6 +88,12 @@ class HarmonyEngineService : Service() {
 
     @Volatile
     private var imageHandoffInProgress: Boolean = false
+
+    @Volatile
+    private var pendingLocalApiRebindAfterHandoff: Boolean = false
+
+    private val stopping = AtomicBoolean(false)
+    private val nativeStopDispatched = AtomicBoolean(false)
 
     @Volatile
     private var activeImageServiceMessenger: Messenger? = null
@@ -223,6 +232,9 @@ class HarmonyEngineService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
+                stopping.set(false)
+                nativeStopDispatched.set(false)
+                pendingLocalApiRebindAfterHandoff = false
                 val cfg = StartConfig.fromIntent(intent, this)
                 lastStartConfig = cfg
                 activePort = cfg.port
@@ -294,13 +306,21 @@ class HarmonyEngineService : Service() {
             lastStartConfig = updatedStart
         }
 
-        val running = HarmonyNative.safeIsRunning() || attachedExternal
+        val startInFlight = startJob?.isActive == true
+        val nativeRunning = HarmonyNative.safeIsRunning()
+        val running = nativeRunning || attachedExternal
         syncPowerLocks(
             busy = if (running) HarmonyNative.safeIsBusy() else false,
             lanMode = newBindHost != "127.0.0.1",
             engineRunning = running,
         )
-        if (!changed || !HarmonyNative.safeIsRunning() || attachedExternal || imageHandoffInProgress || updatedStart == null) {
+        if (imageHandoffInProgress) {
+            if (changed) {
+                pendingLocalApiRebindAfterHandoff = true
+            }
+            return
+        }
+        if (!changed || (!nativeRunning && !startInFlight) || attachedExternal || updatedStart == null) {
             val lanWarn = LocalApiServerConfig.formatLanNotificationWarning(
                 bindHost = newBindHost,
                 lanIpv4 = ApiHubConfig.discoverLocalLanIpv4(),
@@ -316,9 +336,11 @@ class HarmonyEngineService : Service() {
         }
 
         val prevStartJob = startJob
+        prevStartJob?.cancel()
         monitorJob?.cancel()
         startJob = scope.launch {
             prevStartJob?.cancelAndJoin()
+            currentCoroutineContext().ensureActive()
             recordProcessBreadcrumb("phase=RECONFIG_API;host=$newBindHost;port=$newPort")
             updateNotificationIfChanged(
                 title = "$activeModelLabel • Reconfiguring API…",
@@ -326,6 +348,7 @@ class HarmonyEngineService : Service() {
             )
             broadcastState(running = false, loadStage = "Rebinding local API ($newBindHost:$newPort)…")
             HarmonyNative.safeStopServer()
+            currentCoroutineContext().ensureActive()
             runEngineStartup(updatedStart)
         }
     }
@@ -358,6 +381,8 @@ class HarmonyEngineService : Service() {
     }
 
     private suspend fun runEngineStartup(cfg: StartConfig) {
+        currentCoroutineContext().ensureActive()
+        if (stopping.get()) return
         // 1. Validate LAN security invariant
         val bindErr = HarmonyPreferences.validateBindConfig(cfg.bindHost, cfg.apiKey)
         if (bindErr != null) {
@@ -367,6 +392,7 @@ class HarmonyEngineService : Service() {
 
         // 2. 400 ms health probe: attach cleanly if Termux / adb shell server is already live
         val externalHealth = probeLoopbackHealth(cfg.port)
+        currentCoroutineContext().ensureActive()
         if (externalHealth != null && !HarmonyNative.safeIsRunning()) {
             attachedExternal = true
             activeModelLabel = externalHealth.modelProfile.ifBlank { "External Daemon" }
@@ -382,9 +408,11 @@ class HarmonyEngineService : Service() {
         }
 
         // 3. Stage 1/4: Extract matching Hexagon DSP skeleton atomically (0644)
+        currentCoroutineContext().ensureActive()
         recordProcessBreadcrumb("phase=EXTRACT_SKEL")
         broadcastState(running = false, loadStage = "1/4 Extracting Hexagon NPU…")
         val skel = DspSkelExtractor.extractIfNeeded(this@HarmonyEngineService)
+        currentCoroutineContext().ensureActive()
 
         // 4. Verify required model & tokenizer files exist
         val modelFile = File(cfg.modelPath)
@@ -461,6 +489,8 @@ class HarmonyEngineService : Service() {
             }
         }
         // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
+        currentCoroutineContext().ensureActive()
+        if (stopping.get()) return
         applyV11Environment(effectiveCfg, memInfo.memTotalMb)
         val rc = HarmonyNative.safeStartServer(
             modelPath = modelFile.absolutePath,
@@ -478,17 +508,33 @@ class HarmonyEngineService : Service() {
             moeTier2Mode = cfg.moeTier2Mode,
         )
 
+        if (!currentCoroutineContext().isActive || stopping.get()) {
+            if (rc == 0 || HarmonyNative.safeIsRunning()) {
+                HarmonyNative.safeStopServer()
+            }
+            currentCoroutineContext().ensureActive()
+            return
+        }
+
         if (rc != 0) {
             val nativeErr = HarmonyNative.nativeLoadError
-            val msg = if (!nativeErr.isNullOrBlank()) {
-                "Native engine unavailable ($nativeErr)"
-            } else {
-                "Engine failed to start (rc=$rc)"
-            }
+            val telemetryErr = runCatching {
+                EngineTelemetry.fromJson(
+                    HarmonyNative.safeGetTelemetryJson(),
+                    fallbackPort = cfg.port,
+                    fallbackHost = cfg.bindHost,
+                ).errorMsg.trim()
+            }.getOrDefault("")
+            val msg = formatStartupFailureMessage(
+                rc = rc,
+                nativeLoadError = nativeErr,
+                telemetryErrorMsg = telemetryErr,
+            )
             failAndStop("Harmony Engine Error", msg)
             return
         }
 
+        currentCoroutineContext().ensureActive()
         recordProcessBreadcrumb("phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null) {
@@ -788,37 +834,54 @@ class HarmonyEngineService : Service() {
         val workerProcessSuffix = intent.getStringExtra(EXTRA_EPHEMERAL_PROCESS_SUFFIX)
             ?.takeIf { it.isNotBlank() } ?: HardwareLeaseScheduler.IMAGE_WORKER_SUFFIX
 
+        // Android 12-16 ForegroundServiceDidNotStartInTimeException safety: ALWAYS call enterForeground()
+        // before any early-return guard when started via ContextCompat.startForegroundService()!
+        if (!imageHandoffInProgress && !HarmonyNative.safeIsRunning() && !attachedExternal) {
+            enterForeground(
+                title = "Harmony Image Engine",
+                text = "Preparing image engine…",
+            )
+        }
+
         if (imageHandoffInProgress) {
             broadcastImageResult(jobId, success = false, outPngPath = "", errorMsg = "Another hardware-lease stage is already active")
             return
         }
 
+        val isImageWorker = workerProcessSuffix == HardwareLeaseScheduler.IMAGE_WORKER_SUFFIX
         // Gate 2 Path-A-strict 8 GB unlock: guard `< 8 GB` cleanly BEFORE suspending `:engine`,
-        // and on `8 GB..10 GB` automatically enforce `ditCacheMb = -1` + Adreno OpenCL `WanVAE`!
+        // scope Path-A clamping strictly to `:image` workers, and respect NATIVE_SUPPORTS_PATH_A_STRICT_ENV!
         val initialMemSnap = MemoryGuard.readLiveMemorySnapshot(this)
         val imgCapability = DeviceMemoryTierPolicy.evaluateImageGenerationCapability(initialMemSnap)
         val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(initialMemSnap)
-        if (!imgCapability.supported && workerProcessSuffix == HardwareLeaseScheduler.IMAGE_WORKER_SUFFIX) {
+        if (!imgCapability.supported && isImageWorker) {
             broadcastImageResult(
                 jobId = jobId,
                 success = false,
                 outPngPath = "",
                 errorMsg = imgCapability.messageEn,
             )
+            if (!HarmonyNative.safeIsRunning() && !attachedExternal) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
             return
         }
-        val effectiveDitCacheMb = if (imgProfile.ditCacheMb < 0) {
+        val effectiveDitCacheMb = if (isImageWorker && imgProfile.ditCacheMb < 0) {
             ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
         } else {
             requestedDitCacheMb
         }
-        val effectiveEnableGpuVae = if (effectiveDitCacheMb < 0) true else requestedEnableGpuVae
-        val effectiveRequiredMb = if (effectiveDitCacheMb < 0) {
-            minOf(requiredMb, imgProfile.requiredMemMb)
-        } else {
-            requiredMb
-        }
+        val effectiveEnableGpuVae = if (isImageWorker && effectiveDitCacheMb < 0) true else requestedEnableGpuVae
+        val effectiveRequiredMb = HarmonyImageService.resolveEffectiveImageRequiredMb(
+            requestedRequiredMb = requiredMb,
+            isImageWorker = isImageWorker,
+            ditCacheMb = effectiveDitCacheMb,
+            profileRequiredMemMb = imgProfile.requiredMemMb,
+        )
 
+        stopping.set(false)
+        nativeStopDispatched.set(false)
         enterForeground(
             title = "Harmony Image Engine",
             text = "Preparing image engine…",
@@ -1002,7 +1065,8 @@ class HarmonyEngineService : Service() {
                             }
                             remoteMessenger.send(req)
 
-                            val resBundle = withTimeoutOrNull(180_000L) { resultBundleDeferred.await() }
+                            val waitTimeoutMs = if (steps >= 8) 320_000L else 180_000L
+                            val resBundle = withTimeoutOrNull(waitTimeoutMs) { resultBundleDeferred.await() }
                             if (resBundle != null) {
                                 resultSuccess = resBundle.getBoolean(HarmonyImageService.KEY_SUCCESS, false)
                                 resultCancelled = resBundle.getBoolean(HarmonyImageService.KEY_CANCELLED, false)
@@ -1077,7 +1141,11 @@ class HarmonyEngineService : Service() {
                         }
 
                         // Step 6: Deterministically resume `:engine` with 250 ms x 3 VTCM-busy linear backoff
-                        if (hadLiveEngine) {
+                        // (skip resurrection if stopEngineAndSelf/onDestroy fired, and cold-rebind if local API
+                        // settings changed mid-handoff so pre-suspend 0.0.0.0 / revoked keys never resume!)
+                        val needsRebindAfterHandoff = pendingLocalApiRebindAfterHandoff
+                        pendingLocalApiRebindAfterHandoff = false
+                        if (hadLiveEngine && !stopping.get() && scope.isActive) {
                             lease.transitionTo(HardwareLeaseState.RESUMING)
                             recordProcessBreadcrumb("phase=RESUMING_ENGINE")
                             broadcastImageProgress(jobId, ImageHandoffPhase.RESUMING_ENGINE.wire, steps, steps)
@@ -1086,9 +1154,15 @@ class HarmonyEngineService : Service() {
                                 text = "Restoring conversation state…",
                                 progress = AgentNotificationProgress(currentStep = 0, totalSteps = 0, stageLabel = "Resuming", indeterminate = true),
                             )
-                            if (usedNativeSuspend) {
+                            if (needsRebindAfterHandoff) {
+                                if (usedNativeSuspend) {
+                                    runCatching { HarmonyNative.safeStopServer() }
+                                }
+                                lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                            } else if (usedNativeSuspend) {
                                 var resumed = false
                                 for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
+                                    if (stopping.get() || !scope.isActive) break
                                     val rRc = HarmonyNative.safeResumeEngine(suspendStatePath)
                                     if (rRc >= 0) {
                                         resumed = true
@@ -1096,12 +1170,14 @@ class HarmonyEngineService : Service() {
                                     }
                                     delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
                                 }
-                                if (!resumed && scope.isActive) {
+                                if (!resumed && !stopping.get() && scope.isActive) {
                                     lastStartConfig?.let { cfg -> launchEngine(cfg) }
                                 }
-                            } else if (scope.isActive) {
+                            } else if (!stopping.get() && scope.isActive) {
                                 lastStartConfig?.let { cfg -> launchEngine(cfg) }
                             }
+                        } else if (hadLiveEngine && stopping.get() && usedNativeSuspend) {
+                            dispatchNativeStopAsync()
                         }
                     } finally {
                         if (stateFile != null && stateFile.exists()) {
@@ -1192,14 +1268,27 @@ class HarmonyEngineService : Service() {
         sendBroadcast(b)
     }
 
+    private fun dispatchNativeStopAsync() {
+        if (!nativeStopDispatched.compareAndSet(false, true)) return
+        Thread(
+            { runCatching { HarmonyNative.safeStopServer() } },
+            "harmony-eng-stop",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun stopEngineAndSelf() {
+        stopping.set(true)
+        pendingLocalApiRebindAfterHandoff = false
         apiHubKeepAwake = false
         monitorJob?.cancel()
         startJob?.cancel()
         releaseWakeLock()
         releaseWifiLock()
         if (!attachedExternal) {
-            HarmonyNative.safeStopServer()
+            dispatchNativeStopAsync()
         }
         attachedExternal = false
         recordProcessBreadcrumb("phase=STOPPED")
@@ -1210,6 +1299,8 @@ class HarmonyEngineService : Service() {
     }
 
     override fun onDestroy() {
+        stopping.set(true)
+        pendingLocalApiRebindAfterHandoff = false
         apiHubKeepAwake = false
         monitorJob?.cancel()
         startJob?.cancel()
@@ -1218,7 +1309,7 @@ class HarmonyEngineService : Service() {
         releaseWifiLock()
         unregisterThermalListener()
         if (!attachedExternal) {
-            HarmonyNative.safeStopServer()
+            dispatchNativeStopAsync()
         }
         scope.cancel()
         super.onDestroy()
@@ -1598,6 +1689,7 @@ class HarmonyEngineService : Service() {
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
         const val ENV_DENSE_OVERLAY = "HARMONY_DENSE_OVERLAY"
+        const val ENV_LM_HEAD_W2 = "Q4_LM_HEAD_W2"
         const val ENV_LM_HEAD_W2_PATH = "Q4_LM_HEAD_W2_PATH"
         const val ENV_GPU_PASS_B = "Q4_GPU_PASS_B"
         const val ENV_PREFIX_CACHE_RAM_SLOTS = "HARMONY_PREFIX_CACHE_RAM_SLOTS"
@@ -1661,6 +1753,7 @@ class HarmonyEngineService : Service() {
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
+                ENV_LM_HEAD_W2 to if (validLmHeadW2 == null) "0" else null,
                 ENV_LM_HEAD_W2_PATH to validLmHeadW2,
                 ENV_GPU_PASS_B to gpuPassBVal,
                 ENV_PREFIX_CACHE_RAM_SLOTS to ramSlotsVal,
@@ -1675,6 +1768,27 @@ class HarmonyEngineService : Service() {
                 ENV_V8_NOISE_GATE to if (cfg.v8NoiseGateEnabled) "1" else "0",
                 ENV_NOTES_DB to cleanNotesDbPath,
             )
+        }
+
+        /**
+         * Formats actionable startup failure diagnostics combining native library load error and
+         * native `EngineTelemetry.errorMsg` when `safeStartServer()` returns `rc != 0`.
+         */
+        fun formatStartupFailureMessage(
+            rc: Int,
+            nativeLoadError: String?,
+            telemetryErrorMsg: String?,
+        ): String {
+            val cleanLoad = nativeLoadError?.trim().orEmpty()
+            if (cleanLoad.isNotEmpty()) {
+                return "Native engine unavailable ($cleanLoad)"
+            }
+            val cleanTel = telemetryErrorMsg?.trim().orEmpty()
+            return if (cleanTel.isNotEmpty()) {
+                "Engine failed to start (rc=$rc): $cleanTel"
+            } else {
+                "Engine failed to start (rc=$rc)"
+            }
         }
 
         /**

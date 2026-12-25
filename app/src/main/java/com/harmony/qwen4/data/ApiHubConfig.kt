@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.harmony.qwen4.engine.EngineTelemetry
 import org.json.JSONArray
 import org.json.JSONObject
@@ -58,6 +62,55 @@ object ApiHubConfig {
     const val BEARER_TOKEN_PREFIX: String = "hrm_"
     const val EPHEMERAL_TOKEN_BYTES: Int = 16 // 128 bits -> 32 hex chars (+ 4-char prefix = 36 chars >= 24 min)
     const val MIN_BEARER_TOKEN_LENGTH: Int = HarmonyPreferences.MIN_LAN_KEY_LENGTH
+    const val PERMISSION_ACCESS_LOCAL_NETWORK: String = "android.permission.ACCESS_LOCAL_NETWORK"
+    const val ANDROID_17_API_LEVEL: Int = 37
+
+    /**
+     * Pure JVM-testable Android 17 (`API 37+`) Local Network permission check policy:
+     * - On API 31–36: always permitted (no `ACCESS_LOCAL_NETWORK` runtime permission exists).
+     * - On API 37+: requires `ACCESS_LOCAL_NETWORK` grant whenever the app targets API 37+
+     *   or explicitly declares `ACCESS_LOCAL_NETWORK` in its manifest, preserving compatibility
+     *   for `targetSdk = 36` Play builds (`PLAY_PERMS = 11`).
+     */
+    fun isLocalNetworkAccessPermitted(
+        sdkInt: Int,
+        appTargetSdk: Int,
+        declaresLocalNetworkPermission: Boolean,
+        permissionGranted: Boolean,
+    ): Boolean {
+        if (sdkInt < ANDROID_17_API_LEVEL) return true
+        val requiresGrant = appTargetSdk >= ANDROID_17_API_LEVEL || declaresLocalNetworkPermission
+        return if (requiresGrant) permissionGranted else true
+    }
+
+    /**
+     * Runtime Android 17 (`API 37+`) `ACCESS_LOCAL_NETWORK` guard before binding LAN sockets
+     * or starting mDNS LAN discovery.
+     */
+    fun hasLocalNetworkPermission(
+        context: Context,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): Boolean {
+        if (sdkInt < ANDROID_17_API_LEVEL) return true
+        val targetSdk = runCatching { context.applicationInfo.targetSdkVersion }.getOrDefault(36)
+        val declaresPerm = runCatching {
+            val info = context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_PERMISSIONS,
+            )
+            info.requestedPermissions?.any { it == PERMISSION_ACCESS_LOCAL_NETWORK } == true
+        }.getOrDefault(false)
+        val granted = runCatching {
+            ContextCompat.checkSelfPermission(context, PERMISSION_ACCESS_LOCAL_NETWORK) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        return isLocalNetworkAccessPermitted(
+            sdkInt = sdkInt,
+            appTargetSdk = targetSdk,
+            declaresLocalNetworkPermission = declaresPerm,
+            permissionGranted = granted,
+        )
+    }
 
     /**
      * Generates a cryptographically strong 128-bit ephemeral Bearer token (`hrm_<32 hex chars>`).

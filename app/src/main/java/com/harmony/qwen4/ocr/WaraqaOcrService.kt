@@ -462,6 +462,23 @@ class WaraqaOcrSessionManager(
         }
     }
 
+    /**
+     * Releases an active Hybrid Hexagon HMX OCR session so Hexagon VTCM is completely free before
+     * launching Qwen4 chat or `:image` batches on single-VTCM Snapdragon devices (SM8750/SM8850),
+     * while preserving CPU-only OCR sessions untouched.
+     */
+    fun releaseHmxIfActive(): Boolean = synchronized(lock) {
+        if (nativeHandle != 0L && !loadedDspLibDir.isNullOrBlank()) {
+            runCatching { backend.destroy(nativeHandle) }
+            nativeHandle = 0L
+            loadedModelPath = ""
+            loadedDspLibDir = null
+            true
+        } else {
+            false
+        }
+    }
+
     fun close() {
         synchronized(lock) {
             if (nativeHandle != 0L) {
@@ -1122,6 +1139,8 @@ object WaraqaOcrService {
     fun onTrimMemory(level: Int) {
         session.onTrimMemory(level)
     }
+
+    fun releaseHmxIfActive(): Boolean = session.releaseHmxIfActive()
 
     fun close() {
         session.close()
