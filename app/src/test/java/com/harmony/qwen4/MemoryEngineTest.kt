@@ -76,7 +76,8 @@ class MemoryEngineTest {
         assertTrue(grams.contains("ياض"))
         val indexDoc = ArabicTextNormalizer.buildIndexDocument("بالرياض")
         assertTrue(indexDoc.contains("رياض"))
-        assertTrue(indexDoc.contains("g_ريا"))
+        assertTrue(indexDoc.contains("grxريا"))
+        assertFalse("Underscore trigram prefix must not be emitted (breaks SQLite FTS4 unicode61)", indexDoc.contains("g_ريا"))
 
         val ftsQ = ArabicTextNormalizer.buildFtsOrQuery("What about الرياض?! \"OR\" (SQL)")
         assertTrue(ftsQ.contains("رياض*"))

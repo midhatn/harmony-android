@@ -32,6 +32,7 @@ object OfficeDocumentExtractor {
     const val MAX_ENTRIES: Int = 500
     const val MAX_XLSX_ROWS_PER_SHEET: Int = 500
     const val RATIO_CHECK_MIN_BYTES: Long = 64L * 1024L
+    const val MAX_XML_DEPTH: Int = 256
     private const val ZIP_PREFETCH_BUFFER_BYTES: Long = 512L
 
     enum class Format(val label: String) {
@@ -53,7 +54,11 @@ object OfficeDocumentExtractor {
     class UnsafeArchiveException(message: String) : SecurityException(message)
 
     private val DOCTYPE_OR_ENTITY_RE = Regex("(?i)<!\\s*(?:DOCTYPE|ENTITY)\\b")
+    private val DOCX_HEADER_RE = Regex("^word/header(\\d*)\\.xml$", RegexOption.IGNORE_CASE)
+    private val DOCX_FOOTER_RE = Regex("^word/footer(\\d*)\\.xml$", RegexOption.IGNORE_CASE)
     private val SLIDE_NUM_RE = Regex("ppt/slides/slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    private val SLIDE_RELS_RE = Regex("ppt/slides/_rels/slide(\\d+)\\.xml\\.rels$", RegexOption.IGNORE_CASE)
+    private val NOTES_SLIDE_RE = Regex("ppt/notesslides/notesslide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
     private val SHEET_NUM_RE = Regex("xl/worksheets/sheet(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
     private val CELL_COL_RE = Regex("^([A-Z]+)(\\d+)$")
 
@@ -104,12 +109,20 @@ object OfficeDocumentExtractor {
     private fun shouldRetainEntry(format: Format, path: String): Boolean {
         val lower = path.lowercase(Locale.ROOT)
         return when (format) {
-            Format.DOCX -> lower == "word/document.xml"
+            Format.DOCX -> lower == "word/document.xml" ||
+                lower == "word/footnotes.xml" ||
+                lower == "word/endnotes.xml" ||
+                DOCX_HEADER_RE.matches(lower) ||
+                DOCX_FOOTER_RE.matches(lower)
             Format.XLSX -> lower == "xl/sharedstrings.xml" ||
                 lower == "xl/workbook.xml" ||
                 lower == "xl/_rels/workbook.xml.rels" ||
                 SHEET_NUM_RE.containsMatchIn(lower)
-            Format.PPTX -> SLIDE_NUM_RE.containsMatchIn(lower)
+            Format.PPTX -> lower == "ppt/presentation.xml" ||
+                lower == "ppt/_rels/presentation.xml.rels" ||
+                SLIDE_NUM_RE.containsMatchIn(lower) ||
+                SLIDE_RELS_RE.containsMatchIn(lower) ||
+                NOTES_SLIDE_RE.containsMatchIn(lower)
             Format.ODT -> lower == "content.xml"
             Format.EPUB -> lower == "meta-inf/container.xml" ||
                 lower.endsWith(".opf") ||
@@ -228,37 +241,98 @@ object OfficeDocumentExtractor {
         return kept
     }
 
-    internal fun detectXmlCharset(xmlBytes: ByteArray): java.nio.charset.Charset {
+    private enum class DetectedXmlEncoding { UTF8, UTF16_LE, UTF16_BE, UTF32_LE, UTF32_BE }
+
+    private fun detectXmlEncoding(xmlBytes: ByteArray): DetectedXmlEncoding {
+        fun isXmlLeadAscii(b: Int): Boolean =
+            b == '<'.code || b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
+
+        // Check 4-byte UTF-32 BOMs & BOM-less patterns FIRST (FF FE 00 00 shares prefix with UTF-16LE BOM!)
+        if (xmlBytes.size >= 4) {
+            val b0 = xmlBytes[0].toInt() and 0xFF
+            val b1 = xmlBytes[1].toInt() and 0xFF
+            val b2 = xmlBytes[2].toInt() and 0xFF
+            val b3 = xmlBytes[3].toInt() and 0xFF
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) return DetectedXmlEncoding.UTF32_BE
+            if (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00) return DetectedXmlEncoding.UTF32_LE
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0x00 && isXmlLeadAscii(b3)) return DetectedXmlEncoding.UTF32_BE
+            if (isXmlLeadAscii(b0) && b1 == 0x00 && b2 == 0x00 && b3 == 0x00) return DetectedXmlEncoding.UTF32_LE
+        }
         if (xmlBytes.size >= 2) {
             val b0 = xmlBytes[0].toInt() and 0xFF
             val b1 = xmlBytes[1].toInt() and 0xFF
-            if (b0 == 0xFF && b1 == 0xFE) return Charsets.UTF_16LE
-            if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
+            if (b0 == 0xFF && b1 == 0xFE) return DetectedXmlEncoding.UTF16_LE
+            if (b0 == 0xFE && b1 == 0xFF) return DetectedXmlEncoding.UTF16_BE
         }
         if (xmlBytes.size >= 4) {
-            fun isXmlLeadAscii(b: Int): Boolean =
-                b == '<'.code || b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
             val b0 = xmlBytes[0].toInt() and 0xFF
             val b1 = xmlBytes[1].toInt() and 0xFF
             val b2 = xmlBytes[2].toInt() and 0xFF
             val b3 = xmlBytes[3].toInt() and 0xFF
             if (b0 == 0x00 && isXmlLeadAscii(b1) && b2 == 0x00 && (isXmlLeadAscii(b3) || b3 in 0x20..0x7E)) {
-                return Charsets.UTF_16BE
+                return DetectedXmlEncoding.UTF16_BE
             }
             if (isXmlLeadAscii(b0) && b1 == 0x00 && (isXmlLeadAscii(b2) || b2 in 0x20..0x7E) && b3 == 0x00) {
-                return Charsets.UTF_16LE
+                return DetectedXmlEncoding.UTF16_LE
             }
         }
-        return Charsets.UTF_8
+        return DetectedXmlEncoding.UTF8
     }
 
-    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String =
-        String(xmlBytes, detectXmlCharset(xmlBytes))
+    private fun decodeUtf32Portable(bytes: ByteArray, bigEndian: Boolean): String {
+        val sb = StringBuilder(bytes.size / 4)
+        var i = 0
+        if (bytes.size >= 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            if ((bigEndian && b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) ||
+                (!bigEndian && b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00)
+            ) {
+                i = 4
+            }
+        }
+        while (i + 3 < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val b1 = bytes[i + 1].toInt() and 0xFF
+            val b2 = bytes[i + 2].toInt() and 0xFF
+            val b3 = bytes[i + 3].toInt() and 0xFF
+            val cp = if (bigEndian) {
+                (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+            } else {
+                (b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0
+            }
+            if (cp in 0..0x10FFFF && cp !in 0xD800..0xDFFF) {
+                sb.appendCodePoint(cp)
+            } else {
+                sb.append('\uFFFD')
+            }
+            i += 4
+        }
+        return sb.toString()
+    }
+
+    internal fun detectXmlCharset(xmlBytes: ByteArray): java.nio.charset.Charset = when (detectXmlEncoding(xmlBytes)) {
+        DetectedXmlEncoding.UTF32_BE -> runCatching { java.nio.charset.Charset.forName("UTF-32BE") }.getOrDefault(Charsets.UTF_8)
+        DetectedXmlEncoding.UTF32_LE -> runCatching { java.nio.charset.Charset.forName("UTF-32LE") }.getOrDefault(Charsets.UTF_8)
+        DetectedXmlEncoding.UTF16_BE -> Charsets.UTF_16BE
+        DetectedXmlEncoding.UTF16_LE -> Charsets.UTF_16LE
+        DetectedXmlEncoding.UTF8 -> Charsets.UTF_8
+    }
+
+    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String = when (detectXmlEncoding(xmlBytes)) {
+        DetectedXmlEncoding.UTF32_BE -> decodeUtf32Portable(xmlBytes, bigEndian = true)
+        DetectedXmlEncoding.UTF32_LE -> decodeUtf32Portable(xmlBytes, bigEndian = false)
+        DetectedXmlEncoding.UTF16_BE -> String(xmlBytes, Charsets.UTF_16BE)
+        DetectedXmlEncoding.UTF16_LE -> String(xmlBytes, Charsets.UTF_16LE)
+        DetectedXmlEncoding.UTF8 -> String(xmlBytes, Charsets.UTF_8)
+    }
 
     /**
-     * Parses XML bytes strictly safely: detects UTF-8 & UTF-16 BOM/encodings before rejecting
-     * `<!DOCTYPE` / `<!ENTITY` upfront, attaches a `LexicalHandler.startDTD` blocker, and
-     * configures SAX with external entities, DTDs, and XInclude disabled.
+     * Parses XML bytes strictly safely: detects UTF-8, UTF-16, and UTF-32 BOM/encodings before
+     * rejecting `<!DOCTYPE` / `<!ENTITY` upfront, enforces [MAX_XML_DEPTH] nesting cap, attaches
+     * a `LexicalHandler.startDTD` blocker, and disables external XML entities, DTDs, and XInclude.
      */
     fun parseXmlSafe(xmlBytes: ByteArray, handler: DefaultHandler) {
         val rawStr = decodeXmlBytesForSecurityScan(xmlBytes)
@@ -293,15 +367,22 @@ object OfficeDocumentExtractor {
             )
         }
         val guarded = object : DefaultHandler() {
+            private var depth = 0
+
             override fun resolveEntity(publicId: String?, systemId: String?): InputSource {
                 throw UnsafeArchiveException("External XML entity resolution blocked")
             }
 
             override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                depth++
+                if (depth > MAX_XML_DEPTH) {
+                    throw UnsafeArchiveException("XML nesting depth exceeds maximum $MAX_XML_DEPTH levels")
+                }
                 handler.startElement(uri, localName, qName, attributes)
             }
 
             override fun endElement(uri: String?, localName: String?, qName: String?) {
+                depth = (depth - 1).coerceAtLeast(0)
                 handler.endElement(uri, localName, qName)
             }
 
@@ -329,6 +410,23 @@ object OfficeDocumentExtractor {
         return null
     }
 
+    private fun findRelIdAttr(attrs: Attributes?): String? {
+        if (attrs == null) return null
+        // Match OOXML relationships namespace (r:id) explicitly before falling back to local "id",
+        // since elements like <p:sldId id="256" r:id="rId2"/> carry BOTH id and r:id attributes!
+        for (i in 0 until attrs.length) {
+            val uri = attrs.getURI(i).orEmpty()
+            val qName = attrs.getQName(i).orEmpty()
+            val loc = localTag(attrs.getLocalName(i), qName)
+            if (loc.equals("id", ignoreCase = true) &&
+                (uri.contains("relationships", ignoreCase = true) || qName.equals("r:id", ignoreCase = true))
+            ) {
+                return attrs.getValue(i)
+            }
+        }
+        return findAttrByLocal(attrs, "id")
+    }
+
     private class TableParseFrame(
         val rows: MutableList<List<String>> = ArrayList(),
         var curRow: MutableList<String>? = null,
@@ -337,23 +435,36 @@ object OfficeDocumentExtractor {
 
     // ---- DOCX ----
 
-    private fun extractDocx(entries: Map<String, ByteArray>): ExtractionResult {
-        val docBytes = entries.entries.firstOrNull { it.key.equals("word/document.xml", ignoreCase = true) }?.value
-            ?: throw IOException("DOCX archive is missing word/document.xml")
-
+    private fun extractDocxXmlBlocks(
+        xmlBytes: ByteArray,
+        skipSeparatorNotes: Boolean = false,
+    ): List<String> {
         val blocks = ArrayList<String>()
         val tableStack = ArrayDeque<TableParseFrame>()
         var curPara: StringBuilder? = null
         var headingLevel = 0
         var isListItem = false
         var inTextRun = false
+        var skipDepth = 0
 
         parseXmlSafe(
-            docBytes,
+            xmlBytes,
             object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    val tag = localTag(localName, qName)
+                    if (skipDepth > 0) {
+                        skipDepth++
+                        return
+                    }
+                    if (skipSeparatorNotes && (tag == "footnote" || tag == "endnote")) {
+                        val noteType = findAttrByLocal(attributes, "type").orEmpty().lowercase(Locale.ROOT)
+                        if (noteType == "separator" || noteType == "continuationseparator" || noteType == "continuationnotice") {
+                            skipDepth = 1
+                            return
+                        }
+                    }
                     val activeTable = tableStack.lastOrNull()
-                    when (localTag(localName, qName)) {
+                    when (tag) {
                         "tbl" -> tableStack.addLast(TableParseFrame())
                         "tr" -> if (activeTable != null) activeTable.curRow = ArrayList()
                         "tc" -> if (activeTable != null) activeTable.curCell = StringBuilder()
@@ -375,12 +486,16 @@ object OfficeDocumentExtractor {
                 }
 
                 override fun characters(ch: CharArray?, start: Int, length: Int) {
-                    if (!inTextRun || ch == null || length <= 0) return
+                    if (skipDepth > 0 || !inTextRun || ch == null || length <= 0) return
                     val dst = tableStack.lastOrNull()?.curCell ?: curPara
                     dst?.append(ch, start, length)
                 }
 
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    if (skipDepth > 0) {
+                        skipDepth--
+                        return
+                    }
                     val activeTable = tableStack.lastOrNull()
                     when (localTag(localName, qName)) {
                         "t" -> inTextRun = false
@@ -438,12 +553,62 @@ object OfficeDocumentExtractor {
                 }
             },
         )
+        return blocks
+    }
 
-        val md = blocks.joinToString("\n\n").trim()
+    private fun extractDocx(entries: Map<String, ByteArray>): ExtractionResult {
+        val docBytes = entries.entries.firstOrNull { it.key.equals("word/document.xml", ignoreCase = true) }?.value
+            ?: throw IOException("DOCX archive is missing word/document.xml")
+
+        val allBlocks = ArrayList<String>()
+
+        // 1. Headers (sorted numerically, deduplicated)
+        val headerBlocks = entries.entries
+            .mapNotNull { (k, v) ->
+                val m = DOCX_HEADER_RE.matchEntire(k) ?: return@mapNotNull null
+                Pair(m.groupValues[1].toIntOrNull() ?: 0, v)
+            }
+            .sortedBy { it.first }
+            .flatMap { extractDocxXmlBlocks(it.second) }
+            .distinct()
+        if (headerBlocks.isNotEmpty()) {
+            allBlocks += "[Header]\n${headerBlocks.joinToString("\n")}"
+        }
+
+        // 2. Main document body
+        val bodyBlocks = extractDocxXmlBlocks(docBytes)
+        allBlocks += bodyBlocks
+
+        // 3. Footnotes & endnotes (skipping Word separator boilerplate)
+        val noteBlocks = ArrayList<String>()
+        entries.entries.firstOrNull { it.key.equals("word/footnotes.xml", ignoreCase = true) }?.value?.let { fnBytes ->
+            noteBlocks += extractDocxXmlBlocks(fnBytes, skipSeparatorNotes = true)
+        }
+        entries.entries.firstOrNull { it.key.equals("word/endnotes.xml", ignoreCase = true) }?.value?.let { enBytes ->
+            noteBlocks += extractDocxXmlBlocks(enBytes, skipSeparatorNotes = true)
+        }
+        if (noteBlocks.isNotEmpty()) {
+            allBlocks += "### Footnotes\n${noteBlocks.joinToString("\n")}"
+        }
+
+        // 4. Footers (sorted numerically, deduplicated)
+        val footerBlocks = entries.entries
+            .mapNotNull { (k, v) ->
+                val m = DOCX_FOOTER_RE.matchEntire(k) ?: return@mapNotNull null
+                Pair(m.groupValues[1].toIntOrNull() ?: 0, v)
+            }
+            .sortedBy { it.first }
+            .flatMap { extractDocxXmlBlocks(it.second) }
+            .distinct()
+        if (footerBlocks.isNotEmpty()) {
+            allBlocks += "[Footer]\n${footerBlocks.joinToString("\n")}"
+        }
+
+        val md = allBlocks.joinToString("\n\n").trim()
         return ExtractionResult(
             markdown = md,
             formatLabel = Format.DOCX.label,
-            sectionCount = blocks.size.coerceAtLeast(1),
+            sectionCount = allBlocks.size.coerceAtLeast(1),
             sectionUnit = "sections",
         )
     }
@@ -514,7 +679,7 @@ object OfficeDocumentExtractor {
                     override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
                         if (localTag(localName, qName) == "sheet") {
                             val name = findAttrByLocal(attributes, "name")?.trim().orEmpty()
-                            val rId = findAttrByLocal(attributes, "id")?.trim().orEmpty()
+                            val rId = findRelIdAttr(attributes)?.trim().orEmpty()
                             if (name.isNotEmpty()) {
                                 workbookSheetDefs += name to relTargets[rId]
                             }
@@ -566,7 +731,9 @@ object OfficeDocumentExtractor {
             var curCellType = ""
             var inVal = false
             var inInlineT = false
+            var inFormula = false
             val valBuf = StringBuilder()
+            val formulaBuf = StringBuilder()
 
             parseXmlSafe(
                 sheetBytes,
@@ -588,31 +755,46 @@ object OfficeDocumentExtractor {
                                     curColIdx = parseExcelColumnIndex(ref, curColIdx)
                                     curCellType = findAttrByLocal(attributes, "t").orEmpty()
                                     valBuf.setLength(0)
+                                    formulaBuf.setLength(0)
                                 }
                             }
                             "v" -> if (curRowCells != null) inVal = true
+                            "f" -> if (curRowCells != null) inFormula = true
                             "t" -> if (curRowCells != null && curCellType == "inlineStr") inInlineT = true
                         }
                     }
 
                     override fun characters(ch: CharArray?, start: Int, length: Int) {
-                        if ((inVal || inInlineT) && ch != null && length > 0) {
+                        if (ch == null || length <= 0) return
+                        if (inVal || inInlineT) {
                             valBuf.append(ch, start, length)
+                        } else if (inFormula) {
+                            formulaBuf.append(ch, start, length)
                         }
                     }
 
                     override fun endElement(uri: String?, localName: String?, qName: String?) {
                         when (localTag(localName, qName)) {
                             "v" -> inVal = false
+                            "f" -> inFormula = false
                             "t" -> inInlineT = false
                             "c" -> {
                                 val map = curRowCells ?: return
                                 val raw = valBuf.toString().trim()
-                                val decoded = when (curCellType) {
+                                val decodedVal = when (curCellType) {
                                     "s" -> raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) }.orEmpty()
                                     "b" -> if (raw == "1") "TRUE" else "FALSE"
                                     else -> raw
-                                }.replace(Regex("\\s+"), " ").trim().replace("|", "\\|")
+                                }
+                                val rawFormula = formulaBuf.toString().trim()
+                                val effective = if (decodedVal.isNotEmpty()) {
+                                    decodedVal
+                                } else if (rawFormula.isNotEmpty()) {
+                                    if (rawFormula.startsWith("=")) rawFormula else "=$rawFormula"
+                                } else {
+                                    ""
+                                }
+                                val decoded = effective.replace(Regex("\\s+"), " ").trim().replace("|", "\\|")
                                 if (decoded.isNotEmpty()) {
                                     if (curColIdx in 0..63) {
                                         map[curColIdx] = decoded
@@ -661,54 +843,229 @@ object OfficeDocumentExtractor {
 
     // ---- PPTX ----
 
-    private fun extractPptx(entries: Map<String, ByteArray>): ExtractionResult {
-        val slides = entries.entries
-            .mapNotNull { (k, v) ->
-                val m = SLIDE_NUM_RE.find(k) ?: return@mapNotNull null
-                val num = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
-                Pair(num, v)
-            }
-            .sortedBy { it.first }
+    private fun extractPptxNotesText(notesBytes: ByteArray): String {
+        val paras = ArrayList<String>()
+        var curPara: StringBuilder? = null
+        var inAT = false
+        var inSlideNumField = false
 
-        if (slides.isEmpty()) {
-            throw IOException("PPTX archive contains no slides")
-        }
+        parseXmlSafe(
+            notesBytes,
+            object : DefaultHandler() {
+                override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    when (localTag(localName, qName)) {
+                        "fld" -> {
+                            val t = findAttrByLocal(attributes, "type").orEmpty().lowercase(Locale.ROOT)
+                            if (t == "slidenum") inSlideNumField = true
+                        }
+                        "p" -> curPara = StringBuilder()
+                        "t" -> if (!inSlideNumField) inAT = true
+                        "br" -> if (!inSlideNumField) curPara?.append('\n')
+                    }
+                }
 
-        val out = ArrayList<String>(slides.size)
-        for ((slideNum, slideBytes) in slides) {
-            val paras = ArrayList<String>()
-            var curPara: StringBuilder? = null
-            var inAT = false
+                override fun characters(ch: CharArray?, start: Int, length: Int) {
+                    if (inAT && !inSlideNumField && ch != null && length > 0) {
+                        curPara?.append(ch, start, length)
+                    }
+                }
 
-            parseXmlSafe(
-                slideBytes,
-                object : DefaultHandler() {
-                    override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
-                        when (localTag(localName, qName)) {
-                            "p" -> curPara = StringBuilder()
-                            "t" -> inAT = true
-                            "br" -> curPara?.append('\n')
+                override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    when (localTag(localName, qName)) {
+                        "fld" -> inSlideNumField = false
+                        "t" -> inAT = false
+                        "p" -> {
+                            val txt = curPara?.toString()?.trim().orEmpty()
+                            curPara = null
+                            if (txt.isNotEmpty()) paras += txt
                         }
                     }
+                }
+            },
+        )
+        return paras.joinToString("\n").trim()
+    }
 
-                    override fun characters(ch: CharArray?, start: Int, length: Int) {
-                        if (inAT && ch != null && length > 0) curPara?.append(ch, start, length)
-                    }
+    private fun extractPptx(entries: Map<String, ByteArray>): ExtractionResult {
+        val entriesByLower = entries.entries.associateBy { it.key.lowercase(Locale.ROOT) }
 
-                    override fun endElement(uri: String?, localName: String?, qName: String?) {
-                        when (localTag(localName, qName)) {
-                            "t" -> inAT = false
-                            "p" -> {
-                                val txt = curPara?.toString()?.trim().orEmpty()
-                                curPara = null
-                                if (txt.isNotEmpty()) paras += txt
+        // Resolve true presentation.xml slide order via ppt/_rels/presentation.xml.rels
+        val presRelTargets = LinkedHashMap<String, String>()
+        entriesByLower["ppt/_rels/presentation.xml.rels"]?.value?.let { relBytes ->
+            parseXmlSafe(
+                relBytes,
+                object : DefaultHandler() {
+                    override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                        if (localTag(localName, qName) == "Relationship") {
+                            val id = findAttrByLocal(attributes, "Id")?.trim().orEmpty()
+                            val target = findAttrByLocal(attributes, "Target")?.trim().orEmpty()
+                            if (id.isNotEmpty() && target.isNotEmpty()) {
+                                val resolved = resolveRelativeZipPath("ppt", target)
+                                if (resolved != null) presRelTargets[id] = resolved
                             }
                         }
                     }
                 },
             )
-            if (paras.isNotEmpty()) {
-                out += "## Slide $slideNum\n\n${paras.joinToString("\n\n")}"
+        }
+
+        val orderedSlidePathsFromPres = ArrayList<String>()
+        entriesByLower["ppt/presentation.xml"]?.value?.let { presBytes ->
+            parseXmlSafe(
+                presBytes,
+                object : DefaultHandler() {
+                    override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                        if (localTag(localName, qName) == "sldId") {
+                            val rId = findRelIdAttr(attributes)?.trim().orEmpty()
+                            val target = presRelTargets[rId]
+                            if (target != null && target.lowercase(Locale.ROOT) in entriesByLower) {
+                                orderedSlidePathsFromPres += target
+                            }
+                        }
+                    }
+                },
+            )
+        }
+
+        data class SlideSpec(val headingNum: Int, val path: String, val bytes: ByteArray, val fileNum: Int?)
+
+        val slides = ArrayList<SlideSpec>()
+        val usedLower = HashSet<String>()
+        val hasPresentationOrder = orderedSlidePathsFromPres.isNotEmpty()
+
+        if (hasPresentationOrder) {
+            orderedSlidePathsFromPres.forEachIndexed { idx, path ->
+                val lower = path.lowercase(Locale.ROOT)
+                val entry = entriesByLower[lower] ?: return@forEachIndexed
+                if (usedLower.add(lower)) {
+                    val fNum = SLIDE_NUM_RE.find(entry.key)?.groupValues?.get(1)?.toIntOrNull()
+                    slides += SlideSpec(headingNum = idx + 1, path = entry.key, bytes = entry.value, fileNum = fNum)
+                }
+            }
+        }
+        // Fallback / append any remaining slides sorted numerically
+        val numericRemaining = entries.entries
+            .mapNotNull { (k, v) ->
+                val m = SLIDE_NUM_RE.find(k) ?: return@mapNotNull null
+                val num = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+                Triple(num, k, v)
+            }
+            .sortedBy { it.first }
+        for ((num, key, bytes) in numericRemaining) {
+            if (usedLower.add(key.lowercase(Locale.ROOT))) {
+                val heading = if (hasPresentationOrder) slides.size + 1 else num
+                slides += SlideSpec(headingNum = heading, path = key, bytes = bytes, fileNum = num)
+            }
+        }
+
+        if (slides.isEmpty()) {
+            throw IOException("PPTX archive contains no slides")
+        }
+
+        val anySlideRelsPresent = entries.keys.any { SLIDE_RELS_RE.containsMatchIn(it) }
+        val out = ArrayList<String>(slides.size)
+
+        for (slide in slides) {
+            val blocks = ArrayList<String>()
+            val tableStack = ArrayDeque<TableParseFrame>()
+            var curPara: StringBuilder? = null
+            var inAT = false
+
+            parseXmlSafe(
+                slide.bytes,
+                object : DefaultHandler() {
+                    override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                        val activeTable = tableStack.lastOrNull()
+                        when (localTag(localName, qName)) {
+                            "tbl" -> tableStack.addLast(TableParseFrame())
+                            "tr" -> if (activeTable != null) activeTable.curRow = ArrayList()
+                            "tc" -> if (activeTable != null) activeTable.curCell = StringBuilder()
+                            "p" -> if (activeTable == null) curPara = StringBuilder()
+                            "t" -> inAT = true
+                            "br" -> (activeTable?.curCell ?: curPara)?.append(if (activeTable != null) " " else "\n")
+                        }
+                    }
+
+                    override fun characters(ch: CharArray?, start: Int, length: Int) {
+                        if (!inAT || ch == null || length <= 0) return
+                        val dst = tableStack.lastOrNull()?.curCell ?: curPara
+                        dst?.append(ch, start, length)
+                    }
+
+                    override fun endElement(uri: String?, localName: String?, qName: String?) {
+                        val activeTable = tableStack.lastOrNull()
+                        when (localTag(localName, qName)) {
+                            "t" -> inAT = false
+                            "p" -> {
+                                if (activeTable != null) {
+                                    activeTable.curCell?.let { if (it.isNotEmpty() && !it.endsWith(" ")) it.append(' ') }
+                                } else {
+                                    val txt = curPara?.toString()?.trim().orEmpty()
+                                    curPara = null
+                                    if (txt.isNotEmpty()) blocks += txt
+                                }
+                            }
+                            "tc" -> {
+                                if (activeTable != null) {
+                                    val cellTxt = activeTable.curCell?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                                        .replace("|", "\\|")
+                                    activeTable.curRow?.add(cellTxt)
+                                    activeTable.curCell = null
+                                }
+                            }
+                            "tr" -> {
+                                if (activeTable != null) {
+                                    val row = activeTable.curRow
+                                    activeTable.curRow = null
+                                    if (!row.isNullOrEmpty() && row.any { it.isNotBlank() }) {
+                                        activeTable.rows += row
+                                    }
+                                }
+                            }
+                            "tbl" -> {
+                                val finished = if (tableStack.isNotEmpty()) tableStack.removeLast() else null
+                                if (finished != null && finished.rows.isNotEmpty()) {
+                                    blocks += formatMarkdownTable(finished.rows)
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+
+            // Resolve linked speaker notes via slide .rels (falling back to matching notesSlideN.xml if archive has no slide .rels)
+            val slideFileName = slide.path.substringAfterLast('/')
+            val slideDir = slide.path.substringBeforeLast('/', "ppt/slides")
+            val relsPath = "$slideDir/_rels/$slideFileName.rels".lowercase(Locale.ROOT)
+            var notesBytes: ByteArray? = null
+            entriesByLower[relsPath]?.value?.let { relBytes ->
+                var notesTarget: String? = null
+                parseXmlSafe(
+                    relBytes,
+                    object : DefaultHandler() {
+                        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                            if (localTag(localName, qName) == "Relationship" && notesTarget == null) {
+                                val type = findAttrByLocal(attributes, "Type").orEmpty().lowercase(Locale.ROOT)
+                                val target = findAttrByLocal(attributes, "Target")?.trim().orEmpty()
+                                if (target.isNotEmpty() && (type.endsWith("/notesslide") || target.lowercase(Locale.ROOT).contains("notesslide"))) {
+                                    notesTarget = resolveRelativeZipPath(slideDir, target)
+                                }
+                            }
+                        }
+                    },
+                )
+                notesBytes = notesTarget?.lowercase(Locale.ROOT)?.let { entriesByLower[it]?.value }
+            }
+            if (notesBytes == null && !anySlideRelsPresent && slide.fileNum != null) {
+                notesBytes = entriesByLower["ppt/notesslides/notesslide${slide.fileNum}.xml"]?.value
+            }
+            val notesText = notesBytes?.let { extractPptxNotesText(it) }.orEmpty()
+            if (notesText.isNotEmpty()) {
+                blocks += "_Speaker Notes:_ $notesText"
+            }
+
+            if (blocks.isNotEmpty()) {
+                out += "## Slide ${slide.headingNum}\n\n${blocks.joinToString("\n\n")}"
             }
         }
 

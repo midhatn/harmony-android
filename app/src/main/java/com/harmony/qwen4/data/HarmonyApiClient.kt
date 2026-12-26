@@ -653,6 +653,20 @@ class HarmonyApiClient {
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        const val VIDEO_MIN_TOKENS = 384
+        const val VIDEO_MAX_TOKENS = 1536
+
+        /**
+         * Scales per-image [VisionPreset.maxTokens] across temporal frame pairs (`ceil(frames / 2)`)
+         * so multi-frame videos receive a readable 3D Conv3D token budget (`384..1536` tokens)
+         * instead of being crushed into a single still-image `64/128/256`-token pixel budget.
+         */
+        fun computeVideoTokenBudget(perImageVisionMaxTokens: Int, totalVideoFrames: Int): Int {
+            val safePerImage = perImageVisionMaxTokens.coerceAtLeast(32)
+            val temporalPairs = (totalVideoFrames.coerceAtLeast(2) + 1) / 2
+            return (safePerImage * temporalPairs).coerceIn(VIDEO_MIN_TOKENS, VIDEO_MAX_TOKENS)
+        }
+
         fun parseElasticShrinkJson(raw: String, fallbackAction: String = "shrink"): ElasticShrinkResult {
             if (raw.isBlank()) return ElasticShrinkResult(ok = false, action = fallbackAction)
             return try {
@@ -754,7 +768,21 @@ class HarmonyApiClient {
                         )
                     }
                     if (visionMaxTokens != null && messages.any { it.attachments.isNotEmpty() }) {
-                        put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                        val maxVideoFrames = messages
+                            .asSequence()
+                            .flatMap { it.attachments.asSequence() }
+                            .filter { it.kind == MediaAttachment.Kind.VIDEO && it.dataUris.isNotEmpty() }
+                            .maxOfOrNull { it.dataUris.size }
+                            ?: 0
+                        if (maxVideoFrames > 0) {
+                            val videoBudget = computeVideoTokenBudget(visionMaxTokens, maxVideoFrames)
+                            put("video_max_tokens", videoBudget)
+                            // Also scale vision_max_tokens for backward compatibility with native engines
+                            // that derive 3D video pixel volume directly from vision_max_tokens.
+                            put("vision_max_tokens", videoBudget)
+                        } else {
+                            put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                        }
                     }
                     put("draft_adaptive", draftAdaptive)
                     put("draft_tree", draftTree)

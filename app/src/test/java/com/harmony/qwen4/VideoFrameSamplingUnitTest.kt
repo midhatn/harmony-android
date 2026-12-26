@@ -86,46 +86,65 @@ class VideoFrameSamplingUnitTest {
     }
 
     @Test
-    fun frameExtractionUsesOptionClosestPrimaryAndFallsBackToClosestSyncOnlyOnFailure() {
-        assertEquals(MediaMetadataRetriever.OPTION_CLOSEST, MediaEncoder.FRAME_EXTRACT_PRIMARY_OPTION)
-        assertEquals(MediaMetadataRetriever.OPTION_CLOSEST_SYNC, MediaEncoder.FRAME_EXTRACT_FALLBACK_OPTION)
+    fun frameExtractionUsesOptionClosestSyncPrimaryAndFallsBackToClosestOnDuplicateOrFailure() {
+        assertEquals(MediaMetadataRetriever.OPTION_CLOSEST_SYNC, MediaEncoder.FRAME_EXTRACT_PRIMARY_OPTION)
+        assertEquals(MediaMetadataRetriever.OPTION_CLOSEST, MediaEncoder.FRAME_EXTRACT_FALLBACK_OPTION)
 
-        // 1) Healthy clip: OPTION_CLOSEST succeeds immediately, NEVER touches OPTION_CLOSEST_SYNC
+        // 1) Healthy clip with unique sync keyframe: OPTION_CLOSEST_SYNC succeeds immediately, NEVER touches OPTION_CLOSEST
         val callsPrimaryOk = mutableListOf<Int?>()
         val framePrimary = MediaEncoder.extractFrameWithClosestFallback(1_250_000L) { _, opt ->
             callsPrimaryOk += opt
-            if (opt == MediaMetadataRetriever.OPTION_CLOSEST) "exact_frame" else "wrong_sync_frame"
+            if (opt == MediaMetadataRetriever.OPTION_CLOSEST_SYNC) "sync_unique_frame" else "slow_exact_frame"
         }
-        assertEquals("exact_frame", framePrimary)
-        assertEquals(listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST), callsPrimaryOk)
+        assertEquals("sync_unique_frame", framePrimary)
+        assertEquals(listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST_SYNC), callsPrimaryOk)
 
-        // 2) Malformed clip where OPTION_CLOSEST returns null: cleanly falls back to OPTION_CLOSEST_SYNC
+        // 2) Short clip where OPTION_CLOSEST_SYNC collapses onto previous keyframe: falls back to OPTION_CLOSEST!
+        val callsDupFallback = mutableListOf<Int?>()
+        val discarded = mutableListOf<String>()
+        val frameExact = MediaEncoder.extractFrameWithClosestFallback(
+            timeUs = 1_500_000L,
+            isDuplicateOfPrevious = { it == "dup_sync_frame" },
+            releaseDiscarded = { discarded += it },
+        ) { _, opt ->
+            callsDupFallback += opt
+            if (opt == MediaMetadataRetriever.OPTION_CLOSEST_SYNC) "dup_sync_frame" else "distinct_closest_frame"
+        }
+        assertEquals("distinct_closest_frame", frameExact)
+        assertEquals(
+            listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST_SYNC, MediaMetadataRetriever.OPTION_CLOSEST),
+            callsDupFallback,
+        )
+        assertEquals(listOf("dup_sync_frame"), discarded)
+
+        // 3) Malformed clip where OPTION_CLOSEST_SYNC returns null: cleanly falls back to OPTION_CLOSEST
         val callsFallback = mutableListOf<Int?>()
         val frameFallback = MediaEncoder.extractFrameWithClosestFallback(2_500_000L) { _, opt ->
             callsFallback += opt
-            if (opt == MediaMetadataRetriever.OPTION_CLOSEST_SYNC) "sync_fallback_frame" else null
+            if (opt == MediaMetadataRetriever.OPTION_CLOSEST) "closest_fallback_frame" else null
         }
-        assertEquals("sync_fallback_frame", frameFallback)
+        assertEquals("closest_fallback_frame", frameFallback)
         assertEquals(
-            listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST, MediaMetadataRetriever.OPTION_CLOSEST_SYNC),
+            listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST_SYNC, MediaMetadataRetriever.OPTION_CLOSEST),
             callsFallback,
         )
 
-        // 3) Extreme fallback when both fail: attempts default null option
+        // 4) Extreme fallback when both scaled options fail: attempts unscaled default (null) once
         val callsDefault = mutableListOf<Int?>()
         val frameDefault = MediaEncoder.extractFrameWithClosestFallback(3_000_000L) { _, opt ->
             callsDefault += opt
-            if (opt == null) "default_frame" else null
+            if (opt == null) "default_unscaled_frame" else null
         }
-        assertEquals("default_frame", frameDefault)
+        assertEquals("default_unscaled_frame", frameDefault)
         assertEquals(
-            listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, null),
+            listOf<Int?>(MediaMetadataRetriever.OPTION_CLOSEST_SYNC, MediaMetadataRetriever.OPTION_CLOSEST, null),
             callsDefault,
         )
 
-        // 4) Source wiring check in MediaEncoder.kt & HarmonyViewModel.kt
+        // 5) Source wiring check in MediaEncoder.kt & HarmonyViewModel.kt
         val root = resolveAppRoot()
         val encoderSrc = File(root, "src/main/java/com/harmony/qwen4/data/MediaEncoder.kt").readText()
+        assertTrue(encoderSrc.contains("MediaMetadataRetriever.OPTION_CLOSEST_SYNC"))
         assertTrue(encoderSrc.contains("MediaMetadataRetriever.OPTION_CLOSEST"))
         assertTrue(encoderSrc.contains("computeAdaptiveVideoSamplingPlan"))
         val vmSrc = File(root, "src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()

@@ -17,11 +17,14 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import kotlin.math.ln
 
 @Immutable
 data class ConversationSummary(
@@ -246,6 +249,109 @@ class ChatHistoryStore(context: Context) :
             db.execSQL(IDX_MESSAGES_GENERATED_MEDIA)
             // Migrate legacy content-duplicating FTS4 tables to zero-bloat external-content FTS4
             upgradeLegacyFts4TablesToExternalContent(db)
+        }
+        if (oldVersion < 8) {
+            // [P0-1] Re-normalize stored memories & doc_chunks with underscore-free "grx" trigrams
+            // and rebuild FTS4/FTS5 virtual tables so Android SQLite unicode61 never splits trigrams.
+            reindexNormalizedTextAndFtsForGrx(db)
+        }
+    }
+
+    private fun reindexNormalizedTextAndFtsForGrx(db: SQLiteDatabase) {
+        val sqlByName = HashMap<String, String>()
+        runCatching {
+            db.rawQuery(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('memories_fts', 'doc_chunks_fts')",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0) ?: continue
+                    sqlByName[name] = c.getString(1) ?: ""
+                }
+            }
+        }
+        val memSql = sqlByName["memories_fts"]
+        val docSql = sqlByName["doc_chunks_fts"]
+        memoryFtsMode = detectFtsModeFromTableSql(memSql)
+        memoriesFtsExternal = isExternalContentFtsSql(memSql)
+        docChunksFtsMode = detectFtsModeFromTableSql(docSql)
+        docChunksFtsExternal = isExternalContentFtsSql(docSql)
+
+        // 1. Recompute normalized_text for doc_chunks
+        runCatching {
+            val updates = ArrayList<Pair<String, String>>()
+            db.rawQuery("SELECT id, text FROM doc_chunks", null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val text = c.getString(1) ?: ""
+                    updates += id to ArabicTextNormalizer.buildIndexDocument(text)
+                }
+            }
+            if (updates.isNotEmpty()) {
+                val stmt = db.compileStatement("UPDATE doc_chunks SET normalized_text = ? WHERE id = ?")
+                try {
+                    for ((id, norm) in updates) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, norm)
+                        stmt.bindString(2, id)
+                        stmt.executeUpdateDelete()
+                    }
+                } finally {
+                    runCatching { stmt.close() }
+                }
+            }
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                if (docChunksFtsExternal) {
+                    db.execSQL("INSERT INTO doc_chunks_fts(doc_chunks_fts) VALUES('rebuild')")
+                } else {
+                    db.execSQL("DELETE FROM doc_chunks_fts")
+                    db.execSQL(
+                        "INSERT INTO doc_chunks_fts(chunk_id, conv_id, normalized_text) " +
+                            "SELECT id, conv_id, normalized_text FROM doc_chunks WHERE normalized_text != ''",
+                    )
+                }
+            }
+        }
+
+        // 2. Recompute normalized_text for memories
+        runCatching {
+            val updates = ArrayList<Pair<String, String>>()
+            db.rawQuery("SELECT id, content FROM memories", null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val content = c.getString(1) ?: ""
+                    updates += id to ArabicTextNormalizer.buildIndexDocument(content)
+                }
+            }
+            if (updates.isNotEmpty()) {
+                val stmt = db.compileStatement("UPDATE memories SET normalized_text = ? WHERE id = ?")
+                try {
+                    for ((id, norm) in updates) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, norm)
+                        stmt.bindString(2, id)
+                        stmt.executeUpdateDelete()
+                    }
+                } finally {
+                    runCatching { stmt.close() }
+                }
+            }
+            if (memoryFtsMode != MEM_FTS_NONE) {
+                if (memoriesFtsExternal) {
+                    db.execSQL("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                    db.execSQL(
+                        "DELETE FROM memories_fts WHERE docid IN (" +
+                            "SELECT rowid FROM memories WHERE active = 0 OR normalized_text = ''" +
+                            ")",
+                    )
+                } else {
+                    db.execSQL("DELETE FROM memories_fts")
+                    db.execSQL(
+                        "INSERT INTO memories_fts(mem_id, category, normalized_text) " +
+                            "SELECT id, category, normalized_text FROM memories WHERE active = 1 AND normalized_text != ''",
+                    )
+                }
+            }
         }
     }
 
@@ -1577,30 +1683,62 @@ class ChatHistoryStore(context: Context) :
 
         if (memoryFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
             val fts4Hits = runCatching {
-                val out = ArrayList<FtsMemoryHit>(bounded)
                 val joinClause = if (memoriesFtsExternal) {
                     "JOIN memories m ON m.rowid = f.docid"
                 } else {
                     "JOIN memories m ON m.id = f.mem_id"
                 }
-                db.rawQuery(
-                    """
-                    SELECT $MEM_COLUMNS_PREFIXED
-                    FROM memories_fts f
-                    $joinClause
-                    WHERE m.active = 1 AND memories_fts MATCH ?
-                    ORDER BY m.pinned DESC, m.updated_at DESC
-                    LIMIT ?
-                    """.trimIndent(),
-                    arrayOf(ftsQuery, bounded.toString()),
-                ).use { c ->
-                    var rank = 0
-                    while (c.moveToNext()) {
-                        rank++
-                        out += FtsMemoryHit(item = readMemoryRow(c), bm25Raw = -(1.0 / rank))
+                val scored = ArrayList<Pair<MemoryItem, Double>>()
+                val matchInfoOk = runCatching {
+                    db.rawQuery(
+                        """
+                        SELECT $MEM_COLUMNS_PREFIXED, matchinfo(memories_fts, 'pcx')
+                        FROM memories_fts f
+                        $joinClause
+                        WHERE m.active = 1 AND memories_fts MATCH ?
+                        """.trimIndent(),
+                        arrayOf(ftsQuery),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val item = readMemoryRow(c)
+                            val rel = scoreFts4MatchInfoPcx(c.getBlob(14))
+                            scored += item to rel
+                        }
                     }
+                    true
+                }.getOrDefault(false)
+                if (matchInfoOk) {
+                    scored.sortedWith(
+                        compareByDescending<Pair<MemoryItem, Double>> { it.second }
+                            .thenByDescending { it.first.pinned }
+                            .thenByDescending { it.first.updatedAtMs },
+                    )
+                        .take(bounded)
+                        .mapIndexed { idx, (item, rel) ->
+                            val score = if (rel > 0.0) -rel else -(1.0 / (idx + 1))
+                            FtsMemoryHit(item = item, bm25Raw = score)
+                        }
+                } else {
+                    val out = ArrayList<FtsMemoryHit>(bounded)
+                    db.rawQuery(
+                        """
+                        SELECT $MEM_COLUMNS_PREFIXED
+                        FROM memories_fts f
+                        $joinClause
+                        WHERE m.active = 1 AND memories_fts MATCH ?
+                        ORDER BY m.pinned DESC, m.updated_at DESC
+                        LIMIT ?
+                        """.trimIndent(),
+                        arrayOf(ftsQuery, bounded.toString()),
+                    ).use { c ->
+                        var rank = 0
+                        while (c.moveToNext()) {
+                            rank++
+                            out += FtsMemoryHit(item = readMemoryRow(c), bm25Raw = -(1.0 / rank))
+                        }
+                    }
+                    out
                 }
-                out
             }.getOrNull()
             if (fts4Hits != null) return fts4Hits
         }
@@ -2036,7 +2174,7 @@ class ChatHistoryStore(context: Context) :
         val out = ArrayList<DocumentChunk>()
         db.rawQuery(
             "SELECT $DOC_CHUNK_COLUMNS FROM doc_chunks WHERE conv_id = ? ORDER BY created_at ASC, chunk_index ASC LIMIT ?",
-            arrayOf(convId, limit.coerceIn(1, 1000).toString()),
+            arrayOf(convId, limit.coerceIn(1, 2_500).toString()),
         ).use { c ->
             while (c.moveToNext()) out += readDocChunkRow(c)
         }
@@ -2096,38 +2234,111 @@ class ChatHistoryStore(context: Context) :
 
         if (docChunksFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
             val hits = runCatching {
-                val out = ArrayList<ScoredDocumentChunk>(bounded)
                 val joinClause = if (docChunksFtsExternal) {
                     "JOIN doc_chunks d ON d.rowid = f.docid"
                 } else {
                     "JOIN doc_chunks d ON d.id = f.chunk_id"
                 }
-                db.rawQuery(
-                    """
-                    SELECT $DOC_CHUNK_COLUMNS_PREFIXED
-                    FROM doc_chunks_fts f
-                    $joinClause
-                    WHERE d.conv_id = ? AND doc_chunks_fts MATCH ?
-                    ORDER BY d.chunk_index ASC
-                    LIMIT ?
-                    """.trimIndent(),
-                    arrayOf(convId, ftsQuery, bounded.toString()),
-                ).use { c ->
-                    var rank = 0
-                    while (c.moveToNext()) {
-                        out += ScoredDocumentChunk(chunk = readDocChunkRow(c), score = 1.0 / (++rank))
+                val candidateCap = maxOf(bounded * 4, 32)
+                // Phase 1: score ALL matching FTS4 rows via compact matchinfo('pcx') without loading chunk text!
+                val rankedRowIds = ArrayList<Pair<Long, Double>>()
+                val matchInfoOk = runCatching {
+                    db.rawQuery(
+                        """
+                        SELECT d.rowid, matchinfo(doc_chunks_fts, 'pcx')
+                        FROM doc_chunks_fts f
+                        $joinClause
+                        WHERE d.conv_id = ? AND doc_chunks_fts MATCH ?
+                        """.trimIndent(),
+                        arrayOf(convId, ftsQuery),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val rowId = c.getLong(0)
+                            val rel = scoreFts4MatchInfoPcx(c.getBlob(1))
+                            rankedRowIds += rowId to rel
+                        }
+                    }
+                    true
+                }.getOrDefault(false)
+
+                if (matchInfoOk && rankedRowIds.isNotEmpty()) {
+                    val topPairs = rankedRowIds
+                        .sortedByDescending { it.second }
+                        .take(candidateCap)
+                    val scoreByRowId = HashMap<Long, Double>(topPairs.size * 2)
+                    val placeholders = StringBuilder(topPairs.size * 2)
+                    val rowIdArgs = Array(topPairs.size) { idx ->
+                        val (rid, sc) = topPairs[idx]
+                        scoreByRowId[rid] = sc
+                        if (idx > 0) placeholders.append(',')
+                        placeholders.append('?')
+                        rid.toString()
+                    }
+                    val fetched = ArrayList<Pair<DocumentChunk, Double>>(topPairs.size)
+                    db.rawQuery(
+                        "SELECT rowid, $DOC_CHUNK_COLUMNS FROM doc_chunks WHERE rowid IN ($placeholders)",
+                        rowIdArgs,
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val rid = c.getLong(0)
+                            val chunk = DocumentChunk(
+                                id = c.getString(1),
+                                convId = c.getString(2) ?: "",
+                                docId = c.getString(3) ?: "",
+                                docName = c.getString(4) ?: "",
+                                chunkIndex = c.getInt(5),
+                                sectionLabel = c.getString(6) ?: "",
+                                text = c.getString(7) ?: "",
+                                normalizedText = c.getString(8) ?: "",
+                                createdAtMs = c.getLong(9),
+                            )
+                            fetched += chunk to (scoreByRowId[rid] ?: 0.0)
+                        }
+                    }
+                    val bm25ById = InMemoryDocumentChunkIndex.scoreChunksBm25(
+                        docs = fetched.map { it.first },
+                        rawQuery = rawQuery,
+                        limit = fetched.size.coerceAtLeast(1),
+                    ).associate { it.chunk.id to it.score }
+                    fetched
+                        .map { (chunk, ftsScore) ->
+                            val combined = ftsScore + (bm25ById[chunk.id] ?: 0.0)
+                            ScoredDocumentChunk(chunk = chunk, score = combined)
+                        }
+                        .sortedWith(compareByDescending<ScoredDocumentChunk> { it.score }.thenBy { it.chunk.chunkIndex })
+                        .take(bounded)
+                } else {
+                    // Fallback when matchinfo() is unavailable: fetch wider candidate pool & rank by BM25
+                    val candidates = ArrayList<DocumentChunk>()
+                    val wideCap = maxOf(bounded * 16, 128)
+                    db.rawQuery(
+                        """
+                        SELECT $DOC_CHUNK_COLUMNS_PREFIXED
+                        FROM doc_chunks_fts f
+                        $joinClause
+                        WHERE d.conv_id = ? AND doc_chunks_fts MATCH ?
+                        LIMIT ?
+                        """.trimIndent(),
+                        arrayOf(convId, ftsQuery, wideCap.toString()),
+                    ).use { c ->
+                        while (c.moveToNext()) candidates += readDocChunkRow(c)
+                    }
+                    if (candidates.isEmpty()) emptyList()
+                    else {
+                        val bm25 = InMemoryDocumentChunkIndex.scoreChunksBm25(candidates, rawQuery, bounded)
+                        if (bm25.isNotEmpty()) bm25
+                        else candidates.take(bounded).mapIndexed { i, ch -> ScoredDocumentChunk(ch, 1.0 / (i + 1)) }
                     }
                 }
-                out
             }.getOrNull()
             if (hits != null && hits.isNotEmpty()) return hits
         }
 
-        // Safe LIKE + bilingual Jaccard fallback when FTS unavailable or query contains rare terms
-        val all = listDocumentChunks(convId, limit = 500)
+        // Fast bilingual BM25 fallback when FTS unavailable or query contains rare terms (covers up to 2,000 chunks!)
+        val all = listDocumentChunks(convId, limit = 2_000)
         if (all.isEmpty()) return emptyList()
-        val tokens = ArabicTextNormalizer.tokenize(rawQuery)
-        if (tokens.isEmpty()) return all.take(bounded).mapIndexed { i, ch -> ScoredDocumentChunk(ch, 1.0 / (i + 1)) }
+        val bm25Fallback = InMemoryDocumentChunkIndex.scoreChunksBm25(all, rawQuery, bounded)
+        if (bm25Fallback.isNotEmpty()) return bm25Fallback
         return all.mapNotNull { ch ->
             val sim = ArabicTextNormalizer.jaccardSimilarity(rawQuery, ch.text)
             if (sim > 0.0) ScoredDocumentChunk(ch, sim) else null
@@ -2257,8 +2468,43 @@ class ChatHistoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "harmony_chat_history.db"
-        const val DB_VERSION = 7
+        const val DB_VERSION = 8
         const val DEFAULT_PAGE_SIZE = 60
+
+        /**
+         * Pure JVM-testable relevance scorer for SQLite FTS4 `matchinfo(table, 'pcx')` binary blobs
+         * (little-endian `uint32[]`: `[P, C, (hits_this_row, hits_all_rows, docs_with_hit) * P * C]`).
+         * Computes IDF-weighted term-frequency saturation so rare exact identifiers (`LINE_0012000`,
+         * `REC_450`, Arabic needles) ALWAYS rank above ubiquitous common tokens regardless of chunk_index.
+         */
+        internal fun scoreFts4MatchInfoPcx(blob: ByteArray?): Double {
+            if (blob == null || blob.size < 8) return 0.0
+            val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
+            val phraseCount = buf.getInt(0)
+            val colCount = buf.getInt(4)
+            if (phraseCount <= 0 || colCount <= 0 || phraseCount > 256 || colCount > 32) return 0.0
+            val requiredBytes = (2L + 3L * phraseCount.toLong() * colCount.toLong()) * 4L
+            if (blob.size.toLong() < requiredBytes) return 0.0
+
+            var score = 0.0
+            for (p in 0 until phraseCount) {
+                var hitsThisRow = 0L
+                var maxDocsWithHit = 0L
+                for (c in 0 until colCount) {
+                    val baseIdx = 2 + 3 * (p * colCount + c)
+                    val hRow = buf.getInt(baseIdx * 4).toLong() and 0xFFFFFFFFL
+                    val dHit = buf.getInt((baseIdx + 2) * 4).toLong() and 0xFFFFFFFFL
+                    hitsThisRow += hRow
+                    if (dHit > maxDocsWithHit) maxDocsWithHit = dHit
+                }
+                if (hitsThisRow > 0L) {
+                    val idf = ln(1.0 + 1_000.0 / (maxDocsWithHit.coerceAtLeast(1L).toDouble() + 0.5))
+                    val tfSat = hitsThisRow.toDouble() / (hitsThisRow.toDouble() + 1.0)
+                    score += idf * tfSat
+                }
+            }
+            return score
+        }
 
         const val OVERFLOW_DIR_NAME = "overflow"
         const val OVERFLOW_INLINE_BYTE_LIMIT = 512 * 1024

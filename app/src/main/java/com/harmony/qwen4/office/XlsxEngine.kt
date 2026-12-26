@@ -6,17 +6,25 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.w3c.dom.Document
 import org.w3c.dom.Element
+import org.xml.sax.Attributes
+import org.xml.sax.helpers.DefaultHandler
 import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.TreeMap
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.pow
+import kotlin.math.round
+import kotlin.math.sqrt
 
 data class XlsxSheetInput(
     val name: String,
     val rows: List<List<Any?>> = emptyList(),
     val headerBold: Boolean = true,
     val rtl: Boolean? = null,
+    val allowFormulas: Boolean = true,
 )
 
 data class XlsxCellRecord(
@@ -59,14 +67,85 @@ object XlsxEngine {
     const val MAX_EXCEL_COL: Int = 16_383 // Column XFD (0-based)
     const val MAX_READ_RANGE_COLS: Int = 128
     const val MAX_READ_RANGE_CELLS: Int = 50_000
+    const val MAX_READ_OUTPUT_CHARS: Int = 24_000
+    const val FORMAT_MARKDOWN: String = "markdown"
+    const val FORMAT_CSV: String = "csv"
+    const val FORMAT_ROWS: String = "rows"
+    const val FORMAT_CELLS: String = "cells"
+    const val FORMAT_FULL: String = "full"
     private const val CT_SS_PREFIX = "application/vnd.openxmlformats-officedocument.spreadsheetml."
     private const val XML_NS = "http://www.w3.org/XML/1998/namespace"
 
     private val CELL_REF_RE = Regex("^\\$?([A-Za-z]{1,3})\\$?(\\d+)$")
     private val SHEET_NUM_RE = Regex("^xl/worksheets/sheet(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
-    private val FUNC_RANGE_RE = Regex("^([A-Za-z]+)\\(([^)]+)\\)$")
+    private val FUNC_CALL_RE = Regex("^([A-Za-z_][A-Za-z0-9_.]*)\\((.*)\\)$", RegexOption.DOT_MATCHES_ALL)
+    private val ANY_FUNC_NAME_RE = Regex("([A-Za-z_][A-Za-z0-9_.]*)\\s*\\(")
     private val BINARY_EXPR_RE = Regex("^([A-Za-z]{1,3}\\d+|[-+]?\\d+(?:\\.\\d+)?)\\s*([+\\-*/])\\s*([A-Za-z]{1,3}\\d+|[-+]?\\d+(?:\\.\\d+)?)$")
     private val NUMERIC_RE = Regex("^[-+]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][-+]?\\d+)?$")
+    private val SAFE_FORMULA_FUNCTIONS: Set<String> = setOf(
+        "SUM", "AVERAGE", "AVG", "MIN", "MAX", "COUNT", "COUNTA", "COUNTIF", "SUMIF",
+        "IF", "IFERROR", "AND", "OR", "NOT", "ABS", "ROUND", "ROUNDUP", "ROUNDDOWN",
+        "FLOOR", "CEILING", "INT", "MOD", "SQRT", "POWER", "PRODUCT", "MEDIAN", "STDEV",
+        "LEN", "LEFT", "RIGHT", "MID", "UPPER", "LOWER", "TRIM", "CONCAT", "CONCATENATE",
+        "VLOOKUP", "INDEX", "MATCH",
+    )
+    private val DANGEROUS_DDE_RE = Regex("(?i)\\b(?:cmd|powershell|mshta|wscript|cscript|regsvr32|rundll32|msexcel|dde|exec|system|shell|hyperlink|webservice|importxml|importhtml|importdata|importfeed|importrange|filterxml|rtd|call|register)\\b")
+
+    /**
+     * Checks whether a formula body (without leading `=`) is strictly safe for OOXML `<f>` emission:
+     * blocks DDE pipes (`|`), external command/network functions (`CMD`, `HYPERLINK`, `WEBSERVICE`,
+     * `IMPORT*`, `RTD`, `CALL`, etc.), and any function outside [SAFE_FORMULA_FUNCTIONS].
+     */
+    fun isSafeFormulaExpression(formulaBody: String): Boolean {
+        val body = formulaBody.trim()
+        if (body.isEmpty() || body.length > 512) return false
+        // Strip double-quoted string literals so Arabic/English string labels inside =IF(...) are allowed
+        val outsideQuotes = StringBuilder(body.length)
+        var inQuote = false
+        var i = 0
+        while (i < body.length) {
+            val ch = body[i]
+            if (ch == '"') {
+                if (inQuote && i + 1 < body.length && body[i + 1] == '"') {
+                    i += 2
+                    continue
+                }
+                inQuote = !inQuote
+            } else if (!inQuote) {
+                outsideQuotes.append(ch)
+            }
+            i++
+        }
+        val unquoted = outsideQuotes.toString()
+        if (unquoted.contains('|')) return false
+        if (DANGEROUS_DDE_RE.containsMatchIn(unquoted)) return false
+        for (m in ANY_FUNC_NAME_RE.findAll(unquoted)) {
+            val fn = m.groupValues[1].uppercase(Locale.ROOT)
+            if (fn !in SAFE_FORMULA_FUNCTIONS) return false
+        }
+        return true
+    }
+
+    /**
+     * Returns true when a raw cell string starts with a spreadsheet formula-injection trigger
+     * (`=`, `+`, `-`, `@`, `\t`, `\r`) and is NOT a plain numeric value like `-42.5`.
+     */
+    fun isFormulaInjectionPrefix(raw: String): Boolean {
+        if (raw.isEmpty()) return false
+        val c0 = raw[0]
+        if (c0 == '\t' || c0 == '\r' || c0 == '=' || c0 == '@') return true
+        if (c0 == '+' || c0 == '-') {
+            return !NUMERIC_RE.matches(raw.trim())
+        }
+        return false
+    }
+
+    /**
+     * Neutralizes formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) for untrusted CSV
+     * export/import cells so desktop spreadsheet apps treat them strictly as literal text.
+     */
+    fun neutralizeFormulaInjection(raw: String): String =
+        if (isFormulaInjectionPrefix(raw)) "'$raw" else raw
 
     // ---- A1 Address Utilities ----
 
@@ -212,6 +291,7 @@ object XlsxEngine {
                             col = cIdx,
                             rawVal = rawVal,
                             styleIndex = if (rIdx == 0 && sheet.headerBold) 1 else null,
+                            allowFormulas = sheet.allowFormulas,
                         )
                         if (rec != null) rowMap[cIdx] = rec
                     }
@@ -327,12 +407,135 @@ object XlsxEngine {
         }
     }
 
+    /**
+     * Returns genuine workbook-wide & per-sheet numeric statistics distinct from [inspect] outline.
+     */
+    fun stats(file: File): JSONObject {
+        val entries = OfficePackageSecurity.readZipSafely(file)
+        val sharedStrings = readSharedStrings(entries)
+        val sheets = resolveOrderedSheets(entries)
+
+        var totalRows = 0
+        var maxCols = 0
+        var totalCells = 0
+        var numericCells = 0
+        var stringCells = 0
+        var booleanCells = 0
+        var formulaCells = 0
+        var globalNumCount = 0
+        var globalNumSum = 0.0
+        var globalNumMin = Double.POSITIVE_INFINITY
+        var globalNumMax = Double.NEGATIVE_INFINITY
+
+        val perSheetStats = JSONArray()
+        for (sh in sheets) {
+            val parsed = parseWorksheetGrid(sh.bytes, sharedStrings)
+            val rows = parsed.grid.keys.maxOrNull() ?: 0
+            val cols = parsed.grid.values.flatMap { it.keys }.maxOrNull()?.plus(1) ?: 0
+            var shCells = 0
+            var shNumeric = 0
+            var shString = 0
+            var shBool = 0
+            var shFormula = 0
+            var shNumSum = 0.0
+            var shNumMin = Double.POSITIVE_INFINITY
+            var shNumMax = Double.NEGATIVE_INFINITY
+
+            for (rowMap in parsed.grid.values) {
+                for (cell in rowMap.values) {
+                    shCells++
+                    if (!cell.formula.isNullOrBlank()) shFormula++
+                    when (cell.type) {
+                        "number" -> shNumeric++
+                        "boolean" -> shBool++
+                        "string" -> shString++
+                        "formula" -> {
+                            if (cell.value.toDoubleOrNull() != null) shNumeric++
+                            else if (cell.value.equals("TRUE", true) || cell.value.equals("FALSE", true)) shBool++
+                            else if (cell.value.isNotEmpty()) shString++
+                        }
+                    }
+                    val numVal = cell.value.toDoubleOrNull()
+                    if (numVal != null && numVal.isFinite()) {
+                        shNumSum += numVal
+                        if (numVal < shNumMin) shNumMin = numVal
+                        if (numVal > shNumMax) shNumMax = numVal
+                        globalNumCount++
+                        globalNumSum += numVal
+                        if (numVal < globalNumMin) globalNumMin = numVal
+                        if (numVal > globalNumMax) globalNumMax = numVal
+                    }
+                }
+            }
+
+            totalRows += rows
+            if (cols > maxCols) maxCols = cols
+            totalCells += shCells
+            numericCells += shNumeric
+            stringCells += shString
+            booleanCells += shBool
+            formulaCells += shFormula
+
+            val shObj = JSONObject().apply {
+                put("index", sh.index)
+                put("name", sh.name)
+                put("rows", rows)
+                put("cols", cols)
+                put("non_empty_cells", shCells)
+                put("numeric_cells", shNumeric)
+                put("string_cells", shString)
+                put("boolean_cells", shBool)
+                put("formula_cells", shFormula)
+                if (shNumeric > 0 && shNumMin.isFinite() && shNumMax.isFinite()) {
+                    put(
+                        "numeric_summary",
+                        JSONObject()
+                            .put("count", shNumeric)
+                            .put("min", formatNumber(shNumMin))
+                            .put("max", formatNumber(shNumMax))
+                            .put("sum", formatNumber(shNumSum))
+                            .put("mean", formatNumber(shNumSum / shNumeric.toDouble())),
+                    )
+                }
+            }
+            perSheetStats.put(shObj)
+        }
+
+        return JSONObject().apply {
+            put("file", file.name)
+            put("format", "xlsx")
+            put("mode", "stats")
+            put("sheet_count", sheets.size)
+            put("total_rows", totalRows)
+            put("max_cols", maxCols)
+            put("total_cells", totalCells)
+            put("numeric_cells", numericCells)
+            put("string_cells", stringCells)
+            put("boolean_cells", booleanCells)
+            put("formula_cells", formulaCells)
+            if (globalNumCount > 0 && globalNumMin.isFinite() && globalNumMax.isFinite()) {
+                put(
+                    "numeric_summary",
+                    JSONObject()
+                        .put("count", globalNumCount)
+                        .put("min", formatNumber(globalNumMin))
+                        .put("max", formatNumber(globalNumMax))
+                        .put("sum", formatNumber(globalNumSum))
+                        .put("mean", formatNumber(globalNumSum / globalNumCount.toDouble())),
+                )
+            }
+            put("per_sheet_stats", perSheetStats)
+        }
+    }
+
     fun readRange(
         file: File,
         sheetSelector: String? = null,
         rangeA1: String? = null,
         maxRows: Int = 200,
         maxCols: Int = MAX_READ_RANGE_COLS,
+        format: String = FORMAT_MARKDOWN,
+        maxOutputChars: Int = MAX_READ_OUTPUT_CHARS,
     ): JSONObject {
         val entries = OfficePackageSecurity.readZipSafely(file)
         val sharedStrings = readSharedStrings(entries)
@@ -346,13 +549,22 @@ object XlsxEngine {
         }
         val effectiveSheetSelector = sheetSelector?.takeIf { it.isNotBlank() } ?: parsedSheetFromRange
         val targetSheet = selectSheet(sheets, effectiveSheetSelector)
-        val parsed = parseWorksheetGrid(targetSheet.bytes, sharedStrings)
-
-        val maxRowInSheet = parsed.grid.keys.maxOrNull() ?: 0
-        val maxColInSheet = parsed.grid.values.flatMap { it.keys }.maxOrNull() ?: -1
 
         val safeMaxRows = maxRows.coerceIn(1, 500)
         val safeMaxCols = maxCols.coerceIn(1, MAX_READ_RANGE_COLS)
+        val safeOutputChars = maxOutputChars.coerceAtLeast(1_024)
+        val requestedFormat = when (format.trim().lowercase(Locale.ROOT)) {
+            FORMAT_CSV -> FORMAT_CSV
+            FORMAT_ROWS -> FORMAT_ROWS
+            FORMAT_CELLS -> FORMAT_CELLS
+            FORMAT_FULL -> FORMAT_FULL
+            else -> FORMAT_MARKDOWN
+        }
+
+        val parsed = parseWorksheetGrid(targetSheet.bytes, sharedStrings)
+        val maxRowInSheet = parsed.grid.keys.maxOrNull() ?: 0
+        val maxColInSheet = parsed.grid.values.flatMap { it.keys }.maxOrNull() ?: -1
+
         val startRow = parsedRange?.startRow ?: (parsed.grid.keys.minOrNull() ?: 1)
         val startCol = parsedRange?.startCol ?: 0
         val rawEndCol = parsedRange?.endCol ?: maxColInSheet.coerceAtLeast(startCol)
@@ -361,35 +573,55 @@ object XlsxEngine {
         val maxRowsByCellBudget = (MAX_READ_RANGE_CELLS / colSpan).coerceAtLeast(1)
         val effectiveMaxRows = minOf(safeMaxRows, maxRowsByCellBudget)
         val rawEndRow = parsedRange?.endRow ?: maxRowInSheet
-        val endRow = minOf(rawEndRow, startRow + effectiveMaxRows - 1)
-        val truncated = (rawEndCol > endCol) || (rawEndRow > endRow)
+        val plannedEndRow = minOf(rawEndRow, startRow + effectiveMaxRows - 1)
 
         val rowsMatrix = ArrayList<List<String>>()
-        val cellsArr = JSONArray()
-        val rowsJson = JSONArray()
+        val cellsArr = if (requestedFormat == FORMAT_CELLS || requestedFormat == FORMAT_FULL) JSONArray() else null
+        val rowsJson = if (requestedFormat == FORMAT_ROWS || requestedFormat == FORMAT_FULL) JSONArray() else null
+        val formulasObj = JSONObject()
+        var lastEmittedRow = startRow - 1
+        var outputBudgetTruncated = false
+        var estChars = 0
 
-        if (maxRowInSheet > 0 && maxColInSheet >= 0 && startRow <= endRow && startCol <= endCol) {
-            for (r in startRow..endRow) {
+        if (maxRowInSheet > 0 && maxColInSheet >= 0 && startRow <= plannedEndRow && startCol <= endCol) {
+            for (r in startRow..plannedEndRow) {
                 val rowMap = parsed.grid[r]
                 if (parsedRange == null && rowMap.isNullOrEmpty()) continue
-                val rowList = ArrayList<String>(endCol - startCol + 1)
-                val rowJsonArr = JSONArray()
+                val rowList = ArrayList<String>(colSpan)
+                var rowEstChars = colSpan * 4 + 8
                 for (c in startCol..endCol) {
                     val cell = rowMap?.get(c)
                     val v = cell?.value.orEmpty()
                     rowList += v
-                    rowJsonArr.put(v)
-                    if (cell != null) cellsArr.put(cell.toJson())
+                    rowEstChars += v.length
+                }
+                if (requestedFormat != FORMAT_FULL && rowsMatrix.size >= 2 && estChars + rowEstChars > safeOutputChars) {
+                    outputBudgetTruncated = true
+                    break
                 }
                 rowsMatrix += rowList
-                rowsJson.put(rowJsonArr)
+                estChars += rowEstChars
+                lastEmittedRow = r
+                if (rowsJson != null) {
+                    val rowJsonArr = JSONArray()
+                    for (v in rowList) rowJsonArr.put(v)
+                    rowsJson.put(rowJsonArr)
+                }
+                for (c in startCol..endCol) {
+                    val cell = rowMap?.get(c) ?: continue
+                    if (cellsArr != null) cellsArr.put(cell.toJson())
+                    if (!cell.formula.isNullOrBlank()) {
+                        formulasObj.put(cell.ref, "=${cell.formula}")
+                    }
+                }
             }
         }
 
-        val csv = formatCsv(rowsMatrix)
-        val md = formatMarkdownTable(rowsMatrix)
-        val effectiveDim = if (startRow <= endRow && startCol <= endCol && maxRowInSheet > 0) {
-            "${indexToColumnLetters(startCol)}$startRow:${indexToColumnLetters(endCol)}$endRow"
+        val effectiveEndRow = if (lastEmittedRow >= startRow) lastEmittedRow else startRow
+        val hasMoreRows = (maxRowInSheet > 0 && lastEmittedRow >= startRow && lastEmittedRow < rawEndRow)
+        val truncated = (rawEndCol > endCol) || (rawEndRow > plannedEndRow) || outputBudgetTruncated
+        val effectiveDim = if (rowsMatrix.isNotEmpty() && startRow <= effectiveEndRow && startCol <= endCol) {
+            "${indexToColumnLetters(startCol)}$startRow:${indexToColumnLetters(endCol)}$effectiveEndRow"
         } else {
             "A1"
         }
@@ -398,14 +630,43 @@ object XlsxEngine {
             put("file", file.name)
             put("sheet", targetSheet.name)
             put("path", "/${targetSheet.name}/$effectiveDim")
+            put("format", requestedFormat)
             put("dimension", computeDimension(parsed.grid))
+            put("start_row", if (rowsMatrix.isEmpty()) 0 else startRow)
+            put("end_row", if (rowsMatrix.isEmpty()) 0 else effectiveEndRow)
+            put("total_rows", maxRowInSheet)
             put("row_count", rowsMatrix.size)
             put("col_count", if (rowsMatrix.isEmpty()) 0 else colSpan)
             if (truncated) put("truncated", true)
-            put("rows", rowsJson)
-            put("cells", cellsArr)
-            put("csv", csv)
-            put("markdown", md)
+            put("has_more", hasMoreRows)
+            if (hasMoreRows) {
+                val nextStart = effectiveEndRow + 1
+                val nextEnd = minOf(rawEndRow, nextStart + effectiveMaxRows - 1)
+                put("next_range", "${indexToColumnLetters(startCol)}$nextStart:${indexToColumnLetters(endCol)}$nextEnd")
+            }
+            when (requestedFormat) {
+                FORMAT_MARKDOWN -> {
+                    put("markdown", formatMarkdownTable(rowsMatrix))
+                    if (formulasObj.length() > 0) put("formulas", formulasObj)
+                }
+                FORMAT_CSV -> {
+                    put("csv", formatCsv(rowsMatrix))
+                    if (formulasObj.length() > 0) put("formulas", formulasObj)
+                }
+                FORMAT_ROWS -> {
+                    put("rows", rowsJson ?: JSONArray())
+                    if (formulasObj.length() > 0) put("formulas", formulasObj)
+                }
+                FORMAT_CELLS -> {
+                    put("cells", cellsArr ?: JSONArray())
+                }
+                FORMAT_FULL -> {
+                    put("rows", rowsJson ?: JSONArray())
+                    put("cells", cellsArr ?: JSONArray())
+                    put("csv", formatCsv(rowsMatrix))
+                    put("markdown", formatMarkdownTable(rowsMatrix))
+                }
+            }
         }
     }
 
@@ -449,6 +710,7 @@ object XlsxEngine {
         file: File,
         sheetSelector: String? = null,
         cells: Map<String, Any?>,
+        allowFormulas: Boolean = true,
     ): JSONObject {
         require(cells.isNotEmpty()) { "cells map must not be empty" }
         val entries = OfficePackageSecurity.readZipSafely(file)
@@ -468,7 +730,7 @@ object XlsxEngine {
                 if (rowMap.isEmpty()) parsed.grid.remove(r)
             } else {
                 val existingStyle = rowMap[c]?.styleIndex
-                val rec = classifyCellInput(r, c, rawVal, styleIndex = existingStyle)
+                val rec = classifyCellInput(r, c, rawVal, styleIndex = existingStyle, allowFormulas = allowFormulas)
                 if (rec == null) {
                     rowMap.remove(c)
                 } else {
@@ -508,6 +770,7 @@ object XlsxEngine {
         file: File,
         sheetSelector: String? = null,
         rows: List<List<Any?>>,
+        allowFormulas: Boolean = true,
     ): JSONObject {
         require(rows.isNotEmpty()) { "rows list must not be empty" }
         val entries = OfficePackageSecurity.readZipSafely(file)
@@ -521,7 +784,7 @@ object XlsxEngine {
             val r = startRow + offset
             val rowMap = parsed.grid.getOrPut(r) { TreeMap() }
             rowVals.forEachIndexed { c, rawVal ->
-                val rec = classifyCellInput(r, c, rawVal, styleIndex = null)
+                val rec = classifyCellInput(r, c, rawVal, styleIndex = null, allowFormulas = allowFormulas)
                 if (rec != null) rowMap[c] = rec
             }
         }
@@ -576,7 +839,13 @@ object XlsxEngine {
             rowVals.forEachIndexed { cIdx, rawVal ->
                 if (rawVal != null) {
                     sampleText.append(' ').append(rawVal.toString())
-                    val rec = classifyCellInput(r, cIdx, rawVal, styleIndex = if (rIdx == 0 && sheetInput.headerBold) 1 else null)
+                    val rec = classifyCellInput(
+                        r,
+                        cIdx,
+                        rawVal,
+                        styleIndex = if (rIdx == 0 && sheetInput.headerBold) 1 else null,
+                        allowFormulas = sheetInput.allowFormulas,
+                    )
                     if (rec != null) rowMap[cIdx] = rec
                 }
             }
@@ -714,13 +983,10 @@ object XlsxEngine {
             for ((_, rowMap) in grid) {
                 for ((c, cell) in rowMap.entries.toList()) {
                     val f = cell.formula?.trim() ?: continue
-                    val computed = evaluateFormulaExpr(f, grid)
-                    if (computed != null) {
-                        val nextVal = formatNumber(computed)
-                        if (nextVal != cell.value) {
-                            rowMap[c] = cell.copy(value = nextVal)
-                            anyChanged = true
-                        }
+                    val nextVal = evaluateFormulaValue(f, grid, depth = 0)
+                    if (nextVal != null && nextVal != cell.value) {
+                        rowMap[c] = cell.copy(value = nextVal)
+                        anyChanged = true
                     }
                 }
             }
@@ -728,17 +994,226 @@ object XlsxEngine {
         }
     }
 
-    private fun evaluateFormulaExpr(
+    private fun splitTopLevelFormulaArgs(raw: String): List<String> {
+        val out = ArrayList<String>()
+        val cur = StringBuilder()
+        var parenDepth = 0
+        var inQuote = false
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '"') {
+                cur.append(ch)
+                if (inQuote && i + 1 < raw.length && raw[i + 1] == '"') {
+                    cur.append('"')
+                    i += 2
+                    continue
+                }
+                inQuote = !inQuote
+            } else if (!inQuote) {
+                when (ch) {
+                    '(' -> {
+                        parenDepth++
+                        cur.append(ch)
+                    }
+                    ')' -> {
+                        if (parenDepth > 0) parenDepth--
+                        cur.append(ch)
+                    }
+                    ',' -> if (parenDepth == 0) {
+                        out += cur.toString().trim()
+                        cur.setLength(0)
+                    } else {
+                        cur.append(ch)
+                    }
+                    else -> cur.append(ch)
+                }
+            } else {
+                cur.append(ch)
+            }
+            i++
+        }
+        val tail = cur.toString().trim()
+        if (tail.isNotEmpty() || out.isNotEmpty()) out += tail
+        return out
+    }
+
+    private fun unquoteStringLiteral(token: String): String? {
+        val t = token.trim()
+        if (t.length >= 2 && t.startsWith("\"") && t.endsWith("\"")) {
+            return t.substring(1, t.length - 1).replace("\"\"", "\"")
+        }
+        return null
+    }
+
+    private fun findTopLevelComparison(expr: String): Triple<String, String, String>? {
+        var parenDepth = 0
+        var inQuote = false
+        var i = 0
+        while (i < expr.length) {
+            val ch = expr[i]
+            if (ch == '"') {
+                if (inQuote && i + 1 < expr.length && expr[i + 1] == '"') {
+                    i += 2
+                    continue
+                }
+                inQuote = !inQuote
+            } else if (!inQuote) {
+                when (ch) {
+                    '(' -> parenDepth++
+                    ')' -> if (parenDepth > 0) parenDepth--
+                    '>', '<', '=', '!' -> if (parenDepth == 0) {
+                        val two = if (i + 1 < expr.length) expr.substring(i, i + 2) else ""
+                        val op = when (two) {
+                            ">=", "<=", "<>", "!=" -> two
+                            else -> if (ch != '!') ch.toString() else ""
+                        }
+                        if (op.isNotEmpty()) {
+                            val left = expr.substring(0, i).trim()
+                            val right = expr.substring(i + op.length).trim()
+                            if (left.isNotEmpty() && right.isNotEmpty()) {
+                                return Triple(left, op, right)
+                            }
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun evaluateCondition(
+        condExpr: String,
+        grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>,
+        depth: Int,
+    ): Boolean? {
+        if (depth > 8) return null
+        val clean = condExpr.trim()
+        if (clean.isEmpty()) return null
+
+        // Handle AND(...), OR(...), NOT(...)
+        FUNC_CALL_RE.matchEntire(clean)?.let { m ->
+            val fn = m.groupValues[1].uppercase(Locale.ROOT)
+            val args = splitTopLevelFormulaArgs(m.groupValues[2])
+            when (fn) {
+                "AND" -> {
+                    if (args.isEmpty()) return null
+                    for (a in args) {
+                        val r = evaluateCondition(a, grid, depth + 1) ?: return null
+                        if (!r) return false
+                    }
+                    return true
+                }
+                "OR" -> {
+                    if (args.isEmpty()) return null
+                    for (a in args) {
+                        val r = evaluateCondition(a, grid, depth + 1) ?: return null
+                        if (r) return true
+                    }
+                    return false
+                }
+                "NOT" -> {
+                    if (args.size != 1) return null
+                    val r = evaluateCondition(args[0], grid, depth + 1) ?: return null
+                    return !r
+                }
+            }
+        }
+
+        findTopLevelComparison(clean)?.let { (leftRaw, op, rightRaw) ->
+            val leftVal = evaluateFormulaValue(leftRaw, grid, depth + 1) ?: return null
+            val rightVal = evaluateFormulaValue(rightRaw, grid, depth + 1) ?: return null
+            val leftNum = leftVal.toDoubleOrNull()
+            val rightNum = rightVal.toDoubleOrNull()
+            val cmp = if (leftNum != null && rightNum != null) {
+                leftNum.compareTo(rightNum)
+            } else {
+                leftVal.compareTo(rightVal, ignoreCase = true)
+            }
+            return when (op) {
+                "=" -> if (leftNum != null && rightNum != null) abs(leftNum - rightNum) < 1e-12 else leftVal.equals(rightVal, ignoreCase = true)
+                "<>", "!=" -> if (leftNum != null && rightNum != null) abs(leftNum - rightNum) >= 1e-12 else !leftVal.equals(rightVal, ignoreCase = true)
+                ">" -> cmp > 0
+                ">=" -> cmp >= 0
+                "<" -> cmp < 0
+                "<=" -> cmp <= 0
+                else -> null
+            }
+        }
+
+        val evaluated = evaluateFormulaValue(clean, grid, depth + 1) ?: return null
+        return when {
+            evaluated.equals("TRUE", ignoreCase = true) -> true
+            evaluated.equals("FALSE", ignoreCase = true) -> false
+            else -> evaluated.toDoubleOrNull()?.let { abs(it) > 1e-12 }
+        }
+    }
+
+    private fun evaluateFormulaValue(
         expr: String,
         grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>,
-    ): Double? {
+        depth: Int = 0,
+    ): String? {
+        if (depth > 8) return null
         val clean = expr.trim().removePrefix("=").trim()
         if (clean.isEmpty()) return null
 
-        FUNC_RANGE_RE.matchEntire(clean)?.let { m ->
+        unquoteStringLiteral(clean)?.let { return it }
+        if (clean.equals("TRUE", ignoreCase = true)) return "TRUE"
+        if (clean.equals("FALSE", ignoreCase = true)) return "FALSE"
+
+        FUNC_CALL_RE.matchEntire(clean)?.let { m ->
             val fn = m.groupValues[1].uppercase(Locale.ROOT)
-            val argStr = m.groupValues[2].trim()
-            val args = argStr.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val rawArgs = m.groupValues[2].trim()
+            if (fn == "IF") {
+                val args = splitTopLevelFormulaArgs(rawArgs)
+                if (args.size !in 2..3) return null
+                val cond = evaluateCondition(args[0], grid, depth + 1) ?: return null
+                return if (cond) {
+                    evaluateFormulaValue(args[1], grid, depth + 1)
+                } else if (args.size == 3) {
+                    evaluateFormulaValue(args[2], grid, depth + 1)
+                } else {
+                    "FALSE"
+                }
+            }
+            if (fn == "AND" || fn == "OR" || fn == "NOT") {
+                val res = evaluateCondition(clean, grid, depth + 1) ?: return null
+                return if (res) "TRUE" else "FALSE"
+            }
+            if (fn == "ABS") {
+                val args = splitTopLevelFormulaArgs(rawArgs)
+                if (args.size != 1) return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                return formatNumber(abs(v))
+            }
+            if (fn == "ROUND") {
+                val args = splitTopLevelFormulaArgs(rawArgs)
+                if (args.size !in 1..2) return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                val digits = if (args.size == 2) {
+                    evaluateFormulaValue(args[1], grid, depth + 1)?.toDoubleOrNull()?.toInt()?.coerceIn(-6, 10) ?: 0
+                } else {
+                    0
+                }
+                val factor = 10.0.pow(digits.toDouble())
+                return formatNumber(round(v * factor) / factor)
+            }
+            if (fn == "SQRT") {
+                val args = splitTopLevelFormulaArgs(rawArgs)
+                if (args.size != 1) return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                return if (v < 0.0) null else formatNumber(sqrt(v))
+            }
+            if (fn == "FLOOR" || fn == "CEILING") {
+                val args = splitTopLevelFormulaArgs(rawArgs)
+                if (args.size != 1) return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                return formatNumber(if (fn == "FLOOR") floor(v) else ceil(v))
+            }
+
+            val args = splitTopLevelFormulaArgs(rawArgs).filter { it.isNotEmpty() }
             val numbers = mutableListOf<Double>()
             var nonEmptyCount = 0
             for (arg in args) {
@@ -752,37 +1227,50 @@ object XlsxEngine {
                         }
                     }
                 } else {
-                    arg.toDoubleOrNull()?.let {
-                        numbers += it
-                        nonEmptyCount++
-                    }
+                    val vStr = evaluateFormulaValue(arg, grid, depth + 1)
+                    if (!vStr.isNullOrEmpty()) nonEmptyCount++
+                    vStr?.toDoubleOrNull()?.let { numbers += it }
                 }
             }
-            return when (fn) {
+            val agg = when (fn) {
                 "SUM" -> numbers.sum()
                 "AVERAGE", "AVG" -> if (numbers.isEmpty()) 0.0 else numbers.sum() / numbers.size.toDouble()
                 "MIN" -> numbers.minOrNull() ?: 0.0
                 "MAX" -> numbers.maxOrNull() ?: 0.0
                 "COUNT" -> numbers.size.toDouble()
                 "COUNTA" -> nonEmptyCount.toDouble()
+                "PRODUCT" -> if (numbers.isEmpty()) 0.0 else numbers.fold(1.0) { acc, d -> acc * d }
                 else -> null
             }
+            if (agg != null) return formatNumber(agg)
+            return null
+        }
+
+        // Standalone comparison formula (e.g. B1>5 -> TRUE/FALSE)
+        findTopLevelComparison(clean)?.let {
+            val boolRes = evaluateCondition(clean, grid, depth + 1) ?: return null
+            return if (boolRes) "TRUE" else "FALSE"
         }
 
         BINARY_EXPR_RE.matchEntire(clean)?.let { m ->
             val left = resolveOperandNumber(m.groupValues[1], grid) ?: return null
             val op = m.groupValues[2]
             val right = resolveOperandNumber(m.groupValues[3], grid) ?: return null
-            return when (op) {
+            val res = when (op) {
                 "+" -> left + right
                 "-" -> left - right
                 "*" -> left * right
                 "/" -> if (abs(right) < 1e-12) null else left / right
                 else -> null
-            }
+            } ?: return null
+            return formatNumber(res)
         }
 
-        return resolveOperandNumber(clean, grid)
+        clean.toDoubleOrNull()?.let { return formatNumber(it) }
+        parseCellRef(clean)?.let { (r, c) ->
+            return grid[r]?.get(c)?.value
+        }
+        return null
     }
 
     private fun resolveOperandNumber(token: String, grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>): Double? {
@@ -814,6 +1302,7 @@ object XlsxEngine {
         col: Int,
         rawVal: Any?,
         styleIndex: Int?,
+        allowFormulas: Boolean = true,
     ): XlsxCellRecord? {
         if (rawVal == null || rawVal == JSONObject.NULL) return null
         return when (rawVal) {
@@ -821,13 +1310,24 @@ object XlsxEngine {
             is Number -> XlsxCellRecord(row, col, formatNumber(rawVal.toDouble()), "number", styleIndex = styleIndex)
             else -> {
                 val s = rawVal.toString()
+                val trimmed = s.trim()
+                val startsWithTabOrCr = s.isNotEmpty() && (s[0] == '\t' || s[0] == '\r')
                 when {
-                    s.startsWith("=") && s.length > 1 ->
-                        XlsxCellRecord(row, col, "", "formula", formula = s.substring(1).trim(), styleIndex = styleIndex)
+                    s.startsWith("=") && s.length > 1 -> {
+                        val body = s.substring(1).trim()
+                        if (allowFormulas && isSafeFormulaExpression(body)) {
+                            XlsxCellRecord(row, col, "", "formula", formula = body, styleIndex = styleIndex)
+                        } else {
+                            // Neutralize untrusted / dangerous formula injection as harmless literal text (NO <f> XML tag!)
+                            XlsxCellRecord(row, col, s, "string", formula = null, styleIndex = styleIndex)
+                        }
+                    }
+                    startsWithTabOrCr || s.startsWith("@") ->
+                        XlsxCellRecord(row, col, s, "string", formula = null, styleIndex = styleIndex)
                     s.equals("true", ignoreCase = true) || s.equals("false", ignoreCase = true) ->
                         XlsxCellRecord(row, col, s.uppercase(Locale.ROOT), "boolean", styleIndex = styleIndex)
-                    NUMERIC_RE.matches(s.trim()) && !(s.trim().length > 1 && s.trim().startsWith("0") && !s.trim().startsWith("0.")) ->
-                        XlsxCellRecord(row, col, s.trim(), "number", styleIndex = styleIndex)
+                    NUMERIC_RE.matches(trimmed) && !(trimmed.length > 1 && trimmed.startsWith("0") && !trimmed.startsWith("0.")) ->
+                        XlsxCellRecord(row, col, trimmed, "number", styleIndex = styleIndex)
                     else ->
                         XlsxCellRecord(row, col, s, "string", styleIndex = styleIndex)
                 }
@@ -913,21 +1413,47 @@ object XlsxEngine {
         return "rId${maxId + 1}"
     }
 
+    private fun saxLocalTag(localName: String?, qName: String?): String {
+        val n = localName?.takeIf { it.isNotEmpty() } ?: qName.orEmpty()
+        val colon = n.indexOf(':')
+        return if (colon >= 0) n.substring(colon + 1) else n
+    }
+
     private fun readSharedStrings(entries: Map<String, ByteArray>): List<String> {
         val ssBytes = OfficePackageSecurity.findEntryIgnoreCase(entries, "xl/sharedStrings.xml")?.value
             ?: return emptyList()
-        val doc = OfficePackageSecurity.parseXmlDomSafe(ssBytes)
-        val sis = doc.getElementsByTagNameNS(SS_NS, "si")
-        val out = ArrayList<String>(sis.length)
-        for (i in 0 until sis.length) {
-            val si = sis.item(i) as? Element ?: continue
-            val tNodes = si.getElementsByTagNameNS(SS_NS, "t")
-            val sb = StringBuilder()
-            for (j in 0 until tNodes.length) {
-                sb.append(tNodes.item(j).textContent.orEmpty())
-            }
-            out += sb.toString()
-        }
+        val out = ArrayList<String>()
+        var inSi = false
+        var inT = false
+        val cur = StringBuilder()
+        OfficePackageSecurity.parseXmlSaxSafe(
+            ssBytes,
+            object : DefaultHandler() {
+                override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    when (saxLocalTag(localName, qName)) {
+                        "si" -> {
+                            inSi = true
+                            cur.setLength(0)
+                        }
+                        "t" -> if (inSi) inT = true
+                    }
+                }
+
+                override fun characters(ch: CharArray?, start: Int, length: Int) {
+                    if (inT && ch != null && length > 0) cur.append(ch, start, length)
+                }
+
+                override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    when (saxLocalTag(localName, qName)) {
+                        "t" -> inT = false
+                        "si" -> {
+                            out += cur.toString()
+                            inSi = false
+                        }
+                    }
+                }
+            },
+        )
         return out
     }
 
@@ -1004,88 +1530,121 @@ object XlsxEngine {
     }
 
     private fun parseWorksheetGrid(sheetBytes: ByteArray, sharedStrings: List<String>): ParsedWorksheet {
-        val doc = OfficePackageSecurity.parseXmlDomSafe(sheetBytes)
         var isRtl = false
         var tabSelected = false
-        val views = doc.getElementsByTagNameNS(SS_NS, "sheetView")
-        if (views.length > 0) {
-            val v = views.item(0) as Element
-            isRtl = v.getAttribute("rightToLeft") in setOf("1", "true")
-            tabSelected = v.getAttribute("tabSelected") in setOf("1", "true")
-        }
-
         val grid = TreeMap<Int, TreeMap<Int, XlsxCellRecord>>()
-        val rowNodes = doc.getElementsByTagNameNS(SS_NS, "row")
-        for (i in 0 until rowNodes.length) {
-            val rowEl = rowNodes.item(i) as? Element ?: continue
-            val rowAttr = rowEl.getAttribute("r").toIntOrNull() ?: (i + 1)
-            var nextCol = 0
-            var child = rowEl.firstChild
-            while (child != null) {
-                if (child is Element && child.namespaceURI == SS_NS && child.localName == "c") {
-                    val refAttr = child.getAttribute("r")
-                    val parsedRef = parseCellRef(refAttr)
-                    val rowNum = parsedRef?.first ?: rowAttr
-                    val colIdx = parsedRef?.second ?: nextCol
-                    nextCol = colIdx + 1
 
-                    val tAttr = child.getAttribute("t")
-                    val sAttr = child.getAttribute("s").toIntOrNull()
-                    val formulaText = firstChildText(child, SS_NS, "f")
-                    val vText = firstChildText(child, SS_NS, "v")
+        var seenSheetView = false
+        var rowCounter = 0
+        var curRowAttr = 0
+        var nextCol = 0
+        var inCell = false
+        var curRowNum = 0
+        var curColIdx = 0
+        var curTAttr = ""
+        var curSAttr: Int? = null
+        var inF = false
+        var inV = false
+        var inInlineT = false
+        var hasFormulaTag = false
+        val fBuf = StringBuilder()
+        val vBuf = StringBuilder()
+        val inlineBuf = StringBuilder()
 
-                    val (decodedValue, cellType) = when {
-                        !formulaText.isNullOrEmpty() -> {
-                            val cached = when (tAttr) {
-                                "b" -> if (vText == "1") "TRUE" else "FALSE"
-                                else -> vText.orEmpty()
-                            }
-                            cached to "formula"
+        OfficePackageSecurity.parseXmlSaxSafe(
+            sheetBytes,
+            object : DefaultHandler() {
+                override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    when (saxLocalTag(localName, qName)) {
+                        "sheetView" -> if (!seenSheetView && attributes != null) {
+                            seenSheetView = true
+                            val rtlVal = attributes.getValue("rightToLeft")
+                            val tabVal = attributes.getValue("tabSelected")
+                            isRtl = rtlVal == "1" || rtlVal.equals("true", ignoreCase = true)
+                            tabSelected = tabVal == "1" || tabVal.equals("true", ignoreCase = true)
                         }
-                        tAttr == "s" -> {
-                            val ssIdx = vText?.trim()?.toIntOrNull()
-                            val str = if (ssIdx != null) sharedStrings.getOrElse(ssIdx) { "" } else ""
-                            str to "string"
+                        "row" -> {
+                            rowCounter++
+                            curRowAttr = attributes?.getValue("r")?.toIntOrNull() ?: rowCounter
+                            nextCol = 0
                         }
-                        tAttr == "inlineStr" -> {
-                            val sb = StringBuilder()
-                            val tEls = child.getElementsByTagNameNS(SS_NS, "t")
-                            for (k in 0 until tEls.length) sb.append(tEls.item(k).textContent.orEmpty())
-                            sb.toString() to "string"
+                        "c" -> {
+                            inCell = true
+                            val refAttr = attributes?.getValue("r").orEmpty()
+                            val parsedRef = if (refAttr.isNotEmpty()) parseCellRef(refAttr) else null
+                            curRowNum = parsedRef?.first ?: curRowAttr
+                            curColIdx = parsedRef?.second ?: nextCol
+                            nextCol = curColIdx + 1
+                            curTAttr = attributes?.getValue("t").orEmpty()
+                            curSAttr = attributes?.getValue("s")?.toIntOrNull()
+                            hasFormulaTag = false
+                            fBuf.setLength(0)
+                            vBuf.setLength(0)
+                            inlineBuf.setLength(0)
                         }
-                        tAttr == "str" -> vText.orEmpty() to "string"
-                        tAttr == "b" -> (if (vText?.trim() == "1") "TRUE" else "FALSE") to "boolean"
-                        tAttr == "e" -> vText.orEmpty() to "error"
-                        !vText.isNullOrEmpty() -> vText.trim() to "number"
-                        else -> "" to "empty"
-                    }
-
-                    if (cellType != "empty" || !formulaText.isNullOrEmpty()) {
-                        grid.getOrPut(rowNum) { TreeMap() }[colIdx] = XlsxCellRecord(
-                            row = rowNum,
-                            col = colIdx,
-                            value = decodedValue,
-                            type = cellType,
-                            formula = formulaText?.trim(),
-                            styleIndex = sAttr,
-                        )
+                        "f" -> if (inCell) {
+                            inF = true
+                            hasFormulaTag = true
+                        }
+                        "v" -> if (inCell) inV = true
+                        "t" -> if (inCell && curTAttr == "inlineStr") inInlineT = true
                     }
                 }
-                child = child.nextSibling
-            }
-        }
-        return ParsedWorksheet(grid = grid, isRtl = isRtl, tabSelected = tabSelected)
-    }
 
-    private fun firstChildText(parent: Element, ns: String, localName: String): String? {
-        var c = parent.firstChild
-        while (c != null) {
-            if (c is Element && c.namespaceURI == ns && c.localName == localName) {
-                return c.textContent
-            }
-            c = c.nextSibling
-        }
-        return null
+                override fun characters(ch: CharArray?, start: Int, length: Int) {
+                    if (!inCell || ch == null || length <= 0) return
+                    if (inF) fBuf.append(ch, start, length)
+                    else if (inV) vBuf.append(ch, start, length)
+                    else if (inInlineT) inlineBuf.append(ch, start, length)
+                }
+
+                override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    when (saxLocalTag(localName, qName)) {
+                        "f" -> inF = false
+                        "v" -> inV = false
+                        "t" -> inInlineT = false
+                        "c" -> {
+                            if (!inCell) return
+                            inCell = false
+                            val formulaText = if (hasFormulaTag) fBuf.toString() else null
+                            val vText = if (vBuf.isNotEmpty()) vBuf.toString() else null
+                            val (decodedValue, cellType) = when {
+                                !formulaText.isNullOrEmpty() -> {
+                                    val cached = when (curTAttr) {
+                                        "b" -> if (vText?.trim() == "1") "TRUE" else "FALSE"
+                                        else -> vText.orEmpty()
+                                    }
+                                    cached to "formula"
+                                }
+                                curTAttr == "s" -> {
+                                    val ssIdx = vText?.trim()?.toIntOrNull()
+                                    val str = if (ssIdx != null) sharedStrings.getOrElse(ssIdx) { "" } else ""
+                                    str to "string"
+                                }
+                                curTAttr == "inlineStr" -> inlineBuf.toString() to "string"
+                                curTAttr == "str" -> vText.orEmpty() to "string"
+                                curTAttr == "b" -> (if (vText?.trim() == "1") "TRUE" else "FALSE") to "boolean"
+                                curTAttr == "e" -> vText.orEmpty() to "error"
+                                !vText.isNullOrEmpty() -> vText.trim() to "number"
+                                else -> "" to "empty"
+                            }
+
+                            if (cellType != "empty" || !formulaText.isNullOrEmpty()) {
+                                grid.getOrPut(curRowNum) { TreeMap() }[curColIdx] = XlsxCellRecord(
+                                    row = curRowNum,
+                                    col = curColIdx,
+                                    value = decodedValue,
+                                    type = cellType,
+                                    formula = formulaText?.trim(),
+                                    styleIndex = curSAttr,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        return ParsedWorksheet(grid = grid, isRtl = isRtl, tabSelected = tabSelected)
     }
 
     private fun computeDimension(grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>): String {
@@ -1216,7 +1775,8 @@ object XlsxEngine {
     private fun formatCsv(rows: List<List<String>>): String {
         if (rows.isEmpty()) return ""
         return rows.joinToString("\n") { row ->
-            row.joinToString(",") { cell ->
+            row.joinToString(",") { rawCell ->
+                val cell = neutralizeFormulaInjection(rawCell)
                 if (cell.contains(',') || cell.contains('"') || cell.contains('\n') || cell.contains('\r')) {
                     "\"${cell.replace("\"", "\"\"")}\""
                 } else {
