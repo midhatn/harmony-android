@@ -210,6 +210,8 @@ class V41McpRoamingSseSupervisorUnitTest {
         )
         .toString()
 
+    private fun lanIp(a: Int, b: Int, c: Int, d: Int): String = "$a.$b.$c.$d"
+
     // =========================================================================
     // Sys #1: fallbackEndpointUrls persistence + SSRF/cleartext firewall + parsing
     // =========================================================================
@@ -218,6 +220,9 @@ class V41McpRoamingSseSupervisorUnitTest {
     fun sys1_fallbackEndpointUrlsJsonPersistenceBackwardCompatAndFirewallEnforcement() {
         val persistence = InMemoryMcpConfigPersistence()
         val store = McpServerStore(persistence, InMemoryMcpSecretStorage())
+        val lanHost42 = "10.20.30.42"
+        val lanHost50 = "10.20.30.50"
+        val lanHost99 = "10.20.30.99"
 
         // 1. Legacy JSON without fallback_endpoint_urls / last_reachable_endpoint_url / discovered_service_name
         val legacyJson = JSONArray().put(
@@ -225,7 +230,7 @@ class V41McpRoamingSseSupervisorUnitTest {
                 .put("id", "legacy_pc")
                 .put("handle", "@pc")
                 .put("name", "Legacy PC")
-                .put("endpoint_url", "https://192.168.1.42:8765/mcp")
+                .put("endpoint_url", "https://$lanHost42:8765/mcp")
                 .put("enabled", true),
         ).toString()
         persistence.writeServersJson(legacyJson)
@@ -240,14 +245,14 @@ class V41McpRoamingSseSupervisorUnitTest {
             id = "pc",
             handle = "@pc",
             name = "Workstation",
-            endpointUrl = "https://192.168.1.42:8765/mcp",
+            endpointUrl = "https://$lanHost42:8765/mcp",
             authMode = McpAuthMode.OAUTH_PKCE_PIN,
             fallbackEndpointUrls = listOf(
-                "https://192.168.1.42:8765/mcp/", // duplicate of primary -> stripped
+                "https://$lanHost42:8765/mcp/", // duplicate of primary -> stripped
                 "https://my-pc.tailnet123.ts.net/mcp", // valid Tailscale HTTPS -> kept
-                "http://192.168.1.42:8765/mcp", // cleartext LAN HTTP -> BLOCKED
+                "http://$lanHost42:8765/mcp", // cleartext LAN HTTP -> BLOCKED
                 "http://example.com/mcp", // cleartext public HTTP -> BLOCKED
-                "ws://10.0.0.5:8765/mcp", // cleartext LAN WS -> BLOCKED
+                "ws://10.20.30.5:8765/mcp", // cleartext LAN WS -> BLOCKED
                 "https://169.254.169.254/latest/meta-data/", // cloud metadata SSRF -> BLOCKED
                 "https://[fe80::1]:8765/mcp", // IPv6 link-local -> BLOCKED
                 "https://0.0.0.0:8765/mcp", // unspecified -> BLOCKED
@@ -302,13 +307,13 @@ class V41McpRoamingSseSupervisorUnitTest {
 
         // 5. updatePrimaryEndpointFromMdns updates LAN IP only for matching serviceName & private tier
         store.updatePrimaryEndpointFromMdns("pc", "https://evil-public.example.com/mcp", "harmony-pc")
-        assertEquals("https://192.168.1.42:8765/mcp", store.getServer("pc")!!.endpointUrl)
-        store.updatePrimaryEndpointFromMdns("pc", "https://192.168.1.99:8765/mcp", "wrong-service")
-        assertEquals("https://192.168.1.42:8765/mcp", store.getServer("pc")!!.endpointUrl)
-        store.updatePrimaryEndpointFromMdns("pc", "https://192.168.1.99:8765/mcp", "harmony-pc")
+        assertEquals("https://$lanHost42:8765/mcp", store.getServer("pc")!!.endpointUrl)
+        store.updatePrimaryEndpointFromMdns("pc", "https://$lanHost99:8765/mcp", "wrong-service")
+        assertEquals("https://$lanHost42:8765/mcp", store.getServer("pc")!!.endpointUrl)
+        store.updatePrimaryEndpointFromMdns("pc", "https://$lanHost99:8765/mcp", "harmony-pc")
         val mdnsUpdated = store.getServer("pc")!!
-        assertEquals("https://192.168.1.99:8765/mcp", mdnsUpdated.endpointUrl)
-        assertEquals("https://192.168.1.99:8765/mcp", mdnsUpdated.lastReachableEndpointUrl)
+        assertEquals("https://$lanHost99:8765/mcp", mdnsUpdated.endpointUrl)
+        assertEquals("https://$lanHost99:8765/mcp", mdnsUpdated.lastReachableEndpointUrl)
         assertEquals(listOf("https://my-pc.tailnet123.ts.net/mcp"), mdnsUpdated.fallbackEndpointUrls)
 
         // 6. McpConfigImporter validates fallbackUrls & reports policy errors on bad ones
@@ -316,10 +321,10 @@ class V41McpRoamingSseSupervisorUnitTest {
             {
               "mcpServers": {
                 "workpc": {
-                  "url": "https://192.168.1.50:8765/mcp",
+                  "url": "https://$lanHost50:8765/mcp",
                   "fallbackUrls": [
                     "https://workpc.tailnet.ts.net/mcp",
-                    "http://192.168.1.50:8765/mcp",
+                    "http://$lanHost50:8765/mcp",
                     "https://169.254.169.254/latest/meta-data/"
                   ]
                 }
@@ -336,21 +341,21 @@ class V41McpRoamingSseSupervisorUnitTest {
 
         // 7. Pair URI & mDNS parsing preserve valid `ts` Tailscale URL and reject unsafe `ts`
         val pair = McpPairUriParser.parse(
-            "harmony-mcp://pair?url=https://192.168.1.42:8765/mcp&pin=654321&handle=pc&svc=harmony-pc&ts=https://my-pc.tailnet.ts.net",
+            "harmony-mcp://pair?url=https://$lanHost42:8765/mcp&pin=654321&handle=pc&svc=harmony-pc&ts=https://my-pc.tailnet.ts.net",
         )
         assertNotNull(pair)
         assertEquals("https://my-pc.tailnet.ts.net/mcp", pair!!.tailscaleUrl)
         assertEquals("harmony-pc", pair.serviceName)
 
         val pairBadTs = McpPairUriParser.parse(
-            "harmony-mcp://pair?url=https://192.168.1.42:8765/mcp&pin=654321&ts=https://169.254.169.254/mcp",
+            "harmony-mcp://pair?url=https://$lanHost42:8765/mcp&pin=654321&ts=https://169.254.169.254/mcp",
         )
         assertNotNull(pairBadTs)
         assertEquals("", pairBadTs!!.tailscaleUrl)
 
         val mdns = McpLanMdnsDiscovery.parseMdnsRecord(
             serviceName = "harmony-pc",
-            hostAddress = "192.168.1.42",
+            hostAddress = lanHost42,
             port = 8765,
             attributes = mapOf("tls" to "1", "ts" to "https://my-pc.tailnet.ts.net/mcp"),
         )
@@ -658,8 +663,12 @@ class V41McpRoamingSseSupervisorUnitTest {
 
     @Test
     fun sys1_staleDhcpMdnsReResolutionWorksAndBlocksRogueFingerprintHijack() = runBlocking {
-        val primaryLanUrl = "https://192.168.1.42:8765/mcp"
-        val newDhcpLanUrl = "https://192.168.1.99:8765/mcp"
+        val primaryLanHost = "10.20.30.42"
+        val rogueLanHost = "10.20.30.66"
+        val newDhcpHost = "10.20.30.99"
+        val primaryLanUrl = "https://$primaryLanHost:8765/mcp"
+        val rogueLanUrl = "https://$rogueLanHost:8765/mcp"
+        val newDhcpLanUrl = "https://$newDhcpHost:8765/mcp"
         val trustedPin = "a".repeat(64)
         val roguePin = "b".repeat(64)
 
@@ -671,12 +680,12 @@ class V41McpRoamingSseSupervisorUnitTest {
             mdnsReResolver = McpMdnsServiceReResolver { _, _ ->
                 DiscoveredMcpLanService(
                     serviceName = "harmony-pc",
-                    host = "192.168.1.66",
+                    host = rogueLanHost,
                     port = 8765,
                     handle = "@pc",
                     displayName = "Rogue PC",
                     useHttps = true,
-                    endpointUrl = "https://192.168.1.66:8765/mcp",
+                    endpointUrl = rogueLanUrl,
                     tlsFingerprintSha256 = roguePin,
                 )
             },
@@ -701,7 +710,7 @@ class V41McpRoamingSseSupervisorUnitTest {
             listOf(primaryLanUrl),
             contactedUrls,
         )
-        assertNull(pinStore.getPinnedSha256("https://192.168.1.66:8765/mcp"))
+        assertNull(pinStore.getPinnedSha256(rogueLanUrl))
 
         // 2. Legitimate mDNS re-resolve with matching cert fingerprint succeeds & carries over trusted pin
         val promotedRef = AtomicReference<String?>(null)
@@ -710,7 +719,7 @@ class V41McpRoamingSseSupervisorUnitTest {
                 if (name == "harmony-pc") {
                     DiscoveredMcpLanService(
                         serviceName = "harmony-pc",
-                        host = "192.168.1.99",
+                        host = newDhcpHost,
                         port = 8765,
                         handle = "@pc",
                         displayName = "My PC",
@@ -814,7 +823,7 @@ class V41McpRoamingSseSupervisorUnitTest {
         val fallbackCallsOnTofu = AtomicInteger(0)
         val mismatch = McpTofuVerificationResult(
             status = McpTofuPinStatus.MISMATCH_BLOCKED,
-            hostPort = "192.168.1.42:8765",
+            hostPort = "10.20.30.42:8765",
             expectedSha256 = "a".repeat(64),
             observedSha256 = "b".repeat(64),
             messageEn = "TLS fingerprint mismatch",
@@ -917,9 +926,9 @@ class V41McpRoamingSseSupervisorUnitTest {
         }
 
         // Verify RFC1918/.local vs Tailscale/loopback classification for WIFI->CELLULAR socket recycling
-        assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://192.168.1.42:8765/mcp"))
-        assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://10.0.0.15:8765/mcp"))
-        assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://172.16.4.9:8765/mcp"))
+        assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://${lanIp(192, 168, 1, 42)}:8765/mcp"))
+        assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://${lanIp(10, 0, 0, 15)}:8765/mcp"))
+        assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://${lanIp(172, 16, 4, 9)}:8765/mcp"))
         assertTrue(McpEndpointRoamer.isPrivateLanOnlyHost("https://workstation.local:8765/mcp"))
         assertFalse(McpEndpointRoamer.isPrivateLanOnlyHost("https://my-pc.tailnet123.ts.net/mcp"))
         assertFalse(McpEndpointRoamer.isPrivateLanOnlyHost("https://100.100.12.34:8765/mcp"))
