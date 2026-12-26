@@ -310,6 +310,14 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
         set(value) = prefs.edit().putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, value).apply()
 
+    var recordAudioPermissionRequested: Boolean
+        get() = prefs.getBoolean(KEY_RECORD_AUDIO_PERM_REQUESTED, false)
+        set(value) = prefs.edit().putBoolean(KEY_RECORD_AUDIO_PERM_REQUESTED, value).apply()
+
+    var postNotificationsPermissionRequested: Boolean
+        get() = prefs.getBoolean(KEY_POST_NOTIFICATIONS_PERM_REQUESTED, false)
+        set(value) = prefs.edit().putBoolean(KEY_POST_NOTIFICATIONS_PERM_REQUESTED, value).apply()
+
     // SAF voice-note / interview transcription style: false = clean (default), true = verbatim (",verbatim")
     var audioNoteVerbatimMode: Boolean
         get() = prefs.getBoolean(KEY_AUDIO_NOTE_VERBATIM_MODE, false)
@@ -721,6 +729,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_ACE_COLD_MISS_SKIP = "v41_ace_cold_miss_skip_enabled"
         private const val KEY_VOICE_HEXAGON_NPU_OFFLOAD = "v41_voice_hexagon_npu_offload"
         private const val KEY_FULL_DUPLEX_MIC_CONSENT = "full_duplex_mic_consent_accepted"
+        private const val KEY_RECORD_AUDIO_PERM_REQUESTED = "record_audio_permission_requested"
+        private const val KEY_POST_NOTIFICATIONS_PERM_REQUESTED = "post_notifications_permission_requested"
         private const val KEY_AUDIO_NOTE_VERBATIM_MODE = "audio_note_verbatim_mode"
         private const val KEY_NEURAL_VOICE_PRESET = "neural_voice_preset"
         private const val KEY_MEDIA_FRIENDLY_MIC_MODE = "media_friendly_mic_mode"

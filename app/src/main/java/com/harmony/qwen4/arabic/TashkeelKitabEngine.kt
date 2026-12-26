@@ -24,6 +24,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.pow
 
 /**
  * Live zero-mutation OpenType auto-diacritization modes powered by `TashkeelKitab-Harmony`
@@ -76,45 +77,80 @@ enum class AutoTashkeelMode(
 
 /**
  * Verified 5-entry `COLR/CPAL` palette table embedded inside `TashkeelKitab-Harmony.{ttf,woff2}`.
- * Indices `0..4` correspond verbatim to the font's `CPAL` table entries.
+ * Indices `0..4` correspond verbatim to the font's `CPAL` table entries, with WCAG 2.1 AA
+ * (`>= 4.5:1`) Light/Sepia and Dark surface hex overrides applied cleanly in Compose & WebView.
  */
 enum class TashkeelCpalPalette(
     val index: Int,
     val wire: String,
     val cssIdentifier: String,
     val hexColor: String,
+    val darkSurfaceHexColor: String = hexColor,
+    val rawFontHexColor: String = hexColor,
 ) {
     BLUE(
         index = 0,
         wire = "blue",
         cssIdentifier = "--harmony-tashkeel-blue",
         hexColor = "#2563EB",
+        darkSurfaceHexColor = "#60A5FA",
+        rawFontHexColor = "#2563EB",
     ),
     BLACK(
         index = 1,
         wire = "black",
         cssIdentifier = "--harmony-tashkeel-black",
         hexColor = "#111827",
+        darkSurfaceHexColor = "#F3F4F6",
+        rawFontHexColor = "#111827",
     ),
     WHITE(
         index = 2,
         wire = "white",
         cssIdentifier = "--harmony-tashkeel-white",
         hexColor = "#F3F4F6",
+        darkSurfaceHexColor = "#F3F4F6",
+        rawFontHexColor = "#F3F4F6",
     ),
     AMBER(
         index = 3,
         wire = "amber",
         cssIdentifier = "--harmony-tashkeel-amber",
-        hexColor = "#D97706",
+        hexColor = "#9A4D00",
+        darkSurfaceHexColor = "#F59E0B",
+        rawFontHexColor = "#D97706",
     ),
     EMERALD(
         index = 4,
         wire = "emerald",
         cssIdentifier = "--harmony-tashkeel-emerald",
-        hexColor = "#059669",
+        hexColor = "#047857",
+        darkSurfaceHexColor = "#34D399",
+        rawFontHexColor = "#059669",
     ),
     ;
+
+    /**
+     * Returns the WCAG 2.1 AA (`>= 4.5:1`) hex color tuned for [surface] (`LIGHT` / `SEPIA` vs `DARK`).
+     */
+    fun hexColorFor(surface: TashkeelSurfaceTheme): String = when (surface) {
+        TashkeelSurfaceTheme.DARK -> darkSurfaceHexColor
+        TashkeelSurfaceTheme.LIGHT,
+        TashkeelSurfaceTheme.SEPIA,
+        -> if (this == WHITE) BLACK.hexColor else hexColor
+    }
+
+    /**
+     * Returns `true` when rendering this raw palette directly on [surface] would violate WCAG
+     * legibility (e.g., `BLACK` `#111827` on Dark `#0E1015` = `1.07:1`, or `WHITE` `#F3F4F6` on
+     * Light `#FFFFFF` = `1.10:1` / Sepia `#FBF4E4` = `1.00:1`).
+     */
+    fun isLowContrastOnSurface(surface: TashkeelSurfaceTheme): Boolean = when (surface) {
+        TashkeelSurfaceTheme.DARK -> this == BLACK
+        TashkeelSurfaceTheme.LIGHT,
+        TashkeelSurfaceTheme.SEPIA,
+        -> this == WHITE
+    }
 
     companion object {
         fun fromIndex(index: Int): TashkeelCpalPalette =
@@ -302,23 +338,77 @@ object TashkeelKitabEngine {
     private val verifiedCache = ConcurrentHashMap<VerifiedFileStamp, Boolean>()
 
     /**
-     * Resolves the effective `COLR/CPAL` palette (`0..4`) for [surface] and [choice]:
+     * Resolves the effective `COLR/CPAL` palette (`0..4`) for [surface] and [choice] with a
+     * surface-aware WCAG 2.1 AA contrast guard:
      * - [TashkeelPaletteChoice.AUTO] maps:
      *   - [TashkeelSurfaceTheme.LIGHT] -> [TashkeelCpalPalette.BLUE] (`0`, `#2563EB`)
      *   - [TashkeelSurfaceTheme.DARK] -> [TashkeelCpalPalette.WHITE] (`2`, `#F3F4F6`)
-     *   - [TashkeelSurfaceTheme.SEPIA] -> [TashkeelCpalPalette.AMBER] (`3`, `#D97706`)
-     * - Explicit choices (`BLUE`, `BLACK`, `WHITE`, `AMBER`, `EMERALD`) override cleanly.
+     *   - [TashkeelSurfaceTheme.SEPIA] -> [TashkeelCpalPalette.AMBER] (`3`, `#9A4D00`)
+     * - Explicit choices (`BLUE`, `BLACK`, `WHITE`, `AMBER`, `EMERALD`) override cleanly EXCEPT
+     *   invisible combinations (`BLACK` on `DARK` = `1.07:1` -> guarded to `WHITE`; `WHITE` on
+     *   `LIGHT`/`SEPIA` = `1.10:1`/`1.00:1` -> guarded to `BLACK`).
      */
     fun resolveCpalPalette(
         surface: TashkeelSurfaceTheme,
         choice: TashkeelPaletteChoice = TashkeelPaletteChoice.AUTO,
     ): TashkeelCpalPalette {
-        choice.fixedPalette?.let { return it }
+        val fixed = choice.fixedPalette
+        if (fixed != null) {
+            return when {
+                surface == TashkeelSurfaceTheme.DARK && fixed == TashkeelCpalPalette.BLACK -> TashkeelCpalPalette.WHITE
+                (surface == TashkeelSurfaceTheme.LIGHT || surface == TashkeelSurfaceTheme.SEPIA) && fixed == TashkeelCpalPalette.WHITE ->
+                    TashkeelCpalPalette.BLACK
+                else -> fixed
+            }
+        }
         return when (surface) {
             TashkeelSurfaceTheme.LIGHT -> TashkeelCpalPalette.BLUE
             TashkeelSurfaceTheme.DARK -> TashkeelCpalPalette.WHITE
             TashkeelSurfaceTheme.SEPIA -> TashkeelCpalPalette.AMBER
         }
+    }
+
+    /**
+     * Returns `true` when [choice] would produce an invisible contrast pair on [surface] and was
+     * automatically guarded by [resolveCpalPalette].
+     */
+    fun isChoiceContrastGuarded(
+        surface: TashkeelSurfaceTheme,
+        choice: TashkeelPaletteChoice,
+    ): Boolean {
+        val fixed = choice.fixedPalette ?: return false
+        return fixed.isLowContrastOnSurface(surface)
+    }
+
+    /**
+     * Resolves the exact WCAG 2.1 AA (`>= 4.5:1`) hex color for [surface] and [choice].
+     */
+    fun resolveEffectiveHexColor(
+        surface: TashkeelSurfaceTheme,
+        choice: TashkeelPaletteChoice = TashkeelPaletteChoice.AUTO,
+    ): String = resolveCpalPalette(surface, choice).hexColorFor(surface)
+
+    /**
+     * Exact W3C WCAG 2.1 relative luminance contrast ratio between two `#RRGGBB` hex colors.
+     */
+    fun wcagContrastRatio(fgHex: String, bgHex: String): Double {
+        fun linearize(channel: Int): Double {
+            val c = (channel and 0xFF) / 255.0
+            return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+        }
+        fun relLum(hex: String): Double {
+            val clean = hex.trim().removePrefix("#")
+            val rgb = clean.toLong(16).toInt()
+            val r = (rgb ushr 16) and 0xFF
+            val g = (rgb ushr 8) and 0xFF
+            val b = rgb and 0xFF
+            return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        }
+        val l1 = relLum(fgHex)
+        val l2 = relLum(bgHex)
+        val lighter = maxOf(l1, l2)
+        val darker = minOf(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
     }
 
     fun resolveCpalPaletteForDarkTheme(
@@ -363,7 +453,9 @@ object TashkeelKitabEngine {
         if (QuranQuoteGuard.containsOrnateQuranQuotes(text)) return true
         for (i in 0 until text.length) {
             val cp = text[i].code
-            if (cp in 0x06D6..0x06ED) return true
+            // Exclude mid-stream ornate Quran delimiters (﴿ / ﴾) immediately before the closing
+            // delimiter arrives, plus Mushaf structural/waqf codepoints (U+06D6..U+06ED).
+            if (cp == 0xFD3E || cp == 0xFD3F || cp in 0x06D6..0x06ED) return true
         }
         val raw = text.toString()
         for (marker in SACRED_QURAN_MARKERS) {
@@ -757,13 +849,29 @@ object TashkeelKitabEngine {
 
     fun readCpalDefaultColorRecordIndex(ttfFile: File): Int = readCpalColorRecordIndex(ttfFile, 0)
 
+    private fun parseHexToBgra(hex: String?): ByteArray? {
+        val clean = hex?.trim()?.removePrefix("#") ?: return null
+        if (clean.length != 6) return null
+        val rgb = clean.toIntOrNull(16) ?: return null
+        val r = ((rgb ushr 16) and 0xFF).toByte()
+        val g = ((rgb ushr 8) and 0xFF).toByte()
+        val b = (rgb and 0xFF).toByte()
+        return byteArrayOf(b, g, r, 0xFF.toByte())
+    }
+
     /**
-     * Patches `CPAL` v0 `colorRecordIndices[0] = colorRecordIndices[targetPaletteIndex]` in place
-     * on [ttfFile], updating BOTH the `CPAL` SFNT table checksum AND `head.checkSumAdjustment`
-     * with O(1) seek/write and 0 B full-font heap allocation so Android Skia's `Typeface.createFromFile`
-     * natively renders the selected `COLR/CPAL` palette (`0..4`) in Compose Chat & Personal Notes!
+     * Patches `CPAL` v0 `colorRecordIndices[0] = colorRecordIndices[targetPaletteIndex]` (and
+     * optionally overrides the target BGRA color record with [overrideHexColor] for WCAG 2.1 AA
+     * contrast) in place on [ttfFile], updating BOTH the `CPAL` SFNT table checksum AND
+     * `head.checkSumAdjustment` with O(1) seek/write and 0 B full-font heap allocation so Android
+     * Skia's `Typeface.createFromFile` natively renders the selected `COLR/CPAL` palette (`0..4`)
+     * in Compose Chat & Personal Notes!
      */
-    fun patchCpalDefaultPaletteInPlace(ttfFile: File, targetPaletteIndex: Int): Boolean {
+    fun patchCpalDefaultPaletteInPlace(
+        ttfFile: File,
+        targetPaletteIndex: Int,
+        overrideHexColor: String? = null,
+    ): Boolean {
         if (targetPaletteIndex < 0 || !ttfFile.isFile || !ttfFile.canWrite()) return false
         return runCatching {
             RandomAccessFile(ttfFile, "rw").use { raf ->
@@ -780,15 +888,34 @@ object TashkeelKitabEngine {
                 if (version != 0) return false
                 cpalBb.short // numPaletteEntries
                 val numPalettes = cpalBb.short.toInt() and 0xFFFF
+                val numColorRecords = cpalBb.short.toInt() and 0xFFFF
+                val colorRecordsArrayOffset = cpalBb.int
                 if (targetPaletteIndex >= numPalettes) return false
                 val targetIndexOffset = 12 + targetPaletteIndex * 2
                 if (targetIndexOffset + 2 > cpalBytes.size) return false
 
                 val targetColorIndex = cpalBb.getShort(targetIndexOffset).toInt() and 0xFFFF
                 val currentDefaultIndex = cpalBb.getShort(12).toInt() and 0xFFFF
-                if (currentDefaultIndex == targetColorIndex) return true
+                val bgraOverride = parseHexToBgra(overrideHexColor)
+                var changed = false
 
-                cpalBb.putShort(12, targetColorIndex.toShort())
+                if (currentDefaultIndex != targetColorIndex) {
+                    cpalBb.putShort(12, targetColorIndex.toShort())
+                    changed = true
+                }
+                if (bgraOverride != null && targetColorIndex < numColorRecords) {
+                    val recOff = colorRecordsArrayOffset + targetColorIndex * 4
+                    if (recOff >= 12 && recOff + 4 <= cpalBytes.size) {
+                        for (k in 0 until 4) {
+                            if (cpalBytes[recOff + k] != bgraOverride[k]) {
+                                cpalBytes[recOff + k] = bgraOverride[k]
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                if (!changed) return true
+
                 val newCpalChecksum = computeOpenTypeChecksum(cpalBytes)
                 val delta = (newCpalChecksum - cpal.checkSum) and 0xFFFFFFFFL
 
@@ -854,12 +981,17 @@ object TashkeelKitabEngine {
         targetPalette: TashkeelCpalPalette,
         cacheDir: File,
         sourceTag: String = TashkeelFontFormat.TTF.expectedSha256.take(12),
+        overrideHexColor: String? = null,
     ): File {
-        if (targetPalette.index == 0 || !sourceTtf.isFile) return sourceTtf
+        val normalizedOverride = overrideHexColor?.trim()?.uppercase(Locale.ROOT)
+            ?.takeIf { !it.equals(targetPalette.rawFontHexColor, ignoreCase = true) && parseHexToBgra(it) != null }
+        if (targetPalette.index == 0 && normalizedOverride == null) return sourceTtf
+        if (!sourceTtf.isFile) return sourceTtf
         val expectedColorIdx = readCpalColorRecordIndex(sourceTtf, targetPalette.index)
         if (expectedColorIdx < 0) return sourceTtf
         val cleanTag = sourceTag.replace(Regex("[^A-Za-z0-9_-]"), "").take(16).ifEmpty { "v41" }
-        val targetFile = File(cacheDir, "${DERIVED_CPAL_PREFIX}${cleanTag}_p${targetPalette.index}.ttf")
+        val colorSuffix = normalizedOverride?.removePrefix("#")?.lowercase(Locale.ROOT)?.let { "_$it" }.orEmpty()
+        val targetFile = File(cacheDir, "${DERIVED_CPAL_PREFIX}${cleanTag}_p${targetPalette.index}$colorSuffix.ttf")
         if (
             targetFile.isFile &&
             targetFile.length() == sourceTtf.length() &&
@@ -882,7 +1014,7 @@ object TashkeelKitabEngine {
                     fos.flush()
                 }
             }
-            if (!patchCpalDefaultPaletteInPlace(tmpFile, targetPalette.index)) {
+            if (!patchCpalDefaultPaletteInPlace(tmpFile, targetPalette.index, overrideHexColor = normalizedOverride)) {
                 sourceTtf
             } else {
                 if (targetFile.exists()) targetFile.delete()
@@ -994,10 +1126,15 @@ object TashkeelKitabEngine {
         palette: TashkeelCpalPalette,
         htmlContent: String = "",
         isSacredQuranOrTajweed: Boolean = false,
+        overrideHexColor: String? = null,
     ): String {
         if (!mode.isEnabled) return ""
         if (isSacredQuranOrTajweed || isSacredQuranOrTajweedText(htmlContent)) return ""
         val featureRule = mode.cssFeatureSettings?.let { "font-feature-settings: $it;" }.orEmpty()
+        val overrideRule = overrideHexColor?.trim()
+            ?.takeIf { !it.equals(palette.rawFontHexColor, ignoreCase = true) && parseHexToBgra(it) != null }
+            ?.let { "\n              override-colors: 0 $it;" }
+            .orEmpty()
         return """
             <style data-harmony-tashkeel="v41" data-tashkeel-mode="${mode.wire}" data-tashkeel-palette="${palette.index}">
             @font-face {
@@ -1007,7 +1144,7 @@ object TashkeelKitabEngine {
             }
             @font-palette-values ${palette.cssIdentifier} {
               font-family: "$CSS_FONT_FAMILY";
-              base-palette: ${palette.index};
+              base-palette: ${palette.index};$overrideRule
             }
             body:not(.quran-canonical):not([data-harmony-quran="true"]),
             p:not(.quran-canonical):not([data-harmony-quran="true"]),
@@ -1061,6 +1198,7 @@ object TashkeelKitabEngine {
             palette = palette,
             htmlContent = htmlContent,
             isSacredQuranOrTajweed = isSacredQuranOrTajweed,
+            overrideHexColor = palette.hexColorFor(surface),
         )
     }
 

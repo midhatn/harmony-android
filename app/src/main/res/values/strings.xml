@@ -129,4 +129,19 @@
     <string name="office_doc_excel_label">Excel (.xlsx)</string>
     <string name="office_doc_powerpoint_label">PowerPoint (.pptx)</string>
     <string name="office_doc_share_failed_toast">Unable to share Office document</string>
+    <string name="shortcut_recent_chat_fallback">Recent Chat</string>
+    <string name="widget_harmony_label">Harmony Quick Actions</string>
+    <string name="widget_harmony_description">1-tap New Chat, Voice, Camera OCR, and Image Studio</string>
+    <string name="widget_status_ready">Harmony · Ready</string>
+    <string name="widget_status_engine_active">Harmony · Engine Active</string>
+    <string name="widget_status_active_agents">Harmony · %1$d active</string>
+    <string name="widget_action_new_chat">New Chat</string>
+    <string name="widget_action_new_chat_cd">Start a new Harmony chat</string>
+    <string name="widget_action_voice">Voice</string>
+    <string name="widget_action_voice_cd">Open Harmony live voice</string>
+    <string name="widget_action_camera_ocr">Camera OCR</string>
+    <string name="widget_action_camera_ocr_cd">Capture photo for Harmony vision and OCR</string>
+    <string name="widget_action_image_studio">Studio</string>
+    <string name="widget_action_image_studio_cd">Open Harmony Image Studio</string>
+    <string name="widget_voice_consent_notice">Tap the microphone button inside Harmony to review voice privacy and start.</string>
 </resources>

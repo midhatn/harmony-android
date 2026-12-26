@@ -626,10 +626,10 @@ class LocalPowerUxCanvasApiUnitTest {
 
         for (devToken in listOf(
             "setLocalApiServerEnabled(",
-            "Re-run Silicon Self-Check",
+            "strings.devDiagnosticsRunSiliconBtn",
             "runSiliconSanityCheck(",
             "LocalApiServerConfig.buildCurlExample(",
-            "Copy curl",
+            "strings.devCopyCurlBtn",
         )) {
             assertFalse("Normal 5-item Settings must NOT contain '$devToken'", normalBody.contains(devToken))
             assertTrue("DeveloperOptionsScreen must contain '$devToken'", devBody.contains(devToken))
