@@ -163,6 +163,7 @@ import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.AceGspVerifier
+import com.harmony.qwen4.engine.AgentStage
 import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DeviceRamTier
@@ -277,6 +278,7 @@ import com.harmony.qwen4.studio.NativePptxCompiler
 import com.harmony.qwen4.arabic.ArabicProsodyToolset
 import com.harmony.qwen4.office.OfficeDocumentToolset
 import com.harmony.qwen4.office.OfficeFormat
+import com.harmony.qwen4.studio.GeneratedWebCodePayload
 import com.harmony.qwen4.studio.PictureToCodeEngine
 import com.harmony.qwen4.studio.PictureToCodePath
 import com.harmony.qwen4.studio.PixelRect
@@ -284,6 +286,7 @@ import com.harmony.qwen4.studio.PreImplementationAnalysis
 import com.harmony.qwen4.studio.PreviewViewportPreset
 import com.harmony.qwen4.studio.SlideToPptxEngine
 import com.harmony.qwen4.studio.UiAssetCropper
+import com.harmony.qwen4.studio.WebProjectZipExporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -2913,11 +2916,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun enterPreviewDemoMode() {
         setEndpointMode(EndpointMode.DEMO_REPLAY)
+        val isAr = _ui.value.appLanguage == AppLanguage.ARABIC
         _ui.update {
             it.copy(
-                composerText = "What is 17 times 23? Show Harmony preview.",
+                composerText = "",
                 composerExternalVersion = it.composerExternalVersion + 1L,
-                engineStatusBanner = "Preview Demo Mode active (zero download required).",
+                engineStatusBanner = if (isAr) {
+                    "وضع المعاينة الإرشادية نشط — لم يتم تحميل نموذج ذكاء اصطناعي محلي بعد."
+                } else {
+                    "Guided Preview Mode active — no local AI model loaded yet."
+                },
             )
         }
     }
@@ -8260,7 +8268,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 category = category,
                 note = note,
                 imageRefOrPromptFingerprint = fingerprint,
-                modelProfile = _ui.value.installedImagePackName?.takeIf { it.isNotBlank() } ?: "ming-image-0.2-design",
+                modelProfile = _ui.value.installedImagePackName?.takeIf { it.isNotBlank() }
+                    ?: ImageModelCatalog.defaultOfficialPack().id,
                 redactLocally = redactLocally,
             )
             val total = FlagReportStore.listReports(flagStoreFile).size
@@ -11586,11 +11595,40 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun runPictureToCodeFromUri(uri: Uri, brief: String = "") {
+        val st = _ui.value
+        val isAr = st.appLanguage == AppLanguage.ARABIC
+        val qwenLive = st.endpointMode == EndpointMode.LOCAL_NPU &&
+            st.telemetry.running &&
+            !isApiHubPreviewDemo(st.endpointMode, st.telemetry)
+        if (!qwenLive) {
+            _ui.update {
+                it.copy(
+                    creativeStudio = it.creativeStudio.copy(
+                        isBusy = false,
+                        statusText = "",
+                        webProjectBundle = null,
+                        webZipOutputFilePath = "",
+                        visualFirstPromptUsed = "",
+                        errorText = if (isAr) {
+                            "يتطلب تحويل الصورة إلى كود تثبيت حزمة الذكاء الأساسي (Core AI) وتشغيل محرك Qwen4 المحلي أولاً."
+                        } else {
+                            "Picture-to-Code requires Harmony Core AI (Qwen4) to be installed and running locally. Please install/start Core AI and try again."
+                        },
+                    ),
+                )
+            }
+            return
+        }
+
         _ui.update {
             it.copy(
                 creativeStudio = it.creativeStudio.copy(
                     isBusy = true,
-                    statusText = "Stripping chrome, cropping UI assets & compiling code…",
+                    statusText = if (isAr) {
+                        "جاري تحليل الصورة عبر رؤية Qwen4 المحلية وكتابة الكود…"
+                    } else {
+                        "Analyzing screenshot with live local Qwen4 Vision & generating web code…"
+                    },
                     errorText = "",
                 ),
             )
@@ -11603,83 +11641,33 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         creativeStudio = it.creativeStudio.copy(
                             isBusy = false,
                             statusText = "",
-                            errorText = "Unable to decode selected UI screenshot.",
+                            errorText = if (isAr) {
+                                "تعذّرت قراءة صورة الواجهة المختارة."
+                            } else {
+                                "Unable to decode selected UI screenshot."
+                            },
                         ),
                     )
                 }
                 return@launch
             }
             try {
-                val w = bmp.width
-                val h = bmp.height
-                val pixels = IntArray(w * h)
-                bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-
                 val ocrText = if (WaraqaOcrService.isAvailable(appContext)) {
                     runCatching { WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = false).text }.getOrDefault("")
                 } else {
                     ""
                 }
-                val productBounds = UiAssetCropper.stripDeviceChromeBounds(w, h)
-                val cropL = productBounds.left + (productBounds.width * 0.08).toInt()
-                val cropR = (productBounds.right - (productBounds.width * 0.08).toInt()).coerceAtLeast(cropL + 16)
-                val cropT = productBounds.top + (productBounds.height * 0.12).toInt()
-                val cropB = (productBounds.top + (productBounds.height * 0.62).toInt()).coerceAtLeast(cropT + 16)
-                val heroCropBox = PixelRect(cropL, cropT, cropR.coerceAtMost(w), cropB.coerceAtMost(h))
-
-                val ocrLines = ocrText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                val cleanBrief = brief.trim()
-                val heading = ocrLines.firstOrNull() ?: cleanBrief.lineSequence().firstOrNull()?.take(64).orEmpty()
-                val body = ocrLines.drop(1).take(3).joinToString(" ").ifBlank { cleanBrief }
-                val isRtl = NativePptxCompiler.containsArabicScript(heading) ||
-                    NativePptxCompiler.containsArabicScript(body) ||
-                    _ui.value.appLanguage == AppLanguage.ARABIC
-
-                val analysis = PreImplementationAnalysis(
-                    layoutRegions = if (isRtl) listOf("القسم الرئيسي", "العناصر المقتطفة", "التفاعل") else listOf("Hero Section", "Extracted Visual", "Actions"),
-                    headingCopy = heading,
-                    bodyCopy = body,
-                    ctaLabel = if (isRtl) "معاينة التفاعل" else "Try Action",
-                    isRtlArabic = isRtl,
-                    assetRegions = listOf(
-                        MaterialRasterRegion(
-                            slotName = "hero-visual",
-                            description = "Cropped primary product visual from uploaded UI screenshot",
-                            bbox = heroCropBox,
-                            isFullBleedBackground = false,
-                            isEssential = true,
-                            preferredFit = AssetObjectFit.CONTAIN,
-                            outcome = AssetGateOutcome.ACCEPTED,
-                        ),
-                    ),
-                )
-                val build = PictureToCodeEngine.compileWebProject(
+                executeLivePictureToCodeOnBitmap(
+                    bmp = bmp,
                     path = PictureToCodePath.PICTURE_TO_CODE,
-                    analysis = analysis,
-                    sourcePixels = pixels,
-                    canvasWidth = w,
-                    canvasHeight = h,
+                    brief = brief.trim(),
+                    viewport = PreviewViewportPreset.MOBILE,
+                    waraqaOcrText = ocrText,
+                    visualDirectionPrompt = "",
+                    zipPrefix = "harmony_web_ui",
+                    isAr = isAr,
+                    waitForEngineResume = false,
                 )
-                val zipPath = if (build.ok && build.zipBytes != null) {
-                    val outDir = File(appContext.cacheDir, "exports/studio").apply { mkdirs() }
-                    val zipFile = File(outDir, "harmony_web_ui_${System.currentTimeMillis()}.zip")
-                    zipFile.writeBytes(build.zipBytes)
-                    zipFile.absolutePath
-                } else {
-                    ""
-                }
-                _ui.update {
-                    it.copy(
-                        creativeStudio = it.creativeStudio.copy(
-                            isBusy = false,
-                            statusText = "",
-                            errorText = if (build.ok) "" else build.error.ifBlank { "Picture-to-Code build failed" },
-                            webProjectBundle = build.bundle,
-                            webZipOutputFilePath = zipPath,
-                            visualFirstPromptUsed = "",
-                        ),
-                    )
-                }
             } finally {
                 runCatching { bmp.recycle() }
             }
@@ -11692,60 +11680,463 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val cleanBrief = brief.trim()
         if (cleanBrief.isEmpty()) return
-        _ui.update {
-            it.copy(
-                creativeStudio = it.creativeStudio.copy(
-                    isBusy = true,
-                    statusText = "Preparing visual-first Ming-Image direction & web bundle…",
-                    errorText = "",
-                ),
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val (_, visualDirectionPrompt) = PictureToCodeEngine.buildVisualFirstMockupRequest(cleanBrief, viewport)
-            val isRtl = NativePptxCompiler.containsArabicScript(cleanBrief) ||
-                _ui.value.appLanguage == AppLanguage.ARABIC
-            val heading = cleanBrief.lineSequence().firstOrNull()?.take(72).orEmpty()
-            val analysis = PreImplementationAnalysis(
-                layoutRegions = if (isRtl) {
-                    listOf("الاتجاه البصري", "البنية التفاعلية", "التوافق مع الشاشات")
-                } else {
-                    listOf("Visual Direction", "Interactive Flow", "Responsive Grid")
-                },
-                headingCopy = heading,
-                bodyCopy = cleanBrief,
-                ctaLabel = if (isRtl) "ابدأ الآن" else "Launch Demo",
-                isRtlArabic = isRtl,
-                assetRegions = emptyList(),
-            )
-            val build = PictureToCodeEngine.compileWebProject(
-                path = PictureToCodePath.VISUAL_FIRST_TEXT_TO_CODE,
-                analysis = analysis,
-                sourcePixels = IntArray(4),
-                canvasWidth = 2,
-                canvasHeight = 2,
-                visualDirectionPrompt = visualDirectionPrompt,
-            )
-            val zipPath = if (build.ok && build.zipBytes != null) {
-                val outDir = File(appContext.cacheDir, "exports/studio").apply { mkdirs() }
-                val zipFile = File(outDir, "harmony_visual_web_${System.currentTimeMillis()}.zip")
-                zipFile.writeBytes(build.zipBytes)
-                zipFile.absolutePath
-            } else {
-                ""
-            }
+        val st = _ui.value
+        val isAr = st.appLanguage == AppLanguage.ARABIC
+        val qwenLive = st.endpointMode == EndpointMode.LOCAL_NPU &&
+            st.telemetry.running &&
+            !isApiHubPreviewDemo(st.endpointMode, st.telemetry)
+        if (!qwenLive) {
             _ui.update {
                 it.copy(
                     creativeStudio = it.creativeStudio.copy(
                         isBusy = false,
                         statusText = "",
-                        errorText = if (build.ok) "" else build.error.ifBlank { "Visual-First build failed" },
-                        webProjectBundle = build.bundle,
-                        webZipOutputFilePath = zipPath,
-                        visualFirstPromptUsed = visualDirectionPrompt,
+                        webProjectBundle = null,
+                        webZipOutputFilePath = "",
+                        visualFirstPromptUsed = "",
+                        errorText = if (isAr) {
+                            "يتطلب التحويل البصري أولاً تشغيل محرك Qwen4 المحلي وتثبيت حزمة استوديو الصور FLUX.2 من النماذج والتخزين."
+                        } else {
+                            "Visual-First Prompt-to-Code requires both the local Qwen4 engine running and the FLUX.2 Image Studio pack installed in Models & Storage."
+                        },
                     ),
                 )
             }
+            return
+        }
+
+        _ui.update {
+            it.copy(
+                creativeStudio = it.creativeStudio.copy(
+                    isBusy = true,
+                    statusText = if (isAr) {
+                        "جاري توليد النموذج البصري عبر استوديو الصور FLUX.2…"
+                    } else {
+                        "Generating live visual mockup with FLUX.2 Image Studio…"
+                    },
+                    errorText = "",
+                ),
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val installedPacks = ImageModelCatalog.findAllInstalledOfficialPacks(ImageModelCatalog.imageModelsDir(appContext))
+            val thermalSnap = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
+            val memAvailMb = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
+            val (installedPack, _) = ImageModelCatalog.resolveEffectivePackForRun(
+                installedPacks = installedPacks,
+                preferredPackId = prefs.selectedImagePackId,
+                thermalStatus = thermalSnap.thermalStatus,
+                memAvailMb = memAvailMb,
+            )
+            if (installedPack == null) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            visualFirstPromptUsed = "",
+                            errorText = if (isAr) {
+                                "حزمة استوديو الصور FLUX.2 غير مثبّتة. يرجى تثبيتها من النماذج والتخزين لتوليد النموذج البصري الحقيقي قبل كتابة الكود."
+                            } else {
+                                "FLUX.2 Image Studio pack is not installed. Please download Image Generation in Models & Storage to generate a real visual mockup before Qwen4 codes the web app."
+                            },
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            val aspectRatio = PictureToCodeEngine.aspectRatioForViewport(viewport)
+            val (mockupW, mockupH) = ImageOrchestrator.dimensionsForAspectRatio(aspectRatio, baseRes = 672)
+            val (_, visualDirectionPrompt) = PictureToCodeEngine.buildVisualFirstMockupRequest(cleanBrief, viewport)
+            val directMockupPrompt = "Production web UI design mockup for: $cleanBrief. " +
+                "Clean full-bleed product interface without phone bezel or browser frame, crisp typography, structured layout grid, high contrast."
+
+            val runId = leaseScheduler.nextRunId()
+            val bb = PipelineBlackboard(
+                runId = runId,
+                userPrompt = cleanBrief,
+                isIncognito = st.isIncognito,
+                isArabicUi = isAr,
+                aspectRatio = aspectRatio,
+            ).apply {
+                scenePrompt = directMockupPrompt
+                extras["preferredImagePackId"] = installedPack.packId
+                extras["activeModelId"] = installedPack.packId
+            }
+            val mockupStage = AgentStage.ImageT2iStage(
+                stageId = "studio_visual_first_mockup",
+                stepTitleEn = "Generating FLUX.2 UI mockup",
+                stepTitleAr = "توليد نموذج الواجهة عبر FLUX.2",
+                requiredMemMb = installedPack.requiredRamMb,
+                slotsProvider = {
+                    listOf(
+                        ImageRenderJob(
+                            slotId = "visual_first_mockup",
+                            prompt = directMockupPrompt,
+                            aspectRatio = aspectRatio,
+                            width = mockupW,
+                            height = mockupH,
+                            steps = installedPack.defaultSteps,
+                            seed = System.currentTimeMillis(),
+                        ),
+                    )
+                },
+            )
+            val leaseRes = leaseScheduler.run(
+                stages = listOf(mockupStage),
+                blackboard = bb,
+                onStepsUpdated = { steps ->
+                    val detail = steps.lastOrNull()?.detail.orEmpty()
+                    if (detail.isNotBlank()) {
+                        _ui.update { cur ->
+                            cur.copy(creativeStudio = cur.creativeStudio.copy(statusText = detail))
+                        }
+                    }
+                },
+            )
+            val mockupRef = bb.generatedImageRefs.lastOrNull()
+            val mockupFile = mockupRef?.let { MediaCache.resolveFullFile(appContext, it) }
+            if (!leaseRes.success || mockupFile == null || !mockupFile.isFile) {
+                val errDetail = leaseRes.errorMessage.ifBlank { bb.abortedReason }
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            visualFirstPromptUsed = "",
+                            errorText = if (isAr) {
+                                "فشل توليد النموذج البصري عبر FLUX.2${if (errDetail.isNotBlank()) ": $errDetail" else "."}"
+                            } else {
+                                "FLUX.2 mockup generation failed${if (errDetail.isNotBlank()) ": $errDetail" else "."}"
+                            },
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            val mockupBmp = runCatching { BitmapFactory.decodeFile(mockupFile.absolutePath) }.getOrNull()
+            if (mockupBmp == null || mockupBmp.width < PictureToCodeEngine.MIN_REAL_CANVAS_SIDE_PX || mockupBmp.height < PictureToCodeEngine.MIN_REAL_CANVAS_SIDE_PX) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            errorText = if (isAr) {
+                                "تعذّرت قراءة صورة النموذج البصري المُولَّد من FLUX.2."
+                            } else {
+                                "Unable to decode generated FLUX.2 visual mockup."
+                            },
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            try {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            statusText = if (isAr) {
+                                "جاري كتابة كود التطبيق المطابق للنموذج البصري عبر رؤية Qwen4…"
+                            } else {
+                                "Coding matching HTML/CSS/JS app from FLUX.2 mockup with live Qwen4 Vision…"
+                            },
+                        ),
+                    )
+                }
+                executeLivePictureToCodeOnBitmap(
+                    bmp = mockupBmp,
+                    path = PictureToCodePath.VISUAL_FIRST_TEXT_TO_CODE,
+                    brief = cleanBrief,
+                    viewport = viewport,
+                    waraqaOcrText = "",
+                    visualDirectionPrompt = visualDirectionPrompt,
+                    zipPrefix = "harmony_visual_web",
+                    isAr = isAr,
+                    waitForEngineResume = true,
+                )
+            } finally {
+                runCatching { mockupBmp.recycle() }
+            }
+        }
+    }
+
+    private suspend fun executeLivePictureToCodeOnBitmap(
+        bmp: Bitmap,
+        path: PictureToCodePath,
+        brief: String,
+        viewport: PreviewViewportPreset,
+        waraqaOcrText: String,
+        visualDirectionPrompt: String,
+        zipPrefix: String,
+        isAr: Boolean,
+        waitForEngineResume: Boolean,
+    ) {
+        val st = _ui.value
+        val effKey = effectiveLocalServiceApiKey(st)
+        if (waitForEngineResume) {
+            val resumed = withTimeoutOrNull(8_000L) {
+                var ok = false
+                repeat(20) {
+                    if (api.fetchHealth(st.port, effKey)?.running == true) {
+                        ok = true
+                        return@repeat
+                    }
+                    delay(250L)
+                }
+                ok
+            } ?: false
+            if (!resumed) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            errorText = if (isAr) {
+                                "لم يستعد محرك Qwen4 المحلي عمله بعد توليد الصورة. يرجى تشغيل المحرك ثم المحاولة مجدداً."
+                            } else {
+                                "Local Qwen4 engine did not resume after mockup generation. Please start Qwen4 and try again."
+                            },
+                        ),
+                    )
+                }
+                return
+            }
+        }
+
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val baos = ByteArrayOutputStream()
+        val encodedPng = if (bmp.compress(Bitmap.CompressFormat.PNG, 92, baos)) {
+            "data:image/png;base64," + android.util.Base64.encodeToString(
+                baos.toByteArray(),
+                android.util.Base64.NO_WRAP,
+            )
+        } else {
+            null
+        }
+        if (encodedPng == null) {
+            _ui.update {
+                it.copy(
+                    creativeStudio = it.creativeStudio.copy(
+                        isBusy = false,
+                        statusText = "",
+                        errorText = if (isAr) "تعذّر ترميز الصورة للتحليل البصري." else "Failed to encode image for Qwen4 Vision.",
+                    ),
+                )
+            }
+            return
+        }
+
+        val isRtl = isAr ||
+            NativePptxCompiler.containsArabicScript(brief) ||
+            NativePptxCompiler.containsArabicScript(waraqaOcrText)
+        val prompt = PictureToCodeEngine.buildPreImplementationAnalysisPrompt(
+            userBrief = brief,
+            waraqaOcrText = waraqaOcrText,
+            imageWidth = w,
+            imageHeight = h,
+            viewport = viewport,
+            isRtlArabic = isRtl,
+        )
+        val ep = EndpointConfig(
+            mode = EndpointMode.LOCAL_NPU,
+            localPort = st.port,
+            apiKey = effKey,
+        )
+        val modelId = st.telemetry.modelProfile.ifBlank { ApiHubConfig.DEFAULT_MODEL_ID }
+        val sb = StringBuilder()
+        var streamError: String? = null
+        val completed = runCatching {
+            withTimeoutOrNull(90_000L) {
+                api.streamChatCompletion(
+                    endpoint = ep,
+                    model = modelId,
+                    messages = listOf(
+                        WireChatMessage(
+                            role = "user",
+                            content = prompt,
+                            attachments = listOf(
+                                MediaAttachment(
+                                    kind = MediaAttachment.Kind.IMAGE,
+                                    label = "UI Design",
+                                    dataUris = listOf(encodedPng),
+                                ),
+                            ),
+                        ),
+                    ),
+                    reasoningEffort = ThinkingMode.FAST.wireEffort,
+                    maxTokens = 4096,
+                    temperature = 0.2,
+                    thinkingBudget = 0,
+                ).collect { ev ->
+                    when (ev) {
+                        is ChatStreamEvent.ContentDelta -> sb.append(ev.text)
+                        is ChatStreamEvent.Error -> streamError = ev.message
+                        else -> Unit
+                    }
+                }
+                true
+            }
+        }.getOrNull() ?: false
+
+        if (!completed || streamError != null) {
+            val detail = streamError?.takeIf { it.isNotBlank() }
+                ?: if (isAr) "انتهت مهلة الاستجابة من محرك Qwen4 المحلي." else "Local Qwen4 Vision request timed out."
+            _ui.update {
+                it.copy(
+                    creativeStudio = it.creativeStudio.copy(
+                        isBusy = false,
+                        statusText = "",
+                        webProjectBundle = null,
+                        webZipOutputFilePath = "",
+                        errorText = if (isAr) "تعذّر توليد الكود عبر Qwen4: $detail" else "Live Qwen4 Vision code generation failed: $detail",
+                    ),
+                )
+            }
+            return
+        }
+
+        val parsedPayload = PictureToCodeEngine.parseLiveModelWebOutput(
+            rawModelOutput = sb.toString(),
+            canvasWidth = w,
+            canvasHeight = h,
+            fallbackTitle = brief.lineSequence().firstOrNull()?.take(72).orEmpty(),
+            preferRtlArabic = isRtl,
+        )
+        if (parsedPayload == null) {
+            _ui.update {
+                it.copy(
+                    creativeStudio = it.creativeStudio.copy(
+                        isBusy = false,
+                        statusText = "",
+                        webProjectBundle = null,
+                        webZipOutputFilePath = "",
+                        errorText = if (isAr) {
+                            "لم يُرجع محرك Qwen4 المحلي كود HTML صالحاً لهذه الصورة. حاول توضيح الوصف أو اختيار صورة أوضح."
+                        } else {
+                            "Local Qwen4 Vision did not return valid HTML/CSS/JS code for this image. Please refine your brief or try a clearer image."
+                        },
+                    ),
+                )
+            }
+            return
+        }
+
+        val analysis = PreImplementationAnalysis(
+            layoutRegions = emptyList(),
+            headingCopy = parsedPayload.title,
+            bodyCopy = brief,
+            ctaLabel = "",
+            isRtlArabic = parsedPayload.isRtlArabic,
+            assetRegions = parsedPayload.assetRegions,
+        )
+        val build = PictureToCodeEngine.compileWebProject(
+            path = path,
+            analysis = analysis,
+            sourcePixels = pixels,
+            canvasWidth = w,
+            canvasHeight = h,
+            generatedCode = parsedPayload,
+            visualDirectionPrompt = visualDirectionPrompt,
+        )
+        if (!build.ok || build.bundle == null) {
+            _ui.update {
+                it.copy(
+                    creativeStudio = it.creativeStudio.copy(
+                        isBusy = false,
+                        statusText = "",
+                        webProjectBundle = null,
+                        webZipOutputFilePath = "",
+                        errorText = build.error.ifBlank {
+                            if (isAr) "فشل تجميع مشروع الويب." else "Web project compilation failed."
+                        },
+                    ),
+                )
+            }
+            return
+        }
+
+        // Run structural visual validation loop; invoke live Qwen4 repair only if defects exist.
+        val validated = PictureToCodeEngine.runVisualValidationLoop(
+            initialBundle = build.bundle,
+            maxCycles = 2,
+            viewport = viewport,
+            inspectBundle = { cycle, bundle, vp ->
+                PictureToCodeEngine.inspectBundleStructure(cycle, bundle, vp)
+            },
+            applyFix = { bundle, fb ->
+                val fixSb = StringBuilder()
+                runCatching {
+                    withTimeoutOrNull(45_000L) {
+                        api.streamChatCompletion(
+                            endpoint = ep,
+                            model = modelId,
+                            messages = listOf(
+                                WireChatMessage(
+                                    role = "user",
+                                    content = PictureToCodeEngine.buildVisualFixPrompt(bundle, fb),
+                                ),
+                            ),
+                            reasoningEffort = ThinkingMode.FAST.wireEffort,
+                            maxTokens = 4096,
+                            temperature = 0.1,
+                            thinkingBudget = 0,
+                        ).collect { ev ->
+                            if (ev is ChatStreamEvent.ContentDelta) fixSb.append(ev.text)
+                        }
+                    }
+                }
+                val fixed = PictureToCodeEngine.parseLiveModelWebOutput(
+                    rawModelOutput = fixSb.toString(),
+                    canvasWidth = w,
+                    canvasHeight = h,
+                    fallbackTitle = bundle.title,
+                    preferRtlArabic = bundle.isRtlArabic,
+                )
+                if (fixed != null) {
+                    bundle.copy(
+                        title = fixed.title,
+                        isRtlArabic = fixed.isRtlArabic,
+                        indexHtml = fixed.indexHtml,
+                        stylesCss = fixed.stylesCss.ifBlank { bundle.stylesCss },
+                        appJs = fixed.appJs.ifBlank { bundle.appJs },
+                    )
+                } else {
+                    bundle
+                }
+            },
+        )
+        val finalBundle = validated.finalBundle
+        val finalZipBytes = WebProjectZipExporter.exportToZipBytes(finalBundle)
+        val outDir = File(appContext.cacheDir, "exports/studio").apply { mkdirs() }
+        val zipFile = File(outDir, "${zipPrefix}_${System.currentTimeMillis()}.zip")
+        zipFile.writeBytes(finalZipBytes)
+
+        _ui.update {
+            it.copy(
+                creativeStudio = it.creativeStudio.copy(
+                    isBusy = false,
+                    statusText = "",
+                    errorText = "",
+                    webProjectBundle = finalBundle,
+                    webZipOutputFilePath = zipFile.absolutePath,
+                    visualFirstPromptUsed = visualDirectionPrompt,
+                ),
+            )
         }
     }
 

@@ -326,10 +326,10 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
             assertTrue(ImageModelCatalog.requiresWifiWarning(pack))
         }
 
-        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~27.2 GB (when 6.2 GB FLUX.2-klein-4B toggled ON)
+        // Onboarding dynamic sizing: strictly derived from actual byte totals (no hardcoded "~21 GB" override)
         val qwen21GiB = 21L * 1024L * 1024L * 1024L
         val planOff = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = false)
-        assertEquals("~21 GB", planOff.totalSizeLabel)
+        assertEquals("~21.0 GB", planOff.totalSizeLabel)
         assertEquals("+6.2 GB", planOff.imagePackDeltaLabel)
         assertEquals(0L, planOff.imagePackBytes)
 

@@ -365,8 +365,8 @@ class V301UiRtlA11yUnitTest {
         assertTrue(arXml.contains("api_hub_qr_payload_too_large"))
         assertTrue(enXml.contains("tile_api_starting"))
         assertTrue(arXml.contains("tile_api_starting"))
-        assertTrue(enXml.contains("22.4 GiB"))
-        assertTrue(arXml.contains("22.4 GiB"))
+        assertTrue(enXml.contains("hw_gate_cpu_slow_body") && enXml.contains("%1\$s"))
+        assertTrue(arXml.contains("hw_gate_cpu_slow_body") && arXml.contains("%1\$s"))
 
         val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("ContentScale.Fit"))

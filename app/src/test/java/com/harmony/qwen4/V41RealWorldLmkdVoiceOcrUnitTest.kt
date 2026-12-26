@@ -578,17 +578,28 @@ class V41RealWorldLmkdVoiceOcrUnitTest {
         assertTrue("Standard OEM regrows after OCR when MemAvailable rebounds", sched8.completeOcrTurn(lease8))
         assertEquals(1, exec8.reclaimCalls)
 
-        // 2. 12 GB HyperOS device -> shrinks before Nuqta, NEVER regrows (no HyperOS munmap/remap churn!)
-        val exec12Hyper = OcrLeaseFakeExecutor(memTotalMb = 11_965L, memAvailMb = 4_200L)
-        val sched12Hyper = HardwareLeaseScheduler(
-            executor = exec12Hyper,
+        // 2. 12 GB Xiaomi/Redmi device -> shrinks before Nuqta and safely regrows when headroom is healthy (telemetry-driven, zero brand lockout!)
+        val exec12Xiaomi = OcrLeaseFakeExecutor(memTotalMb = 11_965L, memAvailMb = 4_200L)
+        val sched12Xiaomi = HardwareLeaseScheduler(
+            executor = exec12Xiaomi,
             regrowChurnGuard = ElasticRegrowChurnGuard(oemManufacturer = "Xiaomi", oemBrand = "Redmi"),
         )
-        val lease12 = sched12Hyper.prepareForOcrTurn("nuqta_scan_12gb")
+        val lease12 = sched12Xiaomi.prepareForOcrTurn("nuqta_scan_12gb")
         assertEquals(OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD, lease12.policy)
         assertTrue(lease12.shrunkEngineBeforeLoad)
-        assertFalse("HyperOS must not regrow after OCR shrink", sched12Hyper.completeOcrTurn(lease12))
-        assertEquals(0, exec12Hyper.reclaimCalls)
+        assertTrue("12 GB Xiaomi/Redmi with healthy 4,200 MiB RAM must regrow after OCR shrink", sched12Xiaomi.completeOcrTurn(lease12))
+        assertEquals(1, exec12Xiaomi.reclaimCalls)
+
+        // When live SwapFree is exhausted, regrow stays blocked on ANY OEM until headroom recovers
+        val exec12Tight = OcrLeaseFakeExecutor(memTotalMb = 11_965L, memAvailMb = 4_200L, swapTotalMb = 4_096L, swapFreeMb = 128L)
+        val sched12Tight = HardwareLeaseScheduler(
+            executor = exec12Tight,
+            regrowChurnGuard = ElasticRegrowChurnGuard(oemManufacturer = "Xiaomi", oemBrand = "Redmi"),
+        )
+        val lease12Tight = sched12Tight.prepareForOcrTurn("nuqta_scan_12gb_tight_swap")
+        assertTrue(lease12Tight.shrunkEngineBeforeLoad)
+        assertFalse("Exhausted SwapFree must block regrow until memory headroom recovers", sched12Tight.completeOcrTurn(lease12Tight))
+        assertEquals(0, exec12Tight.reclaimCalls)
 
         // 3. Healthy 16 GB+ -> CO_RESIDENT (0 shrinks); pressured 16 GB+ -> SHRINK_LLM_BEFORE_LOAD!
         val exec16Healthy = OcrLeaseFakeExecutor(memTotalMb = 15_872L, memAvailMb = 7_500L, swapTotalMb = 8_974L, swapFreeMb = 7_000L)

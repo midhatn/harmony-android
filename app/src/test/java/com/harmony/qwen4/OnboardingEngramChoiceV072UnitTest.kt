@@ -128,39 +128,34 @@ class OnboardingEngramChoiceV072UnitTest {
     }
 
     @Test
-    fun exactMeasuredAccuracyMetricsAppearInCatalogAndBothEnglishAndArabicStrings() {
-        assertEquals("95.49%", ModelCatalog.ENGRAM_Q4_MATCH_PCT)
-        assertEquals("96.02%", ModelCatalog.ENGRAM_I8_MATCH_PCT)
-        assertEquals("+0.53%", ModelCatalog.ENGRAM_MATCH_DELTA_PCT)
-        assertEquals("10.6 GB", ModelCatalog.ENGRAM_STORAGE_DELTA_GB)
+    fun dynamicCatalogPackSizesAppearConsistentlyInBothEnglishAndArabicStrings() {
+        val coreGib = "~${com.harmony.qwen4.models.HarmonyPackCatalog.formatPackGib(com.harmony.qwen4.models.HarmonyPackCatalog.CORE_PACK.totalBytes)}"
+        val engramGb = ModelCatalog.formatApproxDecimalGb(ModelCatalog.ENGRAM_Q4_SIZE_BYTES)
 
         // English strings
         assertEquals("Harmony v4 Setup", EnglishStrings.onboardingTitle)
         assertTrue(EnglishStrings.includedCoreAiChip.contains("Qwen4-35B"))
         assertTrue(EnglishStrings.includedFastBoostChip.contains("DFlash2"))
-        assertTrue(EnglishStrings.qualityRecommendedMetric.contains("95.49%"))
-        assertTrue(EnglishStrings.qualityStudioMetric.contains("96.02%"))
-        assertTrue(EnglishStrings.qualityStudioMetric.contains("+0.53%"))
-        assertTrue(EnglishStrings.qualityRecommendedSubtitle.contains("10.6 GB"))
-        assertTrue(EnglishStrings.qualityStudioSubtitle.contains("+0.53%"))
-        assertTrue(EnglishStrings.onboardingReassuranceNote.contains("0.53%"))
-        assertTrue(EnglishStrings.onboardingReassuranceNote.contains("96.02%"))
-        assertTrue(EnglishStrings.onboardingReassuranceNote.contains("95.49%"))
-        assertTrue(EnglishStrings.downloadAndStart21GbCta.contains("~21 GB"))
-        assertTrue(EnglishStrings.knowledgeMemoryAdd20Gb.contains("+0.53%"))
+        assertTrue(EnglishStrings.qualityRecommendedMetric.contains("99.81%"))
+        assertFalse("Stale 96.02% legacy metric must not appear", EnglishStrings.qualityStudioMetric.contains("96.02%"))
+        assertFalse("Stale 95.49% legacy metric must not appear", EnglishStrings.onboardingReassuranceNote.contains("95.49%"))
+        assertTrue(EnglishStrings.qualityRecommendedSubtitle.contains(engramGb))
+        assertTrue(EnglishStrings.onboardingReassuranceNote.contains(coreGib))
+        assertTrue(EnglishStrings.downloadAndStart21GbCta.contains(coreGib))
+        assertTrue(EnglishStrings.knowledgeMemoryAdd20Gb.contains("BYOM"))
 
         // Arabic strings
         assertEquals("إعداد هارموني v4", ArabicStrings.onboardingTitle)
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.onboardingSubtitle))
-        assertTrue(ArabicStrings.qualityRecommendedMetric.contains("95.49%"))
-        assertTrue(ArabicStrings.qualityStudioMetric.contains("96.02%"))
-        assertTrue(ArabicStrings.qualityStudioMetric.contains("+0.53%"))
-        assertTrue(ArabicStrings.onboardingReassuranceNote.contains("0.53%"))
+        assertTrue(ArabicStrings.qualityRecommendedMetric.contains("99.81%"))
+        assertFalse("Stale 96.02% legacy metric must not appear in Arabic", ArabicStrings.qualityStudioMetric.contains("96.02%"))
+        assertFalse("Stale 95.49% legacy metric must not appear in Arabic", ArabicStrings.onboardingReassuranceNote.contains("95.49%"))
+        assertTrue(ArabicStrings.onboardingReassuranceNote.contains(coreGib))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.includedVisionChip))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.includedVoiceChip))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.includedFastBoostChip))
-        assertTrue(ArabicStrings.downloadAndStart21GbCta.contains("~21 GB"))
-        assertTrue(ArabicStrings.knowledgeMemoryAdd20Gb.contains("+0.53%"))
+        assertTrue(ArabicStrings.downloadAndStart21GbCta.contains(coreGib))
+        assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.knowledgeMemoryAdd20Gb))
     }
 
     @Test
@@ -400,26 +395,28 @@ class OnboardingEngramChoiceV072UnitTest {
 
     @Test
     fun wifiNoticeAndMobileDataWarningStringsExistInEnglishAndArabicAndAreWiredLive() {
+        val coreGib = "~${com.harmony.qwen4.models.HarmonyPackCatalog.formatPackGib(com.harmony.qwen4.models.HarmonyPackCatalog.CORE_PACK.totalBytes)}"
+
         // English strings
-        assertTrue(EnglishStrings.networkWifiConnected21Gb.contains("~21 GB"))
+        assertTrue(EnglishStrings.networkWifiConnected21Gb.contains(coreGib))
         assertTrue(EnglishStrings.networkWifiConnected21Gb.contains("Wi-Fi"))
-        assertTrue(EnglishStrings.networkCellularWarning21Gb.contains("~21 GB"))
+        assertTrue(EnglishStrings.networkCellularWarning21Gb.contains(coreGib))
         assertTrue(EnglishStrings.networkCellularWarning21Gb.contains("Wi-Fi"))
-        assertTrue(EnglishStrings.networkOfflineNotice21Gb.contains("~21 GB"))
-        assertEquals("Not on Wi-Fi — Download ~21 GB?", EnglishStrings.mobileDataDialogTitle("~21 GB"))
+        assertTrue(EnglishStrings.networkOfflineNotice21Gb.contains(coreGib))
+        assertEquals("Not on Wi-Fi — Download $coreGib?", EnglishStrings.mobileDataDialogTitle(coreGib))
         assertEquals("Not on Wi-Fi — Download ~20 GB?", EnglishStrings.mobileDataDialogTitle("~20 GB"))
         assertTrue(EnglishStrings.mobileDataDialogBody.contains("Wi-Fi"))
         assertEquals("Wait for Wi-Fi", EnglishStrings.mobileDataWaitForWifiBtn)
         assertEquals("Download on Mobile Data", EnglishStrings.mobileDataProceedAnywayBtn)
 
         // Arabic strings
-        assertTrue(ArabicStrings.networkWifiConnected21Gb.contains("~21 GB"))
+        assertTrue(ArabicStrings.networkWifiConnected21Gb.contains(coreGib))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.networkWifiConnected21Gb))
-        assertTrue(ArabicStrings.networkCellularWarning21Gb.contains("~21 GB"))
+        assertTrue(ArabicStrings.networkCellularWarning21Gb.contains(coreGib))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.networkCellularWarning21Gb))
-        assertTrue(ArabicStrings.networkOfflineNotice21Gb.contains("~21 GB"))
+        assertTrue(ArabicStrings.networkOfflineNotice21Gb.contains(coreGib))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.networkOfflineNotice21Gb))
-        assertEquals("لست متصلاً بـ Wi-Fi — تحميل ~21 GB؟", ArabicStrings.mobileDataDialogTitle("~21 GB"))
+        assertEquals("لست متصلاً بـ Wi-Fi — تحميل $coreGib؟", ArabicStrings.mobileDataDialogTitle(coreGib))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.mobileDataDialogBody))
         assertEquals("الانتظار حتى Wi-Fi", ArabicStrings.mobileDataWaitForWifiBtn)
         assertEquals("التحميل عبر بيانات الجوال", ArabicStrings.mobileDataProceedAnywayBtn)
