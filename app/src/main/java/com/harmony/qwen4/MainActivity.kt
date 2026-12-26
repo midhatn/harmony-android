@@ -8,7 +8,11 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -25,6 +29,7 @@ import kotlinx.coroutines.flow.map
 import com.harmony.app.cua.SideloadCuaController
 import com.harmony.qwen4.data.IncomingIntentParser
 import com.harmony.qwen4.data.ParsedIncomingEntry
+import com.harmony.qwen4.data.StartupStageTimeline
 import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.ui.HarmonyApp
 import com.harmony.qwen4.ui.HarmonyTheme
@@ -39,6 +44,10 @@ class MainActivity : ComponentActivity() {
     private val vm: HarmonyViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        StartupStageTimeline.markActivityCreated(
+            processStartElapsedMs = runCatching { Process.getStartElapsedRealtime() }.getOrDefault(0L),
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+        )
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
@@ -79,6 +88,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        StartupStageTimeline.markUiContentSet(SystemClock.elapsedRealtime())
     }
 
     override fun onStart() {
@@ -88,6 +98,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        StartupStageTimeline.markFirstResumed(SystemClock.elapsedRealtime())?.let { timeline ->
+            runCatching { Log.i(STARTUP_LOG_TAG, "Startup timeline: ${timeline.formatSummaryLine()}") }
+        }
         vm.refreshSideloadCuaState()
     }
 
@@ -124,7 +137,8 @@ class MainActivity : ComponentActivity() {
         val action = intent?.action ?: return
         // Fast-path standard launcher cold start: skip PackageManager referrer IPC & parser work.
         if (action == Intent.ACTION_MAIN) return
-        val externalCaller = isUntrustedExternalCaller()
+        val trustedProcessToken = ShortcutEntryActivity.isTrustedLaunchIntent(intent)
+        val externalCaller = if (trustedProcessToken) false else isUntrustedExternalCaller()
         var handled = false
         when (action) {
             HarmonyViewModel.SHORTCUT_NEW_CHAT,
@@ -134,9 +148,70 @@ class MainActivity : ComponentActivity() {
                 vm.handleShortcutAction(action, requireExplicitConfirmation = externalCaller)
                 handled = true
             }
+            ShortcutEntryActivity.ACTION_OPEN_CONVERSATION -> {
+                if (trustedProcessToken) {
+                    val convId = ShortcutEntryActivity.sanitizeConversationId(
+                        runCatching { intent.getStringExtra(ShortcutEntryActivity.EXTRA_CONVERSATION_ID) }.getOrNull(),
+                    )
+                    if (convId.isNotEmpty()) {
+                        vm.selectConversation(convId)
+                    }
+                    vm.requestNavigateToChat()
+                }
+                handled = true
+            }
+            ShortcutEntryActivity.ACTION_WIDGET_NEW_CHAT -> {
+                if (trustedProcessToken) {
+                    vm.newChat()
+                    vm.requestNavigateToChat()
+                }
+                handled = true
+            }
+            ShortcutEntryActivity.ACTION_WIDGET_VOICE -> {
+                if (trustedProcessToken) {
+                    vm.requestNavigateToChat()
+                    if (vm.ui.value.voiceConsentAccepted) {
+                        vm.openLiveVoice()
+                    } else {
+                        runCatching {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.widget_voice_consent_notice),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                }
+                handled = true
+            }
+            ShortcutEntryActivity.ACTION_WIDGET_CAMERA_OCR -> {
+                if (trustedProcessToken) {
+                    vm.handleShortcutAction(
+                        HarmonyViewModel.SHORTCUT_PHOTO_QA,
+                        requireExplicitConfirmation = false,
+                    )
+                }
+                handled = true
+            }
+            ShortcutEntryActivity.ACTION_WIDGET_IMAGE_STUDIO -> {
+                if (trustedProcessToken) {
+                    vm.newChat()
+                    val isArabic = resolveIsArabic(vm.ui.value.appLanguage, Locale.getDefault())
+                    val starter = if (isArabic) "صمم لي صورة " else "Create an image of "
+                    vm.updateComposerText(starter)
+                    vm.requestNavigateToChat()
+                }
+                handled = true
+            }
+            ShortcutEntryActivity.ACTION_QS_TILE_OPEN -> {
+                if (trustedProcessToken) {
+                    vm.requestNavigateToChat()
+                }
+                handled = true
+            }
             Intent.ACTION_VIEW -> {
                 val dataUri = intent.data
-                if (dataUri != null && dataUri.scheme.equals("harmony-mcp", ignoreCase = true)) {
+                if (dataUri != null && ShareTrampolineActivity.isAllowedMcpPairViewUri(dataUri.toString())) {
                     // Never silently overwrite/pair or pre-pin TLS certs from a BROWSABLE deep link!
                     vm.requestMcpPairDeepLinkConfirmation(dataUri.toString())
                     handled = true
@@ -153,7 +228,7 @@ class MainActivity : ComponentActivity() {
             mimeType = intent.type,
             processText = runCatching { intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT) }.getOrNull(),
             processTextReadOnly = runCatching { intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true) }.getOrDefault(true),
-            extraText = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull(),
+            extraText = extractSharedText(intent),
             extraSubject = runCatching { intent.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull(),
             singleUriString = extractStreamUri(intent)?.toString()?.takeIf { isSafeIncomingShareUri(it, packageName) },
             multipleUriStrings = extractMultipleStreamUris(intent)
@@ -256,17 +331,27 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractStreamUri(intent: Intent): Uri? = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    private fun extractStreamUri(intent: Intent): Uri? {
+        val fromExtra = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+        }.getOrNull()
+        if (fromExtra != null) return fromExtra
+        val clip = intent.clipData ?: return null
+        for (i in 0 until clip.itemCount) {
+            val uri = clip.getItemAt(i)?.uri
+            if (uri != null) return uri
         }
-    }.getOrNull()
+        return null
+    }
 
     @Suppress("DEPRECATION")
     private fun extractMultipleStreamUris(intent: Intent): List<Uri> {
         if (intent.action != Intent.ACTION_SEND_MULTIPLE) return emptyList()
+        val collected = LinkedHashMap<String, Uri>()
         val list = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -274,10 +359,35 @@ class MainActivity : ComponentActivity() {
                 intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
             }
         }.getOrNull()
-        return list?.filterNotNull().orEmpty()
+        if (list != null) {
+            for (uri in list) {
+                if (uri != null) collected.putIfAbsent(uri.toString(), uri)
+            }
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val uri = clip.getItemAt(i)?.uri
+                if (uri != null) collected.putIfAbsent(uri.toString(), uri)
+            }
+        }
+        return collected.values.toList()
+    }
+
+    private fun extractSharedText(intent: Intent): String? {
+        val extraText = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
+        if (!extraText.isNullOrBlank()) return extraText
+        val clip = intent.clipData ?: return null
+        for (i in 0 until clip.itemCount) {
+            val txt = clip.getItemAt(i)?.text?.toString()
+            if (!txt.isNullOrBlank()) return txt
+        }
+        return null
     }
 
     companion object {
+        private const val STARTUP_LOG_TAG: String = "HarmonyStartup"
+
         /**
          * Pure JVM-testable caller trust verification (fail-closed on null/unverified callers):
          * trusts only kernel-verified `callingPackage` / API 34+ `launchedFromPackage` matching
@@ -301,22 +411,10 @@ class MainActivity : ComponentActivity() {
 
         /**
          * Pure JVM-testable incoming `ACTION_SEND` URI guard: accepts strictly `content://` URIs
-         * and rejects `file://` or self-`FileProvider` URIs to prevent confused-deputy exfiltration.
+         * and rejects `file://`, `;`-authority spoofing, and self-`FileProvider` URIs to prevent
+         * confused-deputy exfiltration.
          */
-        fun isSafeIncomingShareUri(uriString: String, ownPackageName: String): Boolean {
-            val clean = uriString.trim()
-            if (clean.isEmpty() || !clean.startsWith("content://", ignoreCase = true)) return false
-            val afterScheme = clean.substring("content://".length)
-            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-                .substringAfter('@')
-                .trim()
-                .lowercase(Locale.ROOT)
-            if (authority.isEmpty()) return false
-            val own = ownPackageName.trim().lowercase(Locale.ROOT)
-            if (own.isNotEmpty() && (authority == own || authority == "$own.fileprovider" || authority.startsWith("$own."))) {
-                return false
-            }
-            return true
-        }
+        fun isSafeIncomingShareUri(uriString: String, ownPackageName: String): Boolean =
+            ShareTrampolineActivity.isSafeIncomingShareUri(uriString, ownPackageName)
     }
 }
