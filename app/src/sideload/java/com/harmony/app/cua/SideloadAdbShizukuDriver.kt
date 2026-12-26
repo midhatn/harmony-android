@@ -119,8 +119,8 @@ class ProcessSideloadShellRunner : SideloadShellRunner {
 class SideloadAdbShizukuDriver(
     override val backend: SideloadCuaBackend = SideloadCuaBackend.ADB_TLS,
     private val shellRunner: SideloadShellRunner = ProcessSideloadShellRunner(),
-    private val screenWidthPxProvider: () -> Int = { 1080 },
-    private val screenHeightPxProvider: () -> Int = { 2400 },
+    private val screenWidthPxProvider: () -> Int = { SideloadCuaController.resolveLiveDisplaySizePx().first },
+    private val screenHeightPxProvider: () -> Int = { SideloadCuaController.resolveLiveDisplaySizePx().second },
     private val adbEndpointProvider: () -> String = { "" },
     private val commandTimeoutMs: Long = DEFAULT_TIMEOUT_MS,
 ) : SideloadCuaExecutionDriver {
@@ -170,13 +170,20 @@ class SideloadAdbShizukuDriver(
         }
     }
 
-    fun normToScreenPx(normX: Int, normY: Int): Pair<Int, Int> {
-        val w = screenWidthPxProvider().coerceIn(320, 4096)
-        val h = screenHeightPxProvider().coerceIn(480, 4096)
+    fun normToScreenPxOrNull(normX: Int, normY: Int): Pair<Int, Int>? {
+        val rawW = screenWidthPxProvider()
+        val rawH = screenHeightPxProvider()
+        if (rawW <= 0 || rawH <= 0) return null
+        val w = rawW.coerceIn(320, 4096)
+        val h = rawH.coerceIn(320, 4096)
         val px = ((normX.coerceIn(0, 1000).toLong() * (w - 1).toLong()) / 1000L).toInt()
         val py = ((normY.coerceIn(0, 1000).toLong() * (h - 1).toLong()) / 1000L).toInt()
         return px to py
     }
+
+    fun normToScreenPx(normX: Int, normY: Int): Pair<Int, Int> =
+        normToScreenPxOrNull(normX, normY)
+            ?: throw IllegalStateException("Live display resolution unavailable; attach Android Context before mapping NORM1000 coordinates")
 
     fun tap(xPx: Int, yPx: Int): SideloadShellResult =
         shellRunner.run(
@@ -242,26 +249,30 @@ class SideloadAdbShizukuDriver(
 
     override fun dispatchAction(actionSummary: String, normX: Int, normY: Int): Boolean {
         val lower = actionSummary.trim().lowercase()
-        val (px, py) = normToScreenPx(normX, normY)
         val res = when {
-            lower.startsWith("swipe:") -> {
-                val parts = lower.removePrefix("swipe:").split(",")
-                if (parts.size >= 4) {
-                    val x1 = parts[0].trim().toIntOrNull() ?: px
-                    val y1 = parts[1].trim().toIntOrNull() ?: py
-                    val x2 = parts[2].trim().toIntOrNull() ?: px
-                    val y2 = parts[3].trim().toIntOrNull() ?: py
-                    val dur = parts.getOrNull(4)?.trim()?.toIntOrNull() ?: 260
-                    swipe(x1, y1, x2, y2, dur)
-                } else {
-                    tap(px, py)
-                }
-            }
             lower.startsWith("text:") -> inputText(actionSummary.substringAfter(':'))
             lower.startsWith("keyevent:") -> keyEvent(actionSummary.substringAfter(':').trim().toIntOrNull() ?: -1)
             lower.startsWith("dump_ui") -> dumpUiHierarchy()
             lower.startsWith("am_start:") -> launchActivity(actionSummary.substringAfter(':').trim())
-            else -> tap(px, py)
+            lower.startsWith("swipe:") -> {
+                val parts = lower.removePrefix("swipe:").split(",")
+                if (parts.size >= 4) {
+                    val fallbackCoords = normToScreenPxOrNull(normX, normY)
+                    val x1 = parts[0].trim().toIntOrNull() ?: fallbackCoords?.first ?: return false
+                    val y1 = parts[1].trim().toIntOrNull() ?: fallbackCoords?.second ?: return false
+                    val x2 = parts[2].trim().toIntOrNull() ?: fallbackCoords?.first ?: return false
+                    val y2 = parts[3].trim().toIntOrNull() ?: fallbackCoords?.second ?: return false
+                    val dur = parts.getOrNull(4)?.trim()?.toIntOrNull() ?: 260
+                    swipe(x1, y1, x2, y2, dur)
+                } else {
+                    val (px, py) = normToScreenPxOrNull(normX, normY) ?: return false
+                    tap(px, py)
+                }
+            }
+            else -> {
+                val (px, py) = normToScreenPxOrNull(normX, normY) ?: return false
+                tap(px, py)
+            }
         }
         return res.ok
     }

@@ -499,8 +499,8 @@ object ImageModelCatalog {
     }
 
     /**
-     * Computes dynamic first-launch download totals, labels, and Wi-Fi threshold
-     * for Qwen4 (`~21 GB`) with optional Harmony Image Studio (`includeImagePack`, unchecked by default).
+     * Computes dynamic first-launch download totals, labels, and Wi-Fi threshold directly from
+     * actual catalog byte counts for Core AI plus optional Harmony Image Studio.
      */
     fun computeOnboardingDownloadPlan(
         qwen4BundleBytes: Long,
@@ -511,10 +511,10 @@ object ImageModelCatalog {
         val packBytes = imagePack.totalDiskBytes.coerceAtLeast(0L)
         val includedImgBytes = if (includeImagePack) packBytes else 0L
         val total = safeQwen + includedImgBytes
-        val qwenLabel = if (safeQwen == 0L || safeQwen >= 20L * 1024L * 1024L * 1024L) {
-            "~21 GB"
+        val qwenLabel = if (safeQwen > 0L) {
+            "~${formatPackSizeGb(safeQwen)}"
         } else {
-            NetworkMonitor.formatApproximateDownloadSize(safeQwen)
+            "0.0 GB"
         }
         val deltaLabel = "+${formatPackSizeGb(packBytes)}"
         val totalLabel = if (includeImagePack) {

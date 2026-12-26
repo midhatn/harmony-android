@@ -84,8 +84,11 @@ class OnboardingImagePackV100UnitTest {
             totalSizeLabel = plan.totalSizeLabel,
             default21GbCta = ArabicStrings.downloadAndStart21GbCta,
         )
-        assertEquals("Download Qwen4 (~21 GB)", enCta)
-        assertEquals("تحميل Qwen4 (~21 GB)", arCta)
+        assertEquals(EnglishStrings.downloadAndStart21GbCta, enCta)
+        assertEquals(ArabicStrings.downloadAndStart21GbCta, arCta)
+        val expectedCoreGib = "~${com.harmony.qwen4.models.HarmonyPackCatalog.formatPackGib(com.harmony.qwen4.models.HarmonyPackCatalog.CORE_PACK.totalBytes)}"
+        assertTrue(enCta.contains(expectedCoreGib))
+        assertTrue(arCta.contains(expectedCoreGib))
     }
 
     @Test

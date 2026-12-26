@@ -270,10 +270,16 @@ fun CreativeStudioSheetContent(
             }
         }
 
-        // Honest AI vs offline layout-fallback transparency notice when local Vision/Image engines are inactive
+        // Honest real-engine requirements notice (zero fake boilerplate fallback on Picture-to-Code / Visual-First)
         val qwenLive = state.telemetry.running && !isApiHubPreviewDemo(state.endpointMode, state.telemetry)
-        val mingInstalled = state.installedImagePackIds.isNotEmpty()
-        if (!qwenLive || (activeTab == 1 && visualFirstMode && !mingInstalled)) {
+        val imageStudioInstalled = state.installedImagePackIds.isNotEmpty()
+        val needsNotice = when {
+            activeTab == 0 -> !qwenLive
+            activeTab == 1 && visualFirstMode -> !qwenLive || !imageStudioInstalled
+            activeTab == 1 -> !qwenLive
+            else -> !qwenLive
+        }
+        if (needsNotice) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                 shape = RoundedCornerShape(12.dp),
@@ -282,16 +288,26 @@ fun CreativeStudioSheetContent(
             ) {
                 Text(
                     text = if (strings.isArabic) {
-                        if (activeTab == 1 && visualFirstMode && !mingInstalled) {
-                            "ملاحظة: حزمة Ming-Image غير مثبّتة — سيتم استخدام معاينة تصميم محلية بدون إنترنت حتى تثبيتها من النماذج والتخزين."
-                        } else {
-                            "ملاحظة: محرك Qwen4 المحلي متوقف حالياً — سيتم استخدام التحليل الهيكلي وقراءة ورقة OCR محلياً. شغّل Qwen4 للتفهم البصري بالذكاء الاصطناعي."
+                        when {
+                            activeTab == 1 && visualFirstMode && !qwenLive && !imageStudioInstalled ->
+                                "يتطلب التحويل البصري أولاً تشغيل محرك Qwen4 المحلي وتثبيت حزمة استوديو الصور FLUX.2 من النماذج والتخزين."
+                            activeTab == 1 && visualFirstMode && !imageStudioInstalled ->
+                                "يتطلب التحويل البصري أولاً تثبيت حزمة استوديو الصور FLUX.2 من النماذج والتخزين لتوليد النموذج البصري الحقيقي قبل كتابة الكود."
+                            activeTab == 1 ->
+                                "يتطلب تحويل الصورة إلى كود تشغيل محرك Qwen4 المحلي (لا يتم استخدام قوالب جاهزة عند توقف المحرك)."
+                            else ->
+                                "ملاحظة: محرك Qwen4 المحلي متوقف حالياً — سيستخدم تحويل الشرائح التحليل الهيكلي وقراءة ورقة OCR محلياً حتى تشغيل Qwen4."
                         }
                     } else {
-                        if (activeTab == 1 && visualFirstMode && !mingInstalled) {
-                            "Note: Ming-Image pack is not installed — visual-first mode will generate an offline layout preview until you download Image Studio in Models & Storage."
-                        } else {
-                            "Note: Local Qwen4 Vision engine is currently stopped — Studio will use offline Waraqa OCR & layout extraction until Qwen4 is running."
+                        when {
+                            activeTab == 1 && visualFirstMode && !qwenLive && !imageStudioInstalled ->
+                                "Visual-First Prompt-to-Code requires both the local Qwen4 engine running and the FLUX.2 Image Studio pack installed in Models & Storage."
+                            activeTab == 1 && visualFirstMode && !imageStudioInstalled ->
+                                "Visual-First Prompt-to-Code requires the FLUX.2 Image Studio pack installed in Models & Storage to generate the real visual mockup before Qwen4 writes code."
+                            activeTab == 1 ->
+                                "Picture-to-Code requires the local Qwen4 Vision engine to be installed and running (no offline boilerplate fallback is emitted)."
+                            else ->
+                                "Note: Local Qwen4 Vision engine is currently stopped — Slide-to-PPTX will use offline Waraqa OCR & layout extraction until Qwen4 is running."
                         }
                     },
                     style = MaterialTheme.typography.labelSmall,

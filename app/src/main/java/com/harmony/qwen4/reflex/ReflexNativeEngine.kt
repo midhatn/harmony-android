@@ -3,6 +3,7 @@ package com.harmony.qwen4.reflex
 
 import com.harmony.qwen4.engine.HardwareLeaseState
 import java.io.File
+import java.security.SecureRandom
 
 /**
  * Dynamic LPDDR5X bus-pacing stages coordinating Tier-0 Reflex ARM64 CPU decoding alongside
@@ -229,7 +230,7 @@ class ReflexNativeEngine(
         temperature: Float = 0.0f,
         topK: Int = 1,
         topP: Float = 1.0f,
-        seed: Long = 42L,
+        seed: Long = nextEntropySeed(),
     ): Int = synchronized(lock) {
         val h = handle
         if (h == 0L) return@synchronized ERR_UNAVAILABLE
@@ -242,7 +243,7 @@ class ReflexNativeEngine(
         temperature: Float = 0.0f,
         topK: Int = 1,
         topP: Float = 1.0f,
-        seed: Long = 42L,
+        seed: Long = nextEntropySeed(),
     ): IntArray? = synchronized(lock) {
         val h = handle
         if (h == 0L || promptIds.isEmpty() || maxNewTokens <= 0) return@synchronized null
@@ -292,5 +293,15 @@ class ReflexNativeEngine(
 
     companion object {
         const val ERR_UNAVAILABLE: Int = -99
+        private val entropyRng = SecureRandom()
+
+        /**
+         * Generates a live runtime entropy seed (`SecureRandom` XOR `System.nanoTime()`),
+         * avoiding any fixed constant default seed while keeping explicit caller seeds deterministic.
+         */
+        fun nextEntropySeed(): Long {
+            val mixed = entropyRng.nextLong() xor System.nanoTime()
+            return if (mixed == 0L) 1L else mixed
+        }
     }
 }

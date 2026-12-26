@@ -4,6 +4,7 @@ package com.harmony.qwen4
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.AssetObjectFit
+import com.harmony.qwen4.studio.GeneratedWebCodePayload
 import com.harmony.qwen4.studio.MaterialRasterRegion
 import com.harmony.qwen4.studio.NativePptxCompiler
 import com.harmony.qwen4.studio.PictureToCodeEngine
@@ -467,7 +468,27 @@ class CookbookStudioUnitTest {
         assertFalse(blockedPlaceholder.passed)
         assertTrue(blockedPlaceholder.blockingReasons.any { it.contains("placeholder/gradient/emoji") })
 
-        // 5) Valid Arabic RTL Picture-to-Code build with real tight crop produces valid .zip + data-URI WebView preview
+        // 5) Valid Arabic RTL Picture-to-Code build with real live model output + tight crop produces valid .zip + data-URI WebView preview
+        val liveGeneratedArabic = GeneratedWebCodePayload(
+            title = "متجر القهوة المختصة",
+            isRtlArabic = true,
+            indexHtml = """
+                <!DOCTYPE html>
+                <html lang="ar" dir="rtl">
+                <head><meta charset="UTF-8" /><title>متجر القهوة المختصة</title></head>
+                <body>
+                  <main>
+                    <h1>متجر القهوة المختصة</h1>
+                    <p>تجربة طلب سريعة ومتجاوبة باللغة العربية</p>
+                    <img src="assets/hero-banner.png" alt="قهوة" />
+                    <button id="orderBtn" type="button">اطلب الآن</button>
+                  </main>
+                </body>
+                </html>
+            """.trimIndent(),
+            stylesCss = "body { font-family: system-ui; margin: 0; background: #fffaf5; color: #1c1917; }",
+            appJs = "document.getElementById('orderBtn')?.addEventListener('click', () => { document.body.dataset.ordered = '1'; });",
+        )
         val validRtlBuild = PictureToCodeEngine.compileWebProject(
             path = PictureToCodePath.PICTURE_TO_CODE,
             analysis = PreImplementationAnalysis(
@@ -489,6 +510,7 @@ class CookbookStudioUnitTest {
             sourcePixels = pixels,
             canvasWidth = w,
             canvasHeight = h,
+            generatedCode = liveGeneratedArabic,
         )
         assertTrue("Valid RTL build failed: ${validRtlBuild.error}", validRtlBuild.ok)
         val bundle = validRtlBuild.bundle!!

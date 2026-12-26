@@ -593,37 +593,32 @@ class MemoryTierAndLeaseP03UnitTest {
 
     @Suppress("DEPRECATION")
     @Test
-    fun proactiveSwapFreePressureAndHyperOsNoRegrowChurnCooldownWorkDeterministically() = runBlocking {
+    fun proactiveSwapFreePressureAndTelemetryDrivenRegrowCooldownWorkDeterministically() = runBlocking {
         // 1) 8 GB tier watermarks alongside preserved 12 GB & 16 GB tiers
         val wm8 = MemoryPressureController.watermarksForDevice(memTotalMb = 7_600L, streamingKvActive = false)
         assertEquals(650L, wm8.lowWatermarkMb)
         assertEquals(1_100L, wm8.highWatermarkMb)
 
-        // 2) Xiaomi / Redmi / POCO / BlackShark HyperOS OEM detection
-        assertTrue(DeviceMemoryTierPolicy.isXiaomiHyperOsFamily("Xiaomi", "houji"))
-        assertTrue(DeviceMemoryTierPolicy.isXiaomiHyperOsFamily("Xiaomi", "Redmi"))
-        assertTrue(DeviceMemoryTierPolicy.isXiaomiHyperOsFamily("POCO", "vermeer"))
-        assertTrue(DeviceMemoryTierPolicy.isXiaomiHyperOsFamily("BlackShark", "bs"))
-        assertFalse(DeviceMemoryTierPolicy.isXiaomiHyperOsFamily("Samsung", "samsung"))
-        assertFalse(DeviceMemoryTierPolicy.isXiaomiHyperOsFamily("Google", "google"))
-
-        // 3) HyperOS device: ONE LMKD/onTrimMemory pressure shrink latches session ceiling permanently for the session!
-        val hyperClock = ControllableClock(1_000L)
-        val hyperTrims = mutableListOf<Pair<ElasticTrimLevel, String>>()
-        val hyperGuard = ElasticRegrowChurnGuard(
-            clockMs = hyperClock.clockMs,
+        // 2) Telemetry-driven behavior on Xiaomi/Redmi/POCO: NO permanent brand-name lockout!
+        //    SwapFree exhaustion triggers CRITICAL_RELEASE and bounded cooldown, then recovers safely
+        //    once real memory headroom returns!
+        val xiaomiClock = ControllableClock(1_000L)
+        val xiaomiTrims = mutableListOf<Pair<ElasticTrimLevel, String>>()
+        val xiaomiGuard = ElasticRegrowChurnGuard(
+            clockMs = xiaomiClock.clockMs,
+            standardCooldownMs = 60_000L,
+            eightGbCooldownMs = 120_000L,
             oemManufacturer = "Xiaomi",
             oemBrand = "Redmi",
         )
-        assertTrue(hyperGuard.isAggressiveOem)
-        val hyperCtrl = MemoryPressureController(
-            clockMs = hyperClock.clockMs,
-            regrowChurnGuard = hyperGuard,
-            onExecuteElasticTrim = { lvl, r -> hyperTrims += lvl to r },
+        val xiaomiCtrl = MemoryPressureController(
+            clockMs = xiaomiClock.clockMs,
+            regrowChurnGuard = xiaomiGuard,
+            onExecuteElasticTrim = { lvl, r -> xiaomiTrims += lvl to r },
         )
 
         // SwapFree exhaustion (128 MiB free / 4 GiB ZRAM) triggers CRITICAL_RELEASE even if MemAvailable > lowWatermark!
-        val swapSnap = hyperCtrl.evaluateLiveSnapshot(
+        val swapSnap = xiaomiCtrl.evaluateLiveSnapshot(
             LiveMemorySnapshot.fromMb(
                 memTotalMb = 7_600L,
                 memAvailMb = 1_300L, // > 650 MiB watermark, but SwapFree exhausted!
@@ -634,40 +629,39 @@ class MemoryTierAndLeaseP03UnitTest {
         assertTrue(swapSnap.underWatermarkPressure)
         assertTrue(swapSnap.swapExhausted)
         assertTrue(swapSnap.regrowBlocked)
-        assertEquals("session_ceiling_locked_hyperos", swapSnap.regrowBlockReason)
-        assertEquals(ElasticTrimLevel.CRITICAL_RELEASE, hyperTrims.single().first)
+        assertEquals("cooldown_active", swapSnap.regrowBlockReason)
+        assertEquals(ElasticTrimLevel.CRITICAL_RELEASE, xiaomiTrims.single().first)
 
-        // Even 10 minutes later with 3,500 MiB MemAvailable + 3,500 MiB SwapFree, HyperOS holds shrunken ceiling!
-        hyperClock.advanceMs(600_000L)
-        val laterDecision = hyperCtrl.canRegrowElasticCache(
+        // Once cooldown passes AND real MemAvailable + SwapFree headroom genuinely recovers, Xiaomi regrows safely!
+        xiaomiClock.advanceMs(125_000L)
+        val recoveredDecision = xiaomiCtrl.canRegrowElasticCache(
             memTotalMb = 7_600L,
             memAvailMb = 3_500L,
             swapTotalMb = 4_096L,
             swapFreeMb = 3_500L,
         )
-        assertFalse("HyperOS MUST hold shrunken ceiling for session (zero regrow->OOM churn)", laterDecision.allowed)
-        assertTrue(laterDecision.sessionCeilingLocked)
-        assertEquals("session_ceiling_locked_hyperos", laterDecision.reason)
+        assertTrue("Xiaomi/Redmi MUST safely regrow once telemetry headroom recovers (no brand-name permanent lockout)", recoveredDecision.allowed)
+        assertFalse(recoveredDecision.sessionCeilingLocked)
 
-        // Scheduler Vision handoff on HyperOS MUST also refuse regrow!
-        val execHyper = TieredLeaseFakeExecutor(memTotalMb = 11_400L, memAvailMb = 4_500L)
-        val schedHyper = HardwareLeaseScheduler(
-            executor = execHyper,
-            clockNs = hyperClock.clockNs,
+        // Scheduler Vision handoff on Xiaomi/POCO with healthy RAM MUST allow regrow after handoff completes!
+        val execXiaomi = TieredLeaseFakeExecutor(memTotalMb = 11_400L, memAvailMb = 4_500L)
+        val schedXiaomi = HardwareLeaseScheduler(
+            executor = execXiaomi,
+            clockNs = xiaomiClock.clockNs,
             regrowChurnGuard = ElasticRegrowChurnGuard(
-                clockMs = hyperClock.clockMs,
+                clockMs = xiaomiClock.clockMs,
                 oemManufacturer = "Xiaomi",
                 oemBrand = "POCO",
             ),
         )
-        val hyperVis = schedHyper.prepareForVisionTurn("hyperos_vit")
-        assertTrue(hyperVis.shrunkEngineBeforeLoad)
-        assertFalse("HyperOS proactive shrink must not ping-pong regrow", schedHyper.completeVisionTurn(hyperVis))
-        assertEquals(0, execHyper.reclaimCalls)
+        val xiaomiVis = schedXiaomi.prepareForVisionTurn("xiaomi_vit")
+        assertTrue(xiaomiVis.shrunkEngineBeforeLoad)
+        assertTrue("Proactive Vision shrink on Xiaomi/POCO with healthy RAM must regrow cleanly", schedXiaomi.completeVisionTurn(xiaomiVis))
+        assertEquals(1, execXiaomi.reclaimCalls)
 
-        // Fresh engine session (advanceEpoch) cleanly unlocks HyperOS latch for the new session
-        hyperCtrl.advanceEpoch()
-        val freshSessionRegrow = hyperCtrl.canRegrowElasticCache(
+        // Fresh engine session (advanceEpoch) cleanly resets telemetry latch for the new session
+        xiaomiCtrl.advanceEpoch()
+        val freshSessionRegrow = xiaomiCtrl.canRegrowElasticCache(
             memTotalMb = 7_600L,
             memAvailMb = 3_500L,
             swapTotalMb = 4_096L,
