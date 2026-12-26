@@ -25,6 +25,8 @@ import com.harmony.qwen4.data.SignQuad
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.text.Normalizer
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
@@ -125,11 +127,17 @@ data class ReferenceCardLayout(
     val englishFontSizePx: Float,
     val preset: ArabicTypographyPreset,
     val palette: ReferenceCardPalette,
+    val englishLetterSpacingEm: Float = 0f,
+    val englishBoldWeight: Boolean = englishSubtitle.isNotBlank(),
+    val arabicDotClearanceTopPx: Float = 0f,
+    val arabicDotClearanceBottomPx: Float = 0f,
+    val dividerGapPx: Float = 0f,
 )
 
 /**
- * Result of the `Waraqa` OCR self-verification guard checking optional diffusion relighting
- * against the exact requested Arabic string (`CER == 0%` required to accept relighting).
+ * Result of the `Waraqa` OCR self-verification guard checking `F=2` reference-card renders and
+ * optional diffusion relighting against BOTH the exact requested Arabic string AND every preserved
+ * English subtitle (`CER == 0%` required on both scripts to accept without 2D HarfBuzz repair).
  */
 data class OcrVerificationDecision(
     val accepted: Boolean,
@@ -138,6 +146,13 @@ data class OcrVerificationDecision(
     val observedNormalized: String,
     val fellBackToHarfBuzz: Boolean,
     val finalPngBytes: ByteArray,
+    val arabicAccepted: Boolean = accepted,
+    val arabicCer: Float = cer,
+    val englishAccepted: Boolean = true,
+    val englishCer: Float = 0.0f,
+    val expectedEnglishNormalized: List<String> = emptyList(),
+    val observedEnglishNormalized: String = "",
+    val failedEnglishSubtitles: List<String> = emptyList(),
 )
 
 /**
@@ -157,9 +172,88 @@ object ArabicTypographyHarmonizer {
 
     const val MIN_QUAD_DIMENSION_PX: Float = 24f
     const val DEFAULT_MAX_ALLOWED_CER: Float = 0.0f
+    const val MIN_ENGLISH_SUBTITLE_CARD_FRAC: Float = 0.085f
+    const val ALL_CAPS_ENGLISH_LETTER_SPACING_EM: Float = 0.05f
+    const val MIXED_CASE_ENGLISH_LETTER_SPACING_EM: Float = 0.02f
+    const val MIN_ARABIC_DOT_CLEARANCE_TOP_PX: Float = 12f
+    const val MIN_ARABIC_DOT_CLEARANCE_BOTTOM_PX: Float = 14f
+    const val MIN_BILINGUAL_DIVIDER_GAP_PX: Float = 22f
 
     private val ARABIC_DIACRITICS_RE = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640\\u2066-\\u2069\\u200E\\u200F]")
     private val ARABIC_HARAQAT_RE = Regex("[\\u064B-\\u0652\\u0670]")
+    private val COMBINING_DIACRITICS_RE = Regex("\\p{InCombiningDiacriticalMarks}+")
+    private val NON_ASCII_ALNUM_RE = Regex("[^a-z0-9]+")
+
+    private val scopedExpectedEnglishTexts = ThreadLocal<List<String>>()
+    private val scopedFallbackSubtitleEn = ThreadLocal<String>()
+
+    /**
+     * Thread-confined bilingual OCR expectation scope used by [com.harmony.qwen4.data.ImageOrchestrator]
+     * so existing callers of [verifySinglePngArabicWithOcr] / [verifyRenderedArabicWithOcr] enforce
+     * bilingual `CER == 0%` across BOTH Arabic and preserved English subtitles automatically.
+     */
+    internal inline fun <T> withScopedExpectedEnglishTexts(
+        expectedEnglishTexts: List<String>,
+        block: () -> T,
+    ): T {
+        val clean = expectedEnglishTexts.map { it.trim() }.filter { it.isNotEmpty() }
+        val prev = scopedExpectedEnglishTexts.get()
+        if (clean.isNotEmpty()) {
+            scopedExpectedEnglishTexts.set(clean)
+        } else {
+            scopedExpectedEnglishTexts.remove()
+        }
+        return try {
+            block()
+        } finally {
+            if (prev != null) {
+                scopedExpectedEnglishTexts.set(prev)
+            } else {
+                scopedExpectedEnglishTexts.remove()
+            }
+        }
+    }
+
+    /**
+     * Thread-confined bilingual HarfBuzz fallback subtitle scope used during clean-plate F=2 repair
+     * so deterministic 2D HarfBuzz re-renders BOTH exact Arabic AND exact English subtitle even when
+     * invoked through legacy single-string callbacks.
+     */
+    internal inline fun <T> withScopedFallbackSubtitleEn(
+        subtitleEn: String,
+        block: () -> T,
+    ): T {
+        val clean = subtitleEn.trim()
+        val prev = scopedFallbackSubtitleEn.get()
+        if (clean.isNotEmpty()) {
+            scopedFallbackSubtitleEn.set(clean)
+        } else {
+            scopedFallbackSubtitleEn.remove()
+        }
+        return try {
+            block()
+        } finally {
+            if (prev != null) {
+                scopedFallbackSubtitleEn.set(prev)
+            } else {
+                scopedFallbackSubtitleEn.remove()
+            }
+        }
+    }
+
+    /**
+     * Returns `true` when [subtitle] contains at least two Latin letters and every Latin letter is
+     * uppercase (e.g., `"EID MUBARAK 2026"`), warranting bold weight + positive tracking
+     * ([ALL_CAPS_ENGLISH_LETTER_SPACING_EM]) so thin strokes never collapse in 4-step latent space.
+     */
+    fun isAllCapsEnglishSubtitle(subtitle: String): Boolean {
+        var letterCount = 0
+        for (ch in subtitle) {
+            if (ch in 'a'..'z') return false
+            if (ch in 'A'..'Z') letterCount++
+        }
+        return letterCount >= 2
+    }
 
     /**
      * Detects spurious Arabic diacritics (e.g. hallucinated fatha on undiacritized text like
@@ -646,27 +740,39 @@ object ArabicTypographyHarmonizer {
         return stripped.replace(Regex("\\s+"), " ").trim()
     }
 
-    /**
-     * Exact Levenshtein Character Error Rate (`0.0f` = exact match, `> 0.0f` = any letter/digit altered).
-     */
-    fun computeNormalizedArabicCer(expected: String, observed: String): Float {
-        val exp = normalizeArabicForOcrComparison(expected)
-        val obs = normalizeArabicForOcrComparison(observed)
-        if (exp.isEmpty()) return 0f
-        if (obs.isEmpty()) return 1f
-        if (exp == obs) return 0f
-        // Also allow substring containment when full-page OCR reads additional English signage alongside exact Arabic!
-        if (obs.contains(exp)) return 0f
+    private fun isArabicLetterOrAsciiDigit(ch: Char): Boolean =
+        ch in '\u0600'..'\u06FF' ||
+            ch in '\u0750'..'\u077F' ||
+            ch in '\u08A0'..'\u08FF' ||
+            ch in '0'..'9'
 
-        val m = exp.length
-        val n = obs.length
+    private fun containsBoundedArabicMatch(obsNorm: String, expNorm: String): Boolean {
+        if (expNorm.isEmpty()) return true
+        var start = 0
+        while (start <= obsNorm.length - expNorm.length) {
+            val idx = obsNorm.indexOf(expNorm, start)
+            if (idx < 0) return false
+            val leftOk = idx == 0 || !isArabicLetterOrAsciiDigit(obsNorm[idx - 1])
+            val end = idx + expNorm.length
+            val rightOk = end == obsNorm.length || !isArabicLetterOrAsciiDigit(obsNorm[end])
+            if (leftOk && rightOk) return true
+            start = idx + 1
+        }
+        return false
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        val m = a.length
+        val n = b.length
+        if (m == 0) return n
+        if (n == 0) return m
         var prev = IntArray(n + 1) { it }
         var curr = IntArray(n + 1)
         for (i in 1..m) {
             curr[0] = i
-            val ec = exp[i - 1]
+            val ac = a[i - 1]
             for (j in 1..n) {
-                val cost = if (ec == obs[j - 1]) 0 else 1
+                val cost = if (ac == b[j - 1]) 0 else 1
                 curr[j] = min(
                     min(curr[j - 1] + 1, prev[j] + 1),
                     prev[j - 1] + cost,
@@ -676,13 +782,146 @@ object ArabicTypographyHarmonizer {
             prev = curr
             curr = tmp
         }
-        return (prev[n].toFloat() / m.toFloat()).coerceIn(0f, 1f)
+        return prev[n]
+    }
+
+    /**
+     * Exact Levenshtein Character Error Rate (`0.0f` = exact match, `> 0.0f` = any letter/dot/digit altered).
+     *
+     * Allows bounded substring containment when full-page OCR reads an English subtitle alongside
+     * exact Arabic, while strictly rejecting stray attached letters/digits or missing dots (e.g.
+     * `ممرح ٣٥ الرياض` / `محرج ٣٥ الرياض` vs `مخرج ٣٥ الرياض`).
+     */
+    fun computeNormalizedArabicCer(expected: String, observed: String): Float {
+        val exp = normalizeArabicForOcrComparison(expected)
+        val obs = normalizeArabicForOcrComparison(observed)
+        if (exp.isEmpty()) return 0f
+        if (obs.isEmpty()) return 1f
+        if (exp == obs || containsBoundedArabicMatch(obs, exp)) return 0f
+
+        var minDist = levenshteinDistance(exp, obs)
+        for (line in observed.split('\n', '\r')) {
+            val lineNorm = normalizeArabicForOcrComparison(line)
+            if (lineNorm.isEmpty()) continue
+            if (lineNorm == exp || containsBoundedArabicMatch(lineNorm, exp)) return 0f
+            val d = levenshteinDistance(exp, lineNorm)
+            if (d < minDist) minDist = d
+        }
+        return (minDist.toFloat() / exp.length.toFloat()).coerceIn(0.0001f, 1f)
+    }
+
+    /**
+     * Normalizes Latin/English subtitle text for deterministic case-insensitive `CER == 0%` OCR
+     * verification: strips Latin combining accents, lowercases with [Locale.ROOT], retains strictly
+     * ASCII `[a-z0-9]` tokens separated by single spaces (never conflating Eastern Arabic digits
+     * from the Arabic headline with missing Western English digits).
+     */
+    fun normalizeEnglishForOcrComparison(text: String): String {
+        if (text.isBlank()) return ""
+        val decomposed = Normalizer.normalize(text, Normalizer.Form.NFD)
+        val noMarks = COMBINING_DIACRITICS_RE.replace(decomposed, "")
+        return NON_ASCII_ALNUM_RE.replace(noMarks.lowercase(Locale.ROOT), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    /**
+     * Exact case-insensitive Latin/digit Character Error Rate (`0.0f` = exact bounded token-sequence
+     * match, `> 0.0f` = any inserted, dropped, substituted, or split letter/digit such as
+     * `Arabic Coffiee`, `Exit 35 Riyalh`, `EID MBARAK 2026`, or `EIID IUBARAK 2026`).
+     */
+    fun computeNormalizedEnglishCer(expectedEnglish: String, observed: String): Float {
+        val exp = normalizeEnglishForOcrComparison(expectedEnglish)
+        val obs = normalizeEnglishForOcrComparison(observed)
+        if (exp.isEmpty()) return 0f
+        if (obs.isEmpty()) return 1f
+        if (exp == obs || " $obs ".contains(" $exp ")) return 0f
+
+        var minDist = levenshteinDistance(exp, obs)
+        val expTokens = exp.split(' ')
+        val obsTokens = obs.split(' ')
+        val minWin = max(1, expTokens.size - 1)
+        val maxWin = min(obsTokens.size, expTokens.size + 1)
+        for (win in minWin..maxWin) {
+            if (win > obsTokens.size) continue
+            for (start in 0..(obsTokens.size - win)) {
+                val slice = obsTokens.subList(start, start + win).joinToString(" ")
+                val d = levenshteinDistance(exp, slice)
+                if (d < minDist) minDist = d
+            }
+        }
+        return (minDist.toFloat() / exp.length.toFloat()).coerceIn(0.0001f, 1f)
+    }
+
+    /**
+     * Pure-JVM bilingual `Waraqa` OCR `CER == 0%` verifier checking BOTH [expectedArabic] (exact
+     * Arabic letters, dots, and Eastern/Western digits) AND every non-empty entry in
+     * [expectedEnglishTexts] (case-insensitive exact ASCII letter/digit match).
+     *
+     * Rejects whenever EITHER Arabic OR any English subtitle drifts by even 1 character so
+     * deterministic 2D HarfBuzz repair renders exact bilingual lettering cleanly.
+     */
+    fun verifyBilingualF2Text(
+        expectedArabic: String,
+        expectedEnglishTexts: List<String> = emptyList(),
+        ocrObservedText: String,
+        candidatePngBytes: ByteArray = ByteArray(0),
+        harfBuzzFallbackPngBytes: ByteArray = ByteArray(0),
+        maxAllowedCer: Float = DEFAULT_MAX_ALLOWED_CER,
+        allowAutoTashkeelDiacritics: Boolean = false,
+    ): OcrVerificationDecision {
+        val threshold = maxAllowedCer.coerceAtLeast(0f)
+        val expArNorm = normalizeArabicForOcrComparison(expectedArabic)
+        val obsArNorm = normalizeArabicForOcrComparison(ocrObservedText)
+        val rawArCer = computeNormalizedArabicCer(expectedArabic, ocrObservedText)
+        val spuriousDiacritic = !allowAutoTashkeelDiacritics &&
+            hasSpuriousDiacriticHallucination(expectedArabic, ocrObservedText)
+        val arCer = if (spuriousDiacritic && rawArCer == 0f) 0.05f else rawArCer
+        val arOk = if (expArNorm.isEmpty()) {
+            true
+        } else {
+            obsArNorm.isNotEmpty() && !spuriousDiacritic && arCer <= threshold
+        }
+
+        val expectedEnClean = expectedEnglishTexts
+            .map { it.trim() }
+            .filter { normalizeEnglishForOcrComparison(it).isNotEmpty() }
+        val expectedEnNorm = expectedEnClean.map { normalizeEnglishForOcrComparison(it) }
+        val obsEnNorm = normalizeEnglishForOcrComparison(ocrObservedText)
+        var worstEnCer = 0f
+        val failedEn = mutableListOf<String>()
+        for (en in expectedEnClean) {
+            val enCer = computeNormalizedEnglishCer(en, ocrObservedText)
+            if (enCer > worstEnCer) worstEnCer = enCer
+            if (enCer > threshold) failedEn += en
+        }
+        val enOk = failedEn.isEmpty()
+
+        val hasAnyTarget = expArNorm.isNotEmpty() || expectedEnClean.isNotEmpty()
+        val overallCer = max(arCer, worstEnCer)
+        val ok = hasAnyTarget && arOk && enOk && overallCer <= threshold
+        return OcrVerificationDecision(
+            accepted = ok,
+            cer = overallCer,
+            expectedNormalized = expArNorm,
+            observedNormalized = obsArNorm,
+            fellBackToHarfBuzz = !ok,
+            finalPngBytes = if (ok) candidatePngBytes else harfBuzzFallbackPngBytes,
+            arabicAccepted = if (expArNorm.isEmpty()) hasAnyTarget else arOk,
+            arabicCer = arCer,
+            englishAccepted = enOk,
+            englishCer = worstEnCer,
+            expectedEnglishNormalized = expectedEnNorm,
+            observedEnglishNormalized = obsEnNorm,
+            failedEnglishSubtitles = failedEn,
+        )
     }
 
     /**
      * Pure-JVM `Waraqa` OCR self-verification guard for optional low-strength diffusion relighting:
-     * requires `CER <= maxAllowedCer` (`0.0f` default); otherwise deterministically reverts to
-     * [harfBuzzFallbackPngBytes] so diffusion NEVER mangles verified Arabic letters or numbers!
+     * requires `CER <= maxAllowedCer` (`0.0f` default) across [expectedArabic] and any
+     * [expectedEnglishTexts]; otherwise deterministically reverts to [harfBuzzFallbackPngBytes]
+     * so diffusion NEVER mangles verified Arabic or English lettering!
      */
     fun evaluateOcrRelightGuard(
         expectedArabic: String,
@@ -691,23 +930,16 @@ object ArabicTypographyHarmonizer {
         harfBuzzFallbackPngBytes: ByteArray,
         maxAllowedCer: Float = DEFAULT_MAX_ALLOWED_CER,
         allowAutoTashkeelDiacritics: Boolean = false,
-    ): OcrVerificationDecision {
-        val expNorm = normalizeArabicForOcrComparison(expectedArabic)
-        val obsNorm = normalizeArabicForOcrComparison(ocrObservedText)
-        val rawCer = computeNormalizedArabicCer(expectedArabic, ocrObservedText)
-        val spuriousDiacritic = !allowAutoTashkeelDiacritics &&
-            hasSpuriousDiacriticHallucination(expectedArabic, ocrObservedText)
-        val cer = if (spuriousDiacritic && rawCer == 0f) 0.05f else rawCer
-        val ok = obsNorm.isNotEmpty() && !spuriousDiacritic && cer <= maxAllowedCer.coerceAtLeast(0f)
-        return OcrVerificationDecision(
-            accepted = ok,
-            cer = cer,
-            expectedNormalized = expNorm,
-            observedNormalized = obsNorm,
-            fellBackToHarfBuzz = !ok,
-            finalPngBytes = if (ok) relightPngBytes else harfBuzzFallbackPngBytes,
-        )
-    }
+        expectedEnglishTexts: List<String> = emptyList(),
+    ): OcrVerificationDecision = verifyBilingualF2Text(
+        expectedArabic = expectedArabic,
+        expectedEnglishTexts = expectedEnglishTexts,
+        ocrObservedText = ocrObservedText,
+        candidatePngBytes = relightPngBytes,
+        harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
+        maxAllowedCer = maxAllowedCer,
+        allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+    )
 
     /**
      * Selects a WCAG `>= 4.5:1` `COLR/CPAL` palette for `TashkeelKitab-Harmony.ttf` rendered over
@@ -887,6 +1119,45 @@ object ArabicTypographyHarmonizer {
         )
     }
 
+    fun paletteForPaperWritingSurface(surface: PaperWritingSurface): ReferenceCardPalette {
+        val (canvasBg, panelBg, border, ink, subInk) = when (surface) {
+            PaperWritingSurface.WHITEBOARD -> intArrayOf(
+                0xFFD4D4D8.toInt(),
+                0xFFFAFAFA.toInt(),
+                0xFF71717A.toInt(),
+                0xFF111827.toInt(),
+                0xFF1E3A8A.toInt(),
+            )
+            PaperWritingSurface.CHALKBOARD -> intArrayOf(
+                0xFF5C4033.toInt(),
+                0xFF1F2B24.toInt(),
+                0xFFD6C7AE.toInt(),
+                0xFFF8FAFC.toInt(),
+                0xFFFEF08A.toInt(),
+            )
+            PaperWritingSurface.HAND_QALAM_PAPER,
+            PaperWritingSurface.PARCHMENT_PAPER,
+            PaperWritingSurface.NOTEBOOK,
+            PaperWritingSurface.NONE,
+            -> intArrayOf(
+                0xFFE5DAC6.toInt(),
+                0xFFF7F0E0.toInt(),
+                0xFFB8A689.toInt(),
+                0xFF121212.toInt(),
+                0xFF27272A.toInt(),
+            )
+        }
+        val contrast = ArabicTextOverlayCompositor.contrastRatio(ink, panelBg)
+        return ReferenceCardPalette(
+            canvasBgArgb = canvasBg,
+            panelBgArgb = panelBg,
+            borderArgb = border,
+            primaryInkArgb = ink,
+            subtitleInkArgb = subInk,
+            contrastRatio = contrast,
+        )
+    }
+
     /**
      * Pure JVM-testable layout calculator computing exact straight-on panel bounds, border stroke,
      * Arabic & optional English subtitle font sizes, and WCAG `>= 4.5:1` palette without Android `Canvas`.
@@ -908,7 +1179,7 @@ object ArabicTypographyHarmonizer {
             ArabicTypographyPreset.MODERN_POSTER -> floatArrayOf(0.11f, 0.10f, 0.89f, 0.90f, 0.012f)
             ArabicTypographyPreset.BOOK_COVER -> floatArrayOf(0.18f, 0.08f, 0.82f, 0.92f, 0.020f)
             ArabicTypographyPreset.NEON_SIGN -> floatArrayOf(0.08f, 0.17f, 0.92f, 0.83f, 0.055f)
-            ArabicTypographyPreset.CLASSIC_NASKH -> floatArrayOf(0.10f, 0.14f, 0.90f, 0.86f, 0.025f)
+            ArabicTypographyPreset.CLASSIC_NASKH -> floatArrayOf(0.07f, 0.12f, 0.93f, 0.88f, 0.025f)
         }
 
         val panelLeft = (wf * leftFrac).coerceIn(8f, wf - 32f)
@@ -920,7 +1191,10 @@ object ArabicTypographyHarmonizer {
         val minDim = min(panelW, panelH)
 
         val arabicText = plan.requestedArabicText.trim()
-        val englishSubtitle = plan.preservedEnglishTexts.firstOrNull()?.trim().orEmpty()
+        val englishSubtitle = plan.preservedEnglishTexts
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" · ")
         val charLen = arabicText.length.coerceAtLeast(1)
         val lineCount = arabicText.count { it == '\n' } + 1
         val lengthFactor = when {
@@ -933,10 +1207,36 @@ object ArabicTypographyHarmonizer {
         val subRoomFactor = if (englishSubtitle.isNotBlank()) 0.86f else 1.0f
         val arabicFontPx = (panelH * lengthFactor * multiLineFactor * subRoomFactor)
             .coerceIn(22f, min(panelW * 0.24f, panelH * 0.36f))
+        val englishFloorPx = (min(wf, hf) * MIN_ENGLISH_SUBTITLE_CARD_FRAC).coerceAtLeast(14f)
         val englishFontPx = if (englishSubtitle.isNotBlank()) {
-            (arabicFontPx * 0.44f).coerceIn(14f, panelH * 0.16f)
+            val rawEnglish = max(arabicFontPx * 0.58f, englishFloorPx)
+            val maxEnglish = min(panelH * 0.22f, arabicFontPx * 0.84f).coerceAtLeast(14f)
+            rawEnglish.coerceIn(14f, maxEnglish)
         } else {
             0f
+        }
+        val englishLetterSpacingEm = when {
+            englishSubtitle.isBlank() -> 0f
+            isAllCapsEnglishSubtitle(englishSubtitle) -> ALL_CAPS_ENGLISH_LETTER_SPACING_EM
+            else -> MIXED_CASE_ENGLISH_LETTER_SPACING_EM
+        }
+        val arabicDotClearanceTopPx = max(MIN_ARABIC_DOT_CLEARANCE_TOP_PX, arabicFontPx * 0.28f)
+        val arabicDotClearanceBottomPx = max(MIN_ARABIC_DOT_CLEARANCE_BOTTOM_PX, arabicFontPx * 0.34f)
+        val dividerGapPx = if (englishSubtitle.isNotBlank()) {
+            max(MIN_BILINGUAL_DIVIDER_GAP_PX, arabicFontPx * 0.42f)
+        } else {
+            0f
+        }
+
+        val paperSurface = if (plan.inferredPreset == ArabicTypographyPreset.CLASSIC_NASKH) {
+            ArabicPromptTypographyParser.detectPaperWritingSurface(plan.originalPrompt)
+        } else {
+            PaperWritingSurface.NONE
+        }
+        val cardPalette = if (paperSurface != PaperWritingSurface.NONE) {
+            paletteForPaperWritingSurface(paperSurface)
+        } else {
+            paletteForPreset(plan.inferredPreset)
         }
 
         return ReferenceCardLayout(
@@ -953,7 +1253,12 @@ object ArabicTypographyHarmonizer {
             arabicFontSizePx = arabicFontPx,
             englishFontSizePx = englishFontPx,
             preset = plan.inferredPreset,
-            palette = paletteForPreset(plan.inferredPreset),
+            palette = cardPalette,
+            englishLetterSpacingEm = englishLetterSpacingEm,
+            englishBoldWeight = englishSubtitle.isNotBlank(),
+            arabicDotClearanceTopPx = arabicDotClearanceTopPx,
+            arabicDotClearanceBottomPx = arabicDotClearanceBottomPx,
+            dividerGapPx = dividerGapPx,
         )
     }
 
@@ -1007,6 +1312,9 @@ object ArabicTypographyHarmonizer {
                 ArabicTypographyPreset.CLASSIC_NASKH -> fasila
                 else -> runCatching { Typeface.create(fasila, Typeface.BOLD) }.getOrDefault(fasila)
             }
+            val subtitleBoldTypeface = runCatching {
+                Typeface.create(fasila, Typeface.BOLD)
+            }.getOrDefault(Typeface.DEFAULT_BOLD)
             val calligraphySpec = resolveCalligraphyFontSpec(
                 arabicText = layout.arabicText,
                 preset = layout.preset,
@@ -1022,8 +1330,11 @@ object ArabicTypographyHarmonizer {
                 fallbackTypeface = styledTypeface,
             )
 
-            val padX = ((borderRect.width()) * 0.08f).roundToInt().coerceAtLeast(12)
-            val padY = ((borderRect.height()) * 0.10f).roundToInt().coerceAtLeast(12)
+            val padX = ((borderRect.width()) * 0.06f).roundToInt().coerceAtLeast(12)
+            val padY = max(
+                ((borderRect.height()) * 0.10f).roundToInt(),
+                layout.arabicDotClearanceTopPx.roundToInt(),
+            ).coerceAtLeast(12)
             val availW = (borderRect.width().roundToInt() - padX * 2).coerceAtLeast(48)
             val availH = (borderRect.height().roundToInt() - padY * 2).coerceAtLeast(32)
 
@@ -1038,8 +1349,9 @@ object ArabicTypographyHarmonizer {
                         fontVariationSettings = calligraphySpec.fontVariationSettings
                     }
                 }
-                val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.16f
+                val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.18f
                 var fontSize = layout.arabicFontSizePx
+                val baseEnglishSize = layout.englishFontSizePx
                 var staticLayout: StaticLayout
                 while (true) {
                     textPaint.textSize = fontSize
@@ -1052,11 +1364,22 @@ object ArabicTypographyHarmonizer {
                     )
                         .setAlignment(Layout.Alignment.ALIGN_CENTER)
                         .setTextDirection(TextDirectionHeuristics.RTL)
-                        .setIncludePad(false)
+                        .setIncludePad(true)
                         .setLineSpacing(0f, lineMult)
                         .build()
+                    val scale = (fontSize / layout.arabicFontSizePx.coerceAtLeast(1f)).coerceIn(0.6f, 1f)
+                    val curSubSize = if (layout.englishSubtitle.isNotEmpty()) {
+                        (baseEnglishSize * scale).coerceAtLeast(14f)
+                    } else {
+                        0f
+                    }
+                    val curDividerGap = if (layout.englishSubtitle.isNotEmpty()) {
+                        max(layout.arabicDotClearanceBottomPx, layout.dividerGapPx * scale)
+                    } else {
+                        0f
+                    }
                     val subH = if (layout.englishSubtitle.isNotEmpty()) {
-                        (fontSize * 0.44f).coerceAtLeast(14f) * 1.65f
+                        curDividerGap + curSubSize * 1.25f
                     } else {
                         0f
                     }
@@ -1064,8 +1387,19 @@ object ArabicTypographyHarmonizer {
                     fontSize *= 0.88f
                 }
 
+                val fitScale = (fontSize / layout.arabicFontSizePx.coerceAtLeast(1f)).coerceIn(0.6f, 1f)
+                val subFontSize = if (layout.englishSubtitle.isNotEmpty()) {
+                    (baseEnglishSize * fitScale).coerceAtLeast(14f)
+                } else {
+                    0f
+                }
+                val dividerGap = if (layout.englishSubtitle.isNotEmpty()) {
+                    max(layout.arabicDotClearanceBottomPx, layout.dividerGapPx * fitScale)
+                } else {
+                    0f
+                }
                 val subBlockH = if (layout.englishSubtitle.isNotEmpty()) {
-                    (fontSize * 0.44f).coerceAtLeast(14f) * 1.65f
+                    dividerGap + subFontSize * 1.25f
                 } else {
                     0f
                 }
@@ -1078,19 +1412,39 @@ object ArabicTypographyHarmonizer {
                 canvas.restore()
 
                 if (layout.englishSubtitle.isNotEmpty()) {
+                    val dividerY = startY + staticLayout.height + dividerGap * 0.52f
+                    val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = max(1.5f, layout.borderStrokePx * 0.45f)
+                        color = layout.palette.borderArgb
+                        alpha = 215
+                    }
+                    val dividerInset = borderRect.width() * 0.16f
+                    canvas.drawLine(
+                        borderRect.left + dividerInset,
+                        dividerY,
+                        borderRect.right - dividerInset,
+                        dividerY,
+                        dividerPaint,
+                    )
+
                     val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                         color = layout.palette.subtitleInkArgb
-                        textSize = (fontSize * 0.44f).coerceAtLeast(14f)
-                        typeface = styledTypeface
+                        textSize = subFontSize
+                        typeface = subtitleBoldTypeface
+                        fontVariationSettings = "'wght' 740"
+                        letterSpacing = layout.englishLetterSpacingEm
                         textAlign = Paint.Align.CENTER
                     }
-                    while (subPaint.measureText(layout.englishSubtitle) > availW && subPaint.textSize > 12f) {
-                        subPaint.textSize *= 0.90f
+                    while (subPaint.measureText(layout.englishSubtitle) > availW && subPaint.textSize > 14f) {
+                        subPaint.textSize *= 0.92f
                     }
+                    val subTop = dividerY + dividerGap * 0.48f
+                    val subBaseline = subTop - subPaint.ascent()
                     canvas.drawText(
                         layout.englishSubtitle,
                         borderRect.centerX(),
-                        startY + staticLayout.height + subPaint.textSize * 1.25f,
+                        subBaseline.coerceAtMost(borderRect.bottom - padY * 0.4f),
                         subPaint,
                     )
                 }
@@ -1118,25 +1472,36 @@ object ArabicTypographyHarmonizer {
     }
 
     /**
-     * Runs bundled offline `WaraqaOcrService` on a single rendered PNG file ([pngFile]) to check
-     * `CER == 0%` against [expectedArabic] after `Ming-Image-0.2-Design` `F=2` reference-card edit.
+     * Runs bundled offline `WaraqaOcrService` on a single rendered PNG file ([pngFile]) to verify
+     * bilingual `CER == 0%` against BOTH [expectedArabic] AND every non-empty entry in
+     * [expectedEnglishTexts] after `F=2` reference-card editing.
      *
-     * Returns:
-     * - `true` when Waraqa OCR confirms `CER == 0.0f` (`ACCEPT` photorealistic `F=2` directly).
-     * - `false` when Waraqa OCR detects any altered/missing Arabic character (`CER > 0%` -> trigger
-     *   fail-safe 2D HarfBuzz fallback).
-     * - `null` when Waraqa OCR is unavailable on device (caller falls back conservatively so user
-     *   never sees unverified Arabic lettering).
+     * Returns `null` when Waraqa OCR is unavailable on device (caller falls back conservatively).
      */
-    suspend fun verifySinglePngArabicWithOcr(
+    suspend fun verifySinglePngBilingualWithOcr(
         context: Context,
         expectedArabic: String,
+        expectedEnglishTexts: List<String> = emptyList(),
         pngFile: File,
         allowAutoTashkeelDiacritics: Boolean = false,
-    ): Boolean? {
-        if (!pngFile.isFile || expectedArabic.isBlank()) return false
+    ): OcrVerificationDecision? {
+        val effectiveEnglish = expectedEnglishTexts.ifEmpty { scopedExpectedEnglishTexts.get().orEmpty() }
+        if (!pngFile.isFile || (expectedArabic.isBlank() && effectiveEnglish.isEmpty())) {
+            return verifyBilingualF2Text(
+                expectedArabic = expectedArabic,
+                expectedEnglishTexts = effectiveEnglish,
+                ocrObservedText = "",
+                allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+            )
+        }
         if (!WaraqaOcrService.isAvailable(context)) return null
-        val bmp = BitmapFactory.decodeFile(pngFile.absolutePath) ?: return false
+        val bmp = BitmapFactory.decodeFile(pngFile.absolutePath)
+            ?: return verifyBilingualF2Text(
+                expectedArabic = expectedArabic,
+                expectedEnglishTexts = effectiveEnglish,
+                ocrObservedText = "",
+                allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+            )
         val recognized = try {
             WaraqaOcrService.recognizeBitmap(context, bmp, autoOrient = false).text
         } catch (_: Throwable) {
@@ -1144,17 +1509,48 @@ object ArabicTypographyHarmonizer {
         } finally {
             if (!bmp.isRecycled) bmp.recycle()
         }
-        val obsNorm = normalizeArabicForOcrComparison(recognized)
-        val cer = computeNormalizedArabicCer(expectedArabic, recognized)
-        val spuriousDiacritic = !allowAutoTashkeelDiacritics &&
-            hasSpuriousDiacriticHallucination(expectedArabic, recognized)
-        return obsNorm.isNotEmpty() && !spuriousDiacritic && cer <= DEFAULT_MAX_ALLOWED_CER
+        return verifyBilingualF2Text(
+            expectedArabic = expectedArabic,
+            expectedEnglishTexts = effectiveEnglish,
+            ocrObservedText = recognized,
+            allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+        )
+    }
+
+    /**
+     * Runs bundled offline `WaraqaOcrService` on a single rendered PNG file ([pngFile]) to check
+     * `CER == 0%` against [expectedArabic] (and any [expectedEnglishTexts] or active scoped
+     * bilingual expectations) after `F=2` reference-card edit.
+     *
+     * Returns:
+     * - `true` when Waraqa OCR confirms `CER == 0.0f` across Arabic & English (`ACCEPT` directly).
+     * - `false` when Waraqa OCR detects any altered/missing Arabic or English character (`CER > 0%`
+     *   -> trigger fail-safe 2D HarfBuzz bilingual fallback).
+     * - `null` when Waraqa OCR is unavailable on device (caller falls back conservatively so user
+     *   never sees unverified lettering).
+     */
+    suspend fun verifySinglePngArabicWithOcr(
+        context: Context,
+        expectedArabic: String,
+        pngFile: File,
+        allowAutoTashkeelDiacritics: Boolean = false,
+        expectedEnglishTexts: List<String> = emptyList(),
+    ): Boolean? {
+        val effectiveEnglish = expectedEnglishTexts.ifEmpty { scopedExpectedEnglishTexts.get().orEmpty() }
+        return verifySinglePngBilingualWithOcr(
+            context = context,
+            expectedArabic = expectedArabic,
+            expectedEnglishTexts = effectiveEnglish,
+            pngFile = pngFile,
+            allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+        )?.accepted
     }
 
     /**
      * Runs bundled offline `WaraqaOcrService` on [relightPngBytes] and enforces `CER == 0%`
-     * against [expectedArabic], falling back cleanly to [harfBuzzFallbackPngBytes] on ANY mismatch
-     * or when Waraqa OCR is unavailable.
+     * against [expectedArabic] (and any [expectedEnglishTexts] or active scoped bilingual
+     * expectations), falling back cleanly to [harfBuzzFallbackPngBytes] on ANY mismatch or when
+     * Waraqa OCR is unavailable.
      */
     suspend fun verifyRenderedArabicWithOcr(
         context: Context,
@@ -1162,7 +1558,9 @@ object ArabicTypographyHarmonizer {
         relightPngBytes: ByteArray,
         harfBuzzFallbackPngBytes: ByteArray,
         allowAutoTashkeelDiacritics: Boolean = false,
+        expectedEnglishTexts: List<String> = emptyList(),
     ): OcrVerificationDecision {
+        val effectiveEnglish = expectedEnglishTexts.ifEmpty { scopedExpectedEnglishTexts.get().orEmpty() }
         if (!WaraqaOcrService.isAvailable(context) || relightPngBytes.isEmpty()) {
             return evaluateOcrRelightGuard(
                 expectedArabic = expectedArabic,
@@ -1170,6 +1568,7 @@ object ArabicTypographyHarmonizer {
                 relightPngBytes = relightPngBytes,
                 harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
                 allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+                expectedEnglishTexts = effectiveEnglish,
             )
         }
         val bmp = BitmapFactory.decodeByteArray(relightPngBytes, 0, relightPngBytes.size)
@@ -1179,6 +1578,7 @@ object ArabicTypographyHarmonizer {
                 relightPngBytes = relightPngBytes,
                 harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
                 allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+                expectedEnglishTexts = effectiveEnglish,
             )
         val recognized = try {
             WaraqaOcrService.recognizeBitmap(context, bmp, autoOrient = false).text
@@ -1193,6 +1593,7 @@ object ArabicTypographyHarmonizer {
             relightPngBytes = relightPngBytes,
             harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
             allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
+            expectedEnglishTexts = effectiveEnglish,
         )
     }
 
@@ -1251,6 +1652,12 @@ object ArabicTypographyHarmonizer {
                 ArabicTypographyPreset.CLASSIC_NASKH -> fasila
                 else -> runCatching { Typeface.create(fasila, Typeface.BOLD) }.getOrDefault(fasila)
             }
+            val subtitleBoldTypeface = runCatching {
+                Typeface.create(fasila, Typeface.BOLD)
+            }.getOrDefault(Typeface.DEFAULT_BOLD)
+            val effectiveSubtitleEn = options.subtitleEn.trim().ifBlank {
+                scopedFallbackSubtitleEn.get().orEmpty().trim()
+            }
             val calligraphySpec = resolveCalligraphyFontSpec(
                 arabicText = cleanText,
                 preset = options.preset,
@@ -1267,8 +1674,8 @@ object ArabicTypographyHarmonizer {
             )
 
             val wrapped = ArabicTextOverlayCompositor.wrapRtlIsolate(cleanText)
-            val padX = (plateW * 0.08f).roundToInt().coerceAtLeast(10)
-            val padY = (plateH * 0.10f).roundToInt().coerceAtLeast(8)
+            val padX = (plateW * 0.06f).roundToInt().coerceAtLeast(10)
+            val padY = (plateH * 0.10f).roundToInt().coerceAtLeast(10)
             val availW = (plateW - padX * 2).coerceAtLeast(48)
             val availH = (plateH - padY * 2).coerceAtLeast(24)
 
@@ -1288,7 +1695,7 @@ object ArabicTypographyHarmonizer {
                 )
             }
 
-            val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.14f
+            val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.16f
             val userScale = options.scaleFactor.coerceIn(0.65f, 1.35f)
             var fontSize = (availH * 0.62f * userScale).coerceIn(18f, 220f)
             var layout: StaticLayout
@@ -1303,33 +1710,45 @@ object ArabicTypographyHarmonizer {
                 )
                     .setAlignment(Layout.Alignment.ALIGN_CENTER)
                     .setTextDirection(TextDirectionHeuristics.RTL)
-                    .setIncludePad(false)
+                    .setIncludePad(true)
                     .setLineSpacing(0f, lineMult)
                     .build()
-                val subExtra = if (options.subtitleEn.isNotBlank()) fontSize * 0.68f else 0f
+                val subExtra = if (effectiveSubtitleEn.isNotBlank()) fontSize * 0.86f else 0f
                 if (layout.height + subExtra <= availH || fontSize <= 18f) break
                 fontSize *= 0.87f
             }
 
-            val subExtraH = if (options.subtitleEn.isNotBlank()) fontSize * 0.68f else 0f
+            val subExtraH = if (effectiveSubtitleEn.isNotBlank()) fontSize * 0.86f else 0f
             val startY = ((plateH - (layout.height + subExtraH)) * 0.5f).coerceAtLeast(padY.toFloat())
             plateCanvas.save()
             plateCanvas.translate(padX.toFloat(), startY)
             layout.draw(plateCanvas)
             plateCanvas.restore()
 
-            if (options.subtitleEn.isNotBlank()) {
+            if (effectiveSubtitleEn.isNotBlank()) {
+                val subLetterSpacing = if (isAllCapsEnglishSubtitle(effectiveSubtitleEn)) {
+                    ALL_CAPS_ENGLISH_LETTER_SPACING_EM
+                } else {
+                    MIXED_CASE_ENGLISH_LETTER_SPACING_EM
+                }
                 val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                     color = ink.inkArgb
-                    alpha = 230
-                    textSize = (fontSize * 0.48f).coerceAtLeast(14f)
-                    typeface = styledTypeface
+                    alpha = 240
+                    textSize = (fontSize * 0.56f).coerceAtLeast(16f)
+                    typeface = subtitleBoldTypeface
+                    fontVariationSettings = "'wght' 740"
+                    letterSpacing = subLetterSpacing
                     textAlign = Paint.Align.CENTER
                 }
+                while (subPaint.measureText(effectiveSubtitleEn) > availW && subPaint.textSize > 14f) {
+                    subPaint.textSize *= 0.92f
+                }
+                val dotClearance = max(MIN_ARABIC_DOT_CLEARANCE_BOTTOM_PX, fontSize * 0.28f)
+                val subBaseline = startY + layout.height + dotClearance - subPaint.ascent()
                 plateCanvas.drawText(
-                    options.subtitleEn,
+                    effectiveSubtitleEn,
                     plateW * 0.5f,
-                    startY + layout.height + subPaint.textSize * 1.15f,
+                    subBaseline.coerceAtMost(plateH - padY * 0.4f),
                     subPaint,
                 )
             }

@@ -462,8 +462,8 @@ class ArabicTypographyHarmonizerUnitTest {
             },
             renderArabicReferenceCard = { _, plan, w, h ->
                 assertEquals("طريق الملك فهد", plan.requestedArabicText)
-                assertEquals(512, w)
-                assertEquals(512, h)
+                assertEquals(768, w)
+                assertEquals(768, h)
                 refCardPath
             },
             verifyF2ArabicWithOcr = { _, expected ->

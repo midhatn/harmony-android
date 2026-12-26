@@ -13,8 +13,10 @@ import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.engine.StageDirective
 import com.harmony.qwen4.engine.ThermalTelemetryCache
 import com.harmony.qwen4.image.ArabicPromptTypographyParser
+import com.harmony.qwen4.image.ArabicTypographyHarmonizer
 import com.harmony.qwen4.image.ArabicTypographyPlan
 import com.harmony.qwen4.image.MingPromptEnhancer
+import com.harmony.qwen4.image.OcrVerificationDecision
 import com.harmony.qwen4.models.ImageModelCatalog
 import org.json.JSONObject
 
@@ -247,6 +249,31 @@ object ImageOrchestrator {
 
     fun dimensionsForTier(aspectRatio: String, tier: MingResolutionTier): Pair<Int, Int> =
         dimensionsForAspectRatio(aspectRatio, tier.baseRes)
+
+    /**
+     * Selects crisp 16-aligned HarfBuzz reference-card dimensions matched to the active target
+     * resolution tier (`>= 768` -> `768`-tier card so `FLUX.2-klein-4B` Mode B Edit achieves
+     * 100% bilingual Arabic + English exactness instead of down-clamping to `512`).
+     */
+    fun referenceCardDimensionsForTarget(
+        aspectRatio: String,
+        targetWidth: Int,
+        targetHeight: Int,
+    ): Pair<Int, Int> {
+        val maxTarget = maxOf(targetWidth, targetHeight)
+        if (maxTarget < 768) {
+            return dimensionsForAspectRatio(aspectRatio, baseRes = maxTarget.coerceAtLeast(512))
+        }
+        return when (aspectRatio.trim()) {
+            "16:9" -> 1024 to 576
+            "9:16" -> 576 to 1024
+            "4:3" -> 896 to 672
+            "3:4" -> 672 to 896
+            "3:2" -> 960 to 640
+            "2:3" -> 640 to 960
+            else -> 768 to 768
+        }
+    }
 
     /**
      * Maps [aspectRatio] + [baseRes] to the exact officially trained `Ming-Image-0.2-Design`
@@ -576,6 +603,8 @@ object ImageOrchestrator {
         canRunFlux2Blend: () -> Boolean = { false },
         renderArabicReferenceCard: ((PipelineBlackboard, ArabicTypographyPlan, Int, Int) -> String?)? = null,
         verifyF2ArabicWithOcr: ((PipelineBlackboard, String) -> Boolean?)? = null,
+        verifyF2BilingualWithOcr: ((PipelineBlackboard, String, List<String>) -> OcrVerificationDecision?)? = null,
+        readF2OcrText: ((PipelineBlackboard) -> String?)? = null,
     ): List<AgentStage> {
         val stages = mutableListOf<AgentStage>()
 
@@ -712,6 +741,20 @@ object ImageOrchestrator {
             )
         }
 
+        fun resolveExpectedEnglishTexts(bb: PipelineBlackboard): List<String> {
+            val fromPlan = (bb.extras["arabicTypographyPlan"] as? ArabicTypographyPlan)
+                ?.preservedEnglishTexts
+                .orEmpty()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (fromPlan.isNotEmpty()) return fromPlan.distinct()
+            return ArabicPromptTypographyParser.parseAndRewrite(bb.userPrompt)
+                .preservedEnglishTexts
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }
+
         // Final safety-only critic stage helper for 2D HarfBuzz fallback / Path-1 compositing
         fun buildArabicCompositeStage(
             targetArabic: String,
@@ -725,7 +768,19 @@ object ImageOrchestrator {
             timeoutMs = 15_000L,
             execute = { bb, sink ->
                 sink.onProgress(targetArabic, 0.5f, null)
-                val applied = compositeArabicText(bb, targetArabic)
+                val fallbackSubtitleEn = if (bb.extras["arabicNeedsCleanPlateInpaint"] == true) {
+                    (bb.extras["arabicFallbackSubtitleEn"] as? String).orEmpty().trim().ifBlank {
+                        resolveExpectedEnglishTexts(bb).joinToString(" · ")
+                    }
+                } else {
+                    ""
+                }
+                if (fallbackSubtitleEn.isNotBlank()) {
+                    bb.extras["arabicFallbackSubtitleEn"] = fallbackSubtitleEn
+                }
+                val applied = ArabicTypographyHarmonizer.withScopedFallbackSubtitleEn(fallbackSubtitleEn) {
+                    compositeArabicText(bb, targetArabic)
+                }
                 if (applied) {
                     bb.extras["arabicHarmonizerApplied"] = true
                 }
@@ -766,7 +821,8 @@ object ImageOrchestrator {
                             bb.expectedArabicText = plan.requestedArabicText
                             bb.extras["arabicTypographyPlan"] = plan
                             bb.extras["arabicTypographyPreset"] = plan.inferredPreset
-                            val (refW, refH) = dimensionsForAspectRatio(bb.aspectRatio, baseRes = 512)
+                            val (targetW, targetH) = dimensionsForAspectRatio(bb.aspectRatio)
+                            val (refW, refH) = referenceCardDimensionsForTarget(bb.aspectRatio, targetW, targetH)
                             val cardPath = try {
                                 renderArabicReferenceCard(bb, plan, refW, refH)
                             } catch (_: Exception) {
@@ -844,14 +900,17 @@ object ImageOrchestrator {
             },
         )
 
-        // Post-render Waraqa OCR CER == 0% gate for F=2 Reference-Card renders:
-        // CER == 0% -> accept photorealistic F=2 directly (skip 2D paste);
-        // CER > 0%  -> fail-safe 2D HarfBuzz fallback so zero misspelled Arabic ever ships.
+        // Post-render bilingual Waraqa OCR CER == 0% gate for F=2 Reference-Card renders:
+        // Verifies BOTH expectedArabicText (exact Arabic letters, dots & digits) AND every
+        // non-empty preservedEnglishTexts subtitle (case-insensitive exact letter/digit match).
+        // CER == 0% on BOTH -> accept photorealistic F=2 directly (skip 2D paste);
+        // CER > 0% on EITHER -> fail-safe 2D HarfBuzz bilingual repair so zero misspelled Arabic
+        // or English lettering ever ships!
         if (enableArabicTypographyHarmonizer && !transparentRgba && renderArabicReferenceCard != null) {
             stages += AgentStage.NetworkCpuStage(
                 stageId = "arabic_f2_ocr_verify",
-                stepTitleEn = "Verifying Arabic lettering…",
-                stepTitleAr = "جاري التحقق من الحروف العربية…",
+                stepTitleEn = "Verifying Arabic & English lettering…",
+                stepTitleAr = "جاري التحقق من الحروف العربية والإنجليزية…",
                 suspendEngineIfLowMemMb = 0L,
                 optionalSkippable = false,
                 timeoutMs = 15_000L,
@@ -861,18 +920,67 @@ object ImageOrchestrator {
                     if (!usedF2 || expectedAr.isBlank()) {
                         StageDirective.Continue
                     } else {
-                        val ocrPassed = try {
-                            verifyF2ArabicWithOcr?.invoke(bb, expectedAr)
-                        } catch (_: Throwable) {
-                            null
+                        val expectedEn = resolveExpectedEnglishTexts(bb)
+                        bb.extras["arabicExpectedEnglishTexts"] = expectedEn
+                        val ocrPassed: Boolean? = when {
+                            verifyF2BilingualWithOcr != null -> {
+                                val decision = try {
+                                    verifyF2BilingualWithOcr.invoke(bb, expectedAr, expectedEn)
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (decision != null) {
+                                    bb.extras["arabicF2OcrDecision"] = decision
+                                    bb.extras["arabicF2OcrArabicAccepted"] = decision.arabicAccepted
+                                    bb.extras["arabicF2OcrEnglishAccepted"] = decision.englishAccepted
+                                    bb.extras["arabicF2OcrArabicCer"] = decision.arabicCer
+                                    bb.extras["arabicF2OcrEnglishCer"] = decision.englishCer
+                                }
+                                decision?.accepted
+                            }
+                            readF2OcrText != null -> {
+                                val observed = try {
+                                    readF2OcrText.invoke(bb)
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (observed == null) {
+                                    null
+                                } else {
+                                    val decision = ArabicTypographyHarmonizer.verifyBilingualF2Text(
+                                        expectedArabic = expectedAr,
+                                        expectedEnglishTexts = expectedEn,
+                                        ocrObservedText = observed,
+                                    )
+                                    bb.extras["arabicF2OcrDecision"] = decision
+                                    bb.extras["arabicF2OcrArabicAccepted"] = decision.arabicAccepted
+                                    bb.extras["arabicF2OcrEnglishAccepted"] = decision.englishAccepted
+                                    bb.extras["arabicF2OcrArabicCer"] = decision.arabicCer
+                                    bb.extras["arabicF2OcrEnglishCer"] = decision.englishCer
+                                    decision.accepted
+                                }
+                            }
+                            else -> {
+                                try {
+                                    ArabicTypographyHarmonizer.withScopedExpectedEnglishTexts(expectedEn) {
+                                        verifyF2ArabicWithOcr?.invoke(bb, expectedAr)
+                                    }
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                            }
                         }
                         if (ocrPassed == true) {
                             bb.extras["arabicHarmonizerApplied"] = true
                             bb.extras["arabicF2OcrAccepted"] = true
+                            bb.extras["arabicF2BilingualOcrAccepted"] = true
                             StageDirective.Continue
                         } else {
                             bb.extras["arabicF2OcrFallbackTriggered"] = true
                             bb.extras["arabicNeedsCleanPlateInpaint"] = true
+                            if (expectedEn.isNotEmpty()) {
+                                bb.extras["arabicFallbackSubtitleEn"] = expectedEn.joinToString(" · ")
+                            }
                             StageDirective.InsertNext(buildArabicCompositeStage(expectedAr))
                         }
                     }
@@ -923,7 +1031,10 @@ object ImageOrchestrator {
                 } else if (path1Backup != null && verifyRelitArabicWithOcr != null) {
                     val currentRelit = snapshotPath1Backup(bb)
                     if (currentRelit != null) {
-                        val ocrOk = verifyRelitArabicWithOcr(bb, targetArabic, currentRelit, path1Backup)
+                        val expectedEn = resolveExpectedEnglishTexts(bb)
+                        val ocrOk = ArabicTypographyHarmonizer.withScopedExpectedEnglishTexts(expectedEn) {
+                            verifyRelitArabicWithOcr(bb, targetArabic, currentRelit, path1Backup)
+                        }
                         if (!ocrOk) {
                             restorePath1Backup(bb, path1Backup)
                             bb.extras["arabicBlendRevertedToPath1"] = true
