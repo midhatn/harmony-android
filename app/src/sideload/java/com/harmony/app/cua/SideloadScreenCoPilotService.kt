@@ -22,6 +22,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.harmony.qwen4.R
+import com.harmony.qwen4.service.HarmonyNotificationPrivacy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -199,18 +200,32 @@ class SideloadScreenCoPilotService : Service() {
         ).apply {
             description = "User-consented live screen capture for Sideload OS-Wide CUA."
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         nm.createNotificationChannel(ch)
     }
 
-    private fun buildNotification(): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(): Notification {
+        val publicVersion = HarmonyNotificationPrivacy.buildRedactedCompatPublicVersion(
+            context = this,
+            channelId = CHANNEL_ID,
+            smallIconRes = R.drawable.ic_tile_harmony,
+            title = HarmonyNotificationPrivacy.PUBLIC_APP_TITLE_EN,
+            text = HarmonyNotificationPrivacy.PUBLIC_COPILOT_TEXT_EN,
+            ongoing = true,
+            category = NotificationCompat.CATEGORY_SERVICE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_harmony)
             .setContentTitle("Harmony Screen Co-Pilot Active")
             .setContentText("Touch screen anytime for instant hardware kill switch")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .build()
+    }
 
     private fun startProjectionCapture(
         resultCode: Int,

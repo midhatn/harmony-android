@@ -153,6 +153,11 @@
                 android:resource="@xml/harmony_quick_widget_info" />
         </receiver>
 
+        <!-- Non-exported inline notification-shade MCP/CUA tool approval receiver (128-bit nonce + generation fenced, 0 extra permissions) -->
+        <receiver
+            android:name=".service.HarmonyApprovalActionReceiver"
+            android:exported="false" />
+
         <!-- Isolated C11 Hexagon v81 + ARM64 engine & 127.0.0.1:8080/v1 server process (sole FGS lease holder) -->
         <service
             android:name=".engine.HarmonyEngineService"

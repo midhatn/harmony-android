@@ -17,6 +17,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
+import com.harmony.qwen4.engine.BoundedWakeLockGracePolicy
+import com.harmony.qwen4.engine.ServiceGenerationFence
+import com.harmony.qwen4.engine.TeardownWakeLockGraceGuard
 
 /**
  * Pure JVM-testable lifecycle coordinator for [HarmonyStreamKeepAliveService] (`[P1-5]` / Round-2 `[P1-1]`).
@@ -31,6 +34,7 @@ import com.harmony.qwen4.R
  */
 class KeepAliveLifecycleCoordinator {
     private val lock = Any()
+    private val generationFence = ServiceGenerationFence()
     private var activeRefCount: Int = 0
     private var startDispatched: Boolean = false
     private var foregroundPromoted: Boolean = false
@@ -44,6 +48,9 @@ class KeepAliveLifecycleCoordinator {
     val isForegroundPromoted: Boolean
         get() = synchronized(lock) { foregroundPromoted }
 
+    val currentGenerationId: Long
+        get() = generationFence.currentGeneration()
+
     /**
      * Increments the active-stream reference count and dispatches `startForegroundService()`
      * when neither already dispatched nor already promoted. Rolls back `startDispatched` if
@@ -51,7 +58,11 @@ class KeepAliveLifecycleCoordinator {
      */
     fun acquire(dispatchStart: () -> Boolean): Boolean {
         val shouldDispatch = synchronized(lock) {
+            val wasIdle = activeRefCount == 0
             activeRefCount++
+            if (wasIdle) {
+                generationFence.nextGeneration()
+            }
             if (!startDispatched && !foregroundPromoted) {
                 startDispatched = true
                 true
@@ -113,14 +124,18 @@ class KeepAliveLifecycleCoordinator {
 
     /**
      * Handles `Service.onStartCommand()`: promotes foreground FIRST when needed to satisfy AMS
-     * `fgRequired`, then immediately invokes [stopAndRemoveSelf] if [forceStopAction] is true or
-     * no active stream remains (`activeRefCount == 0`). Returns `true` iff the service stays active.
+     * `fgRequired`, then immediately invokes [stopAndRemoveSelf] if a generation-matched
+     * [forceStopAction] is requested or no active stream remains (`activeRefCount == 0`).
+     * A stale `ACTION_STOP` whose [expectedGeneration] belongs to an older generation is ignored
+     * so it NEVER kills a newly started active stream. Returns `true` iff the service stays active.
      */
     fun onServiceStartCommand(
         forceStopAction: Boolean,
+        expectedGeneration: Long = ServiceGenerationFence.UNFENCED_GENERATION,
         promoteForeground: () -> Boolean,
         stopAndRemoveSelf: () -> Unit,
     ): Boolean {
+        val effectiveForceStop = forceStopAction && generationFence.shouldHonorStop(expectedGeneration)
         val needsPromote = synchronized(lock) {
             startDispatched || !foregroundPromoted
         }
@@ -130,7 +145,7 @@ class KeepAliveLifecycleCoordinator {
             true
         }
         val shouldTearDown = synchronized(lock) {
-            if (promotedOk && !forceStopAction && activeRefCount > 0) {
+            if (promotedOk && !effectiveForceStop && activeRefCount > 0) {
                 foregroundPromoted = true
                 startDispatched = false
                 false
@@ -196,6 +211,7 @@ class KeepAliveLifecycleCoordinator {
 class HarmonyStreamKeepAliveService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var teardownGraceWakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -206,10 +222,15 @@ class HarmonyStreamKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val isStopAction = intent?.action == ACTION_STOP
+        val expectedGen = intent?.getLongExtra(
+            EXTRA_EXPECTED_GENERATION,
+            ServiceGenerationFence.UNFENCED_GENERATION,
+        ) ?: ServiceGenerationFence.UNFENCED_GENERATION
         val title = intent?.getStringExtra(EXTRA_CONVERSATION_TITLE) ?: lastConversationTitle
         val isArabic = intent?.getBooleanExtra(EXTRA_IS_ARABIC, lastIsArabic) ?: lastIsArabic
         val stayedActive = lifecycleCoordinator.onServiceStartCommand(
             forceStopAction = isStopAction,
+            expectedGeneration = expectedGen,
             promoteForeground = {
                 val notif = buildStreamingNotification(this, title, isArabic)
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -221,9 +242,14 @@ class HarmonyStreamKeepAliveService : Service() {
                 true
             },
             stopAndRemoveSelf = {
-                releaseWakeLock()
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                stopSelf(startId)
+                teardownGraceGuard.runWithBoundedGrace(
+                    acquireBounded = { timeoutMs -> acquireTeardownGraceWakeLock(timeoutMs) },
+                    release = { releaseTeardownGraceWakeLock() },
+                ) {
+                    releaseWakeLock()
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    stopSelf(startId)
+                }
             },
         )
         if (stayedActive) {
@@ -234,11 +260,17 @@ class HarmonyStreamKeepAliveService : Service() {
 
     override fun onDestroy() {
         releaseWakeLock()
+        releaseTeardownGraceWakeLock()
         val appCtx = applicationContext
         lifecycleCoordinator.onServiceDestroyed {
             ContextCompat.startForegroundService(
                 appCtx,
-                buildStartIntent(appCtx, lastConversationTitle, lastIsArabic),
+                buildStartIntent(
+                    appCtx,
+                    lastConversationTitle,
+                    lastIsArabic,
+                    lifecycleCoordinator.currentGenerationId,
+                ),
             )
             true
         }
@@ -265,6 +297,25 @@ class HarmonyStreamKeepAliveService : Service() {
         }
     }
 
+    private fun acquireTeardownGraceWakeLock(timeoutMs: Long) {
+        val boundedMs = timeoutMs.coerceIn(1L, TEARDOWN_WAKELOCK_GRACE_MS)
+        runCatching {
+            val wl = teardownGraceWakeLock ?: (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::StreamTeardownGrace")
+                ?.apply { setReferenceCounted(false) }
+                ?.also { teardownGraceWakeLock = it }
+            wl?.acquire(boundedMs)
+        }
+    }
+
+    private fun releaseTeardownGraceWakeLock() {
+        runCatching {
+            if (teardownGraceWakeLock?.isHeld == true) {
+                teardownGraceWakeLock?.release()
+            }
+        }
+    }
+
     private fun ensureChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val ch = NotificationChannel(
@@ -274,6 +325,7 @@ class HarmonyStreamKeepAliveService : Service() {
         ).apply {
             description = "Keeps an in-flight AI reply streaming reliably if you switch apps or lock the screen."
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         nm.createNotificationChannel(ch)
     }
@@ -282,19 +334,48 @@ class HarmonyStreamKeepAliveService : Service() {
         const val CHANNEL_ID = "harmony_active_stream_fgs"
         const val NOTIF_ID = 4109
         const val WAKELOCK_TIMEOUT_MS = 5L * 60L * 1000L
+        const val TEARDOWN_WAKELOCK_GRACE_MS = BoundedWakeLockGracePolicy.TEARDOWN_GRACE_MS
 
         const val ACTION_START = "com.harmony.qwen4.action.START_STREAM_KEEPALIVE"
         const val ACTION_STOP = "com.harmony.qwen4.action.STOP_STREAM_KEEPALIVE"
         const val EXTRA_CONVERSATION_TITLE = "extra_conv_title"
         const val EXTRA_IS_ARABIC = "extra_is_arabic"
+        const val EXTRA_SERVICE_GENERATION = "extra_service_generation"
+        const val EXTRA_EXPECTED_GENERATION = "extra_expected_generation"
 
         internal val lifecycleCoordinator = KeepAliveLifecycleCoordinator()
+        internal val teardownGraceGuard = TeardownWakeLockGraceGuard(TEARDOWN_WAKELOCK_GRACE_MS)
 
         @Volatile
         private var lastConversationTitle: String = ""
 
         @Volatile
         private var lastIsArabic: Boolean = false
+
+        /**
+         * Executes a suspending stream teardown / SQLite checkpoint flush under a strictly bounded
+         * `6 s` (`acquire(6_000L)`) partial wake lock that is ALWAYS released in `finally` — never
+         * unbounded — so partial/final responses commit cleanly to SQLite before deep sleep.
+         */
+        suspend fun <T> withTeardownWakeLockGrace(
+            context: Context,
+            block: suspend () -> T,
+        ): T {
+            val wl = runCatching {
+                (context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::CheckpointFlushGrace")
+                    ?.apply { setReferenceCounted(false) }
+            }.getOrNull()
+            return teardownGraceGuard.runWithBoundedGraceSuspend(
+                acquireBounded = { timeoutMs -> wl?.acquire(timeoutMs) },
+                release = {
+                    if (wl?.isHeld == true) {
+                        wl.release()
+                    }
+                },
+                block = block,
+            )
+        }
 
         fun acquire(context: Context, conversationTitle: String, isArabic: Boolean): Boolean {
             lastConversationTitle = conversationTitle
@@ -303,7 +384,12 @@ class HarmonyStreamKeepAliveService : Service() {
             return lifecycleCoordinator.acquire {
                 ContextCompat.startForegroundService(
                     appCtx,
-                    buildStartIntent(appCtx, conversationTitle, isArabic),
+                    buildStartIntent(
+                        appCtx,
+                        conversationTitle,
+                        isArabic,
+                        lifecycleCoordinator.currentGenerationId,
+                    ),
                 )
                 true
             }
@@ -327,16 +413,25 @@ class HarmonyStreamKeepAliveService : Service() {
             context: Context,
             conversationTitle: String,
             isArabic: Boolean,
+            serviceGenerationId: Long = lifecycleCoordinator.currentGenerationId,
         ): Intent = Intent(context, HarmonyStreamKeepAliveService::class.java).apply {
             action = ACTION_START
             putExtra(EXTRA_CONVERSATION_TITLE, conversationTitle)
             putExtra(EXTRA_IS_ARABIC, isArabic)
+            if (serviceGenerationId > ServiceGenerationFence.UNFENCED_GENERATION) {
+                putExtra(EXTRA_SERVICE_GENERATION, serviceGenerationId)
+            }
         }
 
-        fun buildStopIntent(context: Context): Intent =
-            Intent(context, HarmonyStreamKeepAliveService::class.java).apply {
-                action = ACTION_STOP
+        fun buildStopIntent(
+            context: Context,
+            expectedGeneration: Long = ServiceGenerationFence.UNFENCED_GENERATION,
+        ): Intent = Intent(context, HarmonyStreamKeepAliveService::class.java).apply {
+            action = ACTION_STOP
+            if (expectedGeneration > ServiceGenerationFence.UNFENCED_GENERATION) {
+                putExtra(EXTRA_EXPECTED_GENERATION, expectedGeneration)
             }
+        }
 
         fun buildStreamingNotification(
             context: Context,
@@ -352,18 +447,31 @@ class HarmonyStreamKeepAliveService : Service() {
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val titleText = if (isArabic) "هارموني يواصل كتابة الرد…" else "Harmony is finishing your reply…"
-            val bodyText = conversationTitle.trim().take(80).ifBlank {
-                if (isArabic) "يتم حفظ الرد محلياً أثناء العمل في الخلفية" else "Streaming and checkpointing reply locally"
-            }
+            val locked = HarmonyNotificationPrivacy.isKeyguardLocked(context)
+            val copy = HarmonyNotificationPrivacy.redactStreamKeepAliveForLockScreen(
+                conversationTitle = conversationTitle,
+                isKeyguardLocked = locked,
+                isArabic = isArabic,
+            )
+            val publicVersion = HarmonyNotificationPrivacy.buildRedactedCompatPublicVersion(
+                context = context,
+                channelId = CHANNEL_ID,
+                smallIconRes = R.drawable.ic_tile_harmony,
+                title = if (isArabic) HarmonyNotificationPrivacy.PUBLIC_APP_TITLE_AR else HarmonyNotificationPrivacy.PUBLIC_APP_TITLE_EN,
+                text = if (isArabic) HarmonyNotificationPrivacy.PUBLIC_STREAM_TEXT_AR else HarmonyNotificationPrivacy.PUBLIC_STREAM_TEXT_EN,
+                ongoing = true,
+                category = NotificationCompat.CATEGORY_PROGRESS,
+            )
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_tile_harmony)
-                .setContentTitle(titleText)
-                .setContentText(bodyText)
+                .setContentTitle(copy.title)
+                .setContentText(copy.body)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
                 .setContentIntent(openPi)
                 .build()

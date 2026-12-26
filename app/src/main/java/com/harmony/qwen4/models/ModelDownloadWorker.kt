@@ -23,6 +23,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
 import com.harmony.qwen4.ocr.WaraqaAssetExtractor
+import com.harmony.qwen4.service.HarmonyNotificationPrivacy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -719,6 +720,7 @@ class ModelDownloadWorker(
             ).apply {
                 description = context.getString(R.string.notif_channel_download_desc)
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
             nm.createNotificationChannel(ch)
         }
@@ -741,12 +743,28 @@ class ModelDownloadWorker(
             } else {
                 "$percent%$streamTag"
             }
+            val publicVersion = HarmonyNotificationPrivacy.buildRedactedCompatPublicVersion(
+                context = context,
+                channelId = CHANNEL_ID,
+                smallIconRes = R.drawable.ic_tile_harmony,
+                title = HarmonyNotificationPrivacy.PUBLIC_APP_TITLE_EN,
+                text = if (done) {
+                    HarmonyNotificationPrivacy.PUBLIC_DOWNLOAD_DONE_TEXT_EN
+                } else {
+                    HarmonyNotificationPrivacy.PUBLIC_DOWNLOAD_ACTIVE_TEXT_EN
+                },
+                ongoing = !done,
+                category = NotificationCompat.CATEGORY_PROGRESS,
+            )
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_tile_harmony)
                 .setContentTitle(if (done) "Downloaded $filename" else "Downloading $filename")
                 .setContentText(contentText)
                 .setOnlyAlertOnce(true)
                 .setOngoing(!done)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .setProgress(100, percent, !done && percent == 0)
                 .build()
         }
