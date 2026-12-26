@@ -171,6 +171,17 @@
             android:exported="false"
             android:process=":image" />
 
+        <!-- Lightweight :app-process FGS active ONLY while an in-flight SSE generation stream runs (0 extra permissions) -->
+        <service
+            android:name=".service.HarmonyStreamKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="true">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Preserves active user-initiated AI response streaming and local SQLite checkpointing in the UI process when the user switches apps or locks the screen mid-generation" />
+        </service>
+
         <!-- 1-tap Android Quick Settings tile to start/stop the local API server -->
         <service
             android:name=".engine.HarmonyApiTileService"

@@ -691,13 +691,13 @@ class HarmonyAppUnitTest {
         assertFalse(replay.detectedCrash)
         assertEquals(7168, replay.newRamBudgetMb)
 
-        // SIGKILL(9) at floor stays clamped >= MIN_SELF_HEAL_BUDGET_MB
+        // Confirmed OS REASON_LOW_MEMORY at floor stays clamped >= MIN_SELF_HEAL_BUDGET_MB
         val floorHeal = MemoryGuard.evaluateEngineExitHistory(
             exits = listOf(
                 LmkdExitEvent(
                     processName = "com.harmony.qwen4:engine",
-                    reason = ApplicationExitInfo.REASON_SIGNALED,
-                    status = 9,
+                    reason = ApplicationExitInfo.REASON_LOW_MEMORY,
+                    status = 0,
                     timestampMs = 6_000L,
                     stateSummary = "phase=SERVING",
                 ),
@@ -707,6 +707,24 @@ class HarmonyAppUnitTest {
         )
         assertTrue(floorHeal.detectedCrash)
         assertEquals(MemoryGuard.MIN_SELF_HEAL_BUDGET_MB, floorHeal.newRamBudgetMb)
+
+        // Generic REASON_SIGNALED (status=9, unknown/empty description) must NOT falsely slash RAM budget ([P1-4])
+        val manualSigkill = MemoryGuard.evaluateEngineExitHistory(
+            exits = listOf(
+                LmkdExitEvent(
+                    processName = "com.harmony.qwen4:engine",
+                    reason = ApplicationExitInfo.REASON_SIGNALED,
+                    status = 9,
+                    timestampMs = 7_000L,
+                    stateSummary = "phase=RUNNING",
+                    description = "",
+                ),
+            ),
+            lastHandledTs = 6_000L,
+            currentBudgetMb = 4096,
+        )
+        assertFalse(manualSigkill.detectedCrash)
+        assertEquals(4096, manualSigkill.newRamBudgetMb)
 
         // Native crash during phase=PROBE caches ARM64 CPU fallback cleanly
         val probeCrash = MemoryGuard.evaluateEngineExitHistory(

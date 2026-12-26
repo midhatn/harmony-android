@@ -10,15 +10,18 @@ import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.IBinder
 import android.os.LocaleList
 import android.os.PowerManager
 import android.os.SystemClock
@@ -169,6 +172,7 @@ import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.EngineCapabilities
+import com.harmony.qwen4.engine.EngineRebindPolicy
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcProbeResult
 import com.harmony.qwen4.engine.HardwareLeaseExecutor
@@ -271,6 +275,7 @@ import com.harmony.qwen4.ocr.WaraqaPageResult
 import com.harmony.qwen4.ocr.WaraqaVisionGrounder
 import com.harmony.qwen4.reflex.ReflexNativeEngine
 import com.harmony.qwen4.service.HarmonyImageService
+import com.harmony.qwen4.service.HarmonyStreamKeepAliveService
 import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.AssetObjectFit
 import com.harmony.qwen4.studio.MaterialRasterRegion
@@ -363,6 +368,7 @@ data class ChatMessage(
     val harmonizedArabicPresetWire: String = "",
     val harmonizedImageRevision: Int = 0,
     val officeArtifactPaths: List<String> = emptyList(),
+    val interrupted: Boolean = false,
 )
 
 @Immutable
@@ -434,6 +440,8 @@ data class HarmonyUiState(
     ),
     val selfHealBanner: String = "",
     val engineStatusBanner: String = "",
+    val historyLoadErrorBanner: String = "",
+    val trimmedOlderTurnsCount: Int = 0,
     val messages: List<ChatMessage> = emptyList(),
     val hasEarlierMessages: Boolean = false,
     val totalMessagesCount: Int = 0,
@@ -772,6 +780,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private var mcpServerReconfigJob: Job? = null
     private val mcpServerStartOrRunning = AtomicBoolean(false)
     private val engineStartOrRunning = AtomicBoolean(false)
+    private val userRequestedEngineStop = AtomicBoolean(false)
+    private val engineBound = AtomicBoolean(false)
+    private val engineRebindPolicy = EngineRebindPolicy()
+    private var engineAutoRebindJob: Job? = null
+    @Volatile
+    private var boundEngineBinder: IBinder? = null
     private val chatSessionEpoch = AtomicLong(0L)
     private var pendingSendPrepJob: Job? = null
     private val userMutatedApiKey = AtomicBoolean(false)
@@ -2203,12 +2217,163 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         completedSteps = completedSteps,
     )
 
+    private val engineDeathRecipient = IBinder.DeathRecipient {
+        handleUnexpectedEngineDeath("binder_death")
+    }
+
+    private val engineServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            boundEngineBinder = service
+            if (service != null) {
+                runCatching { service.linkToDeath(engineDeathRecipient, 0) }
+            }
+            engineBound.set(true)
+            engineAutoRebindJob?.cancel()
+            engineAutoRebindJob = null
+            engineRebindPolicy.onEngineReconnected()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            val prev = boundEngineBinder
+            boundEngineBinder = null
+            if (prev != null) {
+                runCatching { prev.unlinkToDeath(engineDeathRecipient, 0) }
+            }
+            handleUnexpectedEngineDeath("service_disconnected")
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            val prev = boundEngineBinder
+            boundEngineBinder = null
+            if (prev != null) {
+                runCatching { prev.unlinkToDeath(engineDeathRecipient, 0) }
+            }
+            engineBound.set(false)
+            handleUnexpectedEngineDeath("binding_died")
+        }
+    }
+
+    private fun bindToEngineServiceIfNeeded() {
+        if (engineBound.get() || userRequestedEngineStop.get()) return
+        runCatching {
+            val intent = Intent(appContext, HarmonyEngineService::class.java).apply {
+                action = HarmonyEngineService.ACTION_BIND_CLIENT
+            }
+            // Bind with flags = 0 so we monitor an already-started :engine without auto-creating it when stopped.
+            val ok = appContext.bindService(intent, engineServiceConnection, 0)
+            if (ok) engineBound.set(true)
+        }
+    }
+
+    private fun unbindEngineServiceSafely() {
+        val prev = boundEngineBinder
+        boundEngineBinder = null
+        if (prev != null) {
+            runCatching { prev.unlinkToDeath(engineDeathRecipient, 0) }
+        }
+        if (engineBound.compareAndSet(true, false)) {
+            runCatching { appContext.unbindService(engineServiceConnection) }
+        }
+    }
+
+    private fun hasInstalledCoreTrunk(s: HarmonyUiState): Boolean =
+        (s.activeCustomProfileId.isNotBlank() &&
+            s.customProfiles.any { it.id == s.activeCustomProfileId && File(it.trunkPath).isFile }) ||
+            s.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+
+    /**
+     * Live `:engine` crash / kill detector (`[P1-4]`): triggered immediately by `IBinder.DeathRecipient`,
+     * `onServiceDisconnected`, `onBindingDied`, or a `running: true -> false` telemetry transition while
+     * `:app` is foreground. Shows a concise bilingual reconnecting banner, runs live exit inspection,
+     * and performs bounded auto-rebind instead of leaving `:engine` silently dead until cold restart.
+     */
+    private fun handleUnexpectedEngineDeath(source: String) {
+        val cur = _ui.value
+        if (userRequestedEngineStop.get() || cur.isImageHandoffActive || cur.endpointMode != EndpointMode.LOCAL_NPU) {
+            return
+        }
+        engineStartOrRunning.set(false)
+        unbindEngineServiceSafely()
+
+        val canRebind = (uiForeground.value || cur.isGenerating) && hasInstalledCoreTrunk(cur)
+        val action = engineRebindPolicy.tryBeginCrashRecovery(
+            nowMs = SystemClock.elapsedRealtime(),
+            canRebind = canRebind,
+        )
+        if (action.outcome == EngineRebindPolicy.RecoveryOutcome.COALESCED_IN_FLIGHT) {
+            // Concurrent callback (binder_death / service_disconnected / binding_died / telemetry_drop)
+            // for the same single :engine crash — preserve active engineReconnectingBanner and rolling budget!
+            _ui.update { s ->
+                s.copy(telemetry = s.telemetry.copy(running = false, busy = false))
+            }
+            return
+        }
+
+        // Inspect ApplicationExitInfo live (not only at cold init) so genuine REASON_LOW_MEMORY kills self-heal immediately!
+        checkLmkdSelfHeal()
+        val isAr = resolveIsArabic(cur.appLanguage)
+        val strings = stringsForLanguage(isAr)
+        val isStartingRebind = action.outcome == EngineRebindPolicy.RecoveryOutcome.START_REBIND
+
+        _ui.update { s ->
+            s.copy(
+                telemetry = s.telemetry.copy(running = false, busy = false),
+                engineStatusBanner = if (isStartingRebind) {
+                    strings.engineReconnectingBanner
+                } else {
+                    strings.engineDisconnectedRetryBanner
+                },
+            )
+        }
+
+        if (isStartingRebind) {
+            engineAutoRebindJob?.cancel()
+            try {
+                engineAutoRebindJob = viewModelScope.launch {
+                    try {
+                        delay(action.backoffMs)
+                        if (userRequestedEngineStop.get() || _ui.value.telemetry.running || _ui.value.isImageHandoffActive) {
+                            return@launch
+                        }
+                        if (!uiForeground.value && !_ui.value.isGenerating) return@launch
+                        startEngine(isAutoRebind = true)
+                    } finally {
+                        engineRebindPolicy.onRebindLaunchFinished()
+                    }
+                }
+            } catch (t: Throwable) {
+                engineRebindPolicy.onRebindLaunchFinished()
+                throw t
+            }
+        }
+    }
+
+    /**
+     * Starts lightweight `:app`-process foreground keep-alive (`[P1-5]`) while an active SSE
+     * stream is running so Android 12–16 keeps `:app` at `oom_score_adj = 200` instead of `700`
+     * when the user switches apps or turns off the screen mid-generation.
+     * Lifecycle coordination is handled by [HarmonyStreamKeepAliveService.lifecycleCoordinator]
+     * to prevent `ForegroundServiceDidNotStartInTimeException` on fast-fail / fast-abort / `onCleared()`.
+     */
+    private fun acquireStreamKeepAlive(convTitle: String) {
+        HarmonyStreamKeepAliveService.acquire(
+            context = appContext,
+            conversationTitle = convTitle,
+            isArabic = resolveIsArabic(_ui.value.appLanguage),
+        )
+    }
+
+    private fun releaseStreamKeepAlive() {
+        HarmonyStreamKeepAliveService.release(appContext)
+    }
+
     private fun startTelemetryPolling() {
         pollJob?.cancel()
         pollJob = viewModelScope.launch {
             awaitDeferredStartupHydration()
             while (isActive && uiForeground.value) {
                 val cur = _ui.value
+                val wasRunning = cur.telemetry.running
                 val liveMem = withContext(Dispatchers.IO) { MemoryGuard.readLiveMemorySnapshot(appContext) }
                 if (liveMem.effectiveAvailMb > 0L || liveMem.isSwapExhausted || liveMem.lowMemoryFlag) {
                     memoryPressureController.evaluateLiveSnapshot(
@@ -2222,7 +2387,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     val health = stats ?: api.fetchHealth(cur.port, effKey)
                     val liveThermal = readCurrentThermalStatus()
                     if (health != null) {
+                        if (!engineBound.get() && !health.attachedExternal) {
+                            withContext(Dispatchers.Main) { bindToEngineServiceIfNeeded() }
+                        }
+                        if (health.modelLoaded) {
+                            engineRebindPolicy.reset()
+                        }
                         _ui.update { s ->
+                            val clearReconnect = s.engineStatusBanner == EnglishStrings.engineReconnectingBanner ||
+                                s.engineStatusBanner == ArabicStrings.engineReconnectingBanner ||
+                                s.engineStatusBanner == EnglishStrings.engineDisconnectedRetryBanner ||
+                                s.engineStatusBanner == ArabicStrings.engineDisconnectedRetryBanner
                             s.copy(
                                 telemetry = health.copy(
                                     running = true,
@@ -2231,6 +2406,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     memTotalMb = if (health.memTotalMb > 0.0) health.memTotalMb else liveMem.memTotalMb.toDouble(),
                                     memAvailMb = if (health.memAvailMb > 0.0) health.memAvailMb else liveMem.effectiveAvailMb.toDouble(),
                                 ),
+                                engineStatusBanner = if (clearReconnect) "" else s.engineStatusBanner,
                                 memTotalMb = liveMem.memTotalMb,
                                 memAvailMb = liveMem.effectiveAvailMb,
                                 swapTotalMb = liveMem.swapTotalMb,
@@ -2254,18 +2430,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                     } else {
-                        _ui.update { s ->
-                            s.copy(
-                                telemetry = s.telemetry.copy(
-                                    running = false,
-                                    busy = false,
-                                    memAvailMb = liveMem.effectiveAvailMb.toDouble(),
-                                ),
-                                memTotalMb = liveMem.memTotalMb,
-                                memAvailMb = liveMem.effectiveAvailMb,
-                                swapTotalMb = liveMem.swapTotalMb,
-                                currentThermalStatus = liveThermal,
-                            )
+                        if (wasRunning && !userRequestedEngineStop.get() && !cur.isImageHandoffActive) {
+                            handleUnexpectedEngineDeath("telemetry_drop")
+                        } else {
+                            _ui.update { s ->
+                                s.copy(
+                                    telemetry = s.telemetry.copy(
+                                        running = false,
+                                        busy = false,
+                                        memAvailMb = liveMem.effectiveAvailMb.toDouble(),
+                                    ),
+                                    memTotalMb = liveMem.memTotalMb,
+                                    memAvailMb = liveMem.effectiveAvailMb,
+                                    swapTotalMb = liveMem.swapTotalMb,
+                                    currentThermalStatus = liveThermal,
+                                )
+                            }
                         }
                     }
                 } else {
@@ -2411,6 +2591,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(selfHealBanner = "") }
     }
 
+    fun dismissHistoryLoadErrorBanner() {
+        _ui.update { it.copy(historyLoadErrorBanner = "") }
+    }
+
+    fun dismissContextTrimmedNotice() {
+        _ui.update { it.copy(trimmedOlderTurnsCount = 0) }
+    }
+
     fun updateComposerText(text: String) {
         if (text.isNotEmpty()) {
             memoryReflectionJob?.cancel()
@@ -2514,6 +2702,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             compactedSummary = s.compactedSummary,
             compactedUpToSeq = s.compactedUpToSeq,
             rsiDirective = prewarmDirective,
+            maxContextTokens = s.contextMaxTokens,
         )
 
         if (fullDraftEligible) {
@@ -4282,6 +4471,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 agentMode = AgentMode.OFF,
                 singleLinkUrlToRead = null,
                 engineStatusBanner = "",
+                historyLoadErrorBanner = "",
+                trimmedOlderTurnsCount = 0,
                 activeConversationId = "",
                 activeConversationTitle = if (next) "Temporary Chat" else "New Chat",
                 activeMemorySnapshot = "",
@@ -4480,7 +4671,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             prefs.activeConversationId = newConvId
             val compSummary = newSummary.compactedSummary
             val compUpTo = newSummary.compactedUpToSeq
-            val used = computeContextTokens(recent, compSummary, compUpTo)
+            val used = ChatHistoryStore.computeStoredMessagesTokenCount(clonedStored, compSummary, compUpTo)
             _ui.update { cur ->
                 cur.copy(
                     conversations = list,
@@ -4494,6 +4685,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerText = "",
                     composerExternalVersion = cur.composerExternalVersion + 1L,
                     contextUsedTokens = used,
+                    trimmedOlderTurnsCount = 0,
+                    historyLoadErrorBanner = "",
                     showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                 )
             }
@@ -5337,6 +5530,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 isIncognito = false,
                 engineStatusBanner = "",
+                historyLoadErrorBanner = "",
+                trimmedOlderTurnsCount = 0,
                 activeConversationId = "",
                 activeConversationTitle = "New Chat",
                 activeMemorySnapshot = "",
@@ -5386,20 +5581,42 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 runCatching { historyStore.saveDraft(prevId, prevDraft) }
             }
             if (!isActive || pendingSelectConversationId != convId) return@launch
-            val window = runCatching {
+            val windowResult = runCatching {
                 historyStore.loadConversationWindow(convId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
-            }.getOrNull()
+            }
+            val loadError = windowResult.exceptionOrNull()
+            val window = windowResult.getOrNull()
             val conv = window?.summary
                 ?: _ui.value.conversations.firstOrNull { it.id == convId }
-            val totalCount = window?.totalMessages ?: 0
-            val stored = window?.recentMessages.orEmpty()
+            val rawStored = window?.recentMessages.orEmpty()
             if (!isActive || pendingSelectConversationId != convId) return@launch
-            val loaded = stored.map { it.toChatMessage() }.distinctBy { it.id }
+            val rawLoaded = rawStored.map { it.toChatMessage() }.distinctBy { it.id }
+            val (loaded, orphanIds) = sanitizeLoadedMessages(rawLoaded)
+            for (orphanId in orphanIds) {
+                runCatching { historyStore.deleteMessageById(orphanId) }
+            }
+            val totalCount = ((window?.totalMessages ?: 0) - orphanIds.size).coerceAtLeast(loaded.size)
+            // [P1-1] Pre-parse newest completed assistant replies off-Main so Frame 1 renders cleanly!
+            withContext(Dispatchers.Default) {
+                MarkdownParser.preparseBatch(
+                    loaded.filter { it.role == "assistant" && !it.redacted && it.content.isNotBlank() }.map { it.content },
+                )
+            }
+            if (!isActive || pendingSelectConversationId != convId) return@launch
             prefs.activeConversationId = convId
             val compSummary = conv?.compactedSummary.orEmpty()
             val compUpTo = conv?.compactedUpToSeq ?: -1
-            val used = computeContextTokens(loaded, compSummary, compUpTo)
+            val used = if (window != null && window.fullContextTokens >= 0) {
+                window.fullContextTokens
+            } else {
+                computeContextTokens(loaded, compSummary, compUpTo)
+            }
             val maxCtx = _ui.value.contextMaxTokens
+            val errorBanner = formatHistoryLoadErrorBanner(
+                error = loadError,
+                corruptRowsSkipped = window?.corruptRowsSkipped ?: 0,
+                isArabic = resolveIsArabic(_ui.value.appLanguage),
+            )
             _ui.update {
                 if (pendingSelectConversationId != convId) return@update it
                 it.copy(
@@ -5420,6 +5637,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     readingDocumentName = null,
                     lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
                     contextUsedTokens = used,
+                    trimmedOlderTurnsCount = 0,
+                    historyLoadErrorBanner = errorBanner,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                 )
             }
@@ -5435,22 +5654,45 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val earliestSeq = state.messages.first().seq
         loadEarlierMessagesJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val older = runCatching {
+                val olderRes = runCatching {
                     historyStore.loadMessagesBefore(convId, earliestSeq, ChatHistoryStore.DEFAULT_PAGE_SIZE)
-                }.getOrDefault(emptyList())
+                }
+                val olderErr = olderRes.exceptionOrNull()
+                if (olderErr != null) {
+                    val msg = formatHistoryLoadErrorBanner(
+                        error = olderErr,
+                        corruptRowsSkipped = 0,
+                        isArabic = resolveIsArabic(_ui.value.appLanguage),
+                    )
+                    _ui.update { cur ->
+                        if (cur.activeConversationId != convId) cur else cur.copy(historyLoadErrorBanner = msg)
+                    }
+                    return@launch
+                }
+                val older = olderRes.getOrDefault(emptyList())
                 if (older.isEmpty()) {
                     _ui.update { cur ->
                         if (cur.activeConversationId != convId) cur else cur.copy(hasEarlierMessages = false)
                     }
                     return@launch
                 }
-                val olderChat = older.map { it.toChatMessage() }
+                val (olderChat, orphanIds) = sanitizeLoadedMessages(older.map { it.toChatMessage() })
+                for (orphanId in orphanIds) {
+                    runCatching { historyStore.deleteMessageById(orphanId) }
+                }
+                withContext(Dispatchers.Default) {
+                    MarkdownParser.preparseBatch(
+                        olderChat.filter { it.role == "assistant" && !it.redacted && it.content.isNotBlank() }.map { it.content },
+                    )
+                }
                 _ui.update { cur ->
                     if (cur.activeConversationId != convId) return@update cur
                     val merged = (olderChat + cur.messages).distinctBy { it.id }
+                    val adjustedTotal = (cur.totalMessagesCount - orphanIds.size).coerceAtLeast(merged.size)
                     cur.copy(
                         messages = merged,
-                        hasEarlierMessages = merged.size < cur.totalMessagesCount,
+                        totalMessagesCount = adjustedTotal,
+                        hasEarlierMessages = merged.size < adjustedTotal,
                     )
                 }
             } finally {
@@ -5709,7 +5951,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     if (chatSessionEpoch.get() != launchEpoch || cur.activeConversationId != convId || cur.isIncognito != launchIncognito) {
                         return@update cur.copy(isCompacting = false)
                     }
-                    val used = computeContextTokens(cur.messages, finalSummary, split.upToSeq)
+                    val used = if (!launchIncognito && convId.isNotBlank() && cur.hasEarlierMessages) {
+                        runCatching {
+                            historyStore.computeConversationTokenCount(convId, finalSummary, split.upToSeq)
+                        }.getOrElse { computeContextTokens(cur.messages, finalSummary, split.upToSeq) }
+                    } else {
+                        computeContextTokens(cur.messages, finalSummary, split.upToSeq)
+                    }
                     cur.copy(
                         isCompacting = false,
                         compactedSummary = finalSummary,
@@ -5717,6 +5965,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         activeMemorySnapshot = if (cur.isIncognito) "" else refreshedMemorySnap,
                         conversations = refreshed,
                         contextUsedTokens = used,
+                        trimmedOlderTurnsCount = 0,
                         showContextWarning = used >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                     )
                 }
@@ -5823,20 +6072,41 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val list = runCatching { historyStore.listConversations() }.getOrDefault(emptyList())
             val activeMemories = runCatching { memoryRepo.listActive() }.getOrDefault(emptyList())
             val activeId = prefs.activeConversationId.takeIf { id -> list.any { it.id == id } }.orEmpty()
-            val window = if (activeId.isNotBlank()) {
+            val windowResult = if (activeId.isNotBlank()) {
                 runCatching {
                     historyStore.loadConversationWindow(activeId, ChatHistoryStore.DEFAULT_PAGE_SIZE)
-                }.getOrNull()
+                }
             } else {
                 null
             }
+            val loadError = windowResult?.exceptionOrNull()
+            val window = windowResult?.getOrNull()
             val activeConv = window?.summary ?: list.firstOrNull { it.id == activeId }
-            val totalCount = window?.totalMessages ?: 0
-            val msgs = window?.recentMessages?.map { it.toChatMessage() }.orEmpty()
+            val rawMsgs = window?.recentMessages?.map { it.toChatMessage() }.orEmpty()
+            val (msgs, orphanIds) = sanitizeLoadedMessages(rawMsgs)
+            for (orphanId in orphanIds) {
+                runCatching { historyStore.deleteMessageById(orphanId) }
+            }
+            val totalCount = ((window?.totalMessages ?: 0) - orphanIds.size).coerceAtLeast(msgs.size)
+            // [P1-1] Pre-parse newest completed assistant turns off-Main before first UI paint!
+            withContext(Dispatchers.Default) {
+                MarkdownParser.preparseBatch(
+                    msgs.filter { it.role == "assistant" && !it.redacted && it.content.isNotBlank() }.map { it.content },
+                )
+            }
             val compSummary = activeConv?.compactedSummary.orEmpty()
             val compUpTo = activeConv?.compactedUpToSeq ?: -1
-            val used = computeContextTokens(msgs, compSummary, compUpTo)
+            val used = if (window != null && window.fullContextTokens >= 0) {
+                window.fullContextTokens
+            } else {
+                computeContextTokens(msgs, compSummary, compUpTo)
+            }
             val maxCtx = prefs.maxContext
+            val errorBanner = formatHistoryLoadErrorBanner(
+                error = loadError,
+                corruptRowsSkipped = window?.corruptRowsSkipped ?: 0,
+                isArabic = resolveIsArabic(_ui.value.appLanguage),
+            )
             _ui.update { cur ->
                 val restoredDraft = activeConv?.draftText.orEmpty()
                 val applyDraft = restoredDraft.isNotBlank() && restoredDraft != cur.composerText
@@ -5855,6 +6125,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerExternalVersion = if (applyDraft) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
                     contextUsedTokens = used,
                     contextMaxTokens = maxCtx,
+                    historyLoadErrorBanner = errorBanner,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
                 )
             }
@@ -5869,6 +6140,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         clearDraft: Boolean = false,
         memorySnapshotToSave: String? = null,
         isIncognitoOverride: Boolean = false,
+        checkpointCoordinator: StreamTurnCheckpointCoordinator? = null,
     ) {
         if (isIncognitoOverride) return
         if (_ui.value.isIncognito || convId.isBlank()) return
@@ -5880,42 +6152,49 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             if (isIncognitoOverride) return@launch
             runCatching {
-                // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
-                val storedBatch = touchedMessages.map { m ->
-                    val resolvedRefs = if (m.mediaRefs.isNotEmpty() || m.attachments.isEmpty()) {
-                        m.mediaRefs
-                    } else {
-                        m.attachments.flatMap { att -> att.dataUris }.mapNotNull { uri ->
-                            MediaCache.saveDataUriToDisk(appContext, uri)
+                val writeTurnToDb: suspend () -> Unit = {
+                    // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
+                    val storedBatch = touchedMessages.map { m ->
+                        val resolvedRefs = if (m.mediaRefs.isNotEmpty() || m.attachments.isEmpty()) {
+                            m.mediaRefs
+                        } else {
+                            m.attachments.flatMap { att -> att.dataUris }.mapNotNull { uri ->
+                                MediaCache.saveDataUriToDisk(appContext, uri)
+                            }
                         }
-                    }
-                    if (resolvedRefs.isNotEmpty() && m.mediaRefs.isEmpty()) {
-                        _ui.update { cur ->
-                            cur.copy(
-                                messages = cur.messages.map { item ->
-                                    if (item.id == m.id) item.copy(mediaRefs = resolvedRefs) else item
-                                },
-                            )
+                        if (resolvedRefs.isNotEmpty() && m.mediaRefs.isEmpty()) {
+                            _ui.update { cur ->
+                                cur.copy(
+                                    messages = cur.messages.map { item ->
+                                        if (item.id == m.id) item.copy(mediaRefs = resolvedRefs) else item
+                                    },
+                                )
+                            }
                         }
+                        m.copy(mediaRefs = resolvedRefs).toStoredMessage(convId, m.seq)
                     }
-                    m.copy(mediaRefs = resolvedRefs).toStoredMessage(convId, m.seq)
+                    historyStore.upsertConversationActivity(
+                        id = convId,
+                        title = title,
+                        createdAtMs = existingCreated,
+                        updatedAtMs = now,
+                        modelProfile = modelProfile,
+                        promptTokens = lastPromptTok,
+                        completionTokens = lastCompTok,
+                    )
+                    if (memorySnapshotToSave != null) {
+                        historyStore.saveMemorySnapshot(convId, memorySnapshotToSave)
+                    }
+                    if (clearDraft) {
+                        historyStore.saveDraft(convId, "")
+                    }
+                    historyStore.upsertMessages(storedBatch)
                 }
-                historyStore.upsertConversationActivity(
-                    id = convId,
-                    title = title,
-                    createdAtMs = existingCreated,
-                    updatedAtMs = now,
-                    modelProfile = modelProfile,
-                    promptTokens = lastPromptTok,
-                    completionTokens = lastCompTok,
-                )
-                if (memorySnapshotToSave != null) {
-                    historyStore.saveMemorySnapshot(convId, memorySnapshotToSave)
+                if (checkpointCoordinator != null) {
+                    checkpointCoordinator.runFinalWrite(writeTurnToDb)
+                } else {
+                    writeTurnToDb()
                 }
-                if (clearDraft) {
-                    historyStore.saveDraft(convId, "")
-                }
-                historyStore.upsertMessages(storedBatch)
                 val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                 _ui.update { it.copy(conversations = refreshed) }
             }
@@ -5927,6 +6206,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         title: String,
         messages: List<ChatMessage>,
         isIncognitoOverride: Boolean = false,
+        checkpointCoordinator: StreamTurnCheckpointCoordinator? = null,
     ) {
         if (isIncognitoOverride) return
         if (_ui.value.isIncognito || convId.isBlank()) return
@@ -5938,19 +6218,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             if (isIncognitoOverride) return@launch
             runCatching {
-                historyStore.upsertConversationActivity(
-                    id = convId,
-                    title = title,
-                    createdAtMs = existingCreated,
-                    updatedAtMs = now,
-                    modelProfile = modelProfile,
-                    promptTokens = lastPromptTok,
-                    completionTokens = lastCompTok,
-                )
-                historyStore.replaceConversationMessages(
-                    convId = convId,
-                    messages = messages.map { m -> m.toStoredMessage(convId, m.seq) },
-                )
+                val writeConvToDb: suspend () -> Unit = {
+                    historyStore.upsertConversationActivity(
+                        id = convId,
+                        title = title,
+                        createdAtMs = existingCreated,
+                        updatedAtMs = now,
+                        modelProfile = modelProfile,
+                        promptTokens = lastPromptTok,
+                        completionTokens = lastCompTok,
+                    )
+                    historyStore.replaceConversationMessages(
+                        convId = convId,
+                        messages = messages.map { m -> m.toStoredMessage(convId, m.seq) },
+                    )
+                }
+                if (checkpointCoordinator != null) {
+                    checkpointCoordinator.runFinalWrite(writeConvToDb)
+                } else {
+                    writeConvToDb()
+                }
                 val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                 _ui.update { it.copy(conversations = refreshed) }
             }
@@ -6409,7 +6696,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        val assistantMsg = ChatMessage(seq = nextSeq + 1, role = "assistant")
+        val assistantMsg = ChatMessage(seq = nextSeq + 1, role = "assistant", interrupted = true)
         val updatedHistory = state.messages + userMsg + assistantMsg
 
         val selectedAgentMode = resolveEffectiveAgentMode(
@@ -6554,7 +6841,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             return
         }
-        val freshAssistant = ChatMessage(seq = targetSeq, role = "assistant")
+        val freshAssistant = ChatMessage(seq = targetSeq, role = "assistant", interrupted = true)
         val updatedHistory = prefix + freshAssistant
         _ui.update {
             it.copy(
@@ -6591,6 +6878,40 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    /**
+     * 1-tap recovery for interrupted mid-stream replies (`[P1-2]` / `[P1-3]`):
+     * - If the interrupted message is empty, regenerates the turn cleanly via [regenerateFrom].
+     * - If partial text was preserved, clears its interrupted flag and seamlessly continues right
+     *   after the partial output without repeating or losing earlier tokens.
+     */
+    fun continueInterruptedMessage(assistantMessageId: String) {
+        val state = _ui.value
+        if (state.isGenerating) return
+        val target = state.messages.firstOrNull { it.id == assistantMessageId && it.role == "assistant" } ?: return
+        if (target.content.isBlank()) {
+            regenerateFrom(assistantMessageId)
+            return
+        }
+        val cleared = target.copy(interrupted = false)
+        _ui.update { cur ->
+            cur.copy(messages = cur.messages.map { if (it.id == assistantMessageId) cleared else it })
+        }
+        if (!state.isIncognito && state.activeConversationId.isNotBlank()) {
+            persistIncrementalTurn(
+                convId = state.activeConversationId,
+                title = state.activeConversationTitle,
+                touchedMessages = listOf(cleared),
+                allLoadedMessages = _ui.value.messages,
+            )
+        }
+        val prompt = if (resolveIsArabic(state.appLanguage)) {
+            "أكمل مباشرة من حيث توقف ردك السابق دون تكرار ما كتبته بالفعل."
+        } else {
+            "Continue directly from where your previous response stopped without repeating earlier text."
+        }
+        sendMessageWithPrompt(prompt)
+    }
+
     fun editAndResend(userMessageId: String, newText: String) {
         val trimmed = newText.trim()
         val state = _ui.value
@@ -6606,7 +6927,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             sources = emptyList(),
         )
         val prefix = state.messages.subList(0, idx) + editedUser
-        val freshAssistant = ChatMessage(seq = editedUser.seq + 1, role = "assistant")
+        val freshAssistant = ChatMessage(seq = editedUser.seq + 1, role = "assistant", interrupted = true)
         val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
         val convTitle = if (idx == 0 && !state.hasEarlierMessages) {
             ChatHistoryStore.autoTitleFromPrompt(trimmed, editedUser.attachmentLabels)
@@ -6689,11 +7010,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 },
             )
         }
-        val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
+        val initialWindow = ConversationCompactor.buildBoundedWireMessages(
             allMessages = compactable,
             compactedSummary = state.compactedSummary,
             compactedUpToSeq = state.compactedUpToSeq,
             rsiDirective = composedDirective,
+            maxContextTokens = state.contextMaxTokens,
         )
 
         val startedMs = SystemClock.elapsedRealtime()
@@ -6705,15 +7027,29 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         val toolCallsAcc = mutableListOf<ToolCallRecord>()
         var loopTriggered = false
+        val assistantSeq = state.messages.firstOrNull { it.id == assistantMsgId }?.seq
+            ?: ((promptHistory.lastOrNull()?.seq ?: -1) + 1)
+        val priorTokensOverride = if (state.hasEarlierMessages && state.contextUsedTokens > 0) {
+            val latestUserExtra = promptHistory.lastOrNull()?.let {
+                ContextMeter.estimateTokens(it.content) + 4
+            } ?: 0
+            (state.contextUsedTokens + latestUserExtra).coerceAtLeast(0)
+        } else {
+            null
+        }
         val contextTracker = StreamingContextTokenTracker.fromConversation(
             messages = state.messages,
             streamingMessageId = assistantMsgId,
             compactedSummary = state.compactedSummary,
             compactedUpToSeq = state.compactedUpToSeq,
+            priorTokensOverride = priorTokensOverride,
         )
         var ttftPublishedToRootUi = false
         var warningPublishedToRootUi = _ui.value.showContextWarning
         var lastVoiceCaptionPushMs = 0L
+        var lastCheckpointMs = startedMs
+        var lastCheckpointChars = 0
+        val checkpointCoordinator = StreamTurnCheckpointCoordinator()
 
         _activeStreamingMessage.value = ActiveStreamingMessageState(messageId = assistantMsgId)
         _activeStreamingContent.value = ""
@@ -6753,6 +7089,45 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 _activeStreamingContent.value = snap.content
                 _activeStreamingReasoning.value = snap.reasoning
                 _streamingContextUsedTokens.value = used
+
+                // [P1-3] Periodic off-Main SQLite checkpointing (~1.5 s or >= 256 chars) so force-stop /
+                // kill -9 :app mid-stream preserves partial assistant text cleanly instead of 100% loss!
+                val totalChars = snap.content.length + snap.reasoning.length
+                val shouldCheckpoint = !isIncognitoTurn &&
+                    convId.isNotBlank() &&
+                    totalChars > lastCheckpointChars &&
+                    (
+                        (lastCheckpointChars == 0 && totalChars >= STREAM_FIRST_CHECKPOINT_MIN_CHARS) ||
+                            (totalChars - lastCheckpointChars) >= STREAM_CHECKPOINT_CHAR_DELTA ||
+                            (snap.timestampMs - lastCheckpointMs) >= STREAM_CHECKPOINT_INTERVAL_MS
+                        )
+                if (shouldCheckpoint && !checkpointCoordinator.isFinalized) {
+                    val ckContent = snap.content
+                    val ckReasoning = snap.reasoning
+                    val ckThinkingMs = tMs
+                    val ckToolCalls = tcSnap
+                    val ckTtft = fTok
+                    val launched = checkpointCoordinator.launchCheckpoint(
+                        scope = viewModelScope,
+                        dispatcher = Dispatchers.IO,
+                    ) {
+                        val baseMsg = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
+                            ?: ChatMessage(id = assistantMsgId, seq = assistantSeq, role = "assistant")
+                        val ckStored = baseMsg.copy(
+                            content = ckContent,
+                            reasoning = ckReasoning,
+                            thinkingMs = ckThinkingMs,
+                            toolCalls = ckToolCalls,
+                            ttftMs = baseMsg.ttftMs ?: ckTtft,
+                            interrupted = true,
+                        ).toStoredMessage(convId, baseMsg.seq)
+                        runCatching { historyStore.upsertMessage(ckStored) }
+                    }
+                    if (launched) {
+                        lastCheckpointMs = snap.timestampMs
+                        lastCheckpointChars = totalChars
+                    }
+                }
 
                 val curSnap = _ui.value
                 val shouldPublishTtft = fTok != null && !ttftPublishedToRootUi
@@ -6841,7 +7216,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             var completedPreparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
             var streamEncounteredError = false
+            var streamInterrupted = false
             var voiceTtsTurnLeasePrepared = false
+            val keepAliveAcquired = endpoint.mode != EndpointMode.DEMO_REPLAY
+            if (keepAliveAcquired) {
+                acquireStreamKeepAlive(convTitle)
+            }
             try {
                 // Serialize any preceding SQLite truncation (editAndResend / regenerateFrom) strictly
                 // BEFORE streaming begins so DB deletes can never race with new assistant writes.
@@ -6862,8 +7242,62 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                val hydratedWireMsgs = if (hadMedia && promptHistory.lastOrNull()?.let { it.attachments.isEmpty() && it.mediaRefs.isNotEmpty() } == true) {
-                    val lastUser = promptHistory.last()
+                // [P0-2] Eliminate pagination split-brain: when SQLite holds earlier pages beyond UI's
+                // 60-message window, load the full uncompacted prompt window directly from SQLite on IO!
+                val effectivePromptHistory: List<ChatMessage> = if (
+                    state.hasEarlierMessages && !isIncognitoTurn && convId.isNotBlank()
+                ) {
+                    val fullWindowStored = withContext(Dispatchers.IO) {
+                        runCatching {
+                            historyStore.loadPromptWindowMessages(
+                                convId = convId,
+                                compactedUpToSeq = state.compactedUpToSeq,
+                                maxPromptTokens = ConversationCompactor.computeMaxPromptTokens(state.contextMaxTokens),
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                    if (fullWindowStored.isNotEmpty()) {
+                        val inMemById = promptHistory.associateBy { it.id }
+                        val maxPromptSeq = promptHistory.lastOrNull()?.seq ?: Int.MAX_VALUE
+                        val merged = fullWindowStored
+                            .filter { it.id != assistantMsgId && it.seq <= maxPromptSeq }
+                            .map { sm -> inMemById[sm.id] ?: sm.toChatMessage() }
+                            .toMutableList()
+                        for (pm in promptHistory) {
+                            if (merged.none { it.id == pm.id }) {
+                                merged += pm
+                            }
+                        }
+                        merged.sortBy { it.seq }
+                        merged
+                    } else {
+                        promptHistory
+                    }
+                } else {
+                    promptHistory
+                }
+
+                val baseCompactable = if (effectivePromptHistory !== promptHistory) {
+                    effectivePromptHistory.map {
+                        ConversationCompactor.CompactableMessage(
+                            seq = it.seq,
+                            role = it.role,
+                            content = it.content,
+                            redacted = it.redacted,
+                            attachments = it.attachments,
+                            recalledContext = if (state.isIncognito) {
+                                DocumentPromptComposer.stripMemoryContextForIncognito(it.recalledContext)
+                            } else {
+                                it.recalledContext
+                            },
+                        )
+                    }
+                } else {
+                    compactable
+                }
+
+                val hydratedWindow = if (hadMedia && effectivePromptHistory.lastOrNull()?.let { it.attachments.isEmpty() && it.mediaRefs.isNotEmpty() } == true) {
+                    val lastUser = effectivePromptHistory.last()
                     val hydratedUris = lastUser.mediaRefs.mapNotNull { ref -> MediaCache.loadDataUriFromRef(appContext, ref) }
                     if (hydratedUris.isNotEmpty()) {
                         val hydratedAtt = listOf(
@@ -6873,8 +7307,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 dataUris = hydratedUris,
                             ),
                         )
-                        val updatedHistory = promptHistory.dropLast(1) + lastUser.copy(attachments = hydratedAtt)
-                        ConversationCompactor.buildCompactedWireMessages(
+                        val updatedHistory = effectivePromptHistory.dropLast(1) + lastUser.copy(attachments = hydratedAtt)
+                        ConversationCompactor.buildBoundedWireMessages(
                             allMessages = updatedHistory.map {
                                 ConversationCompactor.CompactableMessage(
                                     seq = it.seq,
@@ -6892,15 +7326,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             compactedSummary = state.compactedSummary,
                             compactedUpToSeq = state.compactedUpToSeq,
                             rsiDirective = composedDirective,
+                            maxContextTokens = state.contextMaxTokens,
                         )
                     } else {
-                        wireMsgs
+                        ConversationCompactor.buildBoundedWireMessages(
+                            allMessages = baseCompactable,
+                            compactedSummary = state.compactedSummary,
+                            compactedUpToSeq = state.compactedUpToSeq,
+                            rsiDirective = composedDirective,
+                            maxContextTokens = state.contextMaxTokens,
+                        )
                     }
+                } else if (effectivePromptHistory !== promptHistory) {
+                    ConversationCompactor.buildBoundedWireMessages(
+                        allMessages = baseCompactable,
+                        compactedSummary = state.compactedSummary,
+                        compactedUpToSeq = state.compactedUpToSeq,
+                        rsiDirective = composedDirective,
+                        maxContextTokens = state.contextMaxTokens,
+                    )
                 } else {
-                    wireMsgs
+                    initialWindow
                 }
 
-                var finalWireMsgs = hydratedWireMsgs
+                var finalWireMsgs = hydratedWindow.messages
                 // Hybrid Vision + Waraqa Arabic OCR Auto-Grounding (CPU-only, never unloads Qwen4;
                 // silently skips non-Arabic photos / low-conf / disabled toggle; keeps user bubble clean!)
                 if (hadMedia && state.hybridArabicVisionGrounding && endpoint.mode != EndpointMode.DEMO_REPLAY) {
@@ -7247,6 +7696,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     finalWireMsgs = mutableWire
                 }
 
+                // [P0-1] Final hard prompt-window enforcement right before wire serialization so
+                // total prompt tokens NEVER exceed maxContextTokens - reserveOutputTokens (even after
+                // tool schemas, OCR grounding, Quran verification, or web-research injection!).
+                val boundedFinal = ConversationCompactor.enforcePromptWindowOnWireMessages(
+                    wireMessages = finalWireMsgs,
+                    maxContextTokens = state.contextMaxTokens,
+                )
+                finalWireMsgs = boundedFinal.messages
+                val totalDroppedTurns = hydratedWindow.droppedTurns + boundedFinal.droppedTurns
+                if (activeTurnId.get() == turnId) {
+                    _ui.update { cur ->
+                        cur.copy(trimmedOlderTurnsCount = totalDroppedTurns)
+                    }
+                }
+
                 // Keep final Critic/Synthesis step RUNNING until SSE streaming actually finishes!
                 preparedAgentTurn?.let { prep ->
                     completedPreparedAgentTurn = prep
@@ -7448,15 +7912,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                         is ChatStreamEvent.Error -> {
                             streamEncounteredError = true
+                            if (ev.interrupted) {
+                                streamInterrupted = true
+                            }
                             val tail = thinkTracker.flushTail(now)
-                            val errExtra = if (coalescer.currentContentString().isBlank() && tail.contentDelta.isBlank()) {
-                                formatStreamErrorMessage(
+                            val existingContent = coalescer.currentContentString()
+                            val hasPartialContent = existingContent.isNotBlank() || tail.contentDelta.isNotBlank()
+                            val errExtra = when {
+                                // [P1-2] Honest mid-stream interruption: preserve clean partial content and
+                                // let ChatScreen show the bilingual interrupted Continue/Retry recovery chip!
+                                ev.interrupted && hasPartialContent -> ""
+                                !hasPartialContent -> formatStreamErrorMessage(
                                     httpCode = ev.httpCode,
                                     rawMessage = ev.message,
                                     endpointRootUrl = endpoint.normalizedRootUrl,
                                 )
-                            } else {
-                                "\n\n[Stream interrupted: ${ev.message}]"
+                                else -> "\n\n[Stream interrupted: ${ev.message}]"
                             }
                             coalescer.append(
                                 reasoningDelta = tail.reasoningDelta,
@@ -7589,6 +8060,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             content = responseBlocks.joinToString("\n") + ocrNote + fanoutNote + finalRoundDirective,
                             attachments = toolAttachments,
                         )
+                        val boundedRoundWire = ConversationCompactor.enforcePromptWindowOnWireMessages(
+                            wireMessages = roundWire,
+                            maxContextTokens = state.contextMaxTokens,
+                        ).messages
+                        roundWire = boundedRoundWire.toMutableList()
 
                         coalescer.clearContent(forceFlush = false)
                         roundStreamTools = emptyList()
@@ -7676,10 +8152,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     is ChatStreamEvent.Error -> {
                                         roundFailed = true
                                         streamEncounteredError = true
+                                        if (ev.interrupted) streamInterrupted = true
                                         val tail2 = thinkTracker.flushTail(now2)
+                                        val hasPartial2 = coalescer.currentContentString().isNotBlank() || tail2.contentDelta.isNotBlank()
+                                        val extra2 = if (ev.interrupted && hasPartial2) "" else "\n\n[MCP follow-up error: ${ev.message}]"
                                         coalescer.append(
                                             reasoningDelta = tail2.reasoningDelta,
-                                            contentDelta = tail2.contentDelta + "\n\n[MCP follow-up error: ${ev.message}]",
+                                            contentDelta = tail2.contentDelta + extra2,
                                             forceImmediate = true,
                                         )
                                     }
@@ -7748,6 +8227,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             } finally {
+                // [P1-A] Atomically stop any new periodic SQLite checkpoints before final persistence runs.
+                checkpointCoordinator.markFinalized()
+                if (keepAliveAcquired) {
+                    releaseStreamKeepAlive()
+                }
                 val tail = thinkTracker.flushTail(SystemClock.elapsedRealtime())
                 if (tail.reasoningDelta.isNotEmpty() || tail.contentDelta.isNotEmpty()) {
                     coalescer.append(
@@ -7812,9 +8296,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     turnId = turnId,
                 )
                 val finalContentBlank = coalescer.currentContentString().isBlank()
+                val markFinalInterrupted = streamInterrupted ||
+                    (streamEncounteredError && !finalContentBlank) ||
+                    (!isCurrentTurn && sameActiveChat && !loopTriggered)
                 if (isCurrentTurn) {
                     coalescer.finish(emitIfClean = true)
                     clearActiveStreamingState()
+                    if (sameActiveChat) {
+                        updateAssistantMessage(assistantMsgId) { m ->
+                            m.copy(interrupted = markFinalInterrupted)
+                        }
+                    }
                 } else {
                     // Synchronously commit any buffered tokens before cancelling on abortGeneration()
                     // so Stop loses 0 ms of trailing text when staying on the same chat (#156 [PR153-4]).
@@ -7833,6 +8325,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 loopStopped = loopTriggered,
                                 toolCalls = tcSnap,
                                 ttftMs = m.ttftMs ?: firstTokMs,
+                                interrupted = markFinalInterrupted,
                             )
                         }
                     }
@@ -7878,6 +8371,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             touchedMessages = listOf(finalAssistant),
                             allLoadedMessages = curSnap.messages,
                             isIncognitoOverride = isIncognitoTurn,
+                            checkpointCoordinator = checkpointCoordinator,
                         )
                         if (!isIncognitoTurn && !curSnap.isIncognito && finalAssistant.content.isNotBlank()) {
                             viewModelScope.launch(Dispatchers.IO) {
@@ -7895,6 +8389,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             title = convTitle,
                             messages = curSnap.messages,
                             isIncognitoOverride = isIncognitoTurn,
+                            checkpointCoordinator = checkpointCoordinator,
                         )
                     }
                 }
@@ -8139,6 +8634,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         harmonizedArabicText = harmonizedArabicText,
         harmonizedArabicPresetWire = harmonizedArabicPresetWire,
         officeArtifactPaths = officeArtifactPaths,
+        interrupted = interrupted,
     )
 
     private fun StoredMessage.toChatMessage(): ChatMessage = ChatMessage(
@@ -8167,6 +8663,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         harmonizedArabicText = harmonizedArabicText,
         harmonizedArabicPresetWire = harmonizedArabicPresetWire,
         officeArtifactPaths = officeArtifactPaths,
+        interrupted = interrupted,
     )
 
     fun abortGeneration() {
@@ -8830,7 +9327,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
-    fun startEngine() {
+    fun startEngine(isAutoRebind: Boolean = false) {
+        userRequestedEngineStop.set(false)
+        if (!isAutoRebind) {
+            engineAutoRebindJob?.cancel()
+            engineRebindPolicy.reset()
+        }
         var key = prefs.apiKey
         if ((prefs.localApiServerEnabled || prefs.lanEnabled) && !LocalApiServerConfig.isValidBearerToken(key)) {
             key = LocalApiServerConfig.generateBearerToken256()
@@ -8850,9 +9352,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val curSnap = _ui.value
-        val hasCoreTrunk = (curSnap.activeCustomProfileId.isNotBlank() &&
-            curSnap.customProfiles.any { it.id == curSnap.activeCustomProfileId && File(it.trunkPath).isFile }) ||
-            curSnap.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+        val hasCoreTrunk = hasInstalledCoreTrunk(curSnap)
         if (curSnap.localFilesLoaded && !hasCoreTrunk) {
             val missingMsg = if (resolveIsArabic(curSnap.appLanguage)) {
                 "النموذج الأساسي غير مثبّت بعد — افتح النماذج والتخزين لتحميل Qwen4 أولاً."
@@ -8863,7 +9363,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         engineStartOrRunning.set(true)
-        _ui.update { it.copy(engineStatusBanner = "1/4 Starting isolated :engine service…") }
+        if (!isAutoRebind) {
+            _ui.update { it.copy(engineStatusBanner = "1/4 Starting isolated :engine service…") }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             // Release hybrid HMX OCR session before starting :engine so Hexagon VTCM is free (#154 [APK-2]).
             runCatching { WaraqaOcrService.releaseHmxIfActive() }
@@ -8874,6 +9376,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             withContext(Dispatchers.Main) {
                 runCatching {
                     ContextCompat.startForegroundService(appContext, startIntent)
+                    bindToEngineServiceIfNeeded()
                 }.onFailure { launchErr ->
                     engineStartOrRunning.set(false)
                     _ui.update {
@@ -8888,7 +9391,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopEngine() {
+        userRequestedEngineStop.set(true)
         engineStartOrRunning.set(false)
+        engineAutoRebindJob?.cancel()
+        engineRebindPolicy.reset()
+        unbindEngineServiceSafely()
         cancelTypingPrewarm(resetFingerprint = true)
         runCatching {
             appContext.stopService(Intent(appContext, HarmonyEngineService::class.java))
@@ -12339,6 +12846,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         runCatching { appContext.unregisterReceiver(stateReceiver) }
         runCatching { appContext.unregisterReceiver(batteryShutdownReceiver) }
+        engineAutoRebindJob?.cancel()
+        engineAutoRebindJob = null
+        unbindEngineServiceSafely()
+        HarmonyStreamKeepAliveService.releaseAll(appContext)
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
@@ -12465,6 +12976,81 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     )
 
     companion object {
+        const val STREAM_CHECKPOINT_INTERVAL_MS: Long = 1_500L
+        const val STREAM_CHECKPOINT_CHAR_DELTA: Int = 256
+        const val STREAM_FIRST_CHECKPOINT_MIN_CHARS: Int = 32
+
+        /**
+         * Returns `true` iff [m] is a non-streaming orphaned empty assistant placeholder row (`[P1-3]`)
+         * left behind by a mid-stream crash or `am force-stop` before any token was persisted.
+         */
+        internal fun isOrphanEmptyAssistantRow(m: ChatMessage): Boolean =
+            m.role == "assistant" &&
+                !m.redacted &&
+                m.content.isBlank() &&
+                m.reasoning.isBlank() &&
+                m.toolCalls.isEmpty() &&
+                m.generatedImageRefs.isEmpty() &&
+                m.officeArtifactPaths.isEmpty() &&
+                m.imageGenState == null &&
+                m.agentSteps.isEmpty() &&
+                m.sources.isEmpty()
+
+        /**
+         * Filters orphaned empty ghost assistant rows from a freshly loaded conversation window
+         * (`[P1-3]`), returning `(cleanedMessages, removedOrphanIds)` so floating action icons
+         * never hang under an empty gap.
+         */
+        internal fun sanitizeLoadedMessages(messages: List<ChatMessage>): Pair<List<ChatMessage>, List<String>> {
+            if (messages.isEmpty()) return emptyList<ChatMessage>() to emptyList()
+            val kept = ArrayList<ChatMessage>(messages.size)
+            val removedIds = ArrayList<String>()
+            for (m in messages) {
+                if (isOrphanEmptyAssistantRow(m)) {
+                    removedIds += m.id
+                } else {
+                    kept += m
+                }
+            }
+            return kept to removedIds
+        }
+
+        /**
+         * Formats a non-silent bilingual warning banner when SQLite conversation load fails or
+         * skips damaged rows (`[P0-3]`), preventing chats from silently rendering blank.
+         */
+        internal fun formatHistoryLoadErrorBanner(
+            error: Throwable?,
+            corruptRowsSkipped: Int,
+            isArabic: Boolean,
+        ): String {
+            if (error == null && corruptRowsSkipped <= 0) return ""
+            if (error != null) {
+                val rawReason = (error.message ?: error::class.java.simpleName)
+                    .replace(Regex("[A-Za-z0-9_.]+Exception:\\s*"), "")
+                    .trim()
+                    .take(96)
+                return if (isArabic) {
+                    if (rawReason.isNotBlank()) {
+                        "تعذّر تحميل سجل المحادثة بالكامل (خطأ في قاعدة البيانات: $rawReason). يمكنك المتابعة أو بدء محادثة جديدة."
+                    } else {
+                        "تعذّر تحميل سجل المحادثة بالكامل بسبب خطأ في قاعدة البيانات. يمكنك المتابعة أو بدء محادثة جديدة."
+                    }
+                } else {
+                    if (rawReason.isNotBlank()) {
+                        "Some chat history could not be loaded (database error: $rawReason). You can continue or start a new chat."
+                    } else {
+                        "Some chat history could not be loaded due to a database error. You can continue or start a new chat."
+                    }
+                }
+            }
+            return if (isArabic) {
+                "تمت استعادة المحادثة، لكن تعذّرت قراءة $corruptRowsSkipped رسالة تالفة."
+            } else {
+                "Recovered conversation, but $corruptRowsSkipped damaged message(s) could not be read."
+            }
+        }
+
         private val SUPPORTED_IMAGE_ASPECT_RATIOS = setOf("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3")
         private val IMAGE_FILE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp")
         private val VIDEO_FILE_EXTENSIONS = setOf("mp4", "mov", "webm", "mkv", "m4v", "3gp")

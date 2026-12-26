@@ -331,16 +331,48 @@ object ArabicTextOverlayCompositor {
 
     private val ROAD_SIGN_RE = Regex(
         "(?i)(?:\\b(?:road\\s+sign|street\\s+sign|highway\\s+sign|traffic\\s+sign|exit\\s+sign|signpost|signboard)\\b|" +
-            "لوحة\\s*(?:طريق|شارع|إرشادية|مرورية)|لافتة\\s*(?:طريق|شارع)?|طريق\\s+الملك|مخرج\\s+\\d+)",
+            "لوحة\\s*(?:طريق|شارع|إرشادية|مرورية)|لافتة\\s*(?:طريق|شارع)?|طريق\\s+سريع|مخرج\\s+[0-9\\u0660-\\u0669]+)",
     )
     private val GREETING_CARD_RE = Regex(
-        "(?i)(?:\\b(?:greeting\\s+card|eid\\s+card|ramadan\\s+card|invitation\\s+card|eid\\s+mubarak|ramadan\\s+kareem|card)\\b|" +
-            "بطاقة\\s*(?:تهنئة|دعوة|معايدة)?|عيد\\s*(?:مبارك|سعيد|الفطر|الأضحى)|رمضان\\s*(?:كريم|مبارك)|تهنئة)",
+        "(?i)(?:\\b(?:greeting\\s+card|invitation\\s+card|card)\\b|" +
+            "بطاقة\\s*(?:تهنئة|دعوة|معايدة)?|تهنئة)",
     )
     private val POSTER_BANNER_RE = Regex(
         "(?i)(?:\\b(?:poster|banner|storefront|shop\\s+sign|cafe\\s+sign|menu\\s+board|billboard|cover|flyer)\\b|" +
             "بوستر|ملصق|إعلان|لافتة\\s*(?:محل|مقهى|متجر)|قائمة\\s*طعام|واجهة\\s*(?:محل|مقهى))",
     )
+
+    private val PROMPT_BLUE_RE = Regex("(?i)(?:\\b(?:blue|navy|cobalt|azure)\\b|أزرق|زرقاء)")
+    private val PROMPT_GREEN_RE = Regex("(?i)(?:\\b(?:green|emerald)\\b|أخضر|خضراء)")
+    private val PROMPT_BROWN_RE = Regex("(?i)(?:\\b(?:brown|walnut|wooden|wood)\\b|بني|بنية|خشب)")
+    private val PROMPT_RED_RE = Regex("(?i)(?:\\b(?:red|crimson|maroon)\\b|أحمر|حمراء)")
+    private val PROMPT_YELLOW_RE = Regex("(?i)(?:\\b(?:yellow|amber)\\b|أصفر|صفراء)")
+    private val PROMPT_WHITE_RE = Regex("(?i)(?:\\b(?:white|ivory|cream)\\b|أبيض|بيضاء)")
+    private val PROMPT_BLACK_RE = Regex("(?i)(?:\\b(?:black|charcoal|dark)\\b|أسود|سوداء)")
+
+    /**
+     * Derives the road-sign plate background color dynamically from sampled image pixels when
+     * available, or from explicit color cues in [userPrompt], falling back to a neutral
+     * high-contrast highway slate (`0xEB1E293B`) rather than hardcoding one country's color.
+     */
+    fun resolveRoadSignPlateColorArgb(
+        userPrompt: String,
+        sampledSurfaceArgb: Int? = null,
+    ): Int {
+        if (sampledSurfaceArgb != null) {
+            return (0xEB shl 24) or (sampledSurfaceArgb and 0x00FFFFFF)
+        }
+        return when {
+            PROMPT_BLUE_RE.containsMatchIn(userPrompt) -> 0xEB0A4D8C.toInt()
+            PROMPT_GREEN_RE.containsMatchIn(userPrompt) -> 0xEB006C35.toInt()
+            PROMPT_BROWN_RE.containsMatchIn(userPrompt) -> 0xEB5C3A21.toInt()
+            PROMPT_RED_RE.containsMatchIn(userPrompt) -> 0xEB991B1B.toInt()
+            PROMPT_YELLOW_RE.containsMatchIn(userPrompt) -> 0xEBFACC15.toInt()
+            PROMPT_WHITE_RE.containsMatchIn(userPrompt) -> 0xEBF8FAFC.toInt()
+            PROMPT_BLACK_RE.containsMatchIn(userPrompt) -> 0xEB111827.toInt()
+            else -> 0xEB1E293B.toInt()
+        }
+    }
 
     private val ARABIC_CHAR_RE = Regex("[\\u0600-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF]")
 
@@ -378,6 +410,7 @@ object ArabicTextOverlayCompositor {
         userPrompt: String = "",
         styleOverride: ArabicOverlayStyle? = null,
         subtitleEn: String = "",
+        sampledSurfaceArgb: Int? = null,
     ): ArabicOverlaySpec {
         val w = imageWidth.coerceAtLeast(128).toFloat()
         val h = imageHeight.coerceAtLeast(128).toFloat()
@@ -431,13 +464,28 @@ object ArabicTextOverlayCompositor {
         val plateBottom = (plateTop + plateHeight).coerceAtMost(h - 4f)
 
         val (textColor, plateColor, borderColor, borderWidth, cornerRadius) = when (style) {
-            ArabicOverlayStyle.ROAD_SIGN -> StylePalette(
-                textColor = 0xFFFFFFFF.toInt(),
-                plateColor = 0xEB006C35.toInt(), // Authentic Saudi highway sign emerald green (high contrast)
-                borderColor = 0xFFF8FAFC.toInt(),
-                borderWidth = (minDim * 0.0055f).coerceIn(2.5f, 6f),
-                cornerRadius = (minDim * 0.020f).coerceIn(10f, 24f),
-            )
+            ArabicOverlayStyle.ROAD_SIGN -> {
+                val resolvedPlate = resolveRoadSignPlateColorArgb(userPrompt, sampledSurfaceArgb)
+                val opaquePlate = (0xFF shl 24) or (resolvedPlate and 0x00FFFFFF)
+                val darkInk = 0xFF111827.toInt()
+                val whiteInk = 0xFFFFFFFF.toInt()
+                val darkContrast = contrastRatio(darkInk, opaquePlate)
+                val whiteContrast = contrastRatio(whiteInk, opaquePlate)
+                val useDarkInk = darkContrast >= whiteContrast
+                val resolvedInk = if (useDarkInk) {
+                    if (darkContrast >= 4.5f) darkInk else 0xFF000000.toInt()
+                } else {
+                    whiteInk
+                }
+                val resolvedBorder = if (useDarkInk) 0xFF1E293B.toInt() else 0xFFF8FAFC.toInt()
+                StylePalette(
+                    textColor = resolvedInk,
+                    plateColor = resolvedPlate,
+                    borderColor = resolvedBorder,
+                    borderWidth = (minDim * 0.0055f).coerceIn(2.5f, 6f),
+                    cornerRadius = (minDim * 0.020f).coerceIn(10f, 24f),
+                )
+            }
             ArabicOverlayStyle.GREETING_CARD -> StylePalette(
                 textColor = 0xFFFFFBF0.toInt(),
                 plateColor = 0xD91A1625.toInt(),
@@ -843,6 +891,30 @@ object ArabicTextOverlayCompositor {
         return outBmp
     }
 
+    private fun sampleBandSurfaceArgb(
+        bmp: Bitmap,
+        placement: OverlayPlacement,
+    ): Int {
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        val (yStartFrac, yEndFrac) = when (placement) {
+            OverlayPlacement.TOP_BAND -> 0.08f to 0.30f
+            OverlayPlacement.CENTER_CARD -> 0.36f to 0.64f
+            OverlayPlacement.BOTTOM_BAND -> 0.70f to 0.92f
+        }
+        val samples = ArrayList<Int>(49)
+        for (iy in 0 until 7) {
+            val fy = yStartFrac + (yEndFrac - yStartFrac) * (iy / 6f)
+            val py = (fy * (h - 1)).roundToInt().coerceIn(0, h - 1)
+            for (ix in 0 until 7) {
+                val fx = 0.14f + 0.72f * (ix / 6f)
+                val px = (fx * (w - 1)).roundToInt().coerceIn(0, w - 1)
+                samples += bmp.getPixel(px, py)
+            }
+        }
+        return sampleTrimmedMedianRgb(samples.toIntArray(), trimFraction = 0.20f)
+    }
+
     /**
      * Composites RTL Arabic typography onto lossless PNG bytes — using Path-1 in-place perspective
      * warping when [signQuadNorm] validates as a convex quad (`2%..65%` area), or falling back
@@ -876,6 +948,12 @@ object ArabicTextOverlayCompositor {
                     subtitleEn = subtitleEn,
                 )
             } else {
+                val effectiveStyle = styleOverride ?: inferOverlayStyle(userPrompt)
+                val sampledSurface = if (effectiveStyle == ArabicOverlayStyle.ROAD_SIGN) {
+                    sampleBandSurfaceArgb(decoded, OverlayPlacement.TOP_BAND)
+                } else {
+                    null
+                }
                 val spec = computeLayoutSpec(
                     imageWidth = decoded.width,
                     imageHeight = decoded.height,
@@ -883,6 +961,7 @@ object ArabicTextOverlayCompositor {
                     userPrompt = userPrompt,
                     styleOverride = styleOverride,
                     subtitleEn = subtitleEn,
+                    sampledSurfaceArgb = sampledSurface,
                 )
                 compositeOnBitmap(context, decoded, spec)
             }

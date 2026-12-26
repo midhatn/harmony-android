@@ -235,8 +235,33 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
             assertTrue("plateTop >= 0 for ${w}x$h", spec.plateTop >= 0f)
             assertTrue("plateBottom <= h for ${w}x$h", spec.plateBottom <= h.toFloat())
             assertTrue("textSizePx legible for ${w}x$h", spec.textSizePx in 20f..88f)
-            assertEquals(0xEB006C35.toInt(), spec.plateColorArgb)
+            val opaquePlate = (0xFF shl 24) or (spec.plateColorArgb and 0x00FFFFFF)
+            assertTrue(
+                "Road sign contrast must be WCAG >= 4.5:1",
+                ArabicTextOverlayCompositor.contrastRatio(spec.textColorArgb, opaquePlate) >= 4.5f,
+            )
         }
+        // Prompt-derived & image-sampled road-sign colors adapt dynamically (no single hardcoded country color!)
+        assertEquals(
+            0xEB0A4D8C.toInt(),
+            ArabicTextOverlayCompositor.computeLayoutSpec(512, 512, "طريق المطار", "Blue highway sign").plateColorArgb,
+        )
+        assertEquals(
+            0xEB006C35.toInt(),
+            ArabicTextOverlayCompositor.computeLayoutSpec(512, 512, "طريق المطار", "Green highway sign").plateColorArgb,
+        )
+        val sampledYellow = ArabicTextOverlayCompositor.computeLayoutSpec(
+            imageWidth = 512,
+            imageHeight = 512,
+            arabicText = "انتبه",
+            userPrompt = "Highway sign",
+            sampledSurfaceArgb = 0xFFFACC15.toInt(),
+        )
+        assertEquals(0xEBFACC15.toInt(), sampledYellow.plateColorArgb)
+        assertTrue(
+            "Light sampled sign surface must automatically choose dark text for WCAG >= 4.5:1",
+            ArabicTextOverlayCompositor.relativeLuminance(sampledYellow.textColorArgb) < 0.10f,
+        )
 
         // Verify IPTC XMP provenance preserved through PNG pipeline & source wiring uses HarfBuzz StaticLayout + Fasila Sans
         val png = createMinimalValidPng()
