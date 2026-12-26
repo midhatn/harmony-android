@@ -57,6 +57,7 @@ data class EngineTelemetry(
     val ownerEpoch: Long = 0L,
     val leaseActive: Boolean = false,
     val releaseProof: ReleaseProof? = null,
+    val flashAdapterKv: FlashAdapterKvTelemetry = FlashAdapterKvTelemetry(),
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
@@ -190,6 +191,7 @@ data class EngineTelemetry(
                             dmaBufSlabsFreed = rp.optBoolean("dmabuf_slabs_freed", false),
                         )
                     },
+                    flashAdapterKv = FlashAdapterKvTelemetry.fromJsonObject(obj),
                 )
             } catch (_: Throwable) {
                 EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")

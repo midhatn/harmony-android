@@ -1457,6 +1457,11 @@ class HarmonyEngineService : Service() {
         val quranDbPath: String = "",
         val engramWarmseedPath: String = "",
         val frspecVocabPath: String = "",
+        val moeCacheMode: MoeCacheMode = HarmonyPreferences.DEFAULT_MOE_CACHE_MODE,
+        val aceColdMissSkipEnabled: Boolean = HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
+        val aceGspPath: String = "",
+        val aceGspExpectedSha256: String = AceGspVerifier.EXPECTED_SHA256,
+        val voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -1494,6 +1499,10 @@ class HarmonyEngineService : Service() {
                     ?: ""
                 val defaultFrspecVocabPath = File(baseDir, ModelCatalog.V8_FRSPEC_VOCAB_FILENAME)
                     .takeIf { it.isFile && it.length() > 0L }
+                    ?.absolutePath
+                    ?: ""
+                val defaultAceGspPath = File(baseDir, AceGspVerifier.FILENAME)
+                    .takeIf { it.isFile && it.length() == AceGspVerifier.EXPECTED_FILE_BYTES }
                     ?.absolutePath
                     ?: ""
 
@@ -1580,6 +1589,22 @@ class HarmonyEngineService : Service() {
                     } else {
                         defaultFrspecVocabPath
                     },
+                    moeCacheMode = MoeCacheMode.fromWire(
+                        intent?.getStringExtra(EXTRA_MOE_CACHE_MODE),
+                    ),
+                    aceColdMissSkipEnabled = intent?.getBooleanExtra(
+                        EXTRA_ACE_COLD_MISS_SKIP,
+                        HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
+                    ) ?: HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
+                    aceGspPath = if (intent != null && intent.hasExtra(EXTRA_ACE_GSP_PATH)) {
+                        intent.getStringExtra(EXTRA_ACE_GSP_PATH).orEmpty().trim()
+                    } else {
+                        defaultAceGspPath
+                    },
+                    voiceHexagonNpuOffloadEnabled = intent?.getBooleanExtra(
+                        EXTRA_VOICE_NPU_OFFLOAD,
+                        HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
+                    ) ?: HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
                 )
             }
         }
@@ -1720,6 +1745,10 @@ class HarmonyEngineService : Service() {
         const val EXTRA_V8_QURAN_DB_PATH = "extra_v8_quran_db_path"
         const val EXTRA_V8_ENGRAM_WARMSEED_PATH = "extra_v8_engram_warmseed_path"
         const val EXTRA_V8_FRSPEC_VOCAB_PATH = "extra_v8_frspec_vocab_path"
+        const val EXTRA_MOE_CACHE_MODE = "extra_v41_moe_cache_mode"
+        const val EXTRA_ACE_COLD_MISS_SKIP = "extra_v41_ace_cold_miss_skip"
+        const val EXTRA_ACE_GSP_PATH = "extra_v41_ace_gsp_path"
+        const val EXTRA_VOICE_NPU_OFFLOAD = "extra_v41_voice_npu_offload"
         const val EXTRA_STATE_JSON = "extra_state_json"
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
@@ -1741,6 +1770,12 @@ class HarmonyEngineService : Service() {
         const val ENV_QURAN_DB = "HARMONY_QURAN_DB"
         const val ENV_ENGRAM_WARMSEED = "HARMONY_ENGRAM_WARMSEED"
         const val ENV_FRSPEC_VOCAB = "HARMONY_FRSPEC_VOCAB"
+        const val ENV_CECAR_MODE = "Q4_CECAR_MODE"
+        const val ENV_CECAR_BETA = "Q4_CECAR_BETA"
+        const val ENV_CECAR_KAPPA = "Q4_CECAR_KAPPA"
+        const val ENV_ACE_GSP_PATH = "Q4_ACE_GSP_PATH"
+        const val ENV_ACE_GSP_SHA256 = "Q4_ACE_GSP_SHA256"
+        const val ENV_VOICE_NPU_OFFLOAD = "HARMONY_VOICE_NPU_OFFLOAD"
 
         /**
          * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
@@ -1797,6 +1832,28 @@ class HarmonyEngineService : Service() {
             val validFrspecVocabPath = cfg.frspecVocabPath.trim().takeIf {
                 it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
             }
+            // v4.1 ACE Cold-Miss Skip (Watch-Your-Norms Eq. 4): fail-closed — ONLY export
+            // Q4_ACE_GSP_PATH & Q4_ACE_GSP_SHA256 when toggle is ON AND q4ac_v7_gsp.bin is verified!
+            val expectedAceSha = cfg.aceGspExpectedSha256.trim().lowercase(java.util.Locale.ROOT)
+            val verifiedAcePath = if (cfg.aceColdMissSkipEnabled && cfg.aceGspPath.isNotBlank()) {
+                val cleanAcePath = cfg.aceGspPath.trim()
+                if (AceGspVerifier.isVerifiedFile(File(cleanAcePath), expectedAceSha.ifEmpty { null })) {
+                    cleanAcePath
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            val verifiedAceShaVal = if (verifiedAcePath != null && expectedAceSha.isNotEmpty()) {
+                expectedAceSha
+            } else {
+                null
+            }
+            val voiceNpuEnvVal = VoiceNpuStatusResolver.resolveEnvValue(
+                offloadEnabled = cfg.voiceHexagonNpuOffloadEnabled,
+                forceCpuFallback = cfg.forceCpuFallback,
+            )
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
@@ -1817,6 +1874,12 @@ class HarmonyEngineService : Service() {
                 ENV_QURAN_DB to validQuranDbPath,
                 ENV_ENGRAM_WARMSEED to validWarmseedPath,
                 ENV_FRSPEC_VOCAB to validFrspecVocabPath,
+                ENV_CECAR_MODE to cfg.moeCacheMode.envMode,
+                ENV_CECAR_BETA to cfg.moeCacheMode.envBeta,
+                ENV_CECAR_KAPPA to cfg.moeCacheMode.envKappa,
+                ENV_ACE_GSP_PATH to verifiedAcePath,
+                ENV_ACE_GSP_SHA256 to verifiedAceShaVal,
+                ENV_VOICE_NPU_OFFLOAD to voiceNpuEnvVal,
             )
         }
 
@@ -1957,12 +2020,15 @@ class HarmonyEngineService : Service() {
                 val gpuPassB = plan[ENV_GPU_PASS_B]
                 android.util.Log.i(
                     "HarmonyEngineService",
-                    "v4.0 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
+                    "v4.1 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
                         "Q4_GPU_PASS_B=$gpuPassB, prefill=${plan[ENV_PREFILL_MODE] ?: "single"}, " +
                         "k_super=${plan[ENV_K_SUPER] ?: "off"}, " +
                         "v8_reflex=${plan[ENV_V8_REFLEX_FASTPATH]}, " +
                         "v8_auto_effort=${plan[ENV_V8_AUTO_EFFORT]}, " +
                         "v8_noise_gate=${plan[ENV_V8_NOISE_GATE]}, " +
+                        "cecar=${plan[ENV_CECAR_MODE] ?: "off"}, " +
+                        "ace_gsp=${if (plan[ENV_ACE_GSP_PATH] != null) File(plan[ENV_ACE_GSP_PATH]!!).name else "off"}, " +
+                        "voice_npu=${plan[ENV_VOICE_NPU_OFFLOAD] ?: "auto"}, " +
                         "notes_db=${if (plan[ENV_NOTES_DB] != null) "0600" else "off"}",
                 )
             }
@@ -2003,6 +2069,10 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_V8_QURAN_DB_PATH, cfg.quranDbPath)
                 putExtra(EXTRA_V8_ENGRAM_WARMSEED_PATH, cfg.engramWarmseedPath)
                 putExtra(EXTRA_V8_FRSPEC_VOCAB_PATH, cfg.frspecVocabPath)
+                putExtra(EXTRA_MOE_CACHE_MODE, cfg.moeCacheMode.wire)
+                putExtra(EXTRA_ACE_COLD_MISS_SKIP, cfg.aceColdMissSkipEnabled)
+                putExtra(EXTRA_ACE_GSP_PATH, cfg.aceGspPath)
+                putExtra(EXTRA_VOICE_NPU_OFFLOAD, cfg.voiceHexagonNpuOffloadEnabled)
             }
         }
 

@@ -153,6 +153,7 @@ object DiagnosticReportBuilder {
         swapTotalMb: Long = 0L,
         fastRpcStage: String = "not_run",
         capabilities: EngineCapabilities? = null,
+        contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
         extraLogLines: List<String> = emptyList(),
         maxBytes: Int = MAX_REPORT_BYTES,
     ): String {
@@ -183,6 +184,7 @@ object DiagnosticReportBuilder {
             if (telemetry.hasTreeStats) {
                 appendLine("Spine Tree: ${telemetry.formatTreeDiagnostics()}")
             }
+            appendLine("FlashAdapter-KV: ${telemetry.flashAdapterKv.formatRedactedReportLine(contextMaxTokens)}")
             appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
             if (extraLogLines.isNotEmpty()) {
                 appendLine("--- Recent Engine Events (Redacted) ---")

@@ -2,8 +2,13 @@
 package com.harmony.qwen4.data
 
 import android.os.PowerManager
+import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.DeviceRamTier
+import com.harmony.qwen4.engine.FlashAdapterKvTelemetry
+import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.SiliconSanityResult
+import com.harmony.qwen4.engine.VoiceNpuStatus
+import com.harmony.qwen4.engine.VoiceNpuStatusResolver
 import java.util.Locale
 
 /**
@@ -31,6 +36,14 @@ data class DiagnosticsSnapshot(
     val engineRunning: Boolean,
     val engineBackend: String,
     val siliconSanity: SiliconSanityResult? = null,
+    val moeCacheMode: MoeCacheMode = MoeCacheMode.LOSSLESS,
+    val aceColdMissSkipEnabled: Boolean = false,
+    val aceGspVerified: Boolean = false,
+    val aceGspReason: String = "missing",
+    val voiceNpuStatus: VoiceNpuStatus = VoiceNpuStatus.AUTO_CPU_FALLBACK,
+    val voiceAudioBackend: String = "",
+    val contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
+    val flashAdapterKv: FlashAdapterKvTelemetry = FlashAdapterKvTelemetry(),
     val extraNotes: List<String> = emptyList(),
 )
 
@@ -158,6 +171,29 @@ object DiagnosticsReportBuilder {
             appendLine("- **Thermal Status:** $thermalLabel")
             appendLine("- **Silicon Self-Check:** $sanityLabel")
             appendLine("- **Engine State:** running=${snapshot.engineRunning} | backend=$backend")
+            appendLine("- **8 GB MoE Cache Mode:** ${snapshot.moeCacheMode.diagnosticLabel}")
+            appendLine(
+                "- **ACE Cold-Miss Skip (Eq. 4):** ${
+                    AceGspVerifier.formatRedactedStatus(
+                        enabled = snapshot.aceColdMissSkipEnabled,
+                        verified = snapshot.aceGspVerified,
+                        reason = snapshot.aceGspReason,
+                    )
+                }",
+            )
+            appendLine(
+                "- **Voice NPU Offload (CDSP Hypervisor):** ${
+                    VoiceNpuStatusResolver.formatDiagnosticStatus(
+                        status = snapshot.voiceNpuStatus,
+                        audioBackend = snapshot.voiceAudioBackend,
+                    )
+                }",
+            )
+            appendLine(
+                "- **FlashAdapter-KV (Long-Context):** ${
+                    snapshot.flashAdapterKv.formatRedactedReportLine(snapshot.contextMaxTokens)
+                }",
+            )
             val notes = snapshot.extraNotes.map { it.trim() }.filter { it.isNotEmpty() }
             if (notes.isNotEmpty()) {
                 appendLine("- **Notes:**")

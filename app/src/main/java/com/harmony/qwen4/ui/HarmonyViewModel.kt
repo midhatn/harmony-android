@@ -160,6 +160,7 @@ import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DeviceRamTier
@@ -182,12 +183,15 @@ import com.harmony.qwen4.engine.ElasticTrimLevel
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.MemoryPressureController
+import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.engine.SiliconSanityCheck
 import com.harmony.qwen4.engine.SiliconSanityResult
 import com.harmony.qwen4.engine.SiliconSanityStore
 import com.harmony.qwen4.engine.ThermalTelemetryCache
+import com.harmony.qwen4.engine.VoiceNpuStatus
+import com.harmony.qwen4.engine.VoiceNpuStatusResolver
 import com.harmony.qwen4.engine.VoiceLeaseDecision
 import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.image.ArabicPromptTypographyParser
@@ -616,6 +620,15 @@ data class HarmonyUiState(
     val userNotesLoading: Boolean = false,
     val userNotesError: String = "",
     val showUserNotesSheet: Boolean = false,
+    // v4.1 Developer Options Controls & Diagnostics (strictly inside Developer Options)
+    val moeCacheMode: MoeCacheMode = HarmonyPreferences.DEFAULT_MOE_CACHE_MODE,
+    val aceColdMissSkipEnabled: Boolean = HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
+    val aceGspVerified: Boolean = false,
+    val aceGspStatusReason: String = "missing",
+    val voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
+    val audioNpuHmxSupported: Boolean = false,
+    val audioBackendName: String = "",
+    val voiceNpuStatus: VoiceNpuStatus = VoiceNpuStatus.AUTO_CPU_FALLBACK,
 ) {
     /**
      * Records user typing from `TextFieldState` without bumping [composerExternalVersion], so
@@ -1023,6 +1036,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 v8AutoEffortEnabled = prefs.v8AutoEffortEnabled,
                 v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
                 v8NotesDbEnabled = prefs.v8NotesDbEnabled,
+                moeCacheMode = prefs.moeCacheMode,
+                aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
+                voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
             )
         },
     )
@@ -1551,14 +1567,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     val json = intent.getStringExtra(HarmonyEngineService.EXTRA_PROBE_JSON) ?: return
                     val probeRes = FastRpcProbeResult.fromJson(json)
                     _ui.update { cur ->
-                        cur.copy(
-                            fastRpcProbe = probeRes,
-                            isProbingNpu = false,
-                            memTotalMb = if (probeRes.memTotalMb > 0L) probeRes.memTotalMb else cur.memTotalMb,
-                            memAvailMb = if (probeRes.memAvailMb > 0L) probeRes.memAvailMb else cur.memAvailMb,
-                            swapTotalMb = if (probeRes.swapTotalMb > 0L) probeRes.swapTotalMb else cur.swapTotalMb,
+                        withDerivedEngineState(
+                            cur.copy(
+                                fastRpcProbe = probeRes,
+                                isProbingNpu = false,
+                                memTotalMb = if (probeRes.memTotalMb > 0L) probeRes.memTotalMb else cur.memTotalMb,
+                                memAvailMb = if (probeRes.memAvailMb > 0L) probeRes.memAvailMb else cur.memAvailMb,
+                                swapTotalMb = if (probeRes.swapTotalMb > 0L) probeRes.swapTotalMb else cur.swapTotalMb,
+                            ),
                         )
                     }
+                    refreshAudioPacksStatus()
                 }
                 HarmonyEngineService.ACTION_IMAGE_GEN_PROGRESS_BROADCAST -> {
                     handleImageProgressBroadcast(intent)
@@ -1769,6 +1788,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             localLscSearch.loadOrRecover()
         }
+        offlineAudioOrchestrator.setVoiceHexagonNpuOffloadEnabled(
+            enabled = prefs.voiceHexagonNpuOffloadEnabled,
+            forceCpuFallback = prefs.cachedCpuFallback,
+        )
         refreshAudioPacksStatus()
     }
 
@@ -1901,10 +1924,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (decision.detectedCrash) {
                 if (decision.recommendCpuFallback) {
                     prefs.cachedCpuFallback = true
+                    offlineAudioOrchestrator.setVoiceHexagonNpuOffloadEnabled(
+                        enabled = prefs.voiceHexagonNpuOffloadEnabled,
+                        forceCpuFallback = true,
+                    )
                 } else if (decision.newRamBudgetMb != prefs.ramBudgetMb) {
                     prefs.ramBudgetMb = decision.newRamBudgetMb
                 }
-                _ui.update { it.copy(selfHealBanner = decision.userBanner) }
+                _ui.update { cur -> withDerivedEngineState(cur.copy(selfHealBanner = decision.userBanner)) }
             }
         }
     }
@@ -3060,6 +3087,92 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(v8NotesDbEnabled = enabled) }
     }
 
+    fun setMoeCacheMode(mode: MoeCacheMode) {
+        prefs.moeCacheMode = mode
+        _ui.update { it.copy(moeCacheMode = mode) }
+    }
+
+    fun setAceColdMissSkipEnabled(enabled: Boolean) {
+        prefs.aceColdMissSkipEnabled = enabled
+        _ui.update { it.copy(aceColdMissSkipEnabled = enabled) }
+        refreshAceGspVerificationStatus()
+    }
+
+    fun refreshAceGspVerificationStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                repo.verifyAceGspArtifact(prefs.customExternalModelDir)
+            }.getOrElse {
+                AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
+            }
+            _ui.update {
+                it.copy(
+                    aceGspVerified = res.verified,
+                    aceGspStatusReason = res.reason,
+                )
+            }
+        }
+    }
+
+    fun importAceGspFromUri(uri: Uri, onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val isArabic = resolveIsArabic(_ui.value.appLanguage)
+            val result = runCatching {
+                val maxRead = AceGspVerifier.EXPECTED_FILE_BYTES.toInt() + 1
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxRead) {
+                            return@use ByteArray(maxRead) // bounded fail-closed on oversized file
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: return@runCatching AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
+                repo.importVerifiedAceGspBytes(bytes)
+            }.getOrElse {
+                AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
+            }
+            _ui.update {
+                it.copy(
+                    aceGspVerified = result.verified,
+                    aceGspStatusReason = result.reason,
+                )
+            }
+            val msg = if (result.verified) {
+                if (isArabic) {
+                    "تم التحقق من q4ac_v7_gsp.bin واستيراده بنجاح (SHA-256 + CRC32)"
+                } else {
+                    "Verified & imported q4ac_v7_gsp.bin (SHA-256 + CRC32 OK)"
+                }
+            } else {
+                if (isArabic) {
+                    "فشل التحقق من q4ac_v7_gsp.bin (${result.reason}) — تم الرفض بأمان"
+                } else {
+                    "Rejected q4ac_v7_gsp.bin (${result.reason}) — fail-closed"
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onComplete(result.verified, msg)
+            }
+        }
+    }
+
+    fun setVoiceHexagonNpuOffloadEnabled(enabled: Boolean) {
+        prefs.voiceHexagonNpuOffloadEnabled = enabled
+        offlineAudioOrchestrator.setVoiceHexagonNpuOffloadEnabled(
+            enabled = enabled,
+            forceCpuFallback = prefs.cachedCpuFallback,
+        )
+        _ui.update { cur -> withDerivedEngineState(cur.copy(voiceHexagonNpuOffloadEnabled = enabled)) }
+        refreshAudioPacksStatus()
+    }
+
     fun openUserNotesSheet() {
         _ui.update { it.copy(showUserNotesSheet = true, userNotesError = "") }
         refreshUserNotes()
@@ -3442,12 +3555,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val status = offlineAudioOrchestrator.inspectPacks()
             val nativeReady = offlineAudioOrchestrator.isNativeEngineAvailable
-            _ui.update {
-                it.copy(
-                    audioAsrPackInstalled = status.asrValid,
-                    audioTtsPackInstalled = status.ttsValid,
-                    audioSmartTurnInstalled = status.smartTurnValid,
-                    audioNativeEngineLoaded = nativeReady,
+            val audioCaps = runCatching { offlineAudioOrchestrator.queryCapabilities() }.getOrNull()
+            _ui.update { cur ->
+                withDerivedEngineState(
+                    cur.copy(
+                        audioAsrPackInstalled = status.asrValid,
+                        audioTtsPackInstalled = status.ttsValid,
+                        audioSmartTurnInstalled = status.smartTurnValid,
+                        audioNativeEngineLoaded = nativeReady,
+                        audioNpuHmxSupported = audioCaps?.npuAudioHmxSupported == true,
+                        audioBackendName = audioCaps?.backend.orEmpty(),
+                    ),
                 )
             }
         }
@@ -8525,6 +8643,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val (reflexInstalled, reflexReady, reflexName) = syncReflexEngineWithLocalFiles(files)
             val audioStatus = runCatching { offlineAudioOrchestrator.inspectPacks() }.getOrNull()
             val audioNativeReady = offlineAudioOrchestrator.isNativeEngineAvailable
+            val audioCaps = runCatching { offlineAudioOrchestrator.queryCapabilities() }.getOrNull()
+            val aceRes = runCatching { repo.verifyAceGspArtifact(prefs.customExternalModelDir) }.getOrNull()
             _ui.update { cur ->
                 withDerivedEngineState(
                     cur.copy(
@@ -8549,6 +8669,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         audioTtsPackInstalled = audioStatus?.ttsValid ?: cur.audioTtsPackInstalled,
                         audioSmartTurnInstalled = audioStatus?.smartTurnValid ?: cur.audioSmartTurnInstalled,
                         audioNativeEngineLoaded = audioNativeReady,
+                        audioNpuHmxSupported = audioCaps?.npuAudioHmxSupported ?: cur.audioNpuHmxSupported,
+                        audioBackendName = audioCaps?.backend ?: cur.audioBackendName,
+                        aceGspVerified = aceRes?.verified ?: cur.aceGspVerified,
+                        aceGspStatusReason = aceRes?.reason ?: cur.aceGspStatusReason,
                     ),
                 )
             }
@@ -8661,9 +8785,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             memTotalMb = state.memTotalMb,
             activeCustomProfileName = activeCustom?.displayName.orEmpty(),
         )
+        val voiceNpuStatus = VoiceNpuStatusResolver.resolve(
+            offloadEnabled = state.voiceHexagonNpuOffloadEnabled,
+            audioNativeLoaded = state.audioNativeEngineLoaded,
+            audioNpuHmxSupported = state.audioNpuHmxSupported,
+            hasCdsprpc = state.deviceProbe.hasCdsprpc || state.fastRpcProbe?.ok == true,
+            forceCpuFallback = prefs.cachedCpuFallback,
+        )
         return state.copy(
             v4Migration = migration,
             engineCapabilities = caps,
+            voiceNpuStatus = voiceNpuStatus,
         )
     }
 
@@ -10834,6 +10966,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 engineRunning = s.telemetry.running,
                 engineBackend = s.telemetry.backend,
                 siliconSanity = s.siliconSanityResult,
+                moeCacheMode = s.moeCacheMode,
+                aceColdMissSkipEnabled = s.aceColdMissSkipEnabled,
+                aceGspVerified = s.aceGspVerified,
+                aceGspReason = s.aceGspStatusReason,
+                voiceNpuStatus = s.voiceNpuStatus,
+                voiceAudioBackend = s.audioBackendName,
+                contextMaxTokens = s.contextMaxTokens,
+                flashAdapterKv = s.telemetry.flashAdapterKv,
                 extraNotes = listOf(
                     "PageSize=${s.deviceProbe.pageSize} B, FastRPC=${s.deviceProbe.hasCdsprpc}, i8mm=${s.deviceProbe.hasI8mm}",
                 ),
@@ -11930,6 +12070,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             swapTotalMb: Long = 0L,
             fastRpcStage: String = "not_run",
             capabilities: EngineCapabilities? = null,
+            contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
         ): String {
             return buildString {
                 appendLine("=== Harmony: Chat with Qwen4 — Diagnostics (PII-Free) ===")
@@ -11950,6 +12091,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (telemetry.hasTreeStats) {
                     appendLine("Spine Tree: ${telemetry.formatTreeDiagnostics()}")
                 }
+                appendLine("FlashAdapter-KV: ${telemetry.flashAdapterKv.formatRedactedReportLine(contextMaxTokens)}")
                 appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
                 appendLine("App Repo: ${ModelCatalog.ANDROID_REPO_URL}")
                 appendLine("Source: ${ModelCatalog.GITHUB_REPO_URL}")

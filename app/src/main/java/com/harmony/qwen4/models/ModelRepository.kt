@@ -16,6 +16,7 @@ import androidx.work.WorkManager
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.ocr.WaraqaAssetExtractor
 import kotlinx.coroutines.Dispatchers
@@ -883,6 +884,11 @@ class ModelRepository(private val context: Context) {
         } else {
             ""
         }
+        val verifiedAceGspPath = if (prefs.aceColdMissSkipEnabled) {
+            verifyAceGspArtifact(prefs.customExternalModelDir).takeIf { it.verified }?.filePath.orEmpty()
+        } else {
+            ""
+        }
         val localApiCfg = com.harmony.qwen4.data.LocalApiServerConfig(
             enabled = prefs.localApiServerEnabled,
             lanAccessEnabled = prefs.localApiLanAccess,
@@ -926,6 +932,10 @@ class ModelRepository(private val context: Context) {
                 v8AutoEffortEnabled = effV8AutoEffort,
                 v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
                 notesDbPath = effNotesDbPath,
+                moeCacheMode = prefs.moeCacheMode,
+                aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
+                aceGspPath = verifiedAceGspPath,
+                voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
             )
         }
         val paired = resolvePairedLocalArtifacts(
@@ -976,7 +986,54 @@ class ModelRepository(private val context: Context) {
             quranDbPath = activeQuranDbPath,
             engramWarmseedPath = activeWarmseedPath,
             frspecVocabPath = activeFrspecVocabPath,
+            moeCacheMode = prefs.moeCacheMode,
+            aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
+            aceGspPath = verifiedAceGspPath,
+            voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
         )
+    }
+
+    /**
+     * Fail-closed lookup & SHA-256 + CRC32 verification of the 20,736-byte `q4ac_v7_gsp.bin`
+     * ACE Cold-Miss Skip GSP table inside app-private `models/` (and optional external folder).
+     */
+    fun verifyAceGspArtifact(customExternalDir: String = ""): AceGspVerifier.VerificationResult {
+        val dirs = mutableListOf(modelsDir)
+        val cleanExt = customExternalDir.trim()
+        if (cleanExt.isNotEmpty()) {
+            dirs += File(cleanExt)
+        }
+        return AceGspVerifier.locateVerifiedInDirs(dirs)
+    }
+
+    /**
+     * Imports a user-selected `q4ac_v7_gsp.bin` into app-private `models/` strictly after full
+     * `Q4AC` v1 header, CRC32, exact 20,736 B size, and SHA-256 verification.
+     */
+    fun importVerifiedAceGspBytes(bytes: ByteArray): AceGspVerifier.VerificationResult {
+        val dest = File(modelsDir, AceGspVerifier.FILENAME)
+        val check = AceGspVerifier.verifyBytes(bytes, filePath = dest.absolutePath)
+        if (!check.verified) return check
+        val tmp = File(modelsDir, "${AceGspVerifier.FILENAME}.import.tmp")
+        return runCatching {
+            modelsDir.mkdirs()
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(dest)) {
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+            }
+            AceGspVerifier.verifyFile(dest)
+        }.getOrElse {
+            runCatching { tmp.delete() }
+            AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
+        }
     }
 
     data class PairedLocalArtifacts(

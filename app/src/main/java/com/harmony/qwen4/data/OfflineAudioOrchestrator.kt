@@ -10,16 +10,20 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.Os
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DeviceRamTier
+import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.engine.VoiceNpuStatusResolver
 import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.models.InstalledAudioPacksStatus
+import com.harmony.qwen4.service.AudioEngineCapabilities
 import com.harmony.qwen4.service.AudioTranscriptionResult
 import com.harmony.qwen4.service.AudioTranscriptionSegment
 import com.harmony.qwen4.service.HarmonyAudioBackend
@@ -338,11 +342,74 @@ class OfflineAudioOrchestrator(
     @Volatile
     private var supertonic3Steps: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS
 
+    @Volatile
+    private var voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD
+
     fun setSupertonic3Steps(steps: Int) {
         supertonic3Steps = HarmonyAudioNative.clampSupertonic3Steps(steps)
     }
 
     fun currentSupertonic3Steps(): Int = supertonic3Steps
+
+    /**
+     * Updates the v4.1 Voice Hexagon NPU Offload (CDSP Hypervisor) preference (`auto` vs `0`)
+     * without touching any frozen JNI export signature. Safe on pure-JVM host tests.
+     */
+    fun setVoiceHexagonNpuOffloadEnabled(enabled: Boolean, forceCpuFallback: Boolean = false) {
+        voiceHexagonNpuOffloadEnabled = enabled
+        val envVal = VoiceNpuStatusResolver.resolveEnvValue(
+            offloadEnabled = enabled,
+            forceCpuFallback = forceCpuFallback,
+        )
+        runCatching {
+            Os.setenv(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, envVal, true)
+        }
+    }
+
+    fun isVoiceHexagonNpuOffloadEnabled(): Boolean = voiceHexagonNpuOffloadEnabled
+
+    /**
+     * Non-opening live capabilities query against `libharmony_audio_engine.so` (`nativeGetCapabilities`):
+     * safely borrows an active ref-counted handle if open, or queries `handle=0L` without loading
+     * `.q4aud` weights, surfacing live `"npu_audio_hmx"` status for Developer Options.
+     */
+    fun queryCapabilities(): AudioEngineCapabilities {
+        if (!backend.isAvailable) {
+            return AudioEngineCapabilities(nativeLoaded = false, backend = "unavailable")
+        }
+        var borrowed: HandleEntry? = null
+        lock.lock()
+        try {
+            val cur = activeEntry
+            if (cur != null && !cur.closeRequested && !cur.closed) {
+                cur.refCount++
+                borrowed = cur
+            }
+        } finally {
+            lock.unlock()
+        }
+        val raw = try {
+            runCatching { backend.getCapabilities(borrowed?.handle ?: 0L) }.getOrDefault("")
+        } finally {
+            if (borrowed != null) {
+                var toClose: HandleEntry? = null
+                lock.lock()
+                try {
+                    borrowed.refCount = (borrowed.refCount - 1).coerceAtLeast(0)
+                    if (borrowed.closeRequested && borrowed.refCount == 0 && !borrowed.closed) {
+                        borrowed.closed = true
+                        retiringEntries.remove(borrowed)
+                        retiredCondition.signalAll()
+                        toClose = borrowed
+                    }
+                } finally {
+                    lock.unlock()
+                }
+                toClose?.let { runCatching { backend.close(it.handle) } }
+            }
+        }
+        return HarmonyAudioNative.parseCapabilitiesJson(raw, nativeLoadedFallback = true)
+    }
 
     /**
      * Ref-counted borrow lease for V8 `Smart Turn v3` (`Q4ST`): guarantees `nativeSmartTurnUnload`

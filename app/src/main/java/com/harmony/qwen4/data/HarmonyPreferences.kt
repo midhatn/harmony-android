@@ -4,6 +4,7 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.harmony.qwen4.agent.AgentRecoverySettings
+import com.harmony.qwen4.engine.MoeCacheMode
 
 enum class ThemeMode {
     SYSTEM,
@@ -292,6 +293,19 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_V8_NOTES_DB, DEFAULT_V8_NOTES_DB)
         set(value) = prefs.edit().putBoolean(KEY_V8_NOTES_DB, value).apply()
 
+    // Harmony v4.1 Developer & Engine Tools controls (strictly inside Developer Options)
+    var moeCacheMode: MoeCacheMode
+        get() = parseMoeCacheMode(prefs.getString(KEY_MOE_CACHE_MODE, DEFAULT_MOE_CACHE_MODE.wire))
+        set(value) = prefs.edit().putString(KEY_MOE_CACHE_MODE, value.wire).apply()
+
+    var aceColdMissSkipEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ACE_COLD_MISS_SKIP, DEFAULT_ACE_COLD_MISS_SKIP)
+        set(value) = prefs.edit().putBoolean(KEY_ACE_COLD_MISS_SKIP, value).apply()
+
+    var voiceHexagonNpuOffloadEnabled: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_HEXAGON_NPU_OFFLOAD, DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
+        set(value) = prefs.edit().putBoolean(KEY_VOICE_HEXAGON_NPU_OFFLOAD, value).apply()
+
     var fullDuplexMicConsentAccepted: Boolean
         get() = prefs.getBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
         set(value) = prefs.edit().putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, value).apply()
@@ -543,6 +557,11 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_V8_AUTO_EFFORT = true
         const val DEFAULT_V8_NOISE_GATE = true
         const val DEFAULT_V8_NOTES_DB = true
+        val DEFAULT_MOE_CACHE_MODE: MoeCacheMode = MoeCacheMode.LOSSLESS
+        const val DEFAULT_ACE_COLD_MISS_SKIP = false
+        const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD = true
+
+        fun parseMoeCacheMode(raw: String?): MoeCacheMode = MoeCacheMode.fromWire(raw)
 
         fun clampSupertonic3Steps(steps: Int): Int =
             if (steps >= HQ_SUPERTONIC3_STEPS) HQ_SUPERTONIC3_STEPS else DEFAULT_SUPERTONIC3_STEPS
@@ -698,6 +717,9 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_V8_AUTO_EFFORT = "v8_auto_effort_enabled"
         private const val KEY_V8_NOISE_GATE = "v8_noise_gate_enabled"
         private const val KEY_V8_NOTES_DB = "v8_notes_db_enabled"
+        private const val KEY_MOE_CACHE_MODE = "v41_moe_cache_mode"
+        private const val KEY_ACE_COLD_MISS_SKIP = "v41_ace_cold_miss_skip_enabled"
+        private const val KEY_VOICE_HEXAGON_NPU_OFFLOAD = "v41_voice_hexagon_npu_offload"
         private const val KEY_FULL_DUPLEX_MIC_CONSENT = "full_duplex_mic_consent_accepted"
         private const val KEY_AUDIO_NOTE_VERBATIM_MODE = "audio_note_verbatim_mode"
         private const val KEY_NEURAL_VOICE_PRESET = "neural_voice_preset"
