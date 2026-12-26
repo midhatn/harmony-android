@@ -75,9 +75,10 @@ data class StorageSummary(
 
 /**
  * Manages Harmony model files inside native F2FS (`context.noBackupFilesDir/models/`),
- * fetches remote `manifest.json` strictly from `MidhatN/Qwen4-35B-A3B-HexagonV81`,
- * routes API 34+ downloads primarily through `ModelTransferJobService` (UIDT) with
- * API 31–33 `WorkManager` `setForeground()` fallback, and manages SAF import & orphan cleanup.
+ * fetches remote `manifest.json` (falling back to `manifests/SHA256SUMS.json`) strictly from
+ * `MidhatN/Harmony-v4`, routes API 34+ downloads primarily through `ModelTransferJobService`
+ * (UIDT) with API 31–33 `WorkManager` `setForeground()` fallback, and manages SAF import &
+ * orphan cleanup.
  */
 class ModelRepository(private val context: Context) {
 
@@ -129,22 +130,27 @@ class ModelRepository(private val context: Context) {
 
     suspend fun fetchRemoteCatalog(): Pair<List<ModelArtifact>, String?> = withContext(Dispatchers.IO) {
         try {
-            val req = Request.Builder()
-                .url(ModelCatalog.MANIFEST_URL)
-                .header("User-Agent", "HarmonyQwen4-Android/1.0")
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext ModelCatalog.defaultArtifacts to
-                        "Manifest HTTP ${resp.code}; using built-in MidhatN catalog."
+            val urls = listOf(ModelCatalog.MANIFEST_URL, ModelCatalog.SHA256SUMS_URL)
+            var lastCode = 0
+            for (manifestUrl in urls) {
+                val req = Request.Builder()
+                    .url(manifestUrl)
+                    .header("User-Agent", "HarmonyQwen4-Android/4.0")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string().orEmpty()
+                        if (body.isNotBlank()) {
+                            return@withContext ModelCatalog.parseManifestJson(body) to null
+                        }
+                    } else {
+                        lastCode = resp.code
+                    }
                 }
-                val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    return@withContext ModelCatalog.defaultArtifacts to "Empty manifest; using built-in catalog."
-                }
-                ModelCatalog.parseManifestJson(body) to null
             }
+            val detail = if (lastCode > 0) "Manifest HTTP $lastCode" else "Empty manifest"
+            ModelCatalog.defaultArtifacts to "$detail; using built-in MidhatN/Harmony-v4 catalog."
         } catch (t: Throwable) {
             ModelCatalog.defaultArtifacts to "Offline or unreachable (${t.message ?: "network"}); using built-in catalog."
         }
@@ -386,16 +392,20 @@ class ModelRepository(private val context: Context) {
 
     /**
      * Safely removes the optional 1-click Voice Pack (`noBackupFilesDir/models/audio/`:
-     * Cohere Transcribe 2.0 Nano ASR + Audar-TTS-V1-Flash + NeuCodec Q8 TTS and any
-     * companion/partial temp files) cleanly in one atomic operation.
+     * Cohere Transcribe 2.0 2B ASR + Supertonic-3 Q8 TTS + Smart Turn v3.2 + any legacy
+     * installed voice files and companion/partial temp files) cleanly in one atomic operation.
      */
     fun deleteVoicePackFiles(): Pair<Int, Long> {
         val audioDir = AudioModelCatalog.audioModelsDir(context)
         if (!audioDir.isDirectory) return 0 to 0L
         var removed = 0
         var freed = 0L
-        val officialNames = AudioModelCatalog.OFFICIAL_PACKS.map { it.filename }
-        for (fname in officialNames) {
+        val targetNames = (
+            AudioModelCatalog.VOICE_PACK_ARTIFACTS.map { it.filename } +
+                AudioModelCatalog.ALL_KNOWN_PACKS.map { it.filename } +
+                listOf(AudioModelCatalog.LEGACY_SMART_TURN_V3_FILENAME)
+            ).distinct()
+        for (fname in targetNames) {
             val f = File(audioDir, fname)
             if (f.isFile) {
                 val sz = f.length()
@@ -404,7 +414,7 @@ class ModelRepository(private val context: Context) {
                     freed += sz
                 }
             }
-            for (suffix in listOf(".json", ".part", ".part.meta")) {
+            for (suffix in listOf(".json", ".manifest.json", ".part", ".part.meta")) {
                 val pf = File(audioDir, "$fname$suffix")
                 if (pf.isFile) {
                     freed += pf.length()
@@ -929,9 +939,12 @@ class ModelRepository(private val context: Context) {
             ""
         }
         val activeLmHeadW2Path = paired.lmHeadW2Overlay?.file?.takeIf { isOverlayReady(it) }?.absolutePath ?: ""
+        val activeQuranDbPath = paired.quranDb?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
+        val activeWarmseedPath = paired.warmseed?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
+        val activeFrspecVocabPath = paired.frspecVocab?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
 
         return HarmonyEngineService.StartConfig(
-            modelPath = paired.trunk?.file?.absolutePath ?: File(modelsDir, ModelCatalog.V6B_TRUNK_FILENAME).absolutePath,
+            modelPath = paired.trunk?.file?.absolutePath ?: File(modelsDir, ModelCatalog.V8_TRUNK_FILENAME).absolutePath,
             engramPath = paired.engram?.file?.absolutePath ?: "",
             tokenizerPath = paired.tokenizer?.file?.absolutePath ?: File(modelsDir, "tokenizer.q4t").absolutePath,
             dflash2Path = paired.dflash2?.file?.absolutePath ?: "",
@@ -960,6 +973,9 @@ class ModelRepository(private val context: Context) {
             v8AutoEffortEnabled = effV8AutoEffort,
             v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
             notesDbPath = effNotesDbPath,
+            quranDbPath = activeQuranDbPath,
+            engramWarmseedPath = activeWarmseedPath,
+            frspecVocabPath = activeFrspecVocabPath,
         )
     }
 
@@ -972,6 +988,9 @@ class ModelRepository(private val context: Context) {
         val vision: LocalModelFile?,
         val overlay: LocalModelFile?,
         val lmHeadW2Overlay: LocalModelFile? = null,
+        val quranDb: LocalModelFile? = null,
+        val warmseed: LocalModelFile? = null,
+        val frspecVocab: LocalModelFile? = null,
     )
 
     companion object {
@@ -1344,24 +1363,54 @@ class ModelRepository(private val context: Context) {
                 }
 
                 ModelRole.AUDIO_PACK -> {
-                    val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
-                    if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.AUDIO_PACK,
-                            magicTag = AudioModelCatalog.Q4AU_MAGIC,
-                            badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
-                        )
+                    if (lower.endsWith(".q4st")) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4ST) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.AUDIO_PACK,
+                                magicTag = AudioModelCatalog.Q4ST_MAGIC,
+                                badgeLabel = "Q4ST Smart Turn v3 Detector",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4ST Smart Turn container header in $safeName",
+                            )
+                        }
                     } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Invalid Q4AU audio container header in $safeName",
-                        )
+                        val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
+                        if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.AUDIO_PACK,
+                                magicTag = AudioModelCatalog.Q4AU_MAGIC,
+                                badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4AU audio container header in $safeName",
+                            )
+                        }
                     }
                 }
 
                 ModelRole.OCR_PACK -> {
-                    if (WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
+                    if (lower.endsWith(".q4vo") || lower.endsWith(".q4vlocr")) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VO) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.OCR_PACK,
+                                magicTag = "Q4VO",
+                                badgeLabel = "Q4VO Vision-Language OCR Pack",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4VO OCR container header in $safeName",
+                            )
+                        }
+                    } else if (WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = true,
                             detectedRole = ModelRole.OCR_PACK,
@@ -1372,6 +1421,38 @@ class ModelRepository(private val context: Context) {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = false,
                             errorMessage = "Invalid Q4OCR container header in $safeName",
+                        )
+                    }
+                }
+
+                ModelRole.QURAN_DB -> {
+                    if (magic == HarmonyBinaryValidator.MAGIC_HQUR) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.QURAN_DB,
+                            magicTag = "HQUR",
+                            badgeLabel = "HQUR Canonical Quran DB (.q4qr)",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid HQUR canonical Quran DB header in $safeName",
+                        )
+                    }
+                }
+
+                ModelRole.WARMSEED -> {
+                    if (magic == HarmonyBinaryValidator.MAGIC_Q4WS) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.WARMSEED,
+                            magicTag = "Q4WS",
+                            badgeLabel = "Q4WS Engram Warm-Seed",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Q4WS Engram PLE warm-seed header in $safeName",
                         )
                     }
                 }
@@ -1390,7 +1471,21 @@ class ModelRepository(private val context: Context) {
                 }
 
                 ModelRole.PROFILE -> {
-                    if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                    if (lower.endsWith(".q4vp")) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VP) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4VP",
+                                badgeLabel = "Q4VP FR-Spec Vocab Permutation (.q4vp)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4VP FR-Spec vocab permutation header in $safeName",
+                            )
+                        }
+                    } else if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
                         HarmonyBinaryValidator.validateBytes(headerBytes, safeName, ModelRole.TRUNK)
                     } else {
                         HarmonyBinaryValidator.ValidationResult(
@@ -1467,11 +1562,12 @@ class ModelRepository(private val context: Context) {
             val complete = files.filter { !it.isPartial }
             val trunks = complete.filter { it.role == ModelRole.TRUNK }
             val trunk = trunks.firstOrNull { it.file.name == selectedTrunkFilename }
+                ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V5A }
                 ?: trunks.firstOrNull()
-            val gen = trunk?.let { ModelCatalog.detectGeneration(it.file.name) } ?: ModelGeneration.V6B
+            val gen = trunk?.let { ModelCatalog.detectGeneration(it.file.name) } ?: ModelGeneration.V8
 
             val tok = complete.firstOrNull { it.role == ModelRole.TOKENIZER }
             val engrams = complete.filter { it.role == ModelRole.ENGRAM }
@@ -1483,7 +1579,11 @@ class ModelRepository(private val context: Context) {
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {
+                ModelGeneration.V8 -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
+                    ?: drafters.firstOrNull()
                 ModelGeneration.V7 -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
                     ?: drafters.firstOrNull { it.file.name.equals(ModelCatalog.V6B_DFLASH2_FILENAME, ignoreCase = true) }
                     ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
                     ?: drafters.firstOrNull()
@@ -1499,11 +1599,15 @@ class ModelRepository(private val context: Context) {
 
             val vision = complete.firstOrNull { it.role == ModelRole.VISION }
 
-            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B/V7
+            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B/V7/V8
             // and never conflate lm_head_2bit_fwht128_v6b.q4sc with Swift attention overlays!)
             val overlays = complete.filter { it.role == ModelRole.OVERLAY }
             val swiftOverlays = overlays.filter { !it.file.name.contains("lm_head", ignoreCase = true) }
             val overlay = when (gen) {
+                ModelGeneration.V8 -> swiftOverlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    og == ModelGeneration.V8 || og == ModelGeneration.SHARED
+                }
                 ModelGeneration.V7 -> swiftOverlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     og == ModelGeneration.V7 || og == ModelGeneration.SHARED
@@ -1523,6 +1627,11 @@ class ModelRepository(private val context: Context) {
                 ModelGeneration.SHARED -> swiftOverlays.firstOrNull()
             }
             val lmHeadW2Overlay = when (gen) {
+                ModelGeneration.V8 -> overlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    it.file.name.contains("lm_head", ignoreCase = true) &&
+                        (og == ModelGeneration.V8 || og == ModelGeneration.SHARED)
+                }
                 ModelGeneration.V7 -> overlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     it.file.name.contains("lm_head", ignoreCase = true) &&
@@ -1536,6 +1645,14 @@ class ModelRepository(private val context: Context) {
                 else -> null
             }
 
+            val quranDb = complete.firstOrNull {
+                it.role == ModelRole.QURAN_DB && it.file.name.endsWith(".q4qr", ignoreCase = true)
+            }
+            val warmseed = complete.firstOrNull { it.role == ModelRole.WARMSEED }
+            val frspecVocab = complete.firstOrNull {
+                it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4vp", ignoreCase = true)
+            }
+
             return PairedLocalArtifacts(
                 trunk = trunk,
                 trunkGeneration = gen,
@@ -1545,6 +1662,9 @@ class ModelRepository(private val context: Context) {
                 vision = vision,
                 overlay = overlay,
                 lmHeadW2Overlay = lmHeadW2Overlay,
+                quranDb = quranDb,
+                warmseed = warmseed,
+                frspecVocab = frspecVocab,
             )
         }
 

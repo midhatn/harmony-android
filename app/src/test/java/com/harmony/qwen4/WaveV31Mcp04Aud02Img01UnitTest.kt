@@ -743,26 +743,26 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals(16_000 * 2 * 2 + 16_000, seekOff)
         assertEquals(0, seekOff % 2)
 
-        // Optional Cohere Transcribe 2.0 (2B) 16 GB Pro Pack catalog entry (keeping Nano as default!)
-        val pro2b = AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK
-        assertEquals(AudioModelKind.COHERE_ASR2, pro2b.kind)
-        assertEquals("Apache-2.0", pro2b.licenseSpdx)
-        assertTrue(pro2b.commercialAllowed)
-        assertFalse(pro2b.recommended)
-        assertEquals(16_384, pro2b.minRamMib)
-        assertEquals(AudioModelCatalog.BYOM_COHERE_2B_FILENAME, pro2b.filename)
-        assertEquals(1_279_792_000L, pro2b.sizeBytes)
+        // Official v4.0.0 Cohere Transcribe 2.0 (2B) default Voice Pack ASR entry
+        val cohere2b = AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK
+        assertEquals(AudioModelKind.COHERE_ASR2, cohere2b.kind)
+        assertEquals("Apache-2.0", cohere2b.licenseSpdx)
+        assertTrue(cohere2b.commercialAllowed)
+        assertTrue(cohere2b.recommended)
+        assertEquals(AudioModelCatalog.V4_COHERE_2B_FILENAME, cohere2b.filename)
+        assertEquals(1_279_792_000L, cohere2b.sizeBytes)
         assertEquals(
-            "11f683dd2189843aeeb5f0c9e5782bc9e47e8a2143d1e4c503a085cbefd1f48f",
-            pro2b.expectedSha256,
+            "e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f",
+            cohere2b.expectedSha256,
         )
-        assertEquals(64, pro2b.expectedSha256.length)
-        assertEquals(pro2b, AudioModelCatalog.findById(pro2b.id))
-        assertEquals(AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK, AudioModelCatalog.DEFAULT_ASR_PACK)
+        assertEquals(64, cohere2b.expectedSha256.length)
+        assertEquals(cohere2b, AudioModelCatalog.findById(cohere2b.id))
+        assertEquals(AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK, AudioModelCatalog.DEFAULT_ASR_PACK)
+        assertEquals(AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK, AudioModelCatalog.DEFAULT_TTS_PACK)
         assertEquals(2, AudioModelCatalog.OFFICIAL_PACKS.size)
     }
 
-    // ---- 6. IMG-01: Ming-Image-0.2-Design-Layer Optional Multi-Layer RGBA Catalog Entry ----
+    // ---- 6. IMG-01: FLUX.2-klein-4B v4 Flagship & Legacy Ming-Image-0.2-Design-Layer Compat ----
 
     @Test
     fun img01MingImage02DesignLayerCatalogEntryPreservesShippingPacksAndDigests() {
@@ -772,66 +772,41 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertTrue(layerPack.commercialAllowed)
         assertFalse(layerPack.isDefault)
         assertFalse(layerPack.recommended)
+        assertFalse(layerPack.availableForDownload)
         assertTrue(layerPack.supportsMultiLayerRgba)
         assertTrue(layerPack.maxLayerCount >= 4)
         assertTrue(ImageModelCatalog.isEligibleForOfficialDownload(layerPack))
         assertEquals(layerPack, ImageModelCatalog.packById(layerPack.id))
         assertTrue(layerPack in ImageModelCatalog.optionalLayerPacks)
 
-        // Shipping packs & pinned SHA-256 digests remain 100% intact
-        assertEquals(ImageModelCatalog.MING_IMAGE_02_PACK, ImageModelCatalog.defaultOfficialPack())
-        assertEquals(listOf(ImageModelCatalog.MING_IMAGE_02_PACK), ImageModelCatalog.consumerCatalogPacks)
+        // Shipping v4 flagship pack & pinned SHA-256 digests remain 100% intact
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK, ImageModelCatalog.defaultOfficialPack())
+        assertEquals(listOf(ImageModelCatalog.FLUX2_KLEIN_4B_PACK), ImageModelCatalog.consumerCatalogPacks)
         assertEquals(3, ImageModelCatalog.officialPacks.size)
         assertEquals(
-            "c356d265103ac157c269a86f9e493619829c6ef28788b727575ac0cdf556715c",
-            ImageModelCatalog.MING_DIT_SHA256,
+            "3f51b93c6dd4b7804f012456bd10e28bbda1b95e9c98732728630a49d11742c4",
+            ImageModelCatalog.FLUX2_DIT_SHA256,
         )
         assertEquals(
-            "0234be2e9d8d2055d954592d9670b5b281556bfed56dd6c37e1ba10b763aefef",
-            ImageModelCatalog.FLUX2_DIT_SHA256,
+            "5f98124af22304e1943716d13e697b10d5c5cd870f85aa80c604d6cee80d9894",
+            ImageModelCatalog.FLUX2_TE_SHA256,
+        )
+        assertEquals(
+            "4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5",
+            ImageModelCatalog.FLUX2_VAE_SHA256,
         )
     }
 
-    // ---- 7. Wave v3.0.0 Pre-Final: V6-B DFlash2 QAT Drafters Pinning & Release Signing Hooks ----
+    // ---- 7. v4.0.0 Drafter Pairing & Release Signing Hooks ----
 
     @Test
     fun v6bUnifiedAndFitqT4Dflash2DraftersPinnedAndReleaseSigningEnvHooksPresent() {
-        val unified = ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_v6b_unified" }
-        assertNotNull("dflash2_v6b_unified must be pinned in ModelCatalog.defaultArtifacts", unified)
-        assertEquals("dflash2_harmony_v6b_ac_swift_w4q8.q4d", unified!!.filename)
-        assertEquals(ModelRole.DFLASH2, unified.role)
-        assertEquals(ModelGeneration.V6B, unified.generation)
-        assertEquals(275_714_048L, unified.sizeBytes)
-        assertEquals("27c91ced9f0ed4e65fb090326db56bbf95b9782b3cccbf1e9b57b864f8ee6f22", unified.sha256)
-        assertTrue("dflash2_v6b_unified must be recommended default", unified.recommended)
-
-        val fitqFast = ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_v6b_fitq_t4_hmx20" }
-        assertNotNull("dflash2_v6b_fitq_t4_hmx20 must be pinned in ModelCatalog.defaultArtifacts", fitqFast)
-        assertEquals("dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d", fitqFast!!.filename)
-        assertEquals(ModelRole.DFLASH2, fitqFast.role)
-        assertEquals(ModelGeneration.V6B, fitqFast.generation)
-        assertEquals(270_651_392L, fitqFast.sizeBytes)
-        assertEquals("727be93d81550aaf71cfe105a47d59406d9c56acc41b79c8ff3576a533fe3bd2", fitqFast.sha256)
-        assertFalse("dflash2_v6b_fitq_t4_hmx20 must be optional (non-recommended)", fitqFast.recommended)
-
-        // Legacy V5-A & V4 drafters retired from HF catalog (only V6-B drafters remain)
+        // Legacy V6-B / V5-A / V4 drafters retired from v4.0.0 MidhatN/Harmony-v4 default catalog
+        assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_v6b_unified" })
         assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_v5a_unified" })
         assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.id == "dflash2_drafter" })
 
-        // Default onboarding bundle & V6-B trunk pairing pick unified W4Q8 drafter even if FITQ-t4 appears first
-        val bundle = ModelCatalog.defaultBundleArtifacts()
-        assertTrue(bundle.any { it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
-        assertTrue(bundle.any { it.filename == ModelCatalog.V6B_DFLASH2_FILENAME })
-        assertFalse(bundle.any { it.filename == ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME })
-        assertEquals(
-            ModelCatalog.V6B_DFLASH2_FILENAME,
-            ModelCatalog.resolveDrafterForTrunk(
-                ModelCatalog.V6B_TRUNK_FILENAME,
-                listOf(fitqFast, unified),
-            )?.filename,
-        )
-
-        // Local paired resolution prefers W4Q8 unified over FITQ-t4 when both are staged on disk
+        // Local paired resolution still prefers W4Q8 unified over FITQ-t4 when both legacy V6-B drafters are staged on disk
         val dir = File("build")
         val paired = ModelRepository.resolvePairedLocalArtifacts(
             files = listOf(
@@ -853,95 +828,69 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertTrue(gradleSrc.contains("HARMONY_KEY_PASSWORD"))
     }
 
-    // ---- 8. v3.0.0 Pro Multimodal Packs (AUD-03, IMG-02a/b) & EG-B5 DFly2 Q4DY Exact SHA-256 Pinning (#1739) ----
+    // ---- 8. v4.0.0 MidhatN/Harmony-v4 Voice & Image Pack Exact SHA-256 Pinning ----
 
     @Test
     fun v300ProMultimodalAndDfly2Q4dyPacksExactSha256AndSizePinned() {
         val hex64 = Regex("^[0-9a-f]{64}$")
 
-        // 1. AudioModelCatalog (AUD-03): Cohere Transcribe 2.0 (2B)
+        // 1. Option 2 Voice Pack exact sizes & SHA-256s
         val cohere2b = AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK
-        assertEquals("cohere_transcribe_2_2b_q4q8.q4aud", cohere2b.filename)
+        assertEquals("cohere_2b_uniform_q4_decq8.q4aud", cohere2b.filename)
         assertEquals(1_279_792_000L, cohere2b.sizeBytes)
-        assertEquals("11f683dd2189843aeeb5f0c9e5782bc9e47e8a2143d1e4c503a085cbefd1f48f", cohere2b.expectedSha256)
+        assertEquals("e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f", cohere2b.expectedSha256)
         assertTrue(hex64.matches(cohere2b.expectedSha256))
-        assertFalse(cohere2b.recommended)
 
-        // 2. ImageModelCatalog (IMG-02a + IMG-02b): Design-Layer DiT, Stage-1 ViT, Vision TE
-        val layerArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.MING_IMAGE_02_LAYER_PACK)
-        assertEquals(4, layerArts.size)
-        val layerDit = layerArts.first { it.filename == "ming_image_02_layer_dit_fp8.q4img" }
-        assertEquals(6_175_797_248L, layerDit.sizeBytes)
-        assertEquals("5fa457c0109c108c0eb3aff6cc7c8279b9d18e5974ee559b903f034110888c34", layerDit.sha256)
-        assertTrue(hex64.matches(layerDit.sha256))
-        assertEquals(17_234_059_797L, ImageModelCatalog.MING_IMAGE_02_LAYER_PACK.totalDiskBytes)
+        val st3 = AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK
+        assertEquals("supertonic3_q8.q4aud", st3.filename)
+        assertEquals(107_584_448L, st3.sizeBytes)
+        assertEquals("9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3", st3.expectedSha256)
+        assertTrue(hex64.matches(st3.expectedSha256))
 
-        val vitArt = ImageModelCatalog.MING_STAGE1_VIT_ARTIFACT
-        assertEquals("ming_bailing_vit_q8g64.q4img", vitArt.filename)
-        assertEquals(887_877_632L, vitArt.sizeBytes)
-        assertEquals("a4d469c64efea96330add8c987522713b520f60dd830dcacf1dedc83628cb2f2", vitArt.sha256)
-        assertTrue(hex64.matches(vitArt.sha256))
-        assertFalse(vitArt.recommended)
+        val smartTurn = AudioModelCatalog.SMART_TURN_V32_ARTIFACT
+        assertEquals("smart_turn_v32_i8.q4st", smartTurn.filename)
+        assertEquals(8_289_280L, smartTurn.sizeBytes)
+        assertEquals("2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d", smartTurn.sha256)
+        assertTrue(hex64.matches(smartTurn.sha256))
 
-        val teVisArt = ImageModelCatalog.MING_TE_VISION_ARTIFACT
-        assertEquals("ming_bailing_te_w4g64_vision.q4img", teVisArt.filename)
-        assertEquals(11_657_990_144L, teVisArt.sizeBytes)
-        assertEquals("721741dee8984da8066f2df441d05bb458ca4db3de4c6591afa88306cf7e7ab8", teVisArt.sha256)
-        assertTrue(hex64.matches(teVisArt.sha256))
-        assertFalse(teVisArt.recommended)
-        assertEquals(listOf(vitArt, teVisArt), ImageModelCatalog.proVisionArtifacts)
+        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B Mixed SVD) exact sizes, SHA-256s & companions
+        val fluxArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK)
+        assertEquals(4, fluxArts.size)
+        val fluxDit = fluxArts.first { it.filename == "flux2_klein_4b_dit_photo_mixed_svd.q4img" }
+        assertEquals(2_892_984_320L, fluxDit.sizeBytes)
+        assertEquals("3f51b93c6dd4b7804f012456bd10e28bbda1b95e9c98732728630a49d11742c4", fluxDit.sha256)
+        assertEquals(145_917L, fluxDit.companionArtifact?.sizeBytes)
+        assertEquals("c7bd64a9fbc43091f58e29729a661b8a9194f88d738b5dce511161039f7c9144", fluxDit.companionArtifact?.sha256)
 
-        // 3. ModelCatalog (EG-B5 DFly2 Primary Shisuiki v2 + all 5 active Pro entries; experimental Aktor 5L retired)
-        val expectedFive = mapOf(
-            "cohere_transcribe_2_2b_q4q8.q4aud" to Pair(
-                1_279_792_000L,
-                "11f683dd2189843aeeb5f0c9e5782bc9e47e8a2143d1e4c503a085cbefd1f48f",
-            ),
-            "ming_image_02_layer_dit_fp8.q4img" to Pair(
-                6_175_797_248L,
-                "5fa457c0109c108c0eb3aff6cc7c8279b9d18e5974ee559b903f034110888c34",
-            ),
-            "ming_bailing_vit_q8g64.q4img" to Pair(
-                887_877_632L,
-                "a4d469c64efea96330add8c987522713b520f60dd830dcacf1dedc83628cb2f2",
-            ),
-            "ming_bailing_te_w4g64_vision.q4img" to Pair(
-                11_657_990_144L,
-                "721741dee8984da8066f2df441d05bb458ca4db3de4c6591afa88306cf7e7ab8",
-            ),
-            "dfly2_shisuiki_v2_hc3_w4.q4d" to Pair(
-                243_388_416L,
-                "9c66febede7efa425c576f40db797025a3fdbcb02688b2a3dee1e136e6e48ce6",
-            ),
-        )
+        val fluxTe = fluxArts.first { it.filename == "qwen3_4b_te27_q_max_w8.q4img" }
+        assertEquals(3_588_771_840L, fluxTe.sizeBytes)
+        assertEquals("5f98124af22304e1943716d13e697b10d5c5cd870f85aa80c604d6cee80d9894", fluxTe.sha256)
+        assertEquals(202_788L, fluxTe.companionArtifact?.sizeBytes)
+        assertEquals("7e5f3790485f558b50005e5b1926ac3e46bb80d02b11a5452ff6ff0bf5fb8e73", fluxTe.companionArtifact?.sha256)
 
+        val fluxVae = fluxArts.first { it.filename == "vae_flux2_bf16.q4img" }
+        assertEquals(168_734_720L, fluxVae.sizeBytes)
+        assertEquals("4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5", fluxVae.sha256)
+        assertEquals(167_409L, fluxVae.companionArtifact?.sizeBytes)
+        assertEquals("bff7fce0e23d96ca42ede7091122504e81ad2cde203e2d95135d005e8a7a37e1", fluxVae.companionArtifact?.sha256)
+
+        val fluxTok = fluxArts.first { it.filename == "flux2_qwen3_tokenizer.json" }
+        assertEquals(11_422_654L, fluxTok.sizeBytes)
+        assertEquals("aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4", fluxTok.sha256)
+
+        // 3. Optional packs are NEVER pulled silently into Option 1 Core AI bundle
         val defaultBundleFilenames = ModelCatalog.defaultBundleArtifacts().map { it.filename }.toSet()
-        for ((fname, sizeAndSha) in expectedFive) {
-            val art = ModelCatalog.defaultArtifacts.firstOrNull { it.filename == fname }
-            assertNotNull("Expected pinned Pro artifact $fname in ModelCatalog.defaultArtifacts", art)
-            assertEquals("Exact byte size mismatch for $fname", sizeAndSha.first, art!!.sizeBytes)
-            assertEquals("Exact SHA-256 mismatch for $fname", sizeAndSha.second, art.sha256)
-            assertTrue("64-char lowercase hex SHA-256 required for $fname", hex64.matches(art.sha256))
-            assertTrue("Allowlisted HF URL required for $fname", ModelCatalog.isAllowedDownloadUrl(art.downloadUrl))
-            assertFalse("Optional Pro pack $fname MUST stay recommended=false", art.recommended)
-            assertFalse("Day-1 All-In-One core bundle MUST NOT silently pull optional Pro pack $fname", fname in defaultBundleFilenames)
+        for (optName in listOf(
+            cohere2b.filename,
+            st3.filename,
+            smartTurn.filename,
+            fluxDit.filename,
+            fluxTe.filename,
+            fluxVae.filename,
+            fluxTok.filename,
+        )) {
+            assertFalse("Option 1 Core bundle MUST NOT silently pull optional pack file $optName", optName in defaultBundleFilenames)
         }
-        assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.filename == ModelCatalog.DFLY2_AKTOR_QSA_5L_FILENAME })
-
-        // Default V6-B drafter stays dflash2_harmony_v6b_ac_swift_w4q8.q4d, while long-context resolver picks Shisuiki v2
-        assertEquals(
-            ModelCatalog.V6B_DFLASH2_FILENAME,
-            ModelCatalog.resolveDrafterForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
-        )
-        assertEquals(
-            ModelCatalog.DFLY2_SHISUIKI_V2_HC3_FILENAME,
-            ModelCatalog.resolveLongContextDfly2Drafter(ModelCatalog.defaultArtifacts)?.filename,
-        )
-        assertNull(
-            ModelCatalog.resolveLongContextDfly2Drafter(
-                ModelCatalog.defaultArtifacts.filterNot { it.filename == ModelCatalog.DFLY2_SHISUIKI_V2_HC3_FILENAME },
-            ),
-        )
     }
 
     // ---- Test Harness Helpers ----

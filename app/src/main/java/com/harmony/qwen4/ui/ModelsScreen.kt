@@ -172,13 +172,26 @@ fun ModelsScreen(
         state.installedImagePackIds,
         state.audioAsrPackInstalled,
         state.audioTtsPackInstalled,
+        state.audioSmartTurnInstalled,
     ) {
         HarmonyPackCatalog.USER_VISIBLE_PACKS.associate { desc ->
             val arts = packArtifactsMap[desc.id].orEmpty()
-            val installedOverride = when (desc.id) {
-                HarmonyPackId.CORE_AI -> false
-                HarmonyPackId.IMAGE_GENERATION -> ImageModelCatalog.defaultOfficialPack().id in state.installedImagePackIds
-                HarmonyPackId.VOICE -> state.audioAsrPackInstalled && state.audioTtsPackInstalled
+            val hasActivePackTransfer = arts.any { art ->
+                val tr = activeTransfersByName[art.filename]
+                val compTr = art.companionFilename.takeIf { it.isNotBlank() }?.let { activeTransfersByName[it] }
+                (tr != null && (tr.state == "RUNNING" || tr.state == "ENQUEUED")) ||
+                    (compTr != null && (compTr.state == "RUNNING" || compTr.state == "ENQUEUED"))
+            }
+            val installedOverride = if (hasActivePackTransfer) {
+                false
+            } else {
+                when (desc.id) {
+                    HarmonyPackId.CORE_AI -> false
+                    HarmonyPackId.IMAGE_GENERATION -> ImageModelCatalog.defaultOfficialPack().id in state.installedImagePackIds
+                    HarmonyPackId.VOICE -> state.audioAsrPackInstalled &&
+                        state.audioTtsPackInstalled &&
+                        state.audioSmartTurnInstalled
+                }
             }
             desc.id to HarmonyPackCatalog.computePackProgress(
                 packId = desc.id,
@@ -536,6 +549,12 @@ fun ModelsScreen(
     }
 
     if (showCellularConfirm) {
+        val coreSize = HarmonyPackCatalog.formatPackGib(
+            packProgressMap[HarmonyPackId.CORE_AI]?.totalBytes?.takeIf { it > 0L }
+                ?: HarmonyPackCatalog.CORE_AI_DESCRIPTOR.defaultSizeBytes,
+        )
+        val voiceSize = HarmonyPackCatalog.formatPackGib(HarmonyPackCatalog.VOICE_DESCRIPTOR.defaultSizeBytes)
+        val imageSize = HarmonyPackCatalog.formatPackGib(HarmonyPackCatalog.IMAGE_GENERATION_DESCRIPTOR.defaultSizeBytes)
         AlertDialog(
             onDismissRequest = { showCellularConfirm = false },
             title = {
@@ -547,9 +566,9 @@ fun ModelsScreen(
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         if (strings.isArabic) {
-                            "يبلغ حجم حزمة الذكاء الأساسي نحو \u2066~22.4 GiB (24.0 GB)\u2069، وحزمة توليد الصور \u2066~16.1 GiB\u2069، وحزمة الصوت \u2066~1.0 GiB\u2069. هل تسمح بالتنزيل عبر بيانات الجوال؟"
+                            "أحجام الحزم المحلية هي \u2066~$coreSize\u2069 لحزمة الذكاء الأساسي، و\u2066~$voiceSize\u2069 لحزمة الصوت، و\u2066~$imageSize\u2069 لحزمة توليد الصور. هل تسمح بالتنزيل عبر بيانات الجوال؟"
                         } else {
-                            "Offline packs are ~22.4 GiB (24.0 GB) for Core AI, ~16.1 GiB for Image Generation, and ~1.0 GiB for Voice. Allow downloads on metered cellular networks?"
+                            "Offline packs are ~$coreSize for Harmony V8 Core, ~$voiceSize for Voice Pack, and ~$imageSize for Image Generation. Allow downloads on metered cellular networks?"
                         },
                     )
                 }
@@ -1085,7 +1104,8 @@ internal fun formatModelsStorageSummary(usedGb: Double, freeGb: Double, isArabic
 
 internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = false): String = when (artifact.role) {
     ModelRole.TRUNK -> when (artifact.generation) {
-        ModelGeneration.V7 -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V7)\u2069" else "Qwen4 AI Core (V7)"
+        ModelGeneration.V8 -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V8)\u2069" else "Qwen4 AI Core (Harmony V8)"
+        ModelGeneration.V7 -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V7 · 11.21 GiB)\u2069" else "Qwen4 AI Core (V7 FITQ2 · 11.21 GiB)"
         ModelGeneration.V6B -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V6-B · 11.33 GiB)\u2069" else "Qwen4 AI Core (V6-B · 11.33 GiB)"
         ModelGeneration.V5A -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4 (V5-A)\u2069" else "Qwen4 AI Core (V5-A)"
         else -> if (isArabic) "نواة الذكاء الاصطناعي \u2066Qwen4\u2069" else "Qwen4 AI Core"
@@ -1102,6 +1122,8 @@ internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = 
             fn.contains("dfly2") && fn.contains("aktor") -> if (isArabic) "مسرّع الاستجابة · \u2066DFly2 Aktor 5L\u2069" else "Speed Booster · DFly2 Aktor 5L"
             fn.contains("dfly2") -> if (isArabic) "مسرّع الاستجابة · \u2066DFly2 Primary (32K–128K)\u2069" else "Speed Booster · DFly2 Primary (32K–128K)"
             fn.contains("hmx") || fn.contains("fitq_t4") -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 HMX\u2069" else "Speed Booster · DFlash2 HMX"
+            artifact.generation == ModelGeneration.V8 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 V8\u2069" else "Speed Booster · DFlash2 V8 (EN+AR)"
+            artifact.generation == ModelGeneration.V7 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 V7 (عربي+إنجليزي)\u2069" else "Speed Booster · DFlash2 V7 (EN+AR)"
             artifact.generation == ModelGeneration.V6B -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 Swift\u2069" else "Speed Booster · DFlash2 Swift"
             artifact.generation == ModelGeneration.V5A -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 (V5-A)\u2069" else "Speed Booster · DFlash2 (V5-A)"
             artifact.generation == ModelGeneration.V4 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 (V4)\u2069" else "Speed Booster · DFlash2 (V4)"
@@ -1110,13 +1132,24 @@ internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = 
     }
     ModelRole.OVERLAY -> when {
         artifact.filename.contains("lm_head", ignoreCase = true) ->
-            if (isArabic) "طبقة تسريع \u20662-Bit FWHT-128 LM-Head (V6-B)\u2069" else "2-Bit FWHT-128 LM-Head Overlay (V6-B)"
+            if (isArabic) "طبقة تسريع \u20662-Bit FWHT-128 LM-Head\u2069" else "2-Bit FWHT-128 LM-Head Overlay"
         artifact.generation == ModelGeneration.V6B -> if (isArabic) "الوضع السريع \u2066(V6-B)\u2069" else "Swift Reasoning Mode (V6-B)"
         else -> if (isArabic) "الوضع السريع" else "Swift Reasoning Mode"
     }
     ModelRole.TOKENIZER -> if (isArabic) "محلّل اللغة (\u2066Tokenizer\u2069)" else "Language Tokenizer"
     ModelRole.REFLEX -> if (isArabic) "مساعد \u2066Reflex 0.8B\u2069 الفوري على المعالج" else "Tier-0 Reflex 0.8B (Instant CPU Triage)"
-    ModelRole.OCR_PACK -> if (isArabic) "حزمة ورقة التراثية \u2066H=96\u2069 للقراءة العربية" else "Waraqa Turath H=96 Classical Arabic OCR"
+    ModelRole.OCR_PACK -> if (artifact.filename.endsWith(".q4vo", ignoreCase = true) || artifact.filename.endsWith(".q4vlocr", ignoreCase = true)) {
+        if (isArabic) "قارئ نقطة \u2066Nuqta-0.8B\u2069 للعربية والمصحف العثماني" else "Nuqta-0.8B Arabic & Uthmani Mushaf OCR"
+    } else {
+        if (isArabic) "حزمة ورقة التراثية \u2066H=96\u2069 للقراءة العربية" else "Waraqa Turath H=96 Classical Arabic OCR"
+    }
+    ModelRole.QURAN_DB -> if (isArabic) "قاعدة التحقق القرآني العثماني (\u2066HQUR\u2069)" else "Canonical Hafs Uthmani Quran Verifier DB"
+    ModelRole.WARMSEED -> if (isArabic) "بذرة تسريع الذاكرة (\u2066PLE Warm-Seed\u2069)" else "Engram PLE Warm-Seed"
+    ModelRole.PROFILE -> if (artifact.filename.endsWith(".q4vp", ignoreCase = true)) {
+        if (isArabic) "جدول المفردات السريع (\u2066FR-Spec 64K\u2069)" else "FR-Spec Stratified Vocab Permutation (64K)"
+    } else {
+        artifact.name
+    }
     else -> artifact.name
 }
 

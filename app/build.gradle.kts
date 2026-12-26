@@ -97,7 +97,7 @@ android {
         buildConfigField(
             "String",
             "HF_BASE_URL",
-            "\"https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/\"",
+            "\"https://huggingface.co/MidhatN/Harmony-v4/resolve/main/\"",
         )
     }
 

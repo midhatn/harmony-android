@@ -578,6 +578,7 @@ data class HarmonyUiState(
     val neuralVoiceTtsEnabled: Boolean = HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED,
     val audioAsrPackInstalled: Boolean = false,
     val audioTtsPackInstalled: Boolean = false,
+    val audioSmartTurnInstalled: Boolean = false,
     val audioNativeEngineLoaded: Boolean = false,
     val isTranscribingAudioNote: Boolean = false,
     val audioNoteVerbatimMode: Boolean = false,
@@ -3172,6 +3173,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     audioAsrPackInstalled = status.asrValid,
                     audioTtsPackInstalled = status.ttsValid,
+                    audioSmartTurnInstalled = status.smartTurnValid,
                     audioNativeEngineLoaded = nativeReady,
                 )
             }
@@ -8254,6 +8256,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         reflexModelFilename = reflexName,
                         audioAsrPackInstalled = audioStatus?.asrValid ?: cur.audioAsrPackInstalled,
                         audioTtsPackInstalled = audioStatus?.ttsValid ?: cur.audioTtsPackInstalled,
+                        audioSmartTurnInstalled = audioStatus?.smartTurnValid ?: cur.audioSmartTurnInstalled,
                         audioNativeEngineLoaded = audioNativeReady,
                     ),
                 )
@@ -8624,13 +8627,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return ig.modelsImageStudioPendingNotice
         }
         val installedNames = cur.localFiles.filter { !it.isPartial }.map { it.file.name }.toSet()
-        val pending = arts.filter { it.filename !in installedNames }
+        val pending = arts.filter { art ->
+            art.filename !in installedNames ||
+                (art.companionFilename.isNotBlank() && art.companionFilename !in installedNames)
+        }
         if (pending.isEmpty()) {
             prefs.selectedImagePackId = pack.id
             refreshLocalModels()
             return ig.modelsImageStudioInstalledBadge
         }
-        val pendingBytes = pending.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val pendingBytes = pending.sumOf { art ->
+            val primaryMissing = if (art.filename !in installedNames) art.sizeBytes.coerceAtLeast(0L) else 0L
+            val compMissing = if (art.companionFilename.isNotBlank() && art.companionFilename !in installedNames) {
+                art.companionSizeBytes.coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            primaryMissing + compMissing
+        }
         val storage = repo.getStorageSummary(cur.downloads.keys)
         if (!storage.hasRoomFor(pendingBytes, safetyFloorBytes = 512L * 1024L * 1024L)) {
             return ig.insufficientStorageForPackNotice
@@ -9961,7 +9975,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 return McpToolCallResult(
                     content = listOf(
                         McpContentBlock.Text(
-                            "No local Image Studio pack is installed yet on Harmony. Install Ming-Image-0.2-Design in Harmony Models to enable harmony_generate_image.",
+                            "No local Image Generation pack is installed yet on Harmony. Install the Image Generation Pack (FLUX.2-klein-4B) in Harmony Models to enable harmony_generate_image.",
                         ),
                     ),
                     isError = true,
@@ -10588,7 +10602,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     offsetNormX = offsetNormX,
                     offsetNormY = offsetNormY,
                 ),
-                modelLabel = _ui.value.installedImagePackName ?: "Ming-Image-0.2-Design",
+                modelLabel = _ui.value.installedImagePackName ?: ImageModelCatalog.defaultOfficialPack().displayName,
             )
             if (ok) {
                 updateAssistantMessage(messageId) { m ->
@@ -11423,6 +11437,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         internal fun isAudioPackFilename(filename: String?): Boolean {
             val lower = filename.orEmpty().trim().lowercase()
             return lower.endsWith(".q4aud") ||
+                lower.endsWith(".q4st") ||
+                lower.contains("cohere_2b") ||
+                lower.contains("supertonic") ||
+                lower.contains("smart_turn") ||
                 lower.contains("audar_tts") ||
                 lower.contains("silma_tts") ||
                 lower.contains("cohere_transcribe")

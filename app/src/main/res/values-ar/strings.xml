@@ -113,8 +113,8 @@
     <string name="saf_workspace_saved_toast">تم ربط مجلد مساحة العمل</string>
     <string name="saf_workspace_cleared_toast">تم فصل مجلد مساحة العمل</string>
     <string name="tile_harmony_pin_btn">تثبيت اختصار هارموني</string>
-    <string name="image_studio_flagship_title">\u2066Ming-Image-0.2-Design (FP8 · MIT)\u2069</string>
-    <string name="image_studio_ram_transparency_note">هواتف \u206612 GB\u2069 مقابل \u206616 GB\u2069: نفس نموذج \u2066FP8\u2069 بالكامل ونفس دقة وجودة المخرجات تماماً على الجهازين. يحتفظ \u206616 GB\u2069 بالكتل في الذاكرة لأقصى سرعة، بينما يقرأ \u206612 GB\u2069 نفس الكتل بأمان من تخزين \u2066UFS\u2069 (أبطأ قليلاً دون أي خفض للجودة).</string>
+    <string name="image_studio_flagship_title">\u2066FLUX.2-klein-4B (Mixed SVD · Apache-2.0)\u2069</string>
+    <string name="image_studio_ram_transparency_note">هواتف \u20668 GB\u2069 مقابل \u206612 GB+\u2069: نفس نموذج \u2066FLUX.2-klein-4B\u2069 بالكامل ونفس دقة وجودة المخرجات تماماً على الجهازين. تحتفظ هواتف \u206612 GB+\u2069 بالكتل في الذاكرة لأقصى سرعة، بينما تقرأ هواتف \u20668 GB\u2069 نفس الكتل بأمان من تخزين \u2066UFS\u2069 دون أي خفض للجودة.</string>
     <string name="arabic_typography_harmonizer_title">حروف وأرقام عربية أصيلة (HarfBuzz)</string>
     <string name="arabic_typography_adjust_chip">الخط العربي</string>
     <string name="ming_prompt_enhance_title">تحسين الوصف (Qwen4)</string>

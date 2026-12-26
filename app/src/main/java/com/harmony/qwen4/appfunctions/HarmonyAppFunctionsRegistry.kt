@@ -41,7 +41,7 @@ enum class HarmonyAppFunctionId(
         wireId = "generate_image",
         titleEn = "Generate Image",
         titleAr = "توليد صورة محلياً",
-        description = "Create an image 100% locally on-device via Harmony Image Studio (Ming-Image-0.2-Design FP8).",
+        description = "Create an image 100% locally on-device via Harmony Image Studio (FLUX.2-klein-4B, Apache-2.0).",
         requiresExplicitConsent = true,
         isReadOnly = false,
     ),
@@ -241,7 +241,7 @@ object HarmonyAppFunctionsRegistry {
                 HarmonyAppFunctionParameterSchema(
                     name = "prompt",
                     type = "string",
-                    description = "Image description prompt for local Ming-Image-0.2-Design FP8.",
+                    description = "Image description prompt for local FLUX.2-klein-4B Image Studio.",
                     required = true,
                     maxLength = 4096,
                 ),

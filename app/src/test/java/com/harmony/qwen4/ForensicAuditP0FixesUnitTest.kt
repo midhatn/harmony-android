@@ -300,18 +300,39 @@ class ForensicAuditP0FixesUnitTest {
 
     @Test
     fun gapA03LmHeadW2RecommendedPairedResolutionAndEnvWiring() {
-        val lmHeadArt = ModelCatalog.defaultArtifacts.firstOrNull {
-            it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME
-        }
-        assertNotNull("lm_head_2bit_fwht128_v6b.q4sc must exist in default catalog", lmHeadArt)
-        assertTrue("W2_LMHEAD overlay MUST be recommended = true for V6-B", lmHeadArt!!.recommended)
-        assertEquals(127_636_480L, lmHeadArt.sizeBytes)
-        assertEquals("84a40e6fc0cd45d52bab0be6addab50aa8275ffff79d81ac6070abd8a8c1a136", lmHeadArt.sha256)
-        assertEquals(lmHeadArt, ModelCatalog.resolveLmHeadW2OverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, ModelCatalog.defaultArtifacts))
-        assertNull(ModelCatalog.resolveLmHeadW2OverlayForTrunk(ModelCatalog.V4_TRUNK_FILENAME, ModelCatalog.defaultArtifacts))
+        // Legacy V6-B overlay retired from v4.0.0 default catalog; paired resolution & env wiring remain intact for legacy/BYOM disks
+        assertNull(ModelCatalog.defaultArtifacts.firstOrNull { it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME })
+        val syntheticV6bCatalog = listOf(
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "lm_head_v6b",
+                name = "V6B W2 LM Head",
+                filename = ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
+                role = ModelRole.OVERLAY,
+                sizeBytes = 127_636_480L,
+                sha256 = "84a40e6fc0cd45d52bab0be6addab50aa8275ffff79d81ac6070abd8a8c1a136",
+                description = "Legacy V6B",
+                recommended = true,
+                generation = ModelGeneration.V6B,
+            ),
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "swift_v6b",
+                name = "V6B Swift",
+                filename = ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME,
+                role = ModelRole.OVERLAY,
+                sizeBytes = ModelCatalog.V6B_SWIFT_OVERLAY_SIZE_BYTES,
+                sha256 = "12588c664b27f27cb83e7c79c639dc001e1f4725557e69e0d4ebd5f906d7dd8f",
+                description = "Legacy V6B",
+                generation = ModelGeneration.V6B,
+            ),
+        )
+        assertEquals(
+            ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
+            ModelCatalog.resolveLmHeadW2OverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, syntheticV6bCatalog)?.filename,
+        )
+        assertNull(ModelCatalog.resolveLmHeadW2OverlayForTrunk(ModelCatalog.V4_TRUNK_FILENAME, syntheticV6bCatalog))
         assertEquals(
             ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME,
-            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, syntheticV6bCatalog)?.filename,
         )
 
         val dir = tempFolder.newFolder("v6b_lmhead_wiring")
@@ -494,18 +515,31 @@ class ForensicAuditP0FixesUnitTest {
 
     @Test
     fun gapB06V5aFallbackPinsAndLegacyMigrationToV6b() {
-        // Legacy V5-A & V4 retired from HF download catalog; local-disk migration banner to V6-B stays active
+        // Legacy V6-B / V5-A / V4 retired from v4.0.0 HF download catalog; local-disk migration banner to V8 stays active
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_OVERLAY_FILENAME })
 
-        val dir = tempFolder.newFolder("mig_v6b")
+        val dir = tempFolder.newFolder("mig_v8")
         val fV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
-        val mig = ModelCatalog.evaluateV4Migration(listOf(fV5), ModelCatalog.defaultArtifacts)
+        val liveV8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(
+            id = "trunk_v8_live",
+            name = "Harmony V8 Core Trunk",
+            filename = "Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm",
+            role = ModelRole.TRUNK,
+            sizeBytes = 11_800_000_000L,
+            sha256 = "a".repeat(64),
+            description = "V8 Core",
+            required = true,
+            recommended = true,
+            generation = ModelGeneration.V8,
+            remoteRelativePath = "core/Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm",
+        )
+        val mig = ModelCatalog.evaluateV4Migration(listOf(fV5), liveV8Catalog)
         assertTrue(mig.showBanner)
         assertTrue(mig.v5aLiveDownloadable)
-        assertEquals(ModelGeneration.V6B, ModelCatalog.detectGeneration(mig.v5aArtifact!!.filename))
-        assertEquals(ModelCatalog.V6B_TRUNK_FILENAME, mig.v5aArtifact?.filename)
+        assertEquals(ModelGeneration.V8, ModelCatalog.detectGeneration(mig.v5aArtifact!!.filename))
     }
 
     @Test
@@ -565,52 +599,54 @@ class ForensicAuditP0FixesUnitTest {
         val bundle = ModelCatalog.defaultBundleArtifacts()
         val names = bundle.map { it.filename }.toSet()
 
-        // Pack #1 (Core AI, 8 primary files): LLM + Tokenizer + W2 LM-Head + DFlash2 + Engram Q4 + Vision + Reflex + Arabic OCR
-        val expectedCoreAi = setOf(
-            ModelCatalog.V6B_TRUNK_FILENAME,
+        // Option 1 (Harmony V8 Core): includes all live MidhatN/Harmony-v4 core/ artifacts
+        val expectedLiveCore = setOf(
             ModelCatalog.TOKENIZER_FILENAME,
-            ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
-            ModelCatalog.V6B_DFLASH2_FILENAME,
             ModelCatalog.ENGRAM_Q4_FILENAME,
             ModelCatalog.VISION_FILENAME,
-            ModelCatalog.REFLEX_QWEN35_FILENAME,
-            ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME,
+            ModelCatalog.V8_NUQTA_OCR_FILENAME,
+            ModelCatalog.V8_PLE_WARMSEED_FILENAME,
+            ModelCatalog.V8_QURAN_DB_FILENAME,
         )
-        assertEquals(8, bundle.size)
-        assertEquals(expectedCoreAi, names)
-        assertTrue(bundle.all { it.sha256.length == 64 && it.sizeBytes > 0L })
+        assertTrue("All live v4 core files must be present in defaultBundleArtifacts", names.containsAll(expectedLiveCore))
+        assertTrue(bundle.all { it.sha256.length == 64 && it.sizeBytes > 0L && it.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL) })
 
-        // Optional Pack #2 (Image Generation) & Pack #3 (Voice) are cleanly separate 1-click bundles
+        // Option 2 (Voice Pack) & Option 3 (Image Generation Pack) are cleanly separate 1-click bundles
         val voiceNames = com.harmony.qwen4.models.HarmonyPackCatalog
             .resolvePackArtifacts(com.harmony.qwen4.models.HarmonyPackId.VOICE)
             .map { it.filename }.toSet()
         assertEquals(
-            setOf(ModelCatalog.AUDIO_COHERE_NANO_FILENAME, ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME),
+            setOf(
+                AudioModelCatalog.V4_COHERE_2B_FILENAME,
+                AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME,
+                AudioModelCatalog.SMART_TURN_V3_FILENAME,
+            ),
             voiceNames,
         )
 
-        // Legacy & optional overrides remain tucked out of the primary Core AI bundle
+        // Legacy & optional overrides remain excluded from Option 1 Core AI bundle
+        assertFalse(ModelCatalog.V6B_TRUNK_FILENAME in names)
         assertFalse(ModelCatalog.V5A_TRUNK_FILENAME in names)
         assertFalse(ModelCatalog.V4_TRUNK_FILENAME in names)
         assertFalse(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME in names)
-        assertFalse(ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME in names)
         assertFalse(ModelCatalog.ENGRAM_I8_FILENAME in names)
-        assertFalse(ModelCatalog.IMG_MING_DIT_FILENAME in names)
-        assertFalse(ModelCatalog.AUDIO_COHERE_NANO_FILENAME in names)
-        assertFalse(ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME in names)
+        assertFalse(ImageModelCatalog.FLUX2_DIT_FILENAME in names)
+        assertFalse(AudioModelCatalog.V4_COHERE_2B_FILENAME in names)
+        assertFalse(AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME in names)
         assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
         assertTrue(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
         assertFalse(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
         assertTrue(com.harmony.qwen4.ui.HarmonyUiState().neuralVoiceTtsEnabled)
 
         // Role typing & mergeBuiltInDayOneDefaults resilience against older minimal manifests
-        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", ModelCatalog.AUDIO_COHERE_NANO_FILENAME))
-        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME))
-        assertEquals(ModelRole.IMAGE_PACK, ModelRole.fromWire("", ModelCatalog.IMG_MING_TOKENIZER_FILENAME))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V4_COHERE_2B_FILENAME))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.SMART_TURN_V3_FILENAME))
+        assertEquals(ModelRole.IMAGE_PACK, ModelRole.fromWire("", ImageModelCatalog.FLUX2_TOK_FILENAME))
 
         val minimalManifest = ModelCatalog.defaultArtifacts.take(2)
         val merged = ModelCatalog.mergeBuiltInDayOneDefaults(minimalManifest)
         val mergedBundle = ModelCatalog.defaultBundleArtifacts(catalog = merged)
-        assertEquals(expectedCoreAi, mergedBundle.map { it.filename }.toSet())
+        assertTrue(mergedBundle.map { it.filename }.toSet().containsAll(expectedLiveCore))
     }
 }

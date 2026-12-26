@@ -492,7 +492,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_STATE_CACHE_MAX_MB = 2048
         const val DEFAULT_STATE_CACHE_MAX_MB_128GB = 1024
         const val STATE_CACHE_MIN_FREE_BYTES: Long = 4L * 1024L * 1024L * 1024L
-        const val DEFAULT_IMAGE_PACK_ID = "ming_image_02_design_fp8"
+        const val DEFAULT_IMAGE_PACK_ID = "flux2_klein_4b_qmax"
         const val DEFAULT_TWO_PASS_PREFILL = true
         const val DEFAULT_TWO_PASS_K_SUPER = 2048
         const val DEFAULT_SHOW_PERFORMANCE_STATS = false

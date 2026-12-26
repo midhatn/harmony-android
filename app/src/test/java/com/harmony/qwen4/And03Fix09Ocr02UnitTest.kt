@@ -102,35 +102,25 @@ class And03Fix09Ocr02UnitTest {
     fun fix09AndOcr02CatalogEntriesAreOptionalApache2AndProperlyTyped() {
         assertEquals(ModelRole.REFLEX, ModelRole.fromWire("", ModelCatalog.REFLEX_QWEN35_FILENAME))
         assertEquals(ModelRole.OCR_PACK, ModelRole.fromWire("", ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME))
+        assertEquals(ModelRole.OCR_PACK, ModelRole.fromWire("", ModelCatalog.V8_NUQTA_OCR_FILENAME))
+        assertEquals(ModelRole.QURAN_DB, ModelRole.fromWire("", ModelCatalog.V8_QURAN_DB_FILENAME))
+        assertEquals(ModelRole.WARMSEED, ModelRole.fromWire("", ModelCatalog.V8_PLE_WARMSEED_FILENAME))
 
-        val reflexArt = ModelCatalog.defaultArtifacts.firstOrNull {
-            it.filename == ModelCatalog.REFLEX_QWEN35_FILENAME
+        val nuqtaArt = ModelCatalog.defaultArtifacts.firstOrNull {
+            it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME
         }
-        assertNotNull("Expected qwen35_0.8b_reflex_v1.q4rf in ModelCatalog", reflexArt)
-        assertEquals(ModelRole.REFLEX, reflexArt!!.role)
-        assertEquals(334_288_384L, reflexArt.sizeBytes)
-        assertEquals("a44079dea297dbb9531ba4e367000d0fc99f7104ea592d5ba5551cb3d0976a54", reflexArt.sha256)
-        assertFalse("Tier-0 Reflex pack is non-blocking required=false", reflexArt.required)
-        assertTrue("Tier-0 Reflex pack MUST be recommended=true in All-In-One Day-1 suite (#1707)", reflexArt.recommended)
-        assertTrue(reflexArt.description.contains("Apache-2.0"))
-        assertTrue(ModelCatalog.isAllowedDownloadUrl(reflexArt.downloadUrl))
+        assertNotNull("Expected nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo in ModelCatalog", nuqtaArt)
+        assertEquals(ModelRole.OCR_PACK, nuqtaArt!!.role)
+        assertEquals(952_755_712L, nuqtaArt.sizeBytes)
+        assertEquals("a0b2195a3eb35f5b50f52afdc470750443907d562249c9483b98bb88cd745cc1", nuqtaArt.sha256)
+        assertTrue(nuqtaArt.recommended)
+        assertTrue(nuqtaArt.description.contains("Apache-2.0"))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl(nuqtaArt.downloadUrl))
 
-        val ocrArt = ModelCatalog.defaultArtifacts.firstOrNull {
-            it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME
-        }
-        assertNotNull("Expected waraqa_turath_h96_q8.q4ocr in ModelCatalog", ocrArt)
-        assertEquals(ModelRole.OCR_PACK, ocrArt!!.role)
-        assertEquals(35_021_728L, ocrArt.sizeBytes)
-        assertEquals("6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8", ocrArt.sha256)
-        assertFalse("Turath H=96 pack is non-blocking required=false", ocrArt.required)
-        assertTrue("Turath H=96 pack MUST be recommended=true in All-In-One Day-1 suite (#1707)", ocrArt.recommended)
-        assertTrue(ocrArt.description.contains("Apache-2.0"))
-        assertTrue(ModelCatalog.isAllowedDownloadUrl(ocrArt.downloadUrl))
-
-        // Unified All-In-One Day-1 bundle auto-includes BOTH Reflex 0.8B and Turath H=96 Pro OCR
         val bundle = ModelCatalog.defaultBundleArtifacts()
-        assertTrue(bundle.any { it.role == ModelRole.REFLEX && it.filename == ModelCatalog.REFLEX_QWEN35_FILENAME })
-        assertTrue(bundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME })
+        assertTrue(bundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME })
+        assertTrue(bundle.any { it.role == ModelRole.QURAN_DB && it.filename == ModelCatalog.V8_QURAN_DB_FILENAME })
+        assertTrue(bundle.any { it.role == ModelRole.WARMSEED && it.filename == ModelCatalog.V8_PLE_WARMSEED_FILENAME })
 
         // Verify ViewModel activates reflexEngine.openIfAvailable(...) and closes on onCleared()
         val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
@@ -186,40 +176,33 @@ class And03Fix09Ocr02UnitTest {
 
     @Test
     fun v6bHarmonyAcTrunkAndOverlaysArePinnedAndPromotedWithV5aV4FallbackIntact() {
+        assertEquals(ModelGeneration.V8, ModelCatalog.detectGeneration("Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm"))
         assertEquals(ModelGeneration.V6B, ModelCatalog.detectGeneration(ModelCatalog.V6B_TRUNK_FILENAME))
         assertEquals(ModelGeneration.V6B, ModelCatalog.detectGeneration(ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME))
         assertEquals(ModelGeneration.V6B, ModelCatalog.detectGeneration(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME))
 
-        val trunk = ModelCatalog.defaultArtifacts.firstOrNull { it.filename == ModelCatalog.V6B_TRUNK_FILENAME }
-        assertNotNull("Expected V6-B AC trunk in ModelCatalog", trunk)
-        assertEquals(ModelRole.TRUNK, trunk!!.role)
-        assertEquals(12_168_450_048L, trunk.sizeBytes)
-        assertEquals("10fb2aa6673b8573dd75ef70cc8af09a4a14fe495023ebdaf2bb87b592ddc4a5", trunk.sha256)
-        assertTrue(trunk.required)
-        assertTrue(trunk.recommended)
-
-        val lmHead = ModelCatalog.defaultArtifacts.firstOrNull { it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME }
-        assertNotNull(lmHead)
-        assertEquals(127_636_480L, lmHead!!.sizeBytes)
-        assertEquals("84a40e6fc0cd45d52bab0be6addab50aa8275ffff79d81ac6070abd8a8c1a136", lmHead.sha256)
-        assertEquals(1_133L, lmHead.companionArtifact?.sizeBytes)
-        assertEquals("309cb27c02179a0f53fd7d5343c39a62ad11fa3e811e0f8773de3be2c2093c3c", lmHead.companionArtifact?.sha256)
-
-        val swiftV6b = ModelCatalog.defaultArtifacts.firstOrNull { it.filename == ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME }
-        assertNotNull(swiftV6b)
-        assertEquals(695_402_496L, swiftV6b!!.sizeBytes)
-        assertEquals("12588c664b27f27cb83e7c79c639dc001e1f4725557e69e0d4ebd5f906d7dd8f", swiftV6b.sha256)
-        assertEquals(120_966L, swiftV6b.companionArtifact?.sizeBytes)
-        assertEquals("a8a7043dd2f9d9c271168db21336d46388f0f2754f42ffc59bf0b09c03729620", swiftV6b.companionArtifact?.sha256)
-
-        // Default onboarding promotes V6-B AC trunk; legacy V5-A & V4 retired from HF catalog
-        val defaultBundle = ModelCatalog.defaultBundleArtifacts()
-        assertTrue(defaultBundle.any { it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
+        // Legacy V6-B / V5-A / V4 trunks are retired from v4.0.0 MidhatN/Harmony-v4 download catalog
+        assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V4_TRUNK_FILENAME })
+        assertTrue(ModelCatalog.defaultArtifacts.all { it.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL) })
+
+        // Local pairing helper still matches V6-B Swift overlay when provided in a synthetic catalog
+        val syntheticV6b = listOf(
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "swift_v6b",
+                name = "Swift V6B",
+                filename = ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME,
+                role = ModelRole.OVERLAY,
+                sizeBytes = ModelCatalog.V6B_SWIFT_OVERLAY_SIZE_BYTES,
+                sha256 = "12588c664b27f27cb83e7c79c639dc001e1f4725557e69e0d4ebd5f906d7dd8f",
+                description = "Compat",
+                generation = ModelGeneration.V6B,
+            ),
+        )
         assertEquals(
             ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME,
-            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, ModelCatalog.defaultArtifacts)?.filename,
+            ModelCatalog.resolveOverlayForTrunk(ModelCatalog.V6B_TRUNK_FILENAME, syntheticV6b)?.filename,
         )
     }
 }

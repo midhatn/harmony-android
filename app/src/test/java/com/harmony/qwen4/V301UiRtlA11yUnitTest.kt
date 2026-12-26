@@ -130,12 +130,11 @@ class V301UiRtlA11yUnitTest {
 
     @Test
     fun arabicLocalizationWerCopyBidiIsolatesAndNoTofuOrOldBranding() {
-        // #75 & #134: Arabic FLEURS WER must report verified 6.69% WER (never mistranslated as accuracy or stale 4.35%)
+        // #75 & #134: Arabic ASR detail must never mislabel WER as accuracy and stays bilingual/Apache-2.0
         val arEars = ArabicStrings.audioWorkflow.voiceEarsDetail
         assertFalse("Arabic ASR detail must not mislabel WER as accuracy", arEars.contains("دقة FLEURS العربية 4.35%"))
-        assertTrue("Arabic ASR detail must mention WER", arEars.contains("WER"))
-        assertTrue("Arabic ASR detail must include verified 6.69% AR WER", arEars.contains("6.69%"))
-        assertTrue("Arabic ASR detail must include verified 4.64% EN WER", arEars.contains("4.64%"))
+        assertTrue("Arabic ASR detail must cite Apache-2.0", arEars.contains("Apache-2.0"))
+        assertTrue("Arabic ASR detail must contain Arabic script", com.harmony.qwen4.data.OfflineTtsController.containsArabicScript(arEars))
 
         // #113: Zero U+20C1 tofu glyph in memory placeholder strings
         assertFalse(EnglishStrings.memory.contentPlaceholder.contains('\u20C1'))
@@ -152,9 +151,9 @@ class V301UiRtlA11yUnitTest {
         assertTrue(EnglishStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.1.0"))
         assertTrue(ArabicStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.1.0"))
 
-        // #36, #40: Day-1 Core AI ~22.4 GiB (24.0 GB; optional Image Gen & Voice separate), honest non-Hexagon copy, and no misleading "(Built-In)" on Image Studio Models title
-        assertTrue(EnglishStrings.onboardingSubtitle.contains("22.4 GiB"))
-        assertTrue(ArabicStrings.onboardingSubtitle.contains("22.4 GiB"))
+        // #36, #40: Day-1 Harmony V8 Core onboarding, honest non-Hexagon copy, and no misleading "(Built-In)" on Image Studio Models title
+        assertTrue(EnglishStrings.onboardingSubtitle.contains("Harmony V8 Core"))
+        assertTrue(ArabicStrings.onboardingSubtitle.contains("هارموني V8"))
         assertFalse(EnglishStrings.imageGen.modelsImageStudioSectionTitle.contains("(Built-In)"))
         assertFalse(ArabicStrings.imageGen.modelsImageStudioSectionTitle.contains("(مدمج)"))
         assertFalse(EnglishStrings.hwCpuSlowNoticeBody.contains("slowly on CPU"))

@@ -1061,23 +1061,8 @@ class HarmonyAppUnitTest {
         assertEquals(ModelRole.OVERLAY, ModelRole.fromWire("", "swift_attn_overlay_v4.q4sc"))
         assertEquals("Reasoning Overlay (.q4sc)", ModelRole.OVERLAY.label)
 
-        // Built-in default catalog includes optional Swift-Qwen4 V6-B overlay with verified companion .q4sc.json
-        val swift = ModelCatalog.defaultArtifacts.firstOrNull {
-            it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true)
-        }
-        assertNotNull(swift)
-        assertEquals(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME, swift!!.filename)
-        assertEquals(ModelCatalog.V6B_SWIFT_OVERLAY_SIZE_BYTES, swift.sizeBytes)
-        assertFalse(swift.required)
-        assertFalse(swift.recommended)
-        val comp = swift.companionArtifact
-        assertNotNull(comp)
-        assertEquals("${ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME}.json", comp!!.filename)
-        assertEquals(ModelCatalog.V6B_SWIFT_COMPANION_SIZE_BYTES, comp.sizeBytes)
-        assertTrue(ModelCatalog.isAllowedDownloadUrl(comp.downloadUrl))
-
-        // Default 1-tap All-In-One onboarding bundle excludes optional Swift reasoning overlays while
-        // automatically including V6-B W2_LMHEAD (`lm_head_2bit_fwht128_v6b.q4sc`) across all EngramChoices
+        // v4.0.0 catalog retires legacy Swift reasoning overlays from default downloads;
+        // verify onboarding bundles never pull optional Swift reasoning overlays
         for (choice in EngramChoice.entries) {
             val bundle = ModelCatalog.resolveOnboardingBundle(
                 catalog = ModelCatalog.defaultArtifacts,
@@ -1088,10 +1073,6 @@ class HarmonyAppUnitTest {
             assertFalse(
                 "Onboarding bundle for $choice must exclude optional Swift reasoning overlays",
                 bundle.any { it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true) },
-            )
-            assertTrue(
-                "Onboarding bundle for $choice must include recommended V6-B W2_LMHEAD overlay",
-                bundle.any { it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME },
             )
         }
 
@@ -1370,37 +1351,52 @@ class HarmonyAppUnitTest {
         val fV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
         val fV6 = LocalModelFile(File(dir, ModelCatalog.V6B_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
 
+        val v8Filename = "Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm"
+        val liveV8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(
+            id = "trunk_v8_live",
+            name = "Harmony V8 Core Trunk",
+            filename = v8Filename,
+            role = ModelRole.TRUNK,
+            sizeBytes = 11_800_000_000L,
+            sha256 = "a".repeat(64),
+            description = "Harmony V8",
+            required = true,
+            recommended = true,
+            generation = ModelGeneration.V8,
+            remoteRelativePath = "core/$v8Filename",
+        )
+
         // Fresh install without local legacy trunk -> no migration banner
-        assertFalse(ModelCatalog.evaluateV4Migration(emptyList(), ModelCatalog.defaultArtifacts).showBanner)
+        assertFalse(ModelCatalog.evaluateV4Migration(emptyList(), liveV8Catalog).showBanner)
 
-        // V4 installed against v3.0.0 default catalog -> live 1-tap upgrade CTA to Harmony V6-B!
-        val v4ToV6 = ModelCatalog.evaluateV4Migration(listOf(fV4), ModelCatalog.defaultArtifacts)
-        assertTrue(v4ToV6.showBanner)
-        assertTrue(v4ToV6.v5aLiveDownloadable)
-        assertEquals(ModelCatalog.V4_TRUNK_FILENAME, v4ToV6.installedV4Filename)
-        assertEquals(ModelCatalog.V6B_TRUNK_FILENAME, v4ToV6.v5aArtifact?.filename)
+        // V4 installed against v4.0.0 catalog -> live 1-tap upgrade CTA to Harmony V8!
+        val v4ToV8 = ModelCatalog.evaluateV4Migration(listOf(fV4), liveV8Catalog)
+        assertTrue(v4ToV8.showBanner)
+        assertTrue(v4ToV8.v5aLiveDownloadable)
+        assertEquals(ModelCatalog.V4_TRUNK_FILENAME, v4ToV8.installedV4Filename)
+        assertEquals(v8Filename, v4ToV8.v5aArtifact?.filename)
 
-        // V5-A installed without V6-B -> also offers live 1-tap upgrade CTA to V6-B!
-        val v5ToV6 = ModelCatalog.evaluateV4Migration(listOf(fV5), ModelCatalog.defaultArtifacts)
-        assertTrue(v5ToV6.showBanner)
-        assertTrue(v5ToV6.v5aLiveDownloadable)
-        assertEquals(ModelCatalog.V5A_TRUNK_FILENAME, v5ToV6.installedV4Filename)
-        assertEquals(ModelCatalog.V6B_TRUNK_FILENAME, v5ToV6.v5aArtifact?.filename)
+        // V5-A installed without modern trunk -> also offers live 1-tap upgrade CTA to V8!
+        val v5ToV8 = ModelCatalog.evaluateV4Migration(listOf(fV5), liveV8Catalog)
+        assertTrue(v5ToV8.showBanner)
+        assertTrue(v5ToV8.v5aLiveDownloadable)
+        assertEquals(ModelCatalog.V5A_TRUNK_FILENAME, v5ToV8.installedV4Filename)
+        assertEquals(v8Filename, v5ToV8.v5aArtifact?.filename)
 
-        // Pre-release catalog with blank V6-B SHA -> non-blocking notice (not yet live downloadable)
-        val preReleaseCatalog = ModelCatalog.defaultArtifacts.map { art ->
-            if (art.filename == ModelCatalog.V6B_TRUNK_FILENAME) art.copy(sha256 = "") else art
+        // Pre-release catalog with blank V8 SHA -> non-blocking notice (not yet live downloadable)
+        val preReleaseCatalog = liveV8Catalog.map { art ->
+            if (art.filename == v8Filename) art.copy(sha256 = "") else art
         }
         val preRelease = ModelCatalog.evaluateV4Migration(listOf(fV4), preReleaseCatalog)
         assertTrue(preRelease.showBanner)
         assertFalse(preRelease.v5aLiveDownloadable)
 
         // User dismissed -> suppressed
-        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4), ModelCatalog.defaultArtifacts, dismissed = true).showBanner)
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4), liveV8Catalog, dismissed = true).showBanner)
 
         // Already has V6-B installed alongside V4/V5-A -> suppressed
-        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4, fV6), ModelCatalog.defaultArtifacts).showBanner)
-        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV5, fV6), ModelCatalog.defaultArtifacts).showBanner)
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV4, fV6), liveV8Catalog).showBanner)
+        assertFalse(ModelCatalog.evaluateV4Migration(listOf(fV5, fV6), liveV8Catalog).showBanner)
     }
 
     @Test

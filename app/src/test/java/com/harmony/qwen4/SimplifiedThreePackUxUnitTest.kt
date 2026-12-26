@@ -54,54 +54,68 @@ class SimplifiedThreePackUxUnitTest {
         val packs = HarmonyPackCatalog.USER_VISIBLE_PACKS
         assertEquals(HarmonyPackCatalog.EXPECTED_USER_VISIBLE_PACK_COUNT, packs.size)
         assertEquals(
-            listOf(HarmonyPackId.CORE_AI, HarmonyPackId.IMAGE_GENERATION, HarmonyPackId.VOICE),
+            listOf(HarmonyPackId.CORE_AI, HarmonyPackId.VOICE, HarmonyPackId.IMAGE_GENERATION),
             packs.map { it.id },
         )
-        assertTrue("Pack 1 (Core AI) must be mandatory/required", packs[0].required)
-        assertFalse("Pack 2 (Image Generation) must be optional", packs[1].required)
-        assertFalse("Pack 3 (Voice) must be optional", packs[2].required)
+        assertTrue("Pack 1 (Harmony V8 Core) must be mandatory/required", packs[0].required)
+        assertFalse("Pack 2 (Voice Pack) must be optional", packs[1].required)
+        assertFalse("Pack 3 (Image Generation Pack) must be optional", packs[2].required)
 
         val core = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI)
-        val image = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION)
         val voice = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
+        val image = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION)
 
-        // Core AI (8 primary files): LLM + Tokenizer + W2 LM-Head + DFlash2 + Engram + Vision + Reflex + Arabic OCR
-        assertEquals(8, core.size)
-        assertTrue(core.any { it.role == ModelRole.TRUNK })
-        assertTrue(core.any { it.role == ModelRole.TOKENIZER })
-        assertTrue(core.any { it.role == ModelRole.ENGRAM })
-        assertTrue(core.any { it.role == ModelRole.VISION })
-        assertTrue(core.any { it.role == ModelRole.DFLASH2 })
-        assertTrue(core.any { it.role == ModelRole.OCR_PACK })
-        assertTrue(core.any { it.role == ModelRole.REFLEX })
-        assertTrue(core.any { it.role == ModelRole.OVERLAY && it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME })
+        // Core AI (MidhatN/Harmony-v4 core/): all 9 verified 1-click Harmony V8 Core files (ZERO placeholders!)
+        assertEquals(9, core.size)
+        assertTrue("HarmonyPackCatalog.CORE_PACK MUST be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
+        assertEquals(24_323_048_572L, core.sumOf { it.sizeBytes })
+        assertTrue(core.any { it.role == ModelRole.TRUNK && it.filename == ModelCatalog.V8_TRUNK_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.DFLASH2 && it.filename == ModelCatalog.V8_DFLASH2_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.ENGRAM && it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.VISION && it.filename == ModelCatalog.VISION_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.WARMSEED && it.filename == ModelCatalog.V8_PLE_WARMSEED_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.QURAN_DB && it.filename == ModelCatalog.V8_QURAN_DB_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.PROFILE && it.filename == ModelCatalog.V8_FRSPEC_VOCAB_FILENAME })
         assertFalse("Core AI must NOT include Image Generation files", core.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse("Core AI must NOT include Voice files", core.any { it.role == ModelRole.AUDIO_PACK })
 
-        // Image Generation (4 files): complete Ming-Image-0.2-Design FP8 pack
+        // Voice Pack (3 files): Cohere Transcribe 2.0 2B + Supertonic-3 Q8 + Smart Turn v3.2
+        assertEquals(3, voice.size)
+        assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
+        assertEquals(
+            setOf(
+                AudioModelCatalog.V4_COHERE_2B_FILENAME,
+                AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME,
+                AudioModelCatalog.SMART_TURN_V3_FILENAME,
+            ),
+            voice.map { it.filename }.toSet(),
+        )
+        assertEquals(
+            AudioModelCatalog.V4_COHERE_2B_SIZE_BYTES +
+                AudioModelCatalog.V4_SUPERTONIC3_Q8_SIZE_BYTES +
+                AudioModelCatalog.V4_SMART_TURN_SIZE_BYTES,
+            voice.sumOf { it.sizeBytes },
+        )
+
+        // Image Generation Pack (4 primary files + 3 .q4img.json companions): FLUX.2-klein-4B Mixed SVD
         assertEquals(4, image.size)
         assertTrue(image.all { it.role == ModelRole.IMAGE_PACK })
         assertEquals(
             setOf(
-                ModelCatalog.IMG_MING_DIT_FILENAME,
-                ModelCatalog.IMG_MING_TE_FILENAME,
-                ModelCatalog.IMG_WAN_VAE_FILENAME,
-                ModelCatalog.IMG_MING_TOKENIZER_FILENAME,
+                ImageModelCatalog.FLUX2_DIT_FILENAME,
+                ImageModelCatalog.FLUX2_TE_FILENAME,
+                ImageModelCatalog.FLUX2_VAE_FILENAME,
+                ImageModelCatalog.FLUX2_TOK_FILENAME,
             ),
             image.map { it.filename }.toSet(),
         )
-
-        // Voice (2 files): complete Full-Duplex ASR + TTS bundled atomically (zero Pro Pack / SILMA sub-options)
-        assertEquals(2, voice.size)
-        assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
+        assertEquals(3, image.count { it.companionArtifact != null })
         assertEquals(
-            setOf(
-                ModelCatalog.AUDIO_COHERE_NANO_FILENAME,
-                ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME,
-            ),
-            voice.map { it.filename }.toSet(),
+            ImageModelCatalog.FLUX2_TOTAL_DISK_BYTES,
+            image.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },
         )
-        assertFalse(voice.any { it.filename == AudioModelCatalog.BYOM_COHERE_2B_FILENAME })
 
         // Strict pairwise disjointness across all 3 packs (zero duplicates / zero overlap)
         val coreNames = core.map { it.filename.lowercase() }.toSet()
@@ -111,23 +125,28 @@ class SimplifiedThreePackUxUnitTest {
         assertTrue((coreNames intersect voiceNames).isEmpty())
         assertTrue((imageNames intersect voiceNames).isEmpty())
 
-        // Every artifact across all 3 packs has live allowlisted HTTPS URL, exact size > 0, and 64-hex SHA-256
+        // Every artifact across all 3 packs points strictly to MidhatN/Harmony-v4 with exact size > 0 and 64-hex SHA-256
         val hex64 = Regex("^[0-9a-f]{64}$")
-        for (art in core + image + voice) {
+        for (art in core + voice + image) {
             assertTrue("Expected positive size for ${art.filename}", art.sizeBytes > 0L)
             assertTrue("Expected 64-hex sha256 for ${art.filename}", hex64.matches(art.sha256))
             assertTrue("Expected allowlisted official URL for ${art.filename}", ModelCatalog.isAllowedDownloadUrl(art.downloadUrl))
+            assertTrue(
+                "v4.0.0 artifact MUST point exclusively to MidhatN/Harmony-v4: ${art.downloadUrl}",
+                art.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL),
+            )
         }
     }
 
     @Test
     fun v7CorePackManifestHookParsesSchemaAndFailsClosedUntilLiveWeightsPublished() {
-        // Active centralized CORE_PACK is live and downloadable today (zero 404 URLs)
+        // Active centralized CORE_PACK is live and downloadable today (zero placeholders, zero 404 URLs)
         assertTrue(HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
         assertEquals(HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA, HarmonyPackCatalog.CORE_PACK.schema)
         assertEquals(HarmonyPackCatalog.MANDATORY_CORE_TIER, HarmonyPackCatalog.CORE_PACK.packTier)
+        assertEquals(ModelCatalog.HF_REPO_ID, HarmonyPackCatalog.CORE_PACK.hfRepo)
 
-        // V7 placeholder stays dormant until real V7 weights publish
+        // V7 placeholder stays dormant until real manifest publishes
         assertFalse(HarmonyPackCatalog.V7_TARGET_PLACEHOLDER.isLiveDownloadable)
         assertEquals(
             HarmonyPackCatalog.CORE_PACK.artifacts.map { it.filename },
@@ -137,17 +156,17 @@ class SimplifiedThreePackUxUnitTest {
             ).map { it.filename },
         )
 
-        // Parsing a valid complete harmony_v7_core_pack.json switches Core AI cleanly in 1 swap
+        // Parsing a valid complete core pack manifest switches Core AI cleanly in 1 swap
         val sha = "a".repeat(64)
         val validV7Json = """
             {
               "schema": "harmony_core_pack_manifest_v1",
-              "pack_id": "core_ai_v7",
+              "pack_id": "core_ai_v8",
               "pack_tier": "mandatory_core",
-              "display_name": "Core AI (Harmony V7)",
-              "version": "v7.0-fitq2",
+              "display_name": "Harmony V8 Core",
+              "version": "v4.0.0",
               "fitq_version": "2.0.0",
-              "hf_repo": "MidhatN/Qwen4-35B-A3B-HexagonV81",
+              "hf_repo": "MidhatN/Harmony-v4",
               "hf_revision": "main",
               "max_trunk_q4rm_bytes": 12168454144,
               "total_bytes": 23500000000,
@@ -155,37 +174,39 @@ class SimplifiedThreePackUxUnitTest {
               "missing_required_roles": [],
               "ready_for_1click_download": true,
               "artifacts": [
-                {"id": "v7_trunk", "role": "llm_trunk", "required": true, "filename": "Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", "bytes": 11800000000, "sha256": "$sha", "relative_path": "Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm"},
-                {"id": "v7_engram", "role": "engram_table", "required": true, "filename": "engram_page4k_q4.q4e2", "bytes": 10570530816, "sha256": "$sha", "relative_path": "engram_page4k_q4.q4e2"},
-                {"id": "v7_vision", "role": "vision_vit", "required": true, "filename": "qwen4_vision_q8.q4v", "bytes": 480382976, "sha256": "$sha", "relative_path": "qwen4_vision_q8.q4v"},
-                {"id": "v7_ocr", "role": "arabic_ocr", "required": true, "filename": "waraqa_turath_h96_q8.q4ocr", "bytes": 35021728, "sha256": "$sha", "relative_path": "waraqa_turath_h96_q8.q4ocr"},
-                {"id": "v7_drafter", "role": "speculative_drafter", "required": true, "filename": "dflash2_harmony_v7_fitq2.q4d", "bytes": 270000000, "sha256": "$sha", "relative_path": "dflash2_harmony_v7_fitq2.q4d"},
-                {"id": "v7_tok", "role": "tokenizer", "required": true, "filename": "tokenizer.q4t", "bytes": 6074368, "sha256": "$sha", "relative_path": "tokenizer.q4t"},
-                {"id": "v7_frspec", "role": "frspec_vocab", "required": false, "filename": "harmony_v7_frspec.q4vp", "bytes": 524288, "sha256": "$sha", "relative_path": "harmony_v7_frspec.q4vp"}
+                {"id": "v8_trunk", "role": "llm_trunk", "required": true, "filename": "Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm", "bytes": 11800000000, "sha256": "$sha", "relative_path": "core/Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm"},
+                {"id": "v8_engram", "role": "engram_table", "required": true, "filename": "engram_page4k_q4.q4e2", "bytes": 10570530816, "sha256": "$sha", "relative_path": "core/engram_page4k_q4.q4e2"},
+                {"id": "v8_vision", "role": "vision_vit", "required": true, "filename": "qwen4_vision_q8.q4v", "bytes": 480382976, "sha256": "$sha", "relative_path": "core/qwen4_vision_q8.q4v"},
+                {"id": "v8_ocr", "role": "arabic_ocr", "required": true, "filename": "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo", "bytes": 952755712, "sha256": "$sha", "relative_path": "core/nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo"},
+                {"id": "v8_drafter", "role": "speculative_drafter", "required": true, "filename": "dflash2_harmony_v8_bilingual.q4d", "bytes": 270000000, "sha256": "$sha", "relative_path": "core/dflash2_harmony_v8_bilingual.q4d"},
+                {"id": "v8_tok", "role": "tokenizer", "required": true, "filename": "tokenizer.q4t", "bytes": 6074368, "sha256": "$sha", "relative_path": "core/tokenizer.q4t"},
+                {"id": "v8_frspec", "role": "frspec_vocab", "required": false, "filename": "frspec_vocab_perm_65536.q4vp", "bytes": 524288, "sha256": "$sha", "relative_path": "core/frspec_vocab_perm_65536.q4vp"}
               ]
             }
         """.trimIndent()
 
         val parsedV7 = HarmonyPackCatalog.parseCorePackManifestJson(validV7Json)
         assertNotNull(parsedV7)
-        assertTrue("Valid complete V7 manifest should be live downloadable", parsedV7!!.isLiveDownloadable)
+        assertTrue("Valid complete V8 manifest should be live downloadable", parsedV7!!.isLiveDownloadable)
         assertEquals(7, parsedV7.artifacts.size)
         val swapped = HarmonyPackCatalog.resolvePackArtifacts(
             packId = HarmonyPackId.CORE_AI,
             v7CorePackOverride = parsedV7,
         )
         assertEquals(7, swapped.size)
-        assertEquals("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm", swapped.first().filename)
-        assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration(swapped.first().filename))
+        assertEquals("Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm", swapped.first().filename)
+        assertEquals(ModelGeneration.V8, ModelCatalog.detectGeneration(swapped.first().filename))
 
-        // Fail-closed: untrusted repo or path traversal rejected completely
-        val evilJson = validV7Json.replace("MidhatN/Qwen4-35B-A3B-HexagonV81", "EvilOrg/TrojanRepo")
+        // Fail-closed: untrusted or legacy v3 repo or path traversal rejected completely
+        val evilJson = validV7Json.replace("MidhatN/Harmony-v4", "EvilOrg/TrojanRepo")
         assertNull(HarmonyPackCatalog.parseCorePackManifestJson(evilJson))
+        val legacyV3Json = validV7Json.replace("MidhatN/Harmony-v4", "MidhatN/Qwen4-35B-A3B-HexagonV81")
+        assertNull(HarmonyPackCatalog.parseCorePackManifestJson(legacyV3Json))
 
-        val traversalJson = validV7Json.replace("\"relative_path\": \"tokenizer.q4t\"", "\"relative_path\": \"../evil.q4t\"")
+        val traversalJson = validV7Json.replace("\"relative_path\": \"core/tokenizer.q4t\"", "\"relative_path\": \"../evil.q4t\"")
         assertNull(HarmonyPackCatalog.parseCorePackManifestJson(traversalJson))
 
-        // Fail-closed: ready_for_1click_download=false keeps active live CORE_PACK
+        // Fail-closed: ready_for_1click_download=false keeps active CORE_PACK
         val notReadyJson = validV7Json.replace("\"ready_for_1click_download\": true", "\"ready_for_1click_download\": false")
         val parsedNotReady = HarmonyPackCatalog.parseCorePackManifestJson(notReadyJson)
         assertNotNull(parsedNotReady)
@@ -202,9 +223,11 @@ class SimplifiedThreePackUxUnitTest {
     @Test
     fun unifiedPackProgressComputesNotInstalledDownloadingPausedAndInstalledAccurately() {
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
+        assertEquals(3, voiceArts.size)
         val total = voiceArts.sumOf { it.sizeBytes }
         val asr = voiceArts[0]
         val tts = voiceArts[1]
+        val st = voiceArts[2]
 
         // 1. Not installed
         val pNone = HarmonyPackCatalog.computePackProgress(
@@ -234,7 +257,7 @@ class SimplifiedThreePackUxUnitTest {
         )
         assertEquals(HarmonyPackStatus.DOWNLOADING, pDl.status)
         assertEquals(asr.sizeBytes + halfTts, pDl.downloadedBytes)
-        assertTrue(pDl.percent in 60..66)
+        assertTrue(pDl.percent in 90..98)
         assertTrue(pDl.etaSeconds > 0L)
 
         // 3. Paused partial (ASR done, TTS paused with partial chunk)
@@ -242,17 +265,21 @@ class SimplifiedThreePackUxUnitTest {
             packId = HarmonyPackId.VOICE,
             artifacts = voiceArts,
             installedSizesByFilename = mapOf(asr.filename to asr.sizeBytes),
-            partialSizesByFilename = mapOf(tts.filename to 100_000_000L),
+            partialSizesByFilename = mapOf(tts.filename to 50_000_000L),
         )
         assertEquals(HarmonyPackStatus.PAUSED_PARTIAL, pPaused.status)
-        assertEquals(asr.sizeBytes + 100_000_000L, pPaused.downloadedBytes)
-        assertEquals(total - (asr.sizeBytes + 100_000_000L), pPaused.remainingBytes)
+        assertEquals(asr.sizeBytes + 50_000_000L, pPaused.downloadedBytes)
+        assertEquals(total - (asr.sizeBytes + 50_000_000L), pPaused.remainingBytes)
 
-        // 4. Installed (both files present)
+        // 4. Installed (all 3 files present)
         val pDone = HarmonyPackCatalog.computePackProgress(
             packId = HarmonyPackId.VOICE,
             artifacts = voiceArts,
-            installedSizesByFilename = mapOf(asr.filename to asr.sizeBytes, tts.filename to tts.sizeBytes),
+            installedSizesByFilename = mapOf(
+                asr.filename to asr.sizeBytes,
+                tts.filename to tts.sizeBytes,
+                st.filename to st.sizeBytes,
+            ),
         )
         assertEquals(HarmonyPackStatus.INSTALLED, pDone.status)
         assertEquals(100, pDone.percent)
@@ -293,8 +320,8 @@ class SimplifiedThreePackUxUnitTest {
         val imgCompSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt").readText()
         assertFalse("Inline image install prompt must not duplicate BYOM button", imgCompSrc.contains("importByomImagePackBtn"))
         assertTrue("Inline image prompt must support < 10 GB low-RAM notice with zero extra buttons", imgCompSrc.contains("lowRamNotice"))
-        assertTrue("ModelsScreen must apply < 10 GB RAM notice to Pack #2 Image Generation", modelsSrc.contains("isImageGenerationSupportedForRam"))
-        assertEquals(ImageModelCatalog.MING_IMAGE_02_PACK, ImageModelCatalog.defaultOfficialPack())
+        assertTrue("ModelsScreen must apply < 8 GB RAM notice to Pack #3 Image Generation", modelsSrc.contains("isImageGenerationSupportedForRam"))
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK, ImageModelCatalog.defaultOfficialPack())
     }
 
     @Test
@@ -334,7 +361,7 @@ class SimplifiedThreePackUxUnitTest {
               "display_name": "Core AI (Harmony V7)",
               "version": "v7.0-fitq2",
               "fitq_version": "2.0.0",
-              "hf_repo": "MidhatN/Qwen4-35B-A3B-HexagonV81",
+              "hf_repo": "MidhatN/Harmony-v4",
               "hf_revision": "main",
               "total_bytes": 23500000000,
               "missing_required_roles": [],
@@ -381,9 +408,11 @@ class SimplifiedThreePackUxUnitTest {
         assertNull("Path traversal in companion_filename must be rejected", HarmonyPackCatalog.parseCorePackManifestJson(badCompTraversal))
 
         // 3. packTransferFilenames includes companion .json so pausePackDownload cancels companions too
-        val coreTransferNames = HarmonyPackCatalog.packTransferFilenames(HarmonyPackId.CORE_AI)
-        assertTrue(coreTransferNames.contains(ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME))
-        assertTrue(coreTransferNames.contains("${ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME}.json"))
+        val imgTransferNames = HarmonyPackCatalog.packTransferFilenames(HarmonyPackId.IMAGE_GENERATION)
+        assertTrue(imgTransferNames.contains(ImageModelCatalog.FLUX2_DIT_FILENAME))
+        assertTrue(imgTransferNames.contains("${ImageModelCatalog.FLUX2_DIT_FILENAME}.json"))
+        assertTrue(imgTransferNames.contains("${ImageModelCatalog.FLUX2_TE_FILENAME}.json"))
+        assertTrue(imgTransferNames.contains("${ImageModelCatalog.FLUX2_VAE_FILENAME}.json"))
 
         // 4. Delimited V7 generation detection avoids false positives like armv7 / rev7
         assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm"))

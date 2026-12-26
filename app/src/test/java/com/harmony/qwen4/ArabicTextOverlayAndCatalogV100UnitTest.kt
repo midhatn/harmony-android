@@ -256,43 +256,43 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
 
     @Test
     fun updatedImageModelCatalogPromotesSingleFlagshipMingFp8HidesFlux2FromDefaultPickerAndKeepsLegacyCompat() {
-        // v3.0.1: 16.05 GiB Image Studio is lazy on-demand (excluded from Day-1 onboarding default) and resolves to single flagship Ming-Image-0.2-Design (17,234,043,413 B, MIT)
+        // v4.0.0: Optional 6.20 GiB Image Generation Pack is excluded from Day-1 Core onboarding default and resolves to single flagship FLUX.2-klein-4B Mixed SVD (6,662,429,648 B, Apache-2.0)
         assertFalse(HarmonyUiState().onboardingIncludeImagePack)
 
         val defaultPack = ImageModelCatalog.defaultOfficialPack()
-        assertEquals(ImageModelCatalog.MING_IMAGE_02_PACK, defaultPack)
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK, defaultPack)
         assertEquals(defaultPack, com.harmony.qwen4.models.ModelCatalog.flagshipImagePack())
         assertEquals(com.harmony.qwen4.models.ModelCatalog.FLAGSHIP_IMAGE_MODEL_ID, defaultPack.id)
         assertEquals(defaultPack.id, com.harmony.qwen4.data.HarmonyPreferences.DEFAULT_IMAGE_PACK_ID)
-        assertEquals("MIT", defaultPack.licenseSpdx)
+        assertEquals("Apache-2.0", defaultPack.licenseSpdx)
         assertTrue(defaultPack.commercialAllowed)
         assertTrue(defaultPack.isDefault)
-        assertEquals(17_234_043_413L, defaultPack.totalDiskBytes)
-        assertEquals("mllm_tokenizer.json", defaultPack.tokenizerFilename)
-        assertEquals("16.1 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
+        assertEquals(6_662_429_648L, defaultPack.totalDiskBytes)
+        assertEquals("flux2_qwen3_tokenizer.json", defaultPack.tokenizerFilename)
+        assertEquals("6.2 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
 
-        // Single user-facing consumer catalog entry: Ming-Image-0.2-Design ONLY (FLUX.2-klein-4B hidden from default picker!)
-        assertEquals(listOf(ImageModelCatalog.MING_IMAGE_02_PACK), ImageModelCatalog.consumerCatalogPacks)
-        assertFalse(ImageModelCatalog.FLUX2_KLEIN_4B_PACK in ImageModelCatalog.consumerCatalogPacks)
-        assertFalse(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.isDefault)
-        assertEquals(listOf(ImageModelCatalog.FLUX2_KLEIN_4B_PACK), ImageModelCatalog.legacyCompatPacks)
+        // Single user-facing consumer catalog entry: FLUX.2-klein-4B ONLY (legacy Ming-Image-0.2-Design hidden from default picker!)
+        assertEquals(listOf(ImageModelCatalog.FLUX2_KLEIN_4B_PACK), ImageModelCatalog.consumerCatalogPacks)
+        assertFalse(ImageModelCatalog.MING_IMAGE_02_PACK in ImageModelCatalog.consumerCatalogPacks)
+        assertFalse(ImageModelCatalog.MING_IMAGE_02_PACK.isDefault)
+        assertEquals(listOf(ImageModelCatalog.MING_IMAGE_02_PACK), ImageModelCatalog.legacyCompatPacks)
 
-        // Legacy compatibility metadata for already-downloaded FLUX.2-klein-4B stays intact
-        val flux2 = ImageModelCatalog.FLUX2_KLEIN_4B_PACK
-        assertEquals("Apache-2.0", flux2.licenseSpdx)
-        assertTrue(flux2.commercialAllowed)
-        assertEquals(7_718_656_958L, flux2.totalDiskBytes)
-        assertEquals("flux2_qwen3_tokenizer.json", flux2.tokenizerFilename)
-        assertEquals("7.2 GB", ImageModelCatalog.formatPackSizeGb(flux2.totalDiskBytes))
+        // Legacy compatibility metadata for already-downloaded Ming-Image-0.2-Design stays intact
+        val ming = ImageModelCatalog.MING_IMAGE_02_PACK
+        assertEquals("MIT", ming.licenseSpdx)
+        assertTrue(ming.commercialAllowed)
+        assertEquals(17_234_043_413L, ming.totalDiskBytes)
+        assertEquals("mllm_tokenizer.json", ming.tokenizerFilename)
+        assertEquals("16.1 GB", ImageModelCatalog.formatPackSizeGb(ming.totalDiskBytes))
 
-        // Pro Photo-Edit add-on: FireRed-Image-Edit-1.1 (+12.6 GB, Apache-2.0, shares WanVAE with Ming-0.2)
+        // Legacy FireRed-Image-Edit-1.1 stays local/BYOM only (never exposed for download)
         val fireRed = ImageModelCatalog.FIRERED_EDIT_11_PACK
         assertEquals("Apache-2.0", fireRed.licenseSpdx)
         assertTrue(fireRed.commercialAllowed)
         assertFalse(fireRed.isDefault)
         assertEquals("16.6 GB", ImageModelCatalog.formatPackSizeGb(fireRed.totalDiskBytes))
         assertFalse("Archived DiT-only FireRed pack must not expose broken download", fireRed.availableForDownload)
-        assertEquals(defaultPack.vaeFilename, fireRed.vaeFilename)
+        assertEquals(ming.vaeFilename, fireRed.vaeFilename)
 
         // All official loader-registered packs pass Play Store Commercial License Guard & Wi-Fi threshold
         assertEquals(3, ImageModelCatalog.officialPacks.size)
@@ -301,25 +301,25 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
             assertTrue(ImageModelCatalog.requiresWifiWarning(pack))
         }
 
-        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~37.1 GB (when 16.1 GB Flagship Ming FP8 toggled ON)
+        // Onboarding dynamic sizing: ~21 GB (default unchecked) vs ~27.2 GB (when 6.2 GB FLUX.2-klein-4B toggled ON)
         val qwen21GiB = 21L * 1024L * 1024L * 1024L
         val planOff = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = false)
         assertEquals("~21 GB", planOff.totalSizeLabel)
-        assertEquals("+16.1 GB", planOff.imagePackDeltaLabel)
+        assertEquals("+6.2 GB", planOff.imagePackDeltaLabel)
         assertEquals(0L, planOff.imagePackBytes)
 
         val planOn = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = true)
-        assertEquals("~37.1 GB", planOn.totalSizeLabel)
-        assertEquals("+16.1 GB", planOn.imagePackDeltaLabel)
+        assertEquals("~27.2 GB", planOn.totalSizeLabel)
+        assertEquals("+6.2 GB", planOn.imagePackDeltaLabel)
         assertEquals(defaultPack.totalDiskBytes, planOn.imagePackBytes)
         assertTrue(planOn.requiresWifiWarningOnCellular)
 
         assertEquals(
-            "Set Up All-In-One Harmony (~37.1 GB)",
+            "Set Up All-In-One Harmony (~27.2 GB)",
             EnglishStrings.imageGen.onboardingDownloadCta(false, true, planOn.totalSizeLabel, EnglishStrings.downloadAndStart21GbCta),
         )
         assertEquals(
-            "إعداد هارموني المتكامل (~37.1 GB)",
+            "إعداد هارموني المتكامل (~27.2 GB)",
             ArabicStrings.imageGen.onboardingDownloadCta(true, true, planOn.totalSizeLabel, ArabicStrings.downloadAndStart21GbCta),
         )
 

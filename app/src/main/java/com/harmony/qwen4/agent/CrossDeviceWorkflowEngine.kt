@@ -79,7 +79,7 @@ enum class CrossDeviceWorkflowTemplate(
         defaultTitleEn = "Voice Note to Action Plan",
         defaultTitleAr = "مذكرة صوتية إلى خطة عمل",
         stepLabels = listOf(
-            "Offline Cohere Transcribe 2.0 Nano voice note transcription",
+            "Offline Cohere Transcribe 2.0 2B voice note transcription",
             "Qwen4 structured EN/AR action plan extraction",
             "Save action plan to paired desktop or local notes",
         ),

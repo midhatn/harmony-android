@@ -2117,7 +2117,7 @@ fun DeveloperOptionsScreen(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                        // Open-Source & Open-Weight Voice Attributions (AudarAI Open License v1.0 Sec 5.1/5.2 + Apache-2.0)
+                        // Open-Source & Open-Weight Model Attributions (BigScience Open RAIL-M 1.0 Attachment A, Apache-2.0, BSD-2-Clause, CC BY 3.0, MIT, & legacy AudarAI Open v1.0)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = strings.audioWorkflow.aboutModelLicensesTitle,
@@ -2129,18 +2129,36 @@ fun DeveloperOptionsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            OutlinedButton(
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, Uri.parse(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)),
-                                        )
-                                    }.onFailure {
-                                        onToast(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)
-                                    }
-                                },
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(strings.audioWorkflow.openAudarLicenseBtn)
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(AudioModelCatalog.BIGSCIENCE_OPEN_RAIL_M_URL)),
+                                            )
+                                        }.onFailure {
+                                            onToast(AudioModelCatalog.BIGSCIENCE_OPEN_RAIL_M_URL)
+                                        }
+                                    },
+                                ) {
+                                    Text(if (strings.isArabic) "رخصة BigScience Open RAIL-M" else "BigScience Open RAIL-M 1.0")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)),
+                                            )
+                                        }.onFailure {
+                                            onToast(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)
+                                        }
+                                    },
+                                ) {
+                                    Text(strings.audioWorkflow.openAudarLicenseBtn)
+                                }
                             }
                         }
 
@@ -4184,7 +4202,7 @@ internal fun sanitizeDevSnippetForDisplay(
 
 internal fun formatEngineFamilyDiagnostic(raw: String): String =
     if (raw.contains("arm30a-ready", ignoreCase = true)) {
-        "v3.0.1 (V6-B · V5-A/V4 compatible)"
+        "v4.0.0 (V8 · V6-B/V5-A compatible)"
     } else {
         raw
     }

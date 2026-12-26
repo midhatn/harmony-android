@@ -512,12 +512,12 @@ class HarmonyImageService : Service() {
         const val ENV_IMG_DISABLE_GPU_VAE = "HARMONY_IMG_DISABLE_GPU_VAE"
 
         /**
-         * Fail-closed runtime guard: `ENGINE_VERSION.json` is currently pinned to `v3.0.1` (`9c089387`),
-         * whose `libharmony_image_engine.so` ignores `HARMONY_IMG_DIT_CACHE_MB`. Keep `false` until the
-         * matching `v3.0.2`/`v4.0.0` native `.so` is synced so 8 GB phones do not drop `requiredMb`
-         * to `1,536 MiB` prematurely and trigger `lmkd` OOM kills.
+         * Enabled for `v4.0.0` (`ENGINE_VERSION.json` pinned to `16bea7a6c68d`, whose
+         * `libharmony_image_engine.so` enforces `HARMONY_IMG_DIT_CACHE_MB` &
+         * `HARMONY_IMG_DISABLE_GPU_VAE` in `src_img/q4_img_jni.c`), unlocking safe Path-A-strict
+         * `8 GB` RAM Image Generation (`1,536 MiB` required RAM floor).
          */
-        const val NATIVE_SUPPORTS_PATH_A_STRICT_ENV: Boolean = false
+        const val NATIVE_SUPPORTS_PATH_A_STRICT_ENV: Boolean = true
 
         /**
          * Pure JVM-testable `:image` required-memory resolver scoping the 8 GB Path-A-strict clamp

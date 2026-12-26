@@ -73,18 +73,46 @@ object ImageModelCatalog {
     const val THERMAL_DOWNGRADE_MIN_STATUS: Int = 2 // PowerManager.THERMAL_STATUS_MODERATE
     const val RAM_HEADROOM_FLOOR_MB: Long = 768L
 
-    // Exact live verified HF Hub SHA-256 digests (commit 331f5e28 / a28f8cf1)
-    const val FLUX2_DIT_SHA256 = "0234be2e9d8d2055d954592d9670b5b281556bfed56dd6c37e1ba10b763aefef"
-    const val FLUX2_TE_SHA256 = "fc9f0915e25081660719f5991490e6d2eec3d4a119fa005b801f2772c2f9ecd1"
-    const val FLUX2_VAE_SHA256 = "673c1d8198df6611888269cbc01cb979ead1c26895236d8ffa6355f78511993e"
+    // Exact live verified MidhatN/Harmony-v4 (HEAD 28b918a4) SHA-256 digests & byte sizes
+    const val FLUX2_DIT_FILENAME = "flux2_klein_4b_dit_photo_mixed_svd.q4img"
+    const val FLUX2_DIT_RELPATH = "image/flux2_klein_4b_dit_photo_mixed_svd.q4img"
+    const val FLUX2_DIT_SIZE_BYTES = 2_892_984_320L
+    const val FLUX2_DIT_SHA256 = "3f51b93c6dd4b7804f012456bd10e28bbda1b95e9c98732728630a49d11742c4"
+    const val FLUX2_DIT_JSON_SIZE_BYTES = 145_917L
+    const val FLUX2_DIT_JSON_SHA256 = "c7bd64a9fbc43091f58e29729a661b8a9194f88d738b5dce511161039f7c9144"
+
+    const val FLUX2_TE_FILENAME = "qwen3_4b_te27_q_max_w8.q4img"
+    const val FLUX2_TE_RELPATH = "image/qwen3_4b_te27_q_max_w8.q4img"
+    const val FLUX2_TE_SIZE_BYTES = 3_588_771_840L
+    const val FLUX2_TE_SHA256 = "5f98124af22304e1943716d13e697b10d5c5cd870f85aa80c604d6cee80d9894"
+    const val FLUX2_TE_JSON_SIZE_BYTES = 202_788L
+    const val FLUX2_TE_JSON_SHA256 = "7e5f3790485f558b50005e5b1926ac3e46bb80d02b11a5452ff6ff0bf5fb8e73"
+
+    const val FLUX2_VAE_FILENAME = "vae_flux2_bf16.q4img"
+    const val FLUX2_VAE_RELPATH = "image/vae_flux2_bf16.q4img"
+    const val FLUX2_VAE_SIZE_BYTES = 168_734_720L
+    const val FLUX2_VAE_SHA256 = "4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5"
+    const val FLUX2_VAE_JSON_SIZE_BYTES = 167_409L
+    const val FLUX2_VAE_JSON_SHA256 = "bff7fce0e23d96ca42ede7091122504e81ad2cde203e2d95135d005e8a7a37e1"
+
+    const val FLUX2_TOK_FILENAME = "flux2_qwen3_tokenizer.json"
+    const val FLUX2_TOK_RELPATH = "image/flux2_qwen3_tokenizer.json"
+    const val FLUX2_TOK_SIZE_BYTES = 11_422_654L
     const val FLUX2_TOK_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
 
+    const val FLUX2_TOTAL_DISK_BYTES: Long =
+        FLUX2_DIT_SIZE_BYTES + FLUX2_DIT_JSON_SIZE_BYTES +
+            FLUX2_TE_SIZE_BYTES + FLUX2_TE_JSON_SIZE_BYTES +
+            FLUX2_VAE_SIZE_BYTES + FLUX2_VAE_JSON_SIZE_BYTES +
+            FLUX2_TOK_SIZE_BYTES
+
+    // Legacy v3 Ming-Image-0.2-Design local/BYOM verification digests (never downloaded from MidhatN/Harmony-v4)
     const val MING_DIT_SHA256 = "c356d265103ac157c269a86f9e493619829c6ef28788b727575ac0cdf556715c"
     const val MING_TE_SHA256 = "ddb2f3e79c152b0168576b1526b3e77d7f4096f05fd2c5e7a0d40bdc15496ab0"
     const val MING_VAE_SHA256 = "d53cb89cf165771a9f3887ff277838efd107ca4335679e8cb2fc36e83a9d027b"
     const val MING_TOK_SHA256 = "e7ff01708d504f7bf4dbf7f5815adde57bab9a40e7f563ab6ad1acace4464917"
 
-    // Exact verified v3.0.0 Pro Multimodal Image Packs (IMG-02a + IMG-02b)
+    // Legacy v3 Pro Multimodal Image Packs (local BYOM compatibility only in v4.0.0)
     const val MING_LAYER_DIT_FILENAME = "ming_image_02_layer_dit_fp8.q4img"
     const val MING_LAYER_DIT_SIZE_BYTES = 6_175_797_248L
     const val MING_LAYER_DIT_SHA256 = "5fa457c0109c108c0eb3aff6cc7c8279b9d18e5974ee559b903f034110888c34"
@@ -98,58 +126,61 @@ object ImageModelCatalog {
     const val MING_TE_VISION_SHA256 = "721741dee8984da8066f2df441d05bb458ca4db3de4c6591afa88306cf7e7ab8"
 
     /**
-     * Legacy compatibility pack (`Apache-2.0`, 4-step unified T2I + Multi-Ref Photo Edit):
-     * Hidden from the default consumer picker so users never face a confusing multi-model choice,
-     * while remaining 100% discoverable & runnable for already-downloaded files or power-user imports.
+     * Harmony v4.0.0 Flagship Single User-Facing Image Generation Pack (`Apache-2.0`, 4-step unified
+     * photorealistic T2I + Multi-Ref Photo Edit, `>= 8 GB` RAM Path-A-strict):
+     * - DiT: `image/flux2_klein_4b_dit_photo_mixed_svd.q4img` (`2,892,984,320 B`, mixed Q8/W4+SVD r32) + `.json`
+     * - TE:  `image/qwen3_4b_te27_q_max_w8.q4img` (`3,588,771,840 B`, Qwen3-4B 27L W8) + `.json`
+     * - VAE: `image/vae_flux2_bf16.q4img` (`168,734,720 B`, lossless BF16) + `.json`
+     * - Tok: `image/flux2_qwen3_tokenizer.json` (`11,422,654 B`, Qwen3-4B ByteLevel BPE)
+     * Exact verified disk total: `6,662,429,648 B` (`~6.2 GiB` / `6.66 GB`).
      */
     val FLUX2_KLEIN_4B_PACK = ImageModelPack(
         id = "flux2_klein_4b_qmax",
-        displayName = "FLUX.2-klein-4B (Legacy Compat)",
+        displayName = "FLUX.2-klein-4B (Mixed SVD · Flagship)",
         licenseSpdx = "Apache-2.0",
         commercialAllowed = true,
-        isDefault = false,
+        isDefault = true,
         defaultSteps = 4,
-        peakStageRamMb = 4_966L, // 4.85 GB sequential peak — fits both 12 GB and 16 GB phones
-        totalDiskBytes = 7_718_656_958L, // Exact: 4,074,659,840 + 3,507,154,944 + 125,419,520 + 11,422,654
-        ditFilename = "flux2_klein_4b_dit_q8row_fwht64.q4img",
-        teFilename = "qwen3_4b_te27_q8row_fwht64.q4img",
-        vaeFilename = "vae_flux2_small_bf16.q4img",
-        description = "Legacy compatibility 4-step unified text-to-image + photo editing pack (Apache-2.0, Q8_ROW+FWHT64 DiT & Qwen3-4B TE27 + small BF16 VAE).",
-        tierBadge = "Legacy Compat",
-        tokenizerFilename = "flux2_qwen3_tokenizer.json",
-        legacyDitFilenames = listOf("flux2_klein_4b_dit_w8g64.q4img"),
-        legacyTeFilenames = listOf("qwen3_4b_te_w8g64.q4img"),
-        legacyVaeFilenames = listOf("flux2_vae_small_bf16.q4img"),
-        availableForDownload = false,
+        peakStageRamMb = 4_966L,
+        totalDiskBytes = FLUX2_TOTAL_DISK_BYTES,
+        ditFilename = FLUX2_DIT_FILENAME,
+        teFilename = FLUX2_TE_FILENAME,
+        vaeFilename = FLUX2_VAE_FILENAME,
+        description = "Harmony v4.0.0 flagship 4-step unified text-to-image + photo editing pack (Apache-2.0, mixed Q8/W4+SVD r32 FLUX.2-klein-4B DiT + Qwen3-4B 27L W8 TE + BF16 Flux2 VAE, ~6.2 GiB).",
+        tierBadge = "Flagship · 4-Step (Apache-2.0)",
+        tokenizerFilename = FLUX2_TOK_FILENAME,
+        legacyDitFilenames = listOf("flux2_klein_4b_dit_q8row_fwht64.q4img", "flux2_klein_4b_dit_w8g64.q4img"),
+        legacyTeFilenames = listOf("qwen3_4b_te27_q8row_fwht64.q4img", "qwen3_4b_te_w8g64.q4img"),
+        legacyVaeFilenames = listOf("vae_flux2_small_bf16.q4img", "flux2_vae_small_bf16.q4img"),
+        recommended = true,
+        availableForDownload = true,
         minStreamingStageRamMb = 2_048L,
     )
 
     /**
-     * Single Flagship User-Facing Image Studio Champion (`MIT`, `#1` Open-Weights `1093 ±12` Elo, `FP8_E4M3`):
-     * Unified T2I + Edit (`FP8_E4M3` S3-DiT `6,175,780,864 B` + `W4` BailingMoeV2 TE `10,791,755,776 B`
-     * + `0.25 GB` WanVAE `254,296,064 B` + `12.2 MB` BPE tokenizer `12,210,709 B`
-     * = `17,234,043,413 B` / `16.1 GB` binary GiB / `~17.2 GB` decimal).
-     *
-     * Runs the exact same full-quality `FP8` weights on both `12 GB` and `16 GB` phones (zero quality downgrade:
-     * `16 GB` keeps blocks resident in RAM for peak speed; `12 GB` streams the exact same blocks safely from UFS).
+     * Legacy v3 compatibility pack (`MIT`, `Ming-Image-0.2-Design` `FP8_E4M3`):
+     * Hidden from v4.0.0 downloads (`availableForDownload = false`, `isDefault = false`) while
+     * remaining 100% discoverable & runnable for already-installed local files or BYOM imports.
      */
     val MING_IMAGE_02_PACK = ImageModelPack(
         id = "ming_image_02_design_fp8",
-        displayName = "Ming-Image-0.2-Design (FP8 · Flagship)",
+        displayName = "Ming-Image-0.2-Design (Legacy Local Compat)",
         licenseSpdx = "MIT",
         commercialAllowed = true,
-        isDefault = true,
+        isDefault = false,
         defaultSteps = 12,
-        peakStageRamMb = 5_200L, // Identical full-quality FP8 weights on 12 GB (UFS block streaming) and 16 GB (RAM-resident)
-        totalDiskBytes = 17_234_043_413L, // Exact: 6,175,780,864 + 10,791,755,776 + 254,296,064 + 12,210,709
+        peakStageRamMb = 5_200L,
+        totalDiskBytes = 17_234_043_413L,
         ditFilename = "ming_image_02_dit_fp8.q4img",
         teFilename = "ming_bailing_te_w4g64.q4img",
         vaeFilename = "qwen_wan_vae_bf16.q4img",
-        description = "Single flagship unified text-to-image + editing champion (#1 Open-Weights 1093 Elo, MIT, FP8_E4M3 S3-DiT + W4 MoE TE + shared 0.25 GB WanVAE). Identical full-quality output on 12 GB and 16 GB phones.",
-        tierBadge = "Flagship · #1 Quality (FP8)",
+        description = "Legacy v3 local compatibility pack (Ming-Image-0.2-Design FP8, MIT — local BYOM / already-installed files only).",
+        tierBadge = "Legacy Compat",
         tokenizerFilename = "mllm_tokenizer.json",
         legacyDitFilenames = listOf("ming_image_02_dit_q8row_fwht64.q4img"),
         legacyTeFilenames = listOf(MING_TE_VISION_FILENAME),
+        recommended = false,
+        availableForDownload = false,
         minStreamingStageRamMb = 2_048L,
     )
 
@@ -201,6 +232,7 @@ object ImageModelCatalog {
         recommended = false,
         supportsMultiLayerRgba = true,
         maxLayerCount = 8,
+        availableForDownload = false,
         minStreamingStageRamMb = 2_048L,
     )
 
@@ -258,10 +290,10 @@ object ImageModelCatalog {
 
     /**
      * Single user-facing flagship image model shown in the default consumer picker
-     * (`Ming-Image-0.2-Design`, `FP8_E4M3`, `MIT` — zero confusing multi-model picker).
+     * (`FLUX.2-klein-4B`, Mixed SVD, `Apache-2.0` — zero confusing multi-model picker).
      */
     val consumerCatalogPacks: List<ImageModelPack> = listOf(
-        MING_IMAGE_02_PACK,
+        FLUX2_KLEIN_4B_PACK,
     )
 
     /** Alias preserved for call sites iterating default user-facing Image Studio packs. */
@@ -269,26 +301,26 @@ object ImageModelCatalog {
 
     /** Legacy compatibility packs hidden from default picker but supported if already installed. */
     val legacyCompatPacks: List<ImageModelPack> = listOf(
-        FLUX2_KLEIN_4B_PACK,
+        MING_IMAGE_02_PACK,
     )
 
     val extraPacks: List<ImageModelPack> = listOf(
         FIRERED_EDIT_11_PACK,
     )
 
-    /** Optional multi-layer RGBA decomposition add-ons (`recommended = false`, opt-in). */
+    /** Optional multi-layer RGBA decomposition add-ons (local BYOM compatibility only in v4.0.0). */
     val optionalLayerPacks: List<ImageModelPack> = listOf(
         MING_IMAGE_02_LAYER_PACK,
     )
 
     /**
-     * Full loader/discovery registry (`Ming-Image-0.2-Design` flagship first, preserving clean
-     * compatibility for already-downloaded `FLUX.2-klein-4B` or optional add-on packs).
+     * Full loader/discovery registry (`FLUX.2-klein-4B` flagship first, preserving clean
+     * compatibility for already-downloaded `Ming-Image-0.2-Design` or BYOM packs).
      */
     val officialPacks: List<ImageModelPack> = listOf(
+        FLUX2_KLEIN_4B_PACK,
         MING_IMAGE_02_PACK,
         FIRERED_EDIT_11_PACK,
-        FLUX2_KLEIN_4B_PACK,
     )
 
     /** Complete catalog including optional multi-layer RGBA packs (`IMG-01`). */
@@ -313,17 +345,72 @@ object ImageModelCatalog {
         pack.totalDiskBytes >= WIFI_WARNING_THRESHOLD_BYTES
 
     /**
-     * Returns the single default Play-legal commercial flagship image pack (`Ming-Image-0.2-Design`, `FP8_E4M3`, `MIT`).
+     * Returns the single default Play-legal commercial flagship image pack (`FLUX.2-klein-4B`, `Apache-2.0`).
      */
     fun defaultOfficialPack(): ImageModelPack =
         officialPacks.firstOrNull { it.isDefault && isEligibleForOfficialDownload(it) }
-            ?: MING_IMAGE_02_PACK
+            ?: FLUX2_KLEIN_4B_PACK
 
     /**
-     * Verified built-in live HF Hub artifacts for the primary Dual-Mode packs so downloads stay
-     * functional immediately even before a remote `manifest.json` refresh finishes.
+     * Verified built-in live `MidhatN/Harmony-v4` artifacts for the flagship Image Generation pack
+     * so downloads stay functional immediately even before a remote `manifest.json` refresh finishes.
      */
     fun builtInVerifiedArtifactsForPack(pack: ImageModelPack): List<ModelArtifact> = when (pack.id) {
+        FLUX2_KLEIN_4B_PACK.id -> listOf(
+            ModelArtifact(
+                id = "img_flux2_klein_4b_dit_mixed_svd",
+                name = "FLUX.2-klein-4B DiT (Mixed Q8/W4+SVD r32 · Apache-2.0)",
+                filename = FLUX2_DIT_FILENAME,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = FLUX2_DIT_SIZE_BYTES,
+                sha256 = FLUX2_DIT_SHA256,
+                description = "Unified 4-step text-to-image + photo editing FLUX.2-klein-4B DiT (Apache-2.0, mixed Q8_G64 / W4_G64 + rank-32 SVD).",
+                companionFilename = "${FLUX2_DIT_FILENAME}.json",
+                companionSizeBytes = FLUX2_DIT_JSON_SIZE_BYTES,
+                companionSha256 = FLUX2_DIT_JSON_SHA256,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = FLUX2_DIT_RELPATH,
+            ),
+            ModelArtifact(
+                id = "img_qwen3_4b_te27_q_max_w8",
+                name = "Qwen3-4B 27L Text Encoder (W8 · Apache-2.0)",
+                filename = FLUX2_TE_FILENAME,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = FLUX2_TE_SIZE_BYTES,
+                sha256 = FLUX2_TE_SHA256,
+                description = "Qwen3-4B 27-layer W8 text encoder for FLUX.2-klein-4B (Apache-2.0).",
+                companionFilename = "${FLUX2_TE_FILENAME}.json",
+                companionSizeBytes = FLUX2_TE_JSON_SIZE_BYTES,
+                companionSha256 = FLUX2_TE_JSON_SHA256,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = FLUX2_TE_RELPATH,
+            ),
+            ModelArtifact(
+                id = "img_vae_flux2_bf16",
+                name = "AutoencoderKLFlux2 VAE (Lossless BF16 · Apache-2.0)",
+                filename = FLUX2_VAE_FILENAME,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = FLUX2_VAE_SIZE_BYTES,
+                sha256 = FLUX2_VAE_SHA256,
+                description = "Lossless BF16 AutoencoderKLFlux2 VAE for FLUX.2-klein-4B (Apache-2.0).",
+                companionFilename = "${FLUX2_VAE_FILENAME}.json",
+                companionSizeBytes = FLUX2_VAE_JSON_SIZE_BYTES,
+                companionSha256 = FLUX2_VAE_JSON_SHA256,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = FLUX2_VAE_RELPATH,
+            ),
+            ModelArtifact(
+                id = "img_flux2_qwen3_tokenizer",
+                name = "FLUX.2-klein-4B Qwen3-4B ByteLevel BPE Tokenizer (Apache-2.0)",
+                filename = FLUX2_TOK_FILENAME,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = FLUX2_TOK_SIZE_BYTES,
+                sha256 = FLUX2_TOK_SHA256,
+                description = "Qwen3-4B ByteLevel BPE tokenizer required by Stage 1 FLUX.2-klein-4B text encoding (Apache-2.0).",
+                generation = ModelGeneration.V8,
+                remoteRelativePath = FLUX2_TOK_RELPATH,
+            ),
+        )
         MING_IMAGE_02_PACK.id -> listOf(
             ModelArtifact(
                 id = "img_ming_02_dit_fp8",

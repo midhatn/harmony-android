@@ -412,47 +412,111 @@ class ModelDownloadWorker(
                 }
 
                 ModelRole.AUDIO_PACK -> {
-                    if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
-                        return HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Audio pack must use .q4aud container extension: $fileName",
-                        )
-                    }
-                    val hdr = AudioModelCatalog.parseQ4auHeader(prefix)
-                    if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                    if (fileName.endsWith(".q4st", ignoreCase = true)) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4ST) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.AUDIO_PACK,
+                                magicTag = AudioModelCatalog.Q4ST_MAGIC,
+                                badgeLabel = "Q4ST Smart Turn v3 Detector",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4ST Smart Turn container header in $fileName",
+                            )
+                        }
+                    } else if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
                         HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.AUDIO_PACK,
-                            magicTag = AudioModelCatalog.Q4AU_MAGIC,
-                            badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                            valid = false,
+                            errorMessage = "Audio pack must use .q4aud or .q4st container extension: $fileName",
                         )
                     } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Invalid Q4AU audio container header in $fileName",
-                        )
+                        val hdr = AudioModelCatalog.parseQ4auHeader(prefix)
+                        if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.AUDIO_PACK,
+                                magicTag = AudioModelCatalog.Q4AU_MAGIC,
+                                badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4AU audio container header in $fileName",
+                            )
+                        }
                     }
                 }
 
                 ModelRole.OCR_PACK -> {
-                    if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
-                        return HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "OCR pack must use .q4ocr container extension: $fileName",
-                        )
-                    }
-                    val ok = WaraqaAssetExtractor.hasQ4OcrMagic(prefix, prefix.size)
-                    if (ok) {
+                    if (fileName.endsWith(".q4vo", ignoreCase = true) || fileName.endsWith(".q4vlocr", ignoreCase = true)) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VO) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.OCR_PACK,
+                                magicTag = "Q4VO",
+                                badgeLabel = "Q4VO Vision-Language OCR Pack",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4VO OCR container header in $fileName",
+                            )
+                        }
+                    } else if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
                         HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.OCR_PACK,
-                            magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
-                            badgeLabel = "Q4OCR Pack",
+                            valid = false,
+                            errorMessage = "OCR pack must use .q4vo, .q4vlocr, or .q4ocr container extension: $fileName",
+                        )
+                    } else {
+                        val ok = WaraqaAssetExtractor.hasQ4OcrMagic(prefix, prefix.size)
+                        if (ok) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.OCR_PACK,
+                                magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
+                                badgeLabel = "Q4OCR Pack",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4OCR container header in $fileName",
+                            )
+                        }
+                    }
+                }
+
+                ModelRole.QURAN_DB -> {
+                    if (!fileName.endsWith(".q4qr", ignoreCase = true) || magic != HarmonyBinaryValidator.MAGIC_HQUR) {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid HQUR canonical Quran DB (.q4qr) artifact: $fileName",
                         )
                     } else {
                         HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.QURAN_DB,
+                            magicTag = "HQUR",
+                            badgeLabel = "HQUR Canonical Quran DB (.q4qr)",
+                        )
+                    }
+                }
+
+                ModelRole.WARMSEED -> {
+                    if ((!fileName.endsWith(".bin", ignoreCase = true) && !fileName.endsWith(".q4ws", ignoreCase = true)) ||
+                        magic != HarmonyBinaryValidator.MAGIC_Q4WS
+                    ) {
+                        HarmonyBinaryValidator.ValidationResult(
                             valid = false,
-                            errorMessage = "Invalid Q4OCR container header in $fileName",
+                            errorMessage = "Invalid Q4WS Engram PLE warm-seed artifact: $fileName",
+                        )
+                    } else {
+                        HarmonyBinaryValidator.ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.WARMSEED,
+                            magicTag = "Q4WS",
+                            badgeLabel = "Q4WS Engram Warm-Seed",
                         )
                     }
                 }
@@ -474,10 +538,24 @@ class ModelDownloadWorker(
                 }
 
                 ModelRole.PROFILE -> {
-                    if (!fileName.endsWith(".q4p", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                    if (fileName.endsWith(".q4vp", ignoreCase = true)) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VP) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4VP",
+                                badgeLabel = "Q4VP FR-Spec Vocab Permutation (.q4vp)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4VP FR-Spec vocab permutation header in $fileName",
+                            )
+                        }
+                    } else if (!fileName.endsWith(".q4p", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = false,
-                            errorMessage = "Invalid Routing Profile (.q4p) artifact: $fileName",
+                            errorMessage = "Invalid Profile (.q4vp/.q4p) artifact: $fileName",
                         )
                     } else {
                         HarmonyBinaryValidator.ValidationResult(

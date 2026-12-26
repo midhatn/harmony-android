@@ -1192,11 +1192,12 @@ internal fun reconcileFullDuplexConsentBody(body: String, cancelLabel: String): 
 
 /**
  * Hides the legacy SILMA Euler ODE step-count pill (`10-step` / `16-step`) whenever default
- * `Audar-TTS-V1-Flash` is active (since `q4_tts_audar.c` ignores SILMA ODE steps).
+ * `Supertonic-3` or legacy `Audar-TTS-V1-Flash` is active.
  */
 internal fun shouldShowLegacyOdeStepChip(localFiles: List<LocalModelFile>): Boolean {
     val installedNames = localFiles.filter { !it.isPartial }.map { it.file.name.lowercase() }
     val hasSilma = installedNames.any { it.contains("silma_tts") }
+    val hasSupertonic = installedNames.any { it.contains("supertonic") }
     val hasAudar = installedNames.any { it.contains("audar_tts") }
-    return hasSilma && !hasAudar
+    return hasSilma && !hasSupertonic && !hasAudar
 }

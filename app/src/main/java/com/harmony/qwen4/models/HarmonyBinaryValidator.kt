@@ -34,6 +34,11 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4V1: Int = 0x31563451 // "Q4V1"
     const val MAGIC_Q4IM: Int = 0x4D493451 // "Q4IM" (.q4img Maximum-Quality Image Container)
     const val MAGIC_Q4AU: Int = 0x55413451 // "Q4AU" (.q4aud Offline Audio Container)
+    const val MAGIC_Q4ST: Int = 0x54533451 // "Q4ST" (.q4st Smart Turn v3 Semantic VAD Container)
+    const val MAGIC_Q4VO: Int = 0x4F563451 // "Q4VO" (.q4vo/.q4vlocr V8 Vision-Language OCR Container)
+    const val MAGIC_HQUR: Int = 0x52555148 // "HQUR" (.q4qr Canonical Hafs Uthmani Quran DB)
+    const val MAGIC_Q4WS: Int = 0x53573451 // "Q4WS" (ple_warmseed_*.bin Q4WS v1 Engram Warm-Seed)
+    const val MAGIC_Q4VP: Int = 0x50563451 // "Q4VP" (.q4vp FR-Spec Stratified Vocab Permutation)
     const val MAGIC_Q4RF: Int = 0x46523451 // "Q4RF" (.q4rf Tier-0 Reflex Container)
     const val MAGIC_GGUF: Int = 0x46554747 // "GGUF"
     const val MAGIC_ELF: Int = 0x464C457F  // "\x7fELF"
@@ -600,10 +605,21 @@ object HarmonyBinaryValidator {
                             errorMessage = "Invalid audio companion JSON header in $fileName",
                         )
                     }
+                } else if (fileName.endsWith(".q4st", ignoreCase = true)) {
+                    if (magic == MAGIC_Q4ST) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = AudioModelCatalog.Q4ST_MAGIC,
+                            badgeLabel = "Q4ST Smart Turn v3 Detector",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4ST (.q4st Smart Turn pack)", actualMagic = magic, fileName = fileName)
+                    }
                 } else if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
                     ValidationResult(
                         valid = false,
-                        errorMessage = "Audio pack must use .q4aud container extension: $fileName",
+                        errorMessage = "Audio pack must use .q4aud or .q4st container extension: $fileName",
                     )
                 } else {
                     val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
@@ -625,10 +641,21 @@ object HarmonyBinaryValidator {
                 }
             }
             ModelRole.OCR_PACK -> {
-                if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
+                if (fileName.endsWith(".q4vo", ignoreCase = true) || fileName.endsWith(".q4vlocr", ignoreCase = true)) {
+                    if (magic == MAGIC_Q4VO) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.OCR_PACK,
+                            magicTag = "Q4VO",
+                            badgeLabel = "Q4VO Vision-Language OCR Pack",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4VO (.q4vo OCR pack)", actualMagic = magic, fileName = fileName)
+                    }
+                } else if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
                     ValidationResult(
                         valid = false,
-                        errorMessage = "OCR pack must use .q4ocr container extension: $fileName",
+                        errorMessage = "OCR pack must use .q4vo, .q4vlocr, or .q4ocr container extension: $fileName",
                     )
                 } else if (com.harmony.qwen4.ocr.WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
                     ValidationResult(
@@ -639,6 +666,40 @@ object HarmonyBinaryValidator {
                     )
                 } else {
                     mismatchError(expected = "Q4OCR (.q4ocr OCR pack)", actualMagic = magic, fileName = fileName)
+                }
+            }
+            ModelRole.QURAN_DB -> {
+                if (!fileName.endsWith(".q4qr", ignoreCase = true)) {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "Canonical Quran DB must use .q4qr container extension: $fileName",
+                    )
+                } else if (magic == MAGIC_HQUR) {
+                    ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.QURAN_DB,
+                        magicTag = "HQUR",
+                        badgeLabel = "HQUR Canonical Quran DB (.q4qr)",
+                    )
+                } else {
+                    mismatchError(expected = "HQUR (.q4qr Quran DB)", actualMagic = magic, fileName = fileName)
+                }
+            }
+            ModelRole.WARMSEED -> {
+                if (!fileName.endsWith(".bin", ignoreCase = true) && !fileName.endsWith(".q4ws", ignoreCase = true)) {
+                    ValidationResult(
+                        valid = false,
+                        errorMessage = "Engram warm-seed must use .bin or .q4ws container extension: $fileName",
+                    )
+                } else if (magic == MAGIC_Q4WS) {
+                    ValidationResult(
+                        valid = true,
+                        detectedRole = ModelRole.WARMSEED,
+                        magicTag = "Q4WS",
+                        badgeLabel = "Q4WS Engram Warm-Seed",
+                    )
+                } else {
+                    mismatchError(expected = "Q4WS (Engram PLE warm-seed)", actualMagic = magic, fileName = fileName)
                 }
             }
             ModelRole.REFLEX -> {
@@ -657,10 +718,21 @@ object HarmonyBinaryValidator {
                 }
             }
             ModelRole.PROFILE -> {
-                if (!fileName.endsWith(".q4p", ignoreCase = true)) {
+                if (fileName.endsWith(".q4vp", ignoreCase = true)) {
+                    if (magic == MAGIC_Q4VP) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4VP",
+                            badgeLabel = "Q4VP FR-Spec Vocab Permutation (.q4vp)",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4VP (.q4vp FR-Spec vocab permutation)", actualMagic = magic, fileName = fileName)
+                    }
+                } else if (!fileName.endsWith(".q4p", ignoreCase = true)) {
                     ValidationResult(
                         valid = false,
-                        errorMessage = "Routing profile must use .q4p container extension: $fileName",
+                        errorMessage = "Profile artifact must use .q4vp or .q4p container extension: $fileName",
                     )
                 } else {
                     ValidationResult(

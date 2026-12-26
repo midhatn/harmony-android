@@ -851,7 +851,7 @@ class OfflineAudioOrchestrator(
                 ok = false,
                 displayName = displayName,
                 packMissing = true,
-                error = "Download the optional Cohere Transcribe 2.0 Nano Voice Ears pack (280.6 MiB, Apache-2.0) to transcribe voice notes offline.",
+                error = "Download the optional Voice Pack (Cohere Transcribe 2.0 2B, Apache-2.0) to transcribe voice notes offline.",
             )
         }
         if (!backend.isAvailable) {
