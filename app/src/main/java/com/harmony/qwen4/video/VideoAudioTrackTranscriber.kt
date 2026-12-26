@@ -11,7 +11,10 @@ import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
 import com.harmony.qwen4.service.NativeHarmonyAudioBackend
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -332,7 +335,27 @@ object VideoAudioTrackTranscriber {
     const val DEFAULT_MAX_DURATION_SEC: Int = 600 // 10 minutes max cap
     const val DEFAULT_SILENCE_RMS_THRESHOLD: Float = 0.003f
     const val MAX_TRANSCRIPT_CHARS: Int = 6_000
-    private const val MAX_DECODER_STALL_POLLS: Int = 400
+    internal const val MAX_DECODER_STALL_POLLS: Int = 400
+
+    /**
+     * Pure-JVM bounded stall guard ensuring corrupt/wedged `MediaCodec` streams exit cleanly
+     * regardless of whether `inputDone` (EOS) was reached (prevents pre-EOS infinite loops).
+     */
+    internal class DecoderStallGuard(
+        private val maxConsecutiveStalls: Int = MAX_DECODER_STALL_POLLS,
+    ) {
+        var consecutiveStalls: Int = 0
+            private set
+
+        fun recordIteration(madeProgress: Boolean): Boolean {
+            if (madeProgress) {
+                consecutiveStalls = 0
+                return false
+            }
+            consecutiveStalls++
+            return consecutiveStalls >= maxConsecutiveStalls.coerceAtLeast(1)
+        }
+    }
 
     /**
      * Pure-JVM RMS amplitude computation over normalized `[-1f, 1f]` PCM samples for silence gating.
@@ -585,10 +608,14 @@ object VideoAudioTrackTranscriber {
             config = segmentationConfig,
         )
         suspend fun transcribeSlice(slice: SpeechUtteranceSlice) {
-            val text = runCatching { transcriber(slice.samples, TARGET_SAMPLE_RATE_HZ) }
-                .getOrNull()
-                ?.trim()
-                .orEmpty()
+            currentCoroutineContext().ensureActive()
+            val text = try {
+                transcriber(slice.samples, TARGET_SAMPLE_RATE_HZ)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }?.trim().orEmpty()
             if (text.isNotEmpty()) {
                 segments += VideoAudioTranscriptSegment(
                     startMs = slice.startMs,
@@ -619,6 +646,11 @@ object VideoAudioTrackTranscriber {
      * Creates a pluggable offline transcriber lambda wired cleanly to Harmony's already-installed
      * [OfflineAudioOrchestrator] (`Cohere Transcribe 2.0`, Option 2 Voice Pack) — `100%` offline,
      * `+0 B` extra weights, ref-counted ASR handle borrow, graceful `null` if Voice Pack is absent.
+     *
+     * Note: keeps the ASR handle open across multiple utterances of a single video (avoiding
+     * repeated 280 MiB munmap/mmap thrashing on 8 GB turn-taking devices); pair with
+     * [transcribeVideoUriWithOrchestrator] or call `orchestrator.releaseNativeWeightsOnly()` once
+     * in `finally` when the video finishes unless [releaseWeightsAfterChunk] is explicitly `true`.
      */
     fun createOrchestratorTranscriber(
         orchestrator: OfflineAudioOrchestrator,
@@ -629,6 +661,7 @@ object VideoAudioTrackTranscriber {
         releaseWeightsAfterChunk: Boolean = false,
     ): suspend (FloatArray, Int) -> String? = { samples, sampleRateHz ->
         withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
             if (samples.isEmpty() || !orchestrator.isNativeEngineAvailable || !backend.isAvailable) {
                 return@withContext null
             }
@@ -646,12 +679,54 @@ object VideoAudioTrackTranscriber {
                     if (handle == 0L) null else backend.transcribePcm16(handle, pcm16, sampleRateHz, langHint)
                 }
             } finally {
-                if (releaseWeightsAfterChunk || orchestrator.isTurnTakingSingleComponentMode) {
+                if (releaseWeightsAfterChunk) {
                     orchestrator.releaseNativeWeightsOnly()
                 }
             } ?: return@withContext null
             val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
             parsed.text.trim().takeIf { parsed.ok && it.isNotEmpty() }
+        }
+    }
+
+    /**
+     * Session-scoped convenience wrapper keeping the ASR weights mapped once across all utterances
+     * of a video and releasing them cleanly once in `finally` when finished (or on 8 GB turn-taking
+     * devices) instead of thrashing weights per utterance.
+     */
+    suspend fun transcribeVideoUriWithOrchestrator(
+        context: Context,
+        uri: Uri,
+        orchestrator: OfflineAudioOrchestrator,
+        backend: HarmonyAudioBackend = NativeHarmonyAudioBackend,
+        isArabicUi: Boolean = false,
+        explicitLangHint: String = "auto",
+        lastTurnWasArabic: Boolean = false,
+        releaseWeightsOnComplete: Boolean = orchestrator.isTurnTakingSingleComponentMode,
+        chunkDurationSec: Int = DEFAULT_CHUNK_DURATION_SEC,
+        maxDurationSec: Int = DEFAULT_MAX_DURATION_SEC,
+        silenceRmsThreshold: Float = DEFAULT_SILENCE_RMS_THRESHOLD,
+    ): VideoAudioTranscriptResult? {
+        val lambda = createOrchestratorTranscriber(
+            orchestrator = orchestrator,
+            backend = backend,
+            isArabicUi = isArabicUi,
+            explicitLangHint = explicitLangHint,
+            lastTurnWasArabic = lastTurnWasArabic,
+            releaseWeightsAfterChunk = false,
+        )
+        return try {
+            transcribeVideoUri(
+                context = context,
+                uri = uri,
+                chunkDurationSec = chunkDurationSec,
+                maxDurationSec = maxDurationSec,
+                silenceRmsThreshold = silenceRmsThreshold,
+                transcriber = lambda,
+            )
+        } finally {
+            if (releaseWeightsOnComplete) {
+                orchestrator.releaseNativeWeightsOnly()
+            }
         }
     }
 
@@ -762,10 +837,14 @@ object VideoAudioTrackTranscriber {
             val segments = ArrayList<VideoAudioTranscriptSegment>()
 
             suspend fun onUtterance(slice: SpeechUtteranceSlice) {
-                val text = runCatching { transcriber(slice.samples, TARGET_SAMPLE_RATE_HZ) }
-                    .getOrNull()
-                    ?.trim()
-                    .orEmpty()
+                currentCoroutineContext().ensureActive()
+                val text = try {
+                    transcriber(slice.samples, TARGET_SAMPLE_RATE_HZ)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }?.trim().orEmpty()
                 if (text.isNotEmpty()) {
                     segments += VideoAudioTranscriptSegment(
                         startMs = slice.startMs,
@@ -776,16 +855,20 @@ object VideoAudioTrackTranscriber {
             }
 
             val info = MediaCodec.BufferInfo()
+            val stallGuard = DecoderStallGuard(MAX_DECODER_STALL_POLLS)
             var inputDone = false
             var outputDone = false
-            var stallPolls = 0
 
             while (!outputDone && !truncatedByCap) {
+                currentCoroutineContext().ensureActive()
+                var madeProgress = false
+
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
+                            madeProgress = true
                             val sampleSize = extractor.readSampleData(inBuf, 0)
                             if (sampleSize < 0) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -802,7 +885,7 @@ object VideoAudioTrackTranscriber {
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        stallPolls = 0
+                        madeProgress = true
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 96_000)
@@ -814,35 +897,35 @@ object VideoAudioTrackTranscriber {
                             pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                         }
                     }
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        stallPolls++
-                        if (inputDone && stallPolls >= MAX_DECODER_STALL_POLLS) {
-                            break
-                        }
-                    }
                     outIdx >= 0 -> {
-                        stallPolls = 0
+                        madeProgress = true
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val raw = ByteArray(info.size)
-                            outBuf.get(raw)
-                            val mono = decodePcmBytesToMonoFloat(raw, pcmEncoding, channels)
-                            val pcm16k = resampleMonoToTargetRate(mono, sampleRate, TARGET_SAMPLE_RATE_HZ)
-                            val remainingCap = maxTotalSamples - totalSamplesProcessed
-                            if (remainingCap <= 0L) {
-                                truncatedByCap = true
-                            } else {
-                                val toFeed = min(
-                                    pcm16k.size.toLong(),
-                                    remainingCap,
-                                ).toInt()
-                                if (toFeed < pcm16k.size) {
+                            outBuf.clear()
+                            val safeLimit = (info.offset + info.size).coerceIn(0, outBuf.capacity())
+                            val safePos = info.offset.coerceIn(0, safeLimit)
+                            outBuf.limit(safeLimit)
+                            outBuf.position(safePos)
+                            val readable = safeLimit - safePos
+                            if (readable > 0) {
+                                val raw = ByteArray(readable)
+                                outBuf.get(raw)
+                                val mono = decodePcmBytesToMonoFloat(raw, pcmEncoding, channels)
+                                val pcm16k = resampleMonoToTargetRate(mono, sampleRate, TARGET_SAMPLE_RATE_HZ)
+                                val remainingCap = maxTotalSamples - totalSamplesProcessed
+                                if (remainingCap <= 0L) {
                                     truncatedByCap = true
+                                } else {
+                                    val toFeed = min(
+                                        pcm16k.size.toLong(),
+                                        remainingCap,
+                                    ).toInt()
+                                    if (toFeed < pcm16k.size) {
+                                        truncatedByCap = true
+                                    }
+                                    segmenter.feed(pcm16k, offset = 0, length = toFeed, onUtterance = ::onUtterance)
+                                    totalSamplesProcessed += toFeed.toLong()
                                 }
-                                segmenter.feed(pcm16k, offset = 0, length = toFeed, onUtterance = ::onUtterance)
-                                totalSamplesProcessed += toFeed.toLong()
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
@@ -850,6 +933,10 @@ object VideoAudioTrackTranscriber {
                             outputDone = true
                         }
                     }
+                }
+
+                if (stallGuard.recordIteration(madeProgress)) {
+                    break
                 }
             }
 
@@ -868,6 +955,8 @@ object VideoAudioTrackTranscriber {
                 totalAudioDurationMs = totalDurMs,
                 truncatedByDurationCap = truncatedByCap,
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         } finally {

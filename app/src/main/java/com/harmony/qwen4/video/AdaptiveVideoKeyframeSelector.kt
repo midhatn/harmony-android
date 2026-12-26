@@ -497,31 +497,84 @@ object AdaptiveVideoKeyframeSelector {
             )
         }
 
-        // 4. Pass 3 — Temporal coverage backfill on mostly-static videos: guarantee sparse 0%..100%
-        //    interval anchors (at least effectiveMinCoverage frames, and no uncovered gap > 25% half-span)
-        //    plus Q4V1 even-frame parity, while dropping all remaining static duplicates.
-        val maxAllowedUncoveredGapUs = (safeDurUs.toDouble() / effectiveMinCoverage.toDouble()).toLong().coerceAtLeast(1L)
+        // 4. Pass 3 — Balanced temporal coverage backfill on mostly-static videos:
+        //    Guarantee symmetric 0%..100% anchors with NO large uncovered blind hole (true full
+        //    adjacent interval <= 35% of clip duration) plus Q4V1 even-frame parity, while still
+        //    dropping all remaining redundant static near-duplicates.
+        val maxAllowedFullIntervalUs = max(
+            (safeDurUs.toDouble() * 0.35).toLong(),
+            (safeDurUs.toDouble() / effectiveMinCoverage.toDouble()).toLong(),
+        ).coerceAtLeast(1L)
 
-        fun pickLargestTemporalGapCandidate(): Pair<Int, Long>? {
+        fun findCandidateClosestToTimestamp(targetUs: Long): Int {
             var bestPos = -1
-            var bestGap = -1L
+            var bestDist = Long.MAX_VALUE
             for (pos in 1 until lastPos) {
                 if (pos in chosenPositions) continue
-                val gap = minGapCacheUs[pos]
-                if (gap > bestGap) {
-                    bestGap = gap
+                val dist = abs(sorted[pos].timestampUs - targetUs)
+                if (dist < bestDist) {
+                    bestDist = dist
                     bestPos = pos
                 }
             }
-            return if (bestPos >= 0) bestPos to bestGap else null
+            return bestPos
+        }
+
+        fun findLargestAdjacentInterval(): Triple<Long, Long, Long>? {
+            val ordered = chosenPositions.sorted()
+            var bestSpan = -1L
+            var bestLeft = 0L
+            var bestRight = 0L
+            for (i in 0 until ordered.lastIndex) {
+                val leftTs = sorted[ordered[i]].timestampUs
+                val rightTs = sorted[ordered[i + 1]].timestampUs
+                val span = rightTs - leftTs
+                if (span > bestSpan) {
+                    bestSpan = span
+                    bestLeft = leftTs
+                    bestRight = rightTs
+                }
+            }
+            return if (bestSpan >= 0L) Triple(bestLeft, bestRight, bestSpan) else null
+        }
+
+        // If only endpoints {first, last} were chosen (purely static clip), place interior anchors
+        // symmetrically at uniform fractions k / (effectiveMinCoverage - 1) so no asymmetric hole forms.
+        if (chosenPositions.size == 2 && effectiveMinCoverage > 2) {
+            val startTs = sorted[0].timestampUs
+            val spanTotal = (sorted[lastPos].timestampUs - startTs).coerceAtLeast(1L)
+            for (k in 1 until (effectiveMinCoverage - 1)) {
+                if (chosenPositions.size >= maxEvenTarget) break
+                val targetTs = startTs + ((spanTotal.toDouble() * k) / (effectiveMinCoverage - 1).toDouble()).toLong()
+                val pos = findCandidateClosestToTimestamp(targetTs)
+                if (pos >= 0) {
+                    val gapUs = minGapCacheUs[pos]
+                    val covBonus = coverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceIn(0f, 1.5f)
+                    registerSelected(
+                        pos,
+                        SelectedVideoKeyframe(
+                            candidateIndex = sorted[pos].index,
+                            timestampUs = sorted[pos].timestampUs,
+                            sceneChangeDelta = adjDeltas[pos],
+                            coverageBonus = covBonus,
+                            totalScore = adjDeltas[pos] + covBonus,
+                            reason = KeyframeSelectionReason.TEMPORAL_COVERAGE_BACKFILL,
+                        ),
+                    )
+                }
+            }
         }
 
         while (chosenPositions.size < maxEvenTarget) {
-            val pick = pickLargestTemporalGapCandidate() ?: break
-            val (pos, gapUs) = pick
-            val needsCoverage = chosenPositions.size < effectiveMinCoverage || gapUs > maxAllowedUncoveredGapUs
+            val largest = findLargestAdjacentInterval() ?: break
+            val (leftTs, rightTs, fullIntervalUs) = largest
+            val needsCoverage = chosenPositions.size < effectiveMinCoverage || fullIntervalUs > maxAllowedFullIntervalUs
             val needsEvenParity = (chosenPositions.size % 2 == 1)
             if (!needsCoverage && !needsEvenParity) break
+            val midTs = leftTs + (fullIntervalUs / 2L)
+            val pos = findCandidateClosestToTimestamp(midTs)
+            if (pos < 0) break
+            val gapUs = minGapCacheUs[pos]
             val covBonus = coverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceIn(0f, 1.5f)
             registerSelected(
                 pos,

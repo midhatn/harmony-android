@@ -11,7 +11,10 @@ import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.mcp.McpServerStore
 import com.harmony.qwen4.mcp.McpToolExecutionOutcome
 import com.harmony.qwen4.mcp.ParsedMcpToolCall
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -280,6 +283,8 @@ class VideoZoomToolset(
                 mediaAttachments = attachments,
                 durationMs = (clockMs() - startedMs).coerceAtLeast(0L),
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             errorOutcome(
                 callId = call.id,
@@ -541,10 +546,25 @@ class VideoZoomToolset(
         }
 
         /**
-         * Creates an Android `MediaMetadataRetriever` dense frame extractor using sync-first
-         * (`OPTION_CLOSEST_SYNC`) with exact `OPTION_CLOSEST` fallback on duplicate/null frames via
-         * [MediaEncoder.extractFrameWithClosestFallback] so dense sub-GOP windows capture distinct
-         * high-detail frames with zero bitmap leaks.
+         * Pure-JVM helper for dense sub-GOP zoom extraction: uses exact
+         * [MediaMetadataRetriever.OPTION_CLOSEST] FIRST (scaled -> unscaled) so dense `[MM:SS.d]`
+         * zoom windows never snap backward to out-of-window IDR keyframes, falling back to
+         * [MediaMetadataRetriever.OPTION_CLOSEST_SYNC] strictly as a last resort when exact decode
+         * returns `null`.
+         */
+        internal fun <T> extractZoomFrameExactFirst(
+            timeUs: Long,
+            decodeScaled: (timeUs: Long, option: Int) -> T?,
+            decodeUnscaled: (timeUs: Long, option: Int) -> T?,
+        ): T? = decodeScaled(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            ?: decodeUnscaled(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            ?: decodeScaled(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+
+        /**
+         * Creates an Android `MediaMetadataRetriever` dense frame extractor using exact
+         * [MediaMetadataRetriever.OPTION_CLOSEST] primary (scaled -> unscaled -> `OPTION_CLOSEST_SYNC`
+         * last resort) so sub-GOP dense temporal zoom windows (`2..8` frames) always capture the exact
+         * `[MM:SS.d]` moments with zero out-of-window IDR ping-pong and zero bitmap leaks.
          */
         fun createAndroidExtractor(context: Context): ZoomFrameExtractor =
             ZoomFrameExtractor { handle, plan, maxDim ->
@@ -559,28 +579,18 @@ class VideoZoomToolset(
                         }
                         val safeMaxDim = maxDim.coerceIn(256, 1536)
                         val out = ArrayList<ExtractedZoomFrame>(plan.timestampsUs.size)
-                        var prevSigHash: Long? = null
                         for (timeUs in plan.timestampsUs) {
-                            val bmp = MediaEncoder.extractFrameWithClosestFallback(
+                            currentCoroutineContext().ensureActive()
+                            val bmp = extractZoomFrameExactFirst(
                                 timeUs = timeUs,
-                                isDuplicateOfPrevious = { candidate ->
-                                    prevSigHash != null &&
-                                        AdaptiveVideoKeyframeSelector.computeSignatureFromBitmap(candidate).fingerprint64 == prevSigHash
-                                },
-                                releaseDiscarded = { discarded ->
-                                    runCatching { if (!discarded.isRecycled) discarded.recycle() }
-                                },
-                            ) { ts, opt ->
-                                if (opt != null) {
+                                decodeScaled = { ts, opt ->
                                     runCatching { retriever.getScaledFrameAtTime(ts, opt, safeMaxDim, safeMaxDim) }.getOrNull()
-                                } else {
-                                    runCatching {
-                                        retriever.getFrameAtTime(ts, MediaMetadataRetriever.OPTION_CLOSEST)
-                                    }.getOrNull()
-                                }
-                            }
+                                },
+                                decodeUnscaled = { ts, opt ->
+                                    runCatching { retriever.getFrameAtTime(ts, opt) }.getOrNull()
+                                },
+                            )
                             if (bmp != null) {
-                                prevSigHash = AdaptiveVideoKeyframeSelector.computeSignatureFromBitmap(bmp).fingerprint64
                                 val scaled = scaleBitmapToMaxDim(bmp, safeMaxDim)
                                 val dataUri = encodeJpegDataUri(scaled, quality = 86)
                                 if (scaled !== bmp) scaled.recycle()
@@ -592,6 +602,8 @@ class VideoZoomToolset(
                             }
                         }
                         out
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (_: Throwable) {
                         emptyList()
                     } finally {

@@ -23,6 +23,8 @@ import com.harmony.qwen4.video.VideoAudioTranscriptSegment
 import com.harmony.qwen4.video.VideoTimelineFormatter
 import com.harmony.qwen4.video.VideoZoomToolset
 import com.harmony.qwen4.video.ZoomFrameExtractor
+import android.media.MediaMetadataRetriever
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -722,9 +724,238 @@ class V41SotaVideoUnderstandingUnitTest {
         val finallyBlock = audioSrc.substringAfterLast("finally {")
         assertTrue("Codec stop/release must run in finally", finallyBlock.contains("codec?.release()"))
         assertTrue("Extractor release must run in finally", finallyBlock.contains("extractor?.release()"))
+        assertTrue("Decode loop must guard pre-EOS stalls with DecoderStallGuard", audioSrc.contains("DecoderStallGuard("))
+        assertTrue("Decode loop must check coroutine cancellation", audioSrc.contains("currentCoroutineContext().ensureActive()"))
+        assertTrue("Audio transcriber must rethrow CancellationException", audioSrc.contains("catch (ce: CancellationException)"))
+        assertTrue("outBuf.limit must be set before outBuf.position", audioSrc.indexOf("outBuf.limit(safeLimit)") < audioSrc.indexOf("outBuf.position(safePos)"))
 
         val zoomSrc = resolveAppFile("src/main/java/com/harmony/qwen4/video/VideoZoomToolset.kt").readText()
-        assertTrue(zoomSrc.contains("MediaEncoder.extractFrameWithClosestFallback("))
+        assertTrue("Dense zoom extractor must use exact-first OPTION_CLOSEST", zoomSrc.contains("extractZoomFrameExactFirst("))
         assertTrue(zoomSrc.contains("MediaMetadataRetriever.OPTION_CLOSEST"))
+        assertTrue("Zoom toolset must rethrow CancellationException", zoomSrc.contains("catch (ce: CancellationException)"))
+    }
+
+    // =========================================================================
+    // Round-2 Regression Guards ([P1-1], [P1-2], [P1-3], [P2])
+    // =========================================================================
+
+    @Test
+    fun p1_1_subGopMultiSlotExtractionEliminatesPingPongAndZoomUsesOptionClosestPrimary() {
+        // 1. Reproduce 6 sub-GOP timestamps (70.0..71.0s) inside a 10s GOP with IDR@65.0s:
+        //    MediaEncoder.extractFrameSequenceWithSeenDedup MUST NOT ping-pong back to IDR@65.0s on slots 2, 4!
+        val subGopTsUs = listOf(
+            70_000_000L, 70_200_000L, 70_400_000L, 70_600_000L, 70_800_000L, 71_000_000L,
+        )
+        val discarded = mutableListOf<String>()
+        val extracted = MediaEncoder.extractFrameSequenceWithSeenDedup(
+            timestampsUs = subGopTsUs,
+            fingerprintOf = { it.hashCode().toLong() },
+            releaseDiscarded = { discarded += it },
+        ) { tsUs, opt ->
+            when (opt) {
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC -> "IDR@65.0s"
+                MediaMetadataRetriever.OPTION_CLOSEST -> "EXACT@${tsUs / 100_000L / 10.0}s"
+                else -> null
+            }
+        }
+        val labels = extracted.map { it.second }
+        assertEquals(
+            listOf("IDR@65.0s", "EXACT@70.2s", "EXACT@70.4s", "EXACT@70.6s", "EXACT@70.8s", "EXACT@71.0s"),
+            labels,
+        )
+        assertEquals("Every duplicate IDR slot after slot 0 must be recycled cleanly", 5, discarded.size)
+
+        // 2. VideoZoomToolset.extractZoomFrameExactFirst uses OPTION_CLOSEST primary (zero out-of-window IDR!)
+        val zoomCalls = mutableListOf<String>()
+        val zoomFrames = subGopTsUs.map { tsUs ->
+            VideoZoomToolset.extractZoomFrameExactFirst(
+                timeUs = tsUs,
+                decodeScaled = { ts, opt ->
+                    zoomCalls += "scaled:$opt"
+                    if (opt == MediaMetadataRetriever.OPTION_CLOSEST) "EXACT@${ts / 100_000L / 10.0}s" else "IDR@65.0s"
+                },
+                decodeUnscaled = { _, opt ->
+                    zoomCalls += "unscaled:$opt"
+                    "UNSCALED"
+                },
+            )!!
+        }
+        assertEquals(
+            listOf("EXACT@70.0s", "EXACT@70.2s", "EXACT@70.4s", "EXACT@70.6s", "EXACT@70.8s", "EXACT@71.0s"),
+            zoomFrames,
+        )
+        assertTrue(
+            "Zoom extractor must call scaled OPTION_CLOSEST primary and never touch OPTION_CLOSEST_SYNC when exact works",
+            zoomCalls.all { it == "scaled:${MediaMetadataRetriever.OPTION_CLOSEST}" },
+        )
+
+        // Fallback order when scaled exact returns null -> unscaled exact -> scaled sync last resort
+        val fallbackTrace = mutableListOf<String>()
+        val unscaledWin = VideoZoomToolset.extractZoomFrameExactFirst(
+            timeUs = 70_000_000L,
+            decodeScaled = { _, opt -> fallbackTrace += "scaled:$opt"; null },
+            decodeUnscaled = { _, opt -> fallbackTrace += "unscaled:$opt"; "UNSCALED_EXACT" },
+        )
+        assertEquals("UNSCALED_EXACT", unscaledWin)
+        assertEquals(
+            listOf("scaled:${MediaMetadataRetriever.OPTION_CLOSEST}", "unscaled:${MediaMetadataRetriever.OPTION_CLOSEST}"),
+            fallbackTrace,
+        )
+
+        val syncResortTrace = mutableListOf<String>()
+        val syncResort = VideoZoomToolset.extractZoomFrameExactFirst(
+            timeUs = 70_000_000L,
+            decodeScaled = { _, opt ->
+                syncResortTrace += "scaled:$opt"
+                if (opt == MediaMetadataRetriever.OPTION_CLOSEST_SYNC) "SYNC_LAST_RESORT" else null
+            },
+            decodeUnscaled = { _, opt -> syncResortTrace += "unscaled:$opt"; null },
+        )
+        assertEquals("SYNC_LAST_RESORT", syncResort)
+        assertEquals(
+            listOf(
+                "scaled:${MediaMetadataRetriever.OPTION_CLOSEST}",
+                "unscaled:${MediaMetadataRetriever.OPTION_CLOSEST}",
+                "scaled:${MediaMetadataRetriever.OPTION_CLOSEST_SYNC}",
+            ),
+            syncResortTrace,
+        )
+    }
+
+    @Test
+    fun p1_2_singleIdrFallsBackToFullUniformPlanAndStaticCoverageHasNoAsymmetricBlindHole() {
+        // 1. Single-IDR / sparse-GOP clip where all 30 Stage-1 sync thumbnails collapse onto 1 IDR:
+        //    MUST fall back to full uniform plan (12 BALANCED / 16 DETAILED), NEVER slash to 4 frames!
+        val singleIdrSig = uniformSignature(0.42f)
+        for (preset in listOf(VisionPreset.FAST, VisionPreset.BALANCED, VisionPreset.DETAILED)) {
+            val plan = MediaEncoder.computeAdaptiveVideoSamplingPlan(180_000L, preset)
+            val candTs = AdaptiveVideoKeyframeSelector.planCandidateTimestampsUs(plan.durationMs, plan.frameCount)
+            val singleIdrCandidates = candTs.mapIndexed { idx, ts ->
+                CandidateVideoFrame(index = idx, timestampUs = ts, signature = singleIdrSig)
+            }
+            val resolved = MediaEncoder.resolveAdaptiveTargetTimestampsUs(singleIdrCandidates, plan)
+            assertEquals(
+                "Single-IDR clip on $preset must retain full ${plan.frameCount} timestamps",
+                plan.timestampsUs,
+                resolved,
+            )
+        }
+
+        // 2. Genuinely static 180s clip passed directly to selectKeyframes (both 30 & 48 candidates):
+        //    Must produce symmetric coverage with NO ~49% asymmetric blind hole (max gap <= 35%)!
+        for (candCount in listOf(20, 30, 48)) {
+            val cands = List(candCount) { idx ->
+                CandidateVideoFrame(
+                    index = idx,
+                    timestampUs = ((idx.toDouble() / (candCount - 1).toDouble()) * 180_000_000.0).toLong(),
+                    signature = singleIdrSig,
+                )
+            }
+            val sel = AdaptiveVideoKeyframeSelector.selectKeyframes(
+                candidates = cands,
+                targetCount = MediaEncoder.VIDEO_FRAMES_BALANCED,
+                durationMs = 180_000L,
+            )
+            assertEquals("Static selection count must be even", 0, sel.selected.size % 2)
+            assertTrue("Expected >= 4 frames on static clip", sel.selected.size >= 4)
+            assertTrue("Static duplicates must be dropped (candCount=$candCount)", sel.droppedStaticDuplicates >= candCount - sel.selected.size)
+            val maxGapMs = (0 until sel.selected.lastIndex).maxOf { i ->
+                sel.selected[i + 1].timestampMs - sel.selected[i].timestampMs
+            }
+            assertTrue(
+                "Max uncovered interval on 180s static clip (candCount=$candCount) must be <= 35% (63,000 ms), got ${maxGapMs} ms " +
+                    "(timestamps=${sel.selected.map { it.timestampMs }})",
+                maxGapMs <= 63_000L,
+            )
+        }
+    }
+
+    @Test
+    fun p1_3_and_p2_cancellationPropagatesPreEosStallBoundsAnd8GbAsrReusesHandleAcrossUtterances() = runBlocking {
+        // 1. CancellationException inside transcribePcm16kMono propagates immediately & halts remaining turns!
+        val threeTurnPcm = concatPcm(
+            synthToneMs16k(4_000, freqHz = 320.0, amp = 0.25f),
+            FloatArray(16_000) { 0f },
+            synthToneMs16k(4_000, freqHz = 440.0, amp = 0.25f),
+            FloatArray(16_000) { 0f },
+            synthToneMs16k(4_000, freqHz = 560.0, amp = 0.25f),
+        )
+        var callsBeforeCancel = 0
+        var caughtCancel = false
+        try {
+            VideoAudioTrackTranscriber.transcribePcm16kMono(threeTurnPcm) { _, _ ->
+                callsBeforeCancel++
+                throw CancellationException("user cancelled video attach")
+            }
+        } catch (_: CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue("CancellationException MUST propagate out of transcribePcm16kMono", caughtCancel)
+        assertEquals("Transcriber must halt immediately on cancel (1 call, not 3)", 1, callsBeforeCancel)
+
+        // 2. CancellationException inside VideoZoomToolset.execute propagates immediately!
+        val handle = ActiveVideoHandle("vid_cancel", "Clip", 60_000L, "content://harmony/vid_cancel")
+        val cancelToolset = VideoZoomToolset(
+            activeVideosProvider = { listOf(handle) },
+            frameExtractor = ZoomFrameExtractor { _, _, _ -> throw CancellationException("zoom cancelled") },
+        )
+        var caughtZoomCancel = false
+        try {
+            cancelToolset.execute(
+                ParsedMcpToolCall("c_cancel", VideoZoomToolset.TOOL_VIDEO_INSPECT_CLIP, JSONObject("""{"start_sec":0,"end_sec":5}""")),
+            )
+        } catch (_: CancellationException) {
+            caughtZoomCancel = true
+        }
+        assertTrue("CancellationException MUST propagate out of VideoZoomToolset.execute", caughtZoomCancel)
+
+        // 3. Pre-EOS DecoderStallGuard exits cleanly after maxConsecutiveStalls regardless of inputDone!
+        val guard = VideoAudioTrackTranscriber.DecoderStallGuard(maxConsecutiveStalls = 5)
+        assertFalse(guard.recordIteration(madeProgress = false))
+        assertFalse(guard.recordIteration(madeProgress = false))
+        assertFalse(guard.recordIteration(madeProgress = true)) // progress resets stall counter!
+        assertEquals(0, guard.consecutiveStalls)
+        for (i in 1..4) {
+            assertFalse("Stall $i should not trip yet", guard.recordIteration(madeProgress = false))
+        }
+        assertTrue("5th consecutive pre-EOS stall must break decode loop", guard.recordIteration(madeProgress = false))
+
+        // 4. [P2] On 8 GB turn-taking devices, createOrchestratorTranscriber reuses ONE open ASR session
+        //    across multiple utterances of a video instead of thrashing 280.6 MiB munmap/mmap per turn!
+        val modelsDir = tempFolder.newFolder("audio_models_8gb")
+        val scratchDir = tempFolder.newFolder("audio_scratch_8gb")
+        val fakeAsr = File(modelsDir, "cohere_8gb.q4aud").apply { writeBytes(ByteArray(32)) }
+        var openCount = 0
+        var closeCount = 0
+        val countingBackend = object : HarmonyAudioBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+            override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long {
+                openCount++
+                return 77L
+            }
+            override fun close(handle: Long) { closeCount++ }
+            override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String = """{"ok":false}"""
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int = -1
+            override fun getCapabilities(handle: Long): String = "{}"
+            override fun transcribePcm16(handle: Long, pcm16: ShortArray, sampleRate: Int, langHint: String): String =
+                """{"ok":true,"text":"Utterance line","language":"en"}"""
+        }
+        val orch8gb = OfflineAudioOrchestrator(
+            audioModelsDir = modelsDir,
+            scratchDir = scratchDir,
+            backend = countingBackend,
+            memTotalMbProvider = { 8192L },
+            packInspector = { InstalledAudioPacksStatus(asrPackFile = fakeAsr, asrValid = true) },
+        )
+        assertTrue("Expected 8 GB turn-taking mode", orch8gb.isTurnTakingSingleComponentMode)
+        val transcriber = VideoAudioTrackTranscriber.createOrchestratorTranscriber(orch8gb, backend = countingBackend)
+        val res = VideoAudioTrackTranscriber.transcribePcm16kMono(threeTurnPcm, transcriber = transcriber)
+        assertNotNull(res)
+        assertEquals(3, res!!.segments.size)
+        assertEquals("ASR weights must open ONCE across all 3 utterances on 8 GB (0 per-turn thrash)", 1, openCount)
+        assertEquals("ASR weights stay mapped until end-of-video release", 0, closeCount)
+        orch8gb.releaseNativeWeightsOnly()
+        assertEquals("Single clean release at end of video", 1, closeCount)
     }
 }
