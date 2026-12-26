@@ -22,8 +22,11 @@ import com.harmony.qwen4.engine.SanityFailure
 import com.harmony.qwen4.engine.SiliconSanityResult
 import com.harmony.qwen4.engine.VoiceNpuStatus
 import com.harmony.qwen4.engine.VoiceNpuStatusResolver
+import com.harmony.qwen4.models.EngramChoice
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.ImageModelCatalog
+import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
 import com.harmony.qwen4.ui.ArabicStrings
@@ -33,6 +36,11 @@ import com.harmony.qwen4.ui.HarmonyViewModel
 import com.harmony.qwen4.ui.NormalSettingsSection
 import com.harmony.qwen4.ui.SettingsSurfaceSpec
 import com.harmony.qwen4.ui.aceGspStatusLabel
+import com.harmony.qwen4.ui.devContextApplyRestartBtn
+import com.harmony.qwen4.ui.devContextMemorySubtitle
+import com.harmony.qwen4.ui.devContextMemoryTitle
+import com.harmony.qwen4.ui.devContextRestartingToast
+import com.harmony.qwen4.ui.devContextSetToast
 import com.harmony.qwen4.ui.devDiagnosticsAceSkipLabel
 import com.harmony.qwen4.ui.devDiagnosticsBatterySettingsBtn
 import com.harmony.qwen4.ui.devDiagnosticsCheckingSiliconBtn
@@ -662,6 +670,13 @@ class V41DeveloperOptionsControlsUnitTest {
             EnglishStrings.devDiagnosticsRunSiliconBtn to ArabicStrings.devDiagnosticsRunSiliconBtn,
             EnglishStrings.devDiagnosticsCheckingSiliconBtn to ArabicStrings.devDiagnosticsCheckingSiliconBtn,
             EnglishStrings.devDiagnosticsBatterySettingsBtn to ArabicStrings.devDiagnosticsBatterySettingsBtn,
+            EnglishStrings.devContextMemoryTitle("32K") to ArabicStrings.devContextMemoryTitle("32K"),
+            EnglishStrings.devContextMemorySubtitle to ArabicStrings.devContextMemorySubtitle,
+            EnglishStrings.devContextSetToast("32K") to ArabicStrings.devContextSetToast("32K"),
+            EnglishStrings.devContextRestartingToast("32K") to ArabicStrings.devContextRestartingToast("32K"),
+            EnglishStrings.devContextApplyRestartBtn("32K") to ArabicStrings.devContextApplyRestartBtn("32K"),
+            EnglishStrings.imageGen.mingPromptEnhanceSubtitle to ArabicStrings.imageGen.mingPromptEnhanceSubtitle,
+            EnglishStrings.imageGen.transparentRgbaSubtitle to ArabicStrings.imageGen.transparentRgbaSubtitle,
         )
 
         for (mode in MoeCacheMode.entries) {
@@ -702,6 +717,49 @@ class V41DeveloperOptionsControlsUnitTest {
             assertNotEquals("Arabic translation must differ from English: $en", en, ar)
             assertTrue("Arabic string must contain Arabic script: '$ar'", OfflineTtsController.containsArabicScript(ar))
         }
+    }
+
+    @Test
+    fun devOpsCopyPolishAndAndroid16InstrumentedTestContractsMatchV4Catalog() {
+        // 1. Polished DevOps Prompt Enhance & Transparent PNG subtitles use accurate FLUX.2 / Image Generation copy (zero legacy Ming-Image)
+        for (subtitle in listOf(
+            EnglishStrings.imageGen.mingPromptEnhanceSubtitle,
+            ArabicStrings.imageGen.mingPromptEnhanceSubtitle,
+            EnglishStrings.imageGen.transparentRgbaSubtitle,
+            ArabicStrings.imageGen.transparentRgbaSubtitle,
+        )) {
+            assertFalse("DevOps image subtitle must not mention legacy Ming: $subtitle", subtitle.contains("Ming", ignoreCase = true))
+            assertTrue("DevOps image subtitle must reference FLUX.2: $subtitle", subtitle.contains("FLUX.2"))
+        }
+
+        // 2. Context Memory Length localized cleanly under AR RTL and strictly inside DeveloperOptionsScreen
+        assertEquals("Context Memory Length (32K)", EnglishStrings.devContextMemoryTitle("32K"))
+        assertTrue(ArabicStrings.devContextMemoryTitle("32K").contains("32K"))
+        assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.devContextMemoryTitle("32K")))
+
+        val screenSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
+        val normalStart = screenSrc.indexOf("fun ApiIntegrationsScreen(")
+        val devStart = screenSrc.indexOf("fun DeveloperOptionsScreen(")
+        val normalBody = screenSrc.substring(normalStart, devStart)
+        val devBody = screenSrc.substring(devStart)
+        assertFalse("5-item Consumer Settings must NOT contain devContextMemoryTitle", normalBody.contains("devContextMemoryTitle("))
+        assertTrue("DeveloperOptionsScreen must use localized devContextMemoryTitle", devBody.contains("devContextMemoryTitle("))
+        assertFalse("DeveloperOptionsScreen must not hardcode English 'Context Memory Length ('", devBody.contains("\"Context Memory Length ("))
+
+        // 3. HarmonyUiInstrumentedTest aligns with live v4.0.0 9-artifact Core AI & FLUX.2-klein-4B (~6.2 GB) defaults
+        assertEquals(9, ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).size)
+        val defaultPack = ImageModelCatalog.defaultOfficialPack()
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, defaultPack.id)
+        assertEquals("6.2 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
+
+        val uiTestSrc = resolveAppFile("src/androidTest/java/com/harmony/qwen4/HarmonyUiInstrumentedTest.kt").readText()
+        assertTrue(uiTestSrc.contains("assertEquals(\"Expected exactly 9 Core AI artifacts\", 9, coreBundle.size)"))
+        assertTrue(uiTestSrc.contains("ArabicStrings.packCoreDownloadCta("))
+        assertTrue(uiTestSrc.contains("ImageModelCatalog.defaultOfficialPack()"))
+        assertTrue(uiTestSrc.contains("EnglishStrings.devDiagnosticsSectionTitle"))
+        assertFalse(uiTestSrc.contains("+16.1 GB"))
+        assertFalse(uiTestSrc.contains("MING_IMAGE_02_PACK"))
+        assertFalse(uiTestSrc.contains("Hardware Diagnostics & Background Survival"))
     }
 
     // =========================================================================

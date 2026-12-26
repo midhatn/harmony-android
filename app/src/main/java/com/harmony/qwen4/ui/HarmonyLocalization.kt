@@ -1158,9 +1158,9 @@ val EnglishStrings = AppStrings(
         presetNeonSign = "Neon Sign",
         presetClassicNaskh = "Classic Naskh",
         mingPromptEnhanceTitle = "Prompt Enhance (Qwen4)",
-        mingPromptEnhanceSubtitle = "Expands short prompts into Ming-Image's native Figma-JSON layout using on-device Qwen4 before rendering (falls back gracefully if Qwen4 is stopped).",
+        mingPromptEnhanceSubtitle = "Expands short prompts into structured Image Generation layout instructions for FLUX.2 using on-device Qwen4 before rendering (falls back gracefully if Qwen4 is stopped).",
         transparentRgbaTitle = "Transparent PNG (RGBA)",
-        transparentRgbaSubtitle = "Generates isolated 4-channel transparent RGBA cutouts using Ming's native transparent prefix.",
+        transparentRgbaSubtitle = "Generates isolated 4-channel transparent RGBA cutouts for local Image Generation (FLUX.2 and compatible local packs).",
     ),
     mcp = McpStrings(
         sectionTitle = "MCP Servers (PC Control & Tools)",
@@ -1680,9 +1680,9 @@ val ArabicStrings = AppStrings(
         presetNeonSign = "لافتة نيون",
         presetClassicNaskh = "خط نسخ كلاسيكي",
         mingPromptEnhanceTitle = "تحسين الوصف (Qwen4)",
-        mingPromptEnhanceSubtitle = "يوسّع الأوامر القصيرة تلقائياً إلى تخطيط JSON المنظّم لـ Ming-Image عبر Qwen4 المحلي قبل التوليد (ويعود للأمر الأصلي تلقائياً إذا كان Qwen4 متوقفاً).",
+        mingPromptEnhanceSubtitle = "يوسّع الأوامر القصيرة تلقائياً إلى وصف منظّم لتوليد الصور عبر \u2066FLUX.2\u2069 باستخدام \u2066Qwen4\u2069 المحلي قبل التوليد (ويعود للأمر الأصلي تلقائياً إذا كان \u2066Qwen4\u2069 متوقفاً).",
         transparentRgbaTitle = "صورة PNG شفافة (RGBA)",
-        transparentRgbaSubtitle = "توليد عنصر معزول بخلفية شفافة 4 قنوات RGBA باستخدام بادئة Ming الرسمية.",
+        transparentRgbaSubtitle = "توليد عنصر معزول بخلفية شفافة من 4 قنوات \u2066RGBA\u2069 لتوليد الصور محلياً (\u2066FLUX.2\u2069 والحزم المحلية المتوافقة).",
     ),
     mcp = McpStrings(
         sectionTitle = "خوادم \u2066MCP\u2069 (التحكم بالحاسوب والأدوات)",
@@ -2613,4 +2613,34 @@ val AppStrings.devDiagnosticsBatterySettingsBtn: String get() = if (isArabic) {
     "إعدادات بطارية التطبيق"
 } else {
     "App Battery Settings"
+}
+
+fun AppStrings.devContextMemoryTitle(compactLabel: String): String = if (isArabic) {
+    "طول ذاكرة السياق (${isolateLtr(compactLabel)})"
+} else {
+    "Context Memory Length ($compactLabel)"
+}
+
+val AppStrings.devContextMemorySubtitle: String get() = if (isArabic) {
+    "ذاكرة \u2066RAM\u2069 نشطة بسعة \u206616K\u2069 (\u2066~138 MiB\u2069) + ترحيل كسول إلى \u2066UFS\u2069 فوق \u206616K\u2069 (\u20660 B\u2069 على القرص حتى تتجاوز \u206616K\u2069)."
+} else {
+    "16K hot RAM (~138 MiB) + lazy 4K UFS spill above 16K (0 B disk until >16K)."
+}
+
+fun AppStrings.devContextSetToast(shortLabel: String): String = if (isArabic) {
+    "تم ضبط السياق على ${isolateLtr(shortLabel)}"
+} else {
+    "Context set to $shortLabel"
+}
+
+fun AppStrings.devContextRestartingToast(compactLabel: String): String = if (isArabic) {
+    "جارٍ إعادة تشغيل المحرك بسياق ${isolateLtr(compactLabel)}…"
+} else {
+    "Restarting engine with $compactLabel context…"
+}
+
+fun AppStrings.devContextApplyRestartBtn(compactLabel: String): String = if (isArabic) {
+    "تطبيق وإعادة تشغيل المحرك (${isolateLtr(compactLabel)})"
+} else {
+    "Apply & Restart Engine ($compactLabel)"
 }

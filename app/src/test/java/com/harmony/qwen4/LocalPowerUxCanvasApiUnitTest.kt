@@ -644,7 +644,9 @@ class LocalPowerUxCanvasApiUnitTest {
 
         val uiTestSrc = resolveAppFile("src/androidTest/java/com/harmony/qwen4/HarmonyUiInstrumentedTest.kt").readText()
         assertTrue(uiTestSrc.contains("""${'$'}{EnglishStrings.previewTag}, ${'$'}{EnglishStrings.answerStyleTitle}"""))
-        assertTrue(uiTestSrc.contains("""isolateLtr("+16.1 GB")"""))
+        assertTrue(uiTestSrc.contains("""assertEquals("6.2 GB", expectedSizeGb)"""))
+        assertTrue(uiTestSrc.contains("""isolateLtr("+${'$'}expectedSizeGb")"""))
+        assertFalse(uiTestSrc.contains("+16.1 GB"))
 
         // Live wiring verification for Local API reconfigure, buildStartConfig, and ViewModel cleanup
         val repoSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelRepository.kt").readText()
