@@ -262,6 +262,53 @@ object DocxEngine {
         )
     }
 
+    /**
+     * Returns genuine document numeric statistics distinct from [inspect] outline.
+     */
+    fun stats(file: File): JSONObject {
+        val entries = OfficePackageSecurity.readZipSafely(file)
+        val docBytes = OfficePackageSecurity.findEntryIgnoreCase(entries, "word/document.xml")?.value
+            ?: throw IOException("DOCX archive '${file.name}' is missing word/document.xml")
+        val doc = OfficePackageSecurity.parseXmlDomSafe(docBytes)
+        val body = findBody(doc)
+
+        val paragraphs = extractTopLevelParagraphs(body)
+        val tables = extractTopLevelTables(body)
+        val nonEmptyParas = paragraphs.count { it.text.isNotBlank() }
+        val headingCount = paragraphs.count { it.headingLevel > 0 || it.style.equals("Title", ignoreCase = true) }
+        val listItemCount = paragraphs.count { it.isListItem }
+        val tableRowCount = tables.sumOf { it.rowCount }
+        val tableCellCount = tables.sumOf { t -> t.rows.sumOf { it.size } }
+
+        val allText = buildString {
+            for (p in paragraphs) if (p.text.isNotBlank()) append(p.text).append('\n')
+            for (t in tables) for (r in t.rows) {
+                for (c in r) if (c.isNotBlank()) append(c).append(' ')
+                append('\n')
+            }
+        }
+        val words = allText.trim().takeIf { it.isNotEmpty() }?.split(WORD_SPLIT_RE)?.count { it.isNotEmpty() } ?: 0
+        val avgWords = if (nonEmptyParas > 0) (words.toDouble() / nonEmptyParas.toDouble()) else 0.0
+        val hasRtl = paragraphs.any { it.isRtl } || OfficePackageSecurity.containsArabicScript(allText)
+
+        return JSONObject().apply {
+            put("file", file.name)
+            put("format", "docx")
+            put("mode", "stats")
+            put("paragraph_count", paragraphs.size)
+            put("non_empty_paragraphs", nonEmptyParas)
+            put("heading_count", headingCount)
+            put("list_item_count", listItemCount)
+            put("table_count", tables.size)
+            put("table_row_count", tableRowCount)
+            put("table_cell_count", tableCellCount)
+            put("word_count", words)
+            put("char_count", allText.length)
+            put("avg_words_per_paragraph", String.format(java.util.Locale.US, "%.2f", avgWords).toDouble())
+            put("has_arabic_rtl", hasRtl)
+        }
+    }
+
     fun read(
         file: File,
         path: String = "/",
