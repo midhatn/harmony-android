@@ -1,7 +1,7 @@
 {
-  "engine_release_tag": "v4.0.0",
-  "engine_commit": "16bea7a6c68d46443c16146386796d4245b42746",
-  "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.0.0",
+  "engine_release_tag": "v4.0.1",
+  "engine_commit": "80b489fc8f462ec526782bde09bd260f776461d3",
+  "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.0.1",
   "engine_repo": "https://github.com/midhatn/harmony-hexagon-v81",
   "android_repo": "https://github.com/midhatn/harmony-android",
   "model_hub": "https://huggingface.co/MidhatN/Harmony-v4",
@@ -10,24 +10,24 @@
       "filename": "libharmony_engine.so",
       "local_relpath": "src/build/libharmony_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_engine.so",
-      "size_bytes": 3441424,
-      "sha256": "190a17546bd4e6cb9b0c2a825c1060af9a0ef45a9fbb5333d3fd5790d8766a3c",
+      "size_bytes": 3762672,
+      "sha256": "c7d102d55b35dc54369ef27b5ff92b98ca12dca21f9e9d35bc1f7c13d4333edb",
       "required": true
     },
     "img_jni_arm64": {
       "filename": "libharmony_image_engine.so",
       "local_relpath": "src_img/build/libharmony_image_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_image_engine.so",
-      "size_bytes": 442648,
-      "sha256": "be18440ef00561be83b3390e07c8dcef46a0915bccdbacd74756621916a6c63e",
+      "size_bytes": 508528,
+      "sha256": "255950b52d2f432d5e365481c202dfe28e3fd516d400f552a1856bed78e51c49",
       "required": true
     },
     "ocr_jni_arm64": {
       "filename": "libharmony_ocr_engine.so",
       "local_relpath": "src_ocr/build/libharmony_ocr_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so",
-      "size_bytes": 490288,
-      "sha256": "fcda2cb506a17cddf5d0666fd4b7b10acc5510032c074a093abacc0602abd374",
+      "size_bytes": 550784,
+      "sha256": "1c847b31b57e0664af7718e2219f87aeb2a7a9435ceb14adca01388829a12ff9",
       "required": true
     },
     "reflex_jni_arm64": {
@@ -42,56 +42,56 @@
       "filename": "libharmony_audio_engine.so",
       "local_relpath": "src_audio/build/libharmony_audio_engine.so",
       "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_audio_engine.so",
-      "size_bytes": 552528,
-      "sha256": "9214eb3be41d9c2eee9ae09b9386f7168f2f8a75967040036b9f027271216291",
+      "size_bytes": 580504,
+      "sha256": "71ae59afae2684e4a65daad00504a05f321684f9722467c6aa1471ecf5abdf70",
       "required": true
     },
     "dsp_v81": {
       "filename": "libq4_dsp_skel.so",
       "local_relpath": "dsp/build/libq4_dsp_skel.so",
       "stage_relpath": "app/src/main/assets/hexagon/v81/libq4_dsp_skel.so",
-      "size_bytes": 2282880,
-      "sha256": "66a829030dd0f4b7355c4d9d90f8e21f5777e393c49d5f8d7f741d35de27d7dc",
+      "size_bytes": 2795264,
+      "sha256": "482f034f8b3cfd08d5f0d93f09cb9bbb1eef67819b62b2014afd30194fd77fb9",
       "required": true
     },
     "dsp_v79": {
       "filename": "libq4_dsp_skel_v79.so",
       "local_relpath": "dsp/build/libq4_dsp_skel_v79.so",
       "stage_relpath": "app/src/main/assets/hexagon/v79/libq4_dsp_skel.so",
-      "size_bytes": 2262464,
-      "sha256": "9ddfb49c18758a3d49f44dc1526a77a2b909d4aea8b3e61e0e40c251f44773bb",
+      "size_bytes": 2774880,
+      "sha256": "b31bbae1e4b5e7ccf820060c3a4c95b413a3211e7231cbddd00d77c2a091924f",
       "required": false
     },
     "dsp_v85": {
       "filename": "libq4_dsp_skel_v85.so",
       "local_relpath": "dsp/build/libq4_dsp_skel_v85.so",
       "stage_relpath": "app/src/main/assets/hexagon/v85/libq4_dsp_skel_v85.so",
-      "size_bytes": 2283072,
-      "sha256": "ab5ee58e73dee3dc1f5312ac8441e93ed6a66a4eed77e3e2eedc9c632448aeaa",
+      "size_bytes": 2795488,
+      "sha256": "5046602e22ab9bb581cfef02bf244debf020252a35340def465612018760bd37",
       "required": false
     },
     "img_dsp_v81": {
       "filename": "libq4_img_skel.so",
       "local_relpath": "dsp_img/build/libq4_img_skel.so",
       "stage_relpath": "app/src/main/assets/hexagon/v81/libq4_img_skel.so",
-      "size_bytes": 742488,
-      "sha256": "b892fea28fb1dff1ebe45326c505edfc0b4ac8a02d3ee62bc24d1282e8a9bc60",
+      "size_bytes": 801080,
+      "sha256": "8fb0cc9c310a721c0103689a311fee3f036972d8050ce804b567b18c7a88e02c",
       "required": true
     },
     "img_dsp_v79": {
       "filename": "libq4_img_skel_v79.so",
       "local_relpath": "dsp_img/build/libq4_img_skel_v79.so",
       "stage_relpath": "app/src/main/assets/hexagon/v79/libq4_img_skel.so",
-      "size_bytes": 738328,
-      "sha256": "05793f9342bee6e119dc4ce8d7bcb487f9da33a153469f96b5800ad43d3ef210",
+      "size_bytes": 792792,
+      "sha256": "244f95c56eebf95d7f27ad0bac0ba8df25fc75dc5a82ba0b10e9bff4e72b1bdf",
       "required": false
     },
     "img_dsp_v85": {
       "filename": "libq4_img_skel_v85.so",
       "local_relpath": "dsp_img/build/libq4_img_skel_v85.so",
       "stage_relpath": "app/src/main/assets/hexagon/v85/libq4_img_skel_v85.so",
-      "size_bytes": 742488,
-      "sha256": "616deb679d608dea2e980f7381cc7aeb866f7dfacaa9feadeb96a50f8edc3bcb",
+      "size_bytes": 801080,
+      "sha256": "a6558a47a26363df2983cfc9426576e3d1c933502466ddaf8a75485fd3b5bbbb",
       "required": false
     },
     "waraqa_ocr_model": {
@@ -106,28 +106,28 @@
       "filename": "harmony-native-debug-symbols-arm64-v8a.zip",
       "local_relpath": "dist/harmony-native-debug-symbols-arm64-v8a.zip",
       "stage_relpath": "app/src/main/nativeDebugSymbols",
-      "size_bytes": 1364281,
-      "sha256": "c34f7fd1bc350087f38e07261b881735c7ced66fb25fbce220447ac557226b90",
+      "size_bytes": 1524708,
+      "sha256": "802f4849d5b4893100225e50bca7dabda0962f6b349bcd528a8f297496a8ec62",
       "required": false
     }
   },
   "cli_reference": {
     "filename": "q4-npu",
     "local_relpath": "src/build/q4-npu",
-    "size_bytes": 3457840,
-    "sha256": "a9db89708f1f39a240364749c46598bb3d2e9dd93d809eeeb6202df630021882"
+    "size_bytes": 3779008,
+    "sha256": "bbc637de4615390f0553696f3ef885f1ffa215e9ed3a1a0dcee9d834dae5b32f"
   },
   "img_cli_reference": {
     "filename": "q4-img",
     "local_relpath": "src_img/build/q4-img",
-    "size_bytes": 450448,
-    "sha256": "4803795454849479b4859d87c5ef4f8afc25fa6bb2cf7e09694ae065720ab9db"
+    "size_bytes": 516376,
+    "sha256": "75690ec31a4bec22d14131b0f604a2f62d3bbfbb17cb6389f2ca3515211a41b8"
   },
   "ocr_cli_reference": {
     "filename": "q4-ocr",
     "local_relpath": "src_ocr/build/q4-ocr",
-    "size_bytes": 480648,
-    "sha256": "e5984f99bf0d65ef58501d52dbb7a36d3e3ba5e2d9843960ba6fa68937306560"
+    "size_bytes": 540968,
+    "sha256": "c727b5cec9d8f58b57ee1085ae4ffea86a5353095395821cfb8a7b67ca5bad41"
   },
   "reflex_cli_reference": {
     "filename": "q4-reflex",
@@ -138,7 +138,7 @@
   "audio_cli_reference": {
     "filename": "q4-audio",
     "local_relpath": "src_audio/build/q4-audio",
-    "size_bytes": 544224,
-    "sha256": "220fead6cb2d39adf82715a01faa7505b2c17b6cd70a861c45091a0c04cd514f"
+    "size_bytes": 571872,
+    "sha256": "a35ee32a45d68e578bfe0a2c15fe6f3d0df1743296901ebfe17db20892939782"
   }
 }

@@ -160,7 +160,7 @@ $waraqaFallbacks = @(
         filename      = "libharmony_ocr_engine.so"
         local_relpath = "src_ocr/build/libharmony_ocr_engine.so"
         stage_relpath = "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so"
-        sha256        = "fcda2cb506a17cddf5d0666fd4b7b10acc5510032c074a093abacc0602abd374"
+        sha256        = "1c847b31b57e0664af7718e2219f87aeb2a7a9435ceb14adca01388829a12ff9"
         required      = $true
     },
     [PSCustomObject]@{
