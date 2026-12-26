@@ -273,9 +273,18 @@ class V41AndroidOsTrampolinesThermalWidgetUnitTest {
         assertFalse(unlockInvoked)
         assertTrue(launched)
 
+        // Entry launch flags MUST include FLAG_ACTIVITY_NEW_TASK for API 31-33 TileService/Widget starts
+        assertTrue(
+            "ShortcutEntryActivity.ENTRY_LAUNCH_FLAGS must include FLAG_ACTIVITY_NEW_TASK",
+            (ShortcutEntryActivity.ENTRY_LAUNCH_FLAGS and Intent.FLAG_ACTIVITY_NEW_TASK) != 0,
+        )
+        val shortcutSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ShortcutEntryActivity.kt").readText()
+        assertTrue(shortcutSrc.contains("addFlags(ENTRY_LAUNCH_FLAGS)"))
+
         val tileSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyQuickTileService.kt").readText()
         assertTrue("HarmonyQuickTileService must call unlockAndRun", tileSrc.contains("unlockAndRun("))
         assertTrue("HarmonyQuickTileService must launch via ShortcutEntryActivity", tileSrc.contains("ShortcutEntryActivity.buildIntent("))
+        assertTrue("HarmonyQuickTileService must include FLAG_ACTIVITY_NEW_TASK for API 31-33", tileSrc.contains("Intent.FLAG_ACTIVITY_NEW_TASK"))
     }
 
     // ---- 4. ThermalTelemetryCache: 30 s monotonic cooling hysteresis (anti-oscillation) ----
@@ -747,10 +756,13 @@ class V41AndroidOsTrampolinesThermalWidgetUnitTest {
             "widget_action_voice",
             "widget_action_camera_ocr",
             "widget_action_image_studio",
+            "widget_voice_consent_notice",
         )) {
             assertTrue("Missing EN string $key", enStrings.contains("name=\"$key\""))
             assertTrue("Missing AR string $key", arStrings.contains("name=\"$key\""))
         }
+        val mainActSrc = resolveAppFile("src/main/java/com/harmony/qwen4/MainActivity.kt").readText()
+        assertTrue(mainActSrc.contains("R.string.widget_voice_consent_notice"))
 
         // 5. AndroidManifest.xml registers trampolines & widget cleanly with ZERO new permissions
         val manifestFile = resolveAppFile("src/main/AndroidManifest.xml")

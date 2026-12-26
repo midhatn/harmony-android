@@ -12,6 +12,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -171,6 +172,14 @@ class MainActivity : ComponentActivity() {
                     vm.requestNavigateToChat()
                     if (vm.ui.value.voiceConsentAccepted) {
                         vm.openLiveVoice()
+                    } else {
+                        runCatching {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.widget_voice_consent_notice),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
                     }
                 }
                 handled = true

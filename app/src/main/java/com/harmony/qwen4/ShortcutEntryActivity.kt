@@ -94,6 +94,9 @@ class ShortcutEntryActivity : Activity() {
         const val EXTRA_LAUNCH_TOKEN: String = "com.harmony.qwen4.extra.SHORTCUT_LAUNCH_TOKEN"
         const val EXTRA_CONVERSATION_ID: String = "com.harmony.qwen4.extra.CONVERSATION_ID"
 
+        const val ENTRY_LAUNCH_FLAGS: Int =
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+
         const val FORWARD_FLAGS: Int =
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -141,6 +144,7 @@ class ShortcutEntryActivity : Activity() {
             require(isAllowedShortcutAction(action)) { "Unsupported shortcut action: $action" }
             return Intent(context.applicationContext, ShortcutEntryActivity::class.java).apply {
                 this.action = action
+                addFlags(ENTRY_LAUNCH_FLAGS)
                 val safeConvId = sanitizeConversationId(conversationId)
                 if (safeConvId.isNotEmpty()) {
                     putExtra(EXTRA_CONVERSATION_ID, safeConvId)

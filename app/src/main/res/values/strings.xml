@@ -143,4 +143,5 @@
     <string name="widget_action_camera_ocr_cd">Capture photo for Harmony vision and OCR</string>
     <string name="widget_action_image_studio">Studio</string>
     <string name="widget_action_image_studio_cd">Open Harmony Image Studio</string>
+    <string name="widget_voice_consent_notice">Tap the microphone button inside Harmony to review voice privacy and start.</string>
 </resources>

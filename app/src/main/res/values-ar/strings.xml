@@ -143,4 +143,5 @@
     <string name="widget_action_camera_ocr_cd">التقاط صورة للرؤية وقراءة النص في هارموني</string>
     <string name="widget_action_image_studio">الصور</string>
     <string name="widget_action_image_studio_cd">فتح استوديو الصور في هارموني</string>
+    <string name="widget_voice_consent_notice">اضغط على زر الميكروفون داخل هارموني لمراجعة خصوصية الصوت وبدء المحادثة.</string>
 </resources>
