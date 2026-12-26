@@ -46,6 +46,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 
 /**
@@ -102,6 +104,87 @@ class V41LiveTashkeelKitabUnitTest {
         this[2] = 'F'.code.toByte()
         this[3] = '2'.code.toByte()
         for (i in 4 until size) this[i] = ((i * 17 + 7) and 0xFF).toByte()
+    }
+
+    /**
+     * Builds a spec-compliant minimal OpenType SFNT `.ttf` binary containing real `CPAL` v0
+     * (5 palettes matching `#2563EB`, `#111827`, `#F3F4F6`, `#D97706`, `#059669`) and `head`
+     * tables with exact OpenType table checksums & `head.checkSumAdjustment`.
+     */
+    private fun buildSyntheticOpenTypeCpalTtf(): ByteArray {
+        fun otChecksum(bytes: ByteArray): Long {
+            var sum = 0L
+            var i = 0
+            while (i < bytes.size) {
+                val b0 = (bytes[i].toInt() and 0xFF).toLong()
+                val b1 = if (i + 1 < bytes.size) (bytes[i + 1].toInt() and 0xFF).toLong() else 0L
+                val b2 = if (i + 2 < bytes.size) (bytes[i + 2].toInt() and 0xFF).toLong() else 0L
+                val b3 = if (i + 3 < bytes.size) (bytes[i + 3].toInt() and 0xFF).toLong() else 0L
+                sum = (sum + ((b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3)) and 0xFFFFFFFFL
+                i += 4
+            }
+            return sum
+        }
+
+        // CPAL v0: 42 bytes (12B header + 5*2B palette indices + 5*4B BGRA colors)
+        val cpal = ByteArray(42)
+        val cpalBb = ByteBuffer.wrap(cpal).order(ByteOrder.BIG_ENDIAN)
+        cpalBb.putShort(0) // version 0
+        cpalBb.putShort(1) // numPaletteEntries
+        cpalBb.putShort(5) // numPalettes
+        cpalBb.putShort(5) // numColorRecords
+        cpalBb.putInt(22) // colorRecordsArrayOffset
+        for (p in 0 until 5) cpalBb.putShort(p.toShort())
+        val bgraColors = arrayOf(
+            byteArrayOf(0xEB.toByte(), 0x63, 0x25, 0xFF.toByte()), // 0: #2563EB Blue
+            byteArrayOf(0x27, 0x18, 0x11, 0xFF.toByte()), // 1: #111827 Black
+            byteArrayOf(0xF6.toByte(), 0xF4.toByte(), 0xF3.toByte(), 0xFF.toByte()), // 2: #F3F4F6 White
+            byteArrayOf(0x06, 0x77, 0xD9.toByte(), 0xFF.toByte()), // 3: #D97706 Amber
+            byteArrayOf(0x69, 0x96.toByte(), 0x05, 0xFF.toByte()), // 4: #059669 Emerald
+        )
+        for (c in bgraColors) cpalBb.put(c)
+
+        // head table: 54 bytes (checkSumAdjustment at offset 8 = 0 initially)
+        val head = ByteArray(54)
+        val headBb = ByteBuffer.wrap(head).order(ByteOrder.BIG_ENDIAN)
+        headBb.putInt(0x00010000) // major/minor version
+        headBb.putInt(0x00010000) // fontRevision
+        headBb.putInt(0) // checkSumAdjustment placeholder
+        headBb.putInt(0x5F0F3CF5) // magicNumber
+
+        val cpalOff = 12 + 2 * 16 // 44 (4-byte aligned)
+        val cpalPaddedLen = (cpal.size + 3) and 3.inv() // 44
+        val headOff = cpalOff + cpalPaddedLen // 88 (4-byte aligned)
+        val headPaddedLen = (head.size + 3) and 3.inv() // 56
+        val totalLen = headOff + headPaddedLen // 144
+
+        val font = ByteArray(totalLen)
+        val bb = ByteBuffer.wrap(font).order(ByteOrder.BIG_ENDIAN)
+        bb.putInt(0x00010000) // sfntVersion
+        bb.putShort(2) // numTables
+        bb.putShort(32) // searchRange
+        bb.putShort(1) // entrySelector
+        bb.putShort(0) // rangeShift
+
+        // Table record 0: CPAL
+        bb.putInt(0x4350414C)
+        bb.putInt(otChecksum(cpal).toInt())
+        bb.putInt(cpalOff)
+        bb.putInt(cpal.size)
+
+        // Table record 1: head
+        bb.putInt(0x68656164)
+        bb.putInt(otChecksum(head).toInt())
+        bb.putInt(headOff)
+        bb.putInt(head.size)
+
+        System.arraycopy(cpal, 0, font, cpalOff, cpal.size)
+        System.arraycopy(head, 0, font, headOff, head.size)
+
+        val wholeChecksum = otChecksum(font)
+        val headAdj = (0xB1B0AFBAL - wholeChecksum) and 0xFFFFFFFFL
+        ByteBuffer.wrap(font, headOff + 8, 4).order(ByteOrder.BIG_ENDIAN).putInt(headAdj.toInt())
+        return font
     }
 
     // =========================================================================
@@ -371,12 +454,16 @@ class V41LiveTashkeelKitabUnitTest {
     }
 
     // =========================================================================
-    // 5. LiveArtifactPreview & LiveCanvasSheet @font-face + CSP-Safe Injection
+    // 5. LiveArtifactPreview & LiveCanvasSheet Virtual Font Endpoint + Compact CSS
     // =========================================================================
 
     @Test
-    fun liveArtifactPreviewAndLiveCanvasInjectCspSafeFontFaceAndNeverLeakOnExportOrQuran() {
-        val woff2 = syntheticWoff2Bytes(48)
+    fun liveArtifactPreviewAndLiveCanvasUseVirtualFontEndpointWithStrict403PerimeterAndNoDataUriBloat() {
+        val fontsDir = tempFolder.newFolder("sandbox_fonts")
+        val woff2Bytes = syntheticWoff2Bytes(80)
+        val woff2Sha = sha256Hex(woff2Bytes)
+        val woff2File = File(fontsDir, TashkeelFontFormat.WOFF2.filename).apply { writeBytes(woff2Bytes) }
+
         val arHtml = "<main><h1>مرحبا بكم في هارموني</h1><p>الذكاء الاصطناعي يعمل محليا.</p></main>"
         val art = WebArtifact(
             kind = WebArtifact.Kind.HTML,
@@ -384,21 +471,80 @@ class V41LiveTashkeelKitabUnitTest {
             htmlBody = arHtml,
         )
 
-        // Strict CSP already permits font-src data:;
-        assertTrue(ArtifactExtractor.STRICT_OFFLINE_CSP.contains("font-src data:;"))
+        // Strict CSP permits ONLY same-origin virtual font ('self') + data: while keeping zero external network
+        assertTrue(ArtifactExtractor.STRICT_OFFLINE_CSP.contains("font-src 'self' data:;"))
+        assertTrue(ArtifactExtractor.STRICT_OFFLINE_CSP.contains("default-src 'none';"))
+        assertTrue(ArtifactExtractor.STRICT_OFFLINE_CSP.contains("connect-src 'none';"))
 
-        // Light mode + Internal ss01 -> palette 0 (Blue) + "ss01" 1 + data:font/woff2;base64,...
+        // Virtual font endpoint resolves ONLY exact pinned URL for verified backing file (0 B heap Base64!)
+        val readyState = TashkeelRenderState(
+            mode = AutoTashkeelMode.INTERNAL_SS01,
+            woff2Installed = true,
+            webViewFontFormat = TashkeelFontFormat.WOFF2,
+            webViewFontFile = woff2File,
+        )
+        val okReq = TashkeelKitabEngine.resolveVirtualFontRequest(
+            url = TashkeelKitabEngine.VIRTUAL_WOFF2_URL,
+            state = readyState,
+            expectedSha256Override = woff2Sha,
+            expectedSizeOverride = woff2Bytes.size.toLong(),
+        )
+        assertNotNull(okReq)
+        assertEquals(woff2File.absolutePath, okReq!!.first.absolutePath)
+        assertEquals(TashkeelFontFormat.WOFF2, okReq.second)
+
+        // Arbitrary subpaths, query params, mismatched format, external origins & tampered files MUST fail closed (403)
+        for (blockedUrl in listOf(
+            "https://harmony.local/api/steal",
+            "${TashkeelKitabEngine.VIRTUAL_WOFF2_URL}?leak=1",
+            "${TashkeelKitabEngine.VIRTUAL_WOFF2_URL}#frag",
+            TashkeelKitabEngine.VIRTUAL_TTF_URL, // mismatched format (only WOFF2 installed)
+            "https://evil.example.com/__harmony_tashkeel.woff2",
+            "file:///data/data/com.harmony.qwen4/no_backup/fonts/TashkeelKitab-Harmony.woff2",
+        )) {
+            assertNull(
+                "Virtual font endpoint MUST reject '$blockedUrl'",
+                TashkeelKitabEngine.resolveVirtualFontRequest(
+                    url = blockedUrl,
+                    state = readyState,
+                    expectedSha256Override = woff2Sha,
+                    expectedSizeOverride = woff2Bytes.size.toLong(),
+                ),
+            )
+            assertFalse(
+                "Sandbox URL allowlist MUST keep '$blockedUrl' blocked (403)",
+                ArtifactExtractor.isAllowedSandboxRequestUrl(blockedUrl),
+            )
+            assertFalse(
+                "LiveCanvasSandboxPolicy MUST keep '$blockedUrl' blocked (403)",
+                LiveCanvasSandboxPolicy.isAllowedUrl(blockedUrl),
+            )
+        }
+
+        // Tampered file fails closed even on exact virtual font URL
+        woff2File.writeBytes(woff2Bytes.copyOf().apply { this[12] = (this[12].toInt() xor 0xFF).toByte() })
+        TashkeelKitabEngine.clearVerificationCache()
+        assertNull(
+            TashkeelKitabEngine.resolveVirtualFontRequest(
+                url = TashkeelKitabEngine.VIRTUAL_WOFF2_URL,
+                state = readyState,
+                expectedSha256Override = woff2Sha,
+                expectedSizeOverride = woff2Bytes.size.toLong(),
+            ),
+        )
+
+        // Light mode + Internal ss01 -> compact CSS (< 1.5 KiB, zero Base64 data: URI exceeding Chromium 2 MiB limit!)
         val lightStyle = TashkeelKitabEngine.buildWebViewStyleBlock(
-            fontBytes = woff2,
             format = TashkeelFontFormat.WOFF2,
             mode = AutoTashkeelMode.INTERNAL_SS01,
             palette = TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.LIGHT),
             htmlContent = arHtml,
         )
+        assertTrue("Style block must stay compact (< 2 KiB)", lightStyle.length < 2_048)
+        assertFalse("Style block must NOT Base64-inline font bytes in data: URI", lightStyle.contains("data:font/"))
         assertTrue(lightStyle.contains("@font-face"))
         assertTrue(lightStyle.contains("font-family: \"Tashkeel Kitab Harmony\";"))
-        assertTrue(lightStyle.contains("data:font/woff2;base64,"))
-        assertTrue(lightStyle.contains("format(\"woff2\")"))
+        assertTrue(lightStyle.contains("url(\"https://harmony.local/__harmony_tashkeel.woff2\") format(\"woff2\")"))
         assertTrue(lightStyle.contains("@font-palette-values --harmony-tashkeel-blue"))
         assertTrue(lightStyle.contains("base-palette: 0;"))
         assertTrue(lightStyle.contains("font-feature-settings: \"ss01\" 1;"))
@@ -416,7 +562,6 @@ class V41LiveTashkeelKitabUnitTest {
 
         // Dark mode + Full -> palette 2 (White) + "ccmp" 1 in LiveCanvasSandboxPolicy
         val darkStyle = TashkeelKitabEngine.buildWebViewStyleBlock(
-            fontBytes = woff2,
             format = TashkeelFontFormat.WOFF2,
             mode = AutoTashkeelMode.FULL,
             palette = TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.DARK),
@@ -435,30 +580,20 @@ class V41LiveTashkeelKitabUnitTest {
         assertTrue(canvasDoc.contains("data-harmony-tashkeel=\"v41\""))
         assertTrue(canvasDoc.contains("base-palette: 2;"))
 
-        // Clean export & share MUST NEVER leak @font-face data URI bloat!
+        // Clean export & share MUST NEVER leak @font-face or virtual font URL!
         val exported = ArtifactExtractor.buildExportableHtml(art)
         assertFalse(exported.contains("Tashkeel Kitab Harmony"))
-        assertFalse(exported.contains("data:font/woff2"))
+        assertFalse(exported.contains("__harmony_tashkeel"))
 
-        // OFF mode, corrupt/ELF font bytes, and sacred Quran HTML MUST produce empty injection!
+        // OFF mode and sacred Quran HTML MUST produce empty injection!
         assertEquals(
             "",
-            TashkeelKitabEngine.buildWebViewStyleBlock(woff2, TashkeelFontFormat.WOFF2, AutoTashkeelMode.OFF, TashkeelCpalPalette.BLUE, arHtml),
-        )
-        assertEquals(
-            "",
-            TashkeelKitabEngine.buildWebViewStyleBlock(
-                byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()),
-                TashkeelFontFormat.WOFF2,
-                AutoTashkeelMode.FULL,
-                TashkeelCpalPalette.BLUE,
-                arHtml,
-            ),
+            TashkeelKitabEngine.buildWebViewStyleBlock(TashkeelFontFormat.WOFF2, AutoTashkeelMode.OFF, TashkeelCpalPalette.BLUE, arHtml),
         )
         val quranHtml = "<p>\uFD3Fبِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ\uFD3E</p>"
         assertEquals(
             "",
-            TashkeelKitabEngine.buildWebViewStyleBlock(woff2, TashkeelFontFormat.WOFF2, AutoTashkeelMode.FULL, TashkeelCpalPalette.BLUE, quranHtml),
+            TashkeelKitabEngine.buildWebViewStyleBlock(TashkeelFontFormat.WOFF2, AutoTashkeelMode.FULL, TashkeelCpalPalette.BLUE, quranHtml),
         )
         val quranArt = WebArtifact(kind = WebArtifact.Kind.HTML, title = "Quran", htmlBody = quranHtml)
         val quranSandboxed = ArtifactExtractor.buildSandboxedHtml(quranArt, tashkeelStyleBlock = lightStyle)
@@ -474,6 +609,56 @@ class V41LiveTashkeelKitabUnitTest {
             "LiveCanvasSandboxPolicy must fail closed and strip tashkeelStyleBlock on sacred Quran HTML",
             quranCanvasDoc.contains("data-harmony-tashkeel"),
         )
+    }
+
+    // =========================================================================
+    // 5b. Compose COLR/CPAL v0 Default-Palette Materializer & OpenType Checksums
+    // =========================================================================
+
+    @Test
+    fun composeCpalMaterializerSwitchesDefaultPaletteWithExactOpenTypeChecksumsAndZeroCopyForBlue() {
+        val srcDir = tempFolder.newFolder("cpal_src")
+        val cacheDir = tempFolder.newFolder("cpal_cache")
+        val sourceTtf = File(srcDir, TashkeelFontFormat.TTF.filename).apply {
+            writeBytes(buildSyntheticOpenTypeCpalTtf())
+        }
+
+        assertEquals(0, TashkeelKitabEngine.readCpalDefaultColorRecordIndex(sourceTtf))
+        assertTrue("Initial synthetic SFNT checksums must be valid", TashkeelKitabEngine.verifyOpenTypeChecksums(sourceTtf))
+
+        // Palette 0 (BLUE) returns sourceTtf directly with 0 B cache copy
+        val p0 = TashkeelKitabEngine.materializePaletteTtf(sourceTtf, TashkeelCpalPalette.BLUE, cacheDir, sourceTag = "testsrc")
+        assertEquals(sourceTtf.absolutePath, p0.absolutePath)
+        assertEquals(0, cacheDir.listFiles()?.size ?: 0)
+
+        // Palettes 1..4 (BLACK, WHITE, AMBER, EMERALD) patch CPAL colorRecordIndices[0] with exact SFNT & head checksums
+        for (palette in listOf(
+            TashkeelCpalPalette.BLACK,
+            TashkeelCpalPalette.WHITE,
+            TashkeelCpalPalette.AMBER,
+            TashkeelCpalPalette.EMERALD,
+        )) {
+            val derived = TashkeelKitabEngine.materializePaletteTtf(sourceTtf, palette, cacheDir, sourceTag = "testsrc")
+            assertNotEquals("Palette ${palette.index} must materialize in cacheDir", sourceTtf.absolutePath, derived.absolutePath)
+            assertTrue(derived.isFile)
+            assertEquals(sourceTtf.length(), derived.length())
+            assertEquals(palette.index, TashkeelKitabEngine.readCpalDefaultColorRecordIndex(derived))
+            assertTrue(
+                "Patched TTF for palette ${palette.index} must pass OpenType CPAL + head.checkSumAdjustment verification",
+                TashkeelKitabEngine.verifyOpenTypeChecksums(derived),
+            )
+            // Second call hits cache without recreating
+            val cached = TashkeelKitabEngine.materializePaletteTtf(sourceTtf, palette, cacheDir, sourceTag = "testsrc")
+            assertEquals(derived.absolutePath, cached.absolutePath)
+        }
+        // Source file stays 100% unmodified (still palette 0)
+        assertEquals(0, TashkeelKitabEngine.readCpalDefaultColorRecordIndex(sourceTtf))
+        assertTrue(TashkeelKitabEngine.verifyOpenTypeChecksums(sourceTtf))
+
+        // clearDerivedPaletteCache cleans all derived cache files
+        assertEquals(4, cacheDir.listFiles()?.size ?: 0)
+        TashkeelKitabEngine.clearDerivedPaletteCache(cacheDir)
+        assertEquals(0, cacheDir.listFiles()?.size ?: 0)
     }
 
     // =========================================================================
@@ -510,6 +695,18 @@ class V41LiveTashkeelKitabUnitTest {
 
         val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
         assertTrue(appSrc.contains("LocalTashkeelRenderState provides tashkeelState"))
+        assertTrue(appSrc.contains("vm.setEffectiveDarkThemeForTashkeel(effectiveDarkTheme)"))
+
+        val previewSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/LiveArtifactPreview.kt").readText()
+        assertTrue(previewSrc.contains("TashkeelKitabEngine.interceptSandboxedFontRequest("))
+
+        val canvasSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/LiveCanvasSheet.kt").readText()
+        assertTrue(canvasSrc.contains("TashkeelKitabEngine.interceptSandboxedFontRequest("))
+
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("TashkeelKitabEngine.materializePaletteTtf("))
+        assertTrue(vmSrc.contains("TashkeelKitabEngine.clearDerivedPaletteCache("))
+        assertTrue(vmSrc.contains("listOf(TashkeelKitabEngine.fontsDir(appContext), repo.modelsDir)"))
     }
 
     @Test

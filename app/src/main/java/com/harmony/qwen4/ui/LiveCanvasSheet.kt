@@ -94,6 +94,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.harmony.qwen4.arabic.LocalTashkeelRenderState
 import com.harmony.qwen4.arabic.TashkeelKitabEngine
+import com.harmony.qwen4.arabic.TashkeelRenderState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -502,6 +503,7 @@ object LiveCanvasSandboxPolicy {
         onBlockedRequest: (String) -> Unit = {},
         onRuntimeError: (String) -> Unit = {},
         onRenderProcessGoneCallback: () -> Unit = {},
+        tashkeelStateProvider: (() -> TashkeelRenderState)? = null,
     ) {
         val mainHandler = Handler(Looper.getMainLooper())
         runCatching { CookieManager.getInstance().setAcceptCookie(false) }
@@ -550,6 +552,9 @@ object LiveCanvasSandboxPolicy {
                 request: WebResourceRequest?,
             ): WebResourceResponse? {
                 val url = request?.url?.toString().orEmpty()
+                tashkeelStateProvider?.invoke()?.let { st ->
+                    TashkeelKitabEngine.interceptSandboxedFontRequest(url, st)?.let { return it }
+                }
                 if (isAllowedUrl(url)) {
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -644,6 +649,8 @@ fun LiveCanvasSheet(
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
     val tashkeelState = LocalTashkeelRenderState.current
+    val tashkeelStateRef = remember { AtomicReference(tashkeelState) }
+    tashkeelStateRef.set(tashkeelState)
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
@@ -928,9 +935,11 @@ fun LiveCanvasSheet(
                                                 }
                                             }
                                         },
+                                        tashkeelStateProvider = { tashkeelStateRef.get() },
                                     )
                                     localWebViewRef.set(this)
-                                    tag = htmlDoc.hashCode()
+                                    val fontStamp = tashkeelState.webViewFontFile?.lastModified() ?: 0L
+                                    tag = "${htmlDoc.hashCode()}:$fontStamp"
                                     loadDataWithBaseURL(
                                         LiveCanvasSandboxPolicy.BASE_URL,
                                         htmlDoc,
@@ -941,8 +950,10 @@ fun LiveCanvasSheet(
                                 }
                             },
                             update = { wv ->
-                                if (wv.tag != htmlDoc.hashCode()) {
-                                    wv.tag = htmlDoc.hashCode()
+                                val fontStamp = tashkeelState.webViewFontFile?.lastModified() ?: 0L
+                                val sig = "${htmlDoc.hashCode()}:$fontStamp"
+                                if (wv.tag != sig) {
+                                    wv.tag = sig
                                     runtimeError = null
                                     wv.loadDataWithBaseURL(
                                         LiveCanvasSandboxPolicy.BASE_URL,

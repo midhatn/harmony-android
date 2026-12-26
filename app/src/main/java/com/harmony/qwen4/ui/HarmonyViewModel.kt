@@ -1034,6 +1034,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         ),
     )
     val tashkeelRenderState: StateFlow<TashkeelRenderState> = _tashkeelRenderState.asStateFlow()
+    @Volatile
+    private var effectiveDarkThemeForTashkeel: Boolean = true
+    private val tashkeelRefreshSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var tashkeelRefreshJob: Job? = null
+    private val tashkeelComposeFontCache = ConcurrentHashMap<String, androidx.compose.ui.text.font.FontFamily>()
 
     private var streamJob: Job? = null
     private var pollJob: Job? = null
@@ -1793,12 +1798,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (SideloadCuaController.isSupported) {
                 runCatching { SideloadCuaController.refreshDeveloperOptionsState(appContext) }
             }
+            val hydrateSeq = tashkeelRefreshSeq.incrementAndGet()
             val hydratedTashkeel = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
-            _tashkeelRenderState.update { cur ->
-                hydratedTashkeel.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            if (tashkeelRefreshSeq.get() == hydrateSeq) {
+                _tashkeelRenderState.value = hydratedTashkeel
             }
 
             _ui.update { cur ->
@@ -2538,7 +2544,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         prefs.autoTashkeelModeWire = mode.wire
         _ui.update { it.copy(autoTashkeelMode = mode) }
         _tashkeelRenderState.update { it.copy(mode = mode) }
-        if (mode.isEnabled && (!_tashkeelRenderState.value.ttfInstalled || !_tashkeelRenderState.value.hasWebViewFont)) {
+        if (mode.isEnabled) {
             refreshTashkeelFontAvailability()
         }
     }
@@ -2551,19 +2557,45 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setAutoTashkeelPalette(choice: TashkeelPaletteChoice) {
         prefs.autoTashkeelPaletteWire = choice.wire
+        val effectivePalette = TashkeelKitabEngine.resolveCpalPaletteForDarkTheme(
+            isDarkTheme = effectiveDarkThemeForTashkeel,
+            choice = choice,
+        )
         _ui.update { it.copy(autoTashkeelPalette = choice) }
-        _tashkeelRenderState.update { it.copy(paletteChoice = choice) }
+        _tashkeelRenderState.update {
+            it.copy(paletteChoice = choice, effectivePalette = effectivePalette)
+        }
+        if (_ui.value.autoTashkeelMode.isEnabled) {
+            refreshTashkeelFontAvailability()
+        }
+    }
+
+    fun setEffectiveDarkThemeForTashkeel(isDark: Boolean) {
+        val changed = effectiveDarkThemeForTashkeel != isDark
+        effectiveDarkThemeForTashkeel = isDark
+        val effectivePalette = TashkeelKitabEngine.resolveCpalPaletteForDarkTheme(
+            isDarkTheme = isDark,
+            choice = _ui.value.autoTashkeelPalette,
+        )
+        val paletteChanged = _tashkeelRenderState.value.effectivePalette != effectivePalette
+        if (changed || paletteChanged) {
+            _tashkeelRenderState.update { it.copy(effectivePalette = effectivePalette) }
+            if (_ui.value.autoTashkeelMode.isEnabled) {
+                refreshTashkeelFontAvailability()
+            }
+        }
     }
 
     fun refreshTashkeelFontAvailability() {
-        viewModelScope.launch(Dispatchers.IO) {
+        val seq = tashkeelRefreshSeq.incrementAndGet()
+        tashkeelRefreshJob?.cancel()
+        tashkeelRefreshJob = viewModelScope.launch(Dispatchers.IO) {
             val resolved = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
-            _tashkeelRenderState.update { cur ->
-                resolved.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
-            }
+            if (tashkeelRefreshSeq.get() != seq) return@launch
+            _tashkeelRenderState.value = resolved
             _ui.update {
                 it.copy(
                     tashkeelTtfInstalled = resolved.ttfInstalled,
@@ -2598,12 +2630,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     errorReason = err.message ?: "Import error",
                 )
             }
+            if (result.valid) {
+                tashkeelComposeFontCache.clear()
+                TashkeelKitabEngine.clearDerivedPaletteCache(appContext.cacheDir)
+            }
+            val importSeq = tashkeelRefreshSeq.incrementAndGet()
             val resolved = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
-            _tashkeelRenderState.update { cur ->
-                resolved.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            if (tashkeelRefreshSeq.get() == importSeq) {
+                _tashkeelRenderState.value = resolved
             }
             val msg = if (result.valid) {
                 "Verified & installed ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
@@ -2626,19 +2663,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun removeInstalledTashkeelFonts(onResult: (Int) -> Unit = {}) {
         viewModelScope.launch(Dispatchers.IO) {
-            val fontsDir = TashkeelKitabEngine.fontsDir(appContext)
+            val searchDirs = listOf(TashkeelKitabEngine.fontsDir(appContext), repo.modelsDir)
             var removed = 0
-            for (fmt in TashkeelFontFormat.entries) {
-                val f = File(fontsDir, fmt.filename)
-                if (f.isFile && f.delete()) removed++
+            for (dir in searchDirs) {
+                for (fmt in TashkeelFontFormat.entries) {
+                    val f = File(dir, fmt.filename)
+                    if (f.isFile && f.delete()) removed++
+                }
             }
+            tashkeelComposeFontCache.clear()
+            TashkeelKitabEngine.clearDerivedPaletteCache(appContext.cacheDir)
             TashkeelKitabEngine.clearVerificationCache()
+            val removeSeq = tashkeelRefreshSeq.incrementAndGet()
             val resolved = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
-            _tashkeelRenderState.update { cur ->
-                resolved.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            if (tashkeelRefreshSeq.get() == removeSeq) {
+                _tashkeelRenderState.value = resolved
             }
             _ui.update {
                 it.copy(
@@ -2669,25 +2711,39 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             modelsDir = modelsDir,
             format = TashkeelFontFormat.WOFF2,
         )
-        val composeFamily = TashkeelKitabEngine.loadComposeFontFamily(verifiedTtf)
-        val webFormat = when {
-            verifiedWoff2 != null -> TashkeelFontFormat.WOFF2
-            verifiedTtf != null -> TashkeelFontFormat.TTF
-            else -> null
+        val effectivePalette = TashkeelKitabEngine.resolveCpalPaletteForDarkTheme(
+            isDarkTheme = effectiveDarkThemeForTashkeel,
+            choice = paletteChoice,
+        )
+        // Lazy Compose Typeface + CPAL palette materialization: ZERO Typeface or disk copy while OFF!
+        val composeFamily = if (mode.isEnabled && verifiedTtf != null) {
+            val targetTtf = TashkeelKitabEngine.materializePaletteTtf(
+                sourceTtf = verifiedTtf,
+                targetPalette = effectivePalette,
+                cacheDir = appContext.cacheDir,
+            )
+            val cacheKey = "${targetTtf.absolutePath}:${targetTtf.lastModified()}:${effectivePalette.index}"
+            tashkeelComposeFontCache[cacheKey] ?: TashkeelKitabEngine.loadComposeFontFamily(targetTtf)?.also { loaded ->
+                tashkeelComposeFontCache[cacheKey] = loaded
+            }
+        } else {
+            null
         }
-        val webBase64 = when (webFormat) {
-            TashkeelFontFormat.WOFF2 -> verifiedWoff2?.let { TashkeelKitabEngine.encodeVerifiedFontBase64(it, TashkeelFontFormat.WOFF2) }
-            TashkeelFontFormat.TTF -> verifiedTtf?.let { TashkeelKitabEngine.encodeVerifiedFontBase64(it, TashkeelFontFormat.TTF) }
-            null -> null
+        val (webFormat, webFile) = when {
+            verifiedWoff2 != null -> TashkeelFontFormat.WOFF2 to verifiedWoff2
+            verifiedTtf != null -> TashkeelFontFormat.TTF to verifiedTtf
+            else -> null to null
         }
         return TashkeelRenderState(
             mode = mode,
             paletteChoice = paletteChoice,
+            effectivePalette = effectivePalette,
             composeFontFamily = composeFamily,
             ttfInstalled = verifiedTtf != null,
             woff2Installed = verifiedWoff2 != null,
-            webViewFontFormat = if (webBase64 != null) webFormat else null,
-            webViewFontBase64 = webBase64,
+            verifiedTtfFile = verifiedTtf,
+            webViewFontFormat = webFormat,
+            webViewFontFile = webFile,
         )
     }
 

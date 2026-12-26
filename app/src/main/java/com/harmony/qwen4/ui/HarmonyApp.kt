@@ -168,6 +168,10 @@ fun HarmonyApp(
 ) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val tashkeelState by vm.tashkeelRenderState.collectAsStateWithLifecycle()
+    val effectiveDarkTheme = LocalHarmonyDarkTheme.current
+    LaunchedEffect(effectiveDarkTheme) {
+        vm.setEffectiveDarkThemeForTashkeel(effectiveDarkTheme)
+    }
     val context = LocalContext.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
     var dest by rememberSaveable { mutableStateOf(AppDestination.CHAT) }

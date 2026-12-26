@@ -112,6 +112,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class WebArtifact(
@@ -232,7 +233,7 @@ object ArtifactExtractor {
     const val HARMONY_BASE_URL = "https://harmony.local/"
     const val ERROR_CONSOLE_PREFIX = "[HARMONY_PREVIEW_ERR] "
     const val STRICT_OFFLINE_CSP =
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';"
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';"
 
     private val HTML_LANGS = setOf("html", "htm")
     private val SVG_LANGS = setOf("svg")
@@ -1312,6 +1313,8 @@ fun LiveArtifactPaneContent(
 
     val artifactKey = remember(artifact) { "${artifact.resolvedFileName}:${artifact.displaySource.hashCode()}" }
     val tashkeelState = LocalTashkeelRenderState.current
+    val tashkeelStateRef = remember { AtomicReference(tashkeelState) }
+    tashkeelStateRef.set(tashkeelState)
     val hasEligibleArabic = remember(artifact) {
         artifact.supportsRichPreview &&
             TashkeelKitabEngine.containsArabicScript(artifact.htmlBody) &&
@@ -1781,6 +1784,10 @@ fun LiveArtifactPaneContent(
                                             request: WebResourceRequest?,
                                         ): WebResourceResponse? {
                                             val url = request?.url?.toString().orEmpty()
+                                            TashkeelKitabEngine.interceptSandboxedFontRequest(
+                                                url = url,
+                                                state = tashkeelStateRef.get(),
+                                            )?.let { return it }
                                             if (ArtifactExtractor.isAllowedSandboxRequestUrl(url)) {
                                                 return super.shouldInterceptRequest(view, request)
                                             }
@@ -1880,7 +1887,8 @@ fun LiveArtifactPaneContent(
                             },
                             update = { view ->
                                 view.setBackgroundColor(webBgColor)
-                                val loadSig = "${sandboxedHtml.hashCode()}:$desktopMode:$isDark:$reloadNonce:$renderGeneration"
+                                val fontStamp = tashkeelState.webViewFontFile?.lastModified() ?: 0L
+                                val loadSig = "${sandboxedHtml.hashCode()}:$desktopMode:$isDark:$reloadNonce:$renderGeneration:$fontStamp"
                                 if (view.tag != loadSig) {
                                     view.tag = loadSig
                                     runtimeError = null
