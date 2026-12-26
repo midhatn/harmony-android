@@ -546,4 +546,51 @@ class V41RealWorldStorageStreamUnitTest {
         assertFalse(ArabicStrings.hwRamRequiredBody("~6 GB").contains("12 GB"))
         assertNotEquals("12 GB RAM Required", EnglishStrings.hwRamRequiredTitle)
     }
+
+    @Test
+    fun streamingFinalizationAbortCommitNonStringTrackerAndLightFtsLookupHold() {
+        // 1) Round-2 [P1]: ChatStreamEvent.Done/Error must NOT prematurely flip isGenerating = false
+        //    before finally { coalescer.finish(emitIfClean = true) }, and abortGeneration() must commit
+        //    _activeStreamingMessage into _ui.messages BEFORE clearActiveStreamingState().
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val firstStreamErrorToDone = vmSrc.substringAfter("is ChatStreamEvent.Error -> {")
+            .substringBefore("// Unified Built-in Office + Bidirectional MCP Tool-Call Execution Loop")
+        assertFalse(
+            "ChatStreamEvent.Error / Done must not clear isGenerating = false before coalescer.finish()",
+            firstStreamErrorToDone.contains("isGenerating = false"),
+        )
+
+        val abortSection = vmSrc.substringAfter("fun abortGeneration() {")
+            .substringBefore("private fun updateAssistantMessage(")
+        val snapIdx = abortSection.indexOf("val live = _activeStreamingMessage.value")
+        val updateIdx = abortSection.indexOf("_ui.update { cur ->")
+        val clearIdx = abortSection.indexOf("clearActiveStreamingState()")
+        assertTrue("abortGeneration must snapshot _activeStreamingMessage.value", snapIdx >= 0)
+        assertTrue("abortGeneration must commit live streaming state into _ui before clearing", updateIdx > snapIdx)
+        assertTrue("abortGeneration must clearActiveStreamingState() strictly after _ui.update", clearIdx > updateIdx)
+
+        // 2) Round-2 [P2-1]: findIndexedMessageRowId must use SUBSTR + LENGTH(TRIM(content)) instead of reading full content
+        val storeSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/ChatHistoryStore.kt").readText()
+        val findRowIdSection = storeSrc.substringAfter("private fun findIndexedMessageRowId(")
+            .substringBefore("private fun bindAndExecuteMessageUpsert(")
+        assertTrue(findRowIdSection.contains("SUBSTR(content, 1, 32)"))
+        assertTrue(findRowIdSection.contains("LENGTH(TRIM(content))"))
+
+        // 3) Round-2 [P2-2]: Growing non-String CharSequence (StringBuilder) must never double-append in tracker
+        val tracker = StreamingContextTokenTracker(basePriorTokens = 50, includePerMessageOverhead = false)
+        val sb = StringBuilder("Initial ")
+        val firstEst = tracker.estimateTotal(sb, "")
+        assertEquals(50 + ContextMeter.estimateTokens(sb), firstEst)
+        sb.append("token two ")
+        val secondEst = tracker.estimateTotal(sb, "")
+        assertEquals(50 + ContextMeter.estimateTokens(sb), secondEst)
+        sb.append("ومرحباً بالعالم العربي")
+        val thirdEst = tracker.estimateTotal(sb, "")
+        assertEquals(50 + ContextMeter.estimateTokens(sb), thirdEst)
+
+        // 4) Round-2 [P2-3]: ChatScreen tracks seenImageGenNonce so Settings -> Back never re-fires haptic
+        val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("var seenImageGenNonce by remember { mutableLongStateOf(state.lastCompletedImageGenNonce) }"))
+        assertTrue(chatSrc.contains("if (state.lastCompletedImageGenNonce > seenImageGenNonce)"))
+    }
 }

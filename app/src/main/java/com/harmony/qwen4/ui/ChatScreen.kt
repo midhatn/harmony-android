@@ -149,6 +149,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -501,10 +502,13 @@ fun ChatScreen(
         }
     }
 
-    // [P1-2] Single completion haptic strictly when a new generated image finishes (never on LazyColumn scroll!)
+    // [P1-2] Single completion haptic strictly when a new generated image finishes (never on LazyColumn
+    // scroll or Settings -> Back re-entry!)
     val chatHapticView = LocalView.current
+    var seenImageGenNonce by remember { mutableLongStateOf(state.lastCompletedImageGenNonce) }
     LaunchedEffect(state.lastCompletedImageGenNonce) {
-        if (state.lastCompletedImageGenNonce > 0L) {
+        if (state.lastCompletedImageGenNonce > seenImageGenNonce) {
+            seenImageGenNonce = state.lastCompletedImageGenNonce
             runCatching { chatHapticView.performHapticFeedback(HapticFeedbackConstants.CONFIRM) }
         }
     }

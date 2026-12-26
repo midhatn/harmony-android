@@ -360,12 +360,10 @@ class StreamingContextTokenTracker(
             return estimator.currentTokens()
         }
         val prevLen = previous.length
-        if (prevLen > 0 && current.length >= prevLen && matchesPrefixAnchors(current, previous)) {
+        if (current is String && prevLen > 0 && current.length >= prevLen && matchesPrefixAnchors(current, previous)) {
             if (current.length > prevLen) {
                 estimator.append(current, startIndex = prevLen, endIndex = current.length)
-                if (current is String) {
-                    setPrevious(current)
-                }
+                setPrevious(current)
             }
             return estimator.currentTokens()
         }

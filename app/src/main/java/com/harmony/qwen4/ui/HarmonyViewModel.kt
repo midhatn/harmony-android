@@ -7380,7 +7380,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 contentDelta = tail.contentDelta + errExtra,
                                 forceImmediate = true,
                             )
-                            _ui.update { it.copy(isGenerating = false) }
+                            // Keep isGenerating = true until finally { coalescer.finish(emitIfClean = true) }
+                            // commits the final message atomically into _ui.messages (zero blank-reply flash!).
                         }
                         ChatStreamEvent.Done -> {
                             val tail = thinkTracker.flushTail(now)
@@ -7390,7 +7391,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 forceImmediate = true,
                             )
                             coalescer.flushNow(emitIfClean = true)
-                            _ui.update { it.copy(isGenerating = false) }
+                            // Keep isGenerating = true across post-stream tool loops & QuranQuoteGuard until
+                            // finally commits exact final text via coalescer.finish(emitIfClean = true).
                         }
                     }
                 }
@@ -8060,8 +8062,30 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         activeTurnId.incrementAndGet()
         cancelTypingPrewarm(resetFingerprint = true)
         streamJob?.cancel()
+        val live = _activeStreamingMessage.value
+        _ui.update { cur ->
+            val updatedMessages = if (live.isActive) {
+                cur.messages.map { m ->
+                    if (m.id == live.messageId) {
+                        m.copy(
+                            reasoning = live.reasoning.ifBlank { m.reasoning },
+                            content = live.content.ifBlank { m.content },
+                            thinkingMs = maxOf(m.thinkingMs, live.thinkingMs),
+                            hasAnswerStarted = m.hasAnswerStarted || live.hasAnswerStarted || live.content.isNotBlank(),
+                            loopStopped = m.loopStopped || live.loopStopped,
+                            toolCalls = if (live.toolCalls.isNotEmpty()) live.toolCalls else m.toolCalls,
+                            ttftMs = m.ttftMs ?: live.ttftMs,
+                        )
+                    } else {
+                        m
+                    }
+                }
+            } else {
+                cur.messages
+            }
+            cur.copy(messages = updatedMessages, isGenerating = false)
+        }
         clearActiveStreamingState()
-        _ui.update { it.copy(isGenerating = false) }
         if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
             viewModelScope.launch(Dispatchers.IO) {
                 awaitDeferredStartupHydration()
@@ -8533,7 +8557,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     // [P1-6] Release voice native arenas (Cohere 2.0 / Supertonic-3 / Smart Turn) and OCR
                     // handles BEFORE :engine checks MemAvailable and binds :image!
                     runCatching { offlineAudioOrchestrator.releaseNativeSession() }
-                    runCatching { WaraqaOcrService.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE) }
+                    runCatching { WaraqaOcrService.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) }
                     if (leaseScheduler.leaseMachine.isFaultLatched) {
                         leaseScheduler.reconcileFault()
                     }

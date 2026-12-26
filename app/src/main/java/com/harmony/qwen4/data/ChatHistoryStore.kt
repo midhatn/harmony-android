@@ -1158,14 +1158,15 @@ class ChatHistoryStore(context: Context) :
     private fun findIndexedMessageRowId(db: SQLiteDatabase, msgId: String): Long? {
         return runCatching {
             db.rawQuery(
-                "SELECT rowid, redacted, content FROM messages WHERE id = ? LIMIT 1",
+                "SELECT rowid, redacted, SUBSTR(content, 1, 32), LENGTH(TRIM(content)) FROM messages WHERE id = ? LIMIT 1",
                 arrayOf(msgId),
             ).use { c ->
                 if (!c.moveToFirst()) return@use null
                 val rowId = c.getLong(0)
                 val redacted = c.getInt(1) != 0
-                val content = c.getString(2) ?: ""
-                if (!redacted && content.isNotBlank() && !isOverflowSentinel(content)) rowId else null
+                val prefix = c.getString(2) ?: ""
+                val trimmedLen = c.getInt(3)
+                if (!redacted && trimmedLen > 0 && !isOverflowSentinel(prefix)) rowId else null
             }
         }.getOrNull()
     }
