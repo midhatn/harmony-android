@@ -92,6 +92,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.harmony.qwen4.arabic.LocalTashkeelRenderState
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -371,6 +373,7 @@ object LiveCanvasSandboxPolicy {
         block: LiveCanvasBlock,
         isDarkTheme: Boolean = true,
         forceRtl: Boolean? = null,
+        tashkeelStyleBlock: String = "",
     ): String {
         val sanitized = sanitizeHtmlMarkup(block.source.trim())
         val htmlTagRange = findHtmlOpeningTagOutsideComments(sanitized)
@@ -388,6 +391,14 @@ object LiveCanvasSandboxPolicy {
         val bg = if (isDarkTheme) "#0E1015" else "#FFFFFF"
         val fg = if (isDarkTheme) "#F1F5F9" else "#0F172A"
         val colorScheme = if (isDarkTheme) "dark" else "light"
+        val safeTashkeelStyle = if (
+            tashkeelStyleBlock.isNotBlank() &&
+            !TashkeelKitabEngine.isSacredQuranOrTajweedText(sanitized)
+        ) {
+            "\n$tashkeelStyleBlock"
+        } else {
+            ""
+        }
         val securityHead = """
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
@@ -403,7 +414,7 @@ object LiveCanvasSandboxPolicy {
                 console.error("$ERROR_CONSOLE_PREFIX" + r);
               });
             })();
-            </script>
+            </script>$safeTashkeelStyle
         """.trimIndent()
         val cssTag = if (block.stitchedCss.isNotBlank()) "\n<style>\n${block.stitchedCss}\n</style>\n" else ""
         val jsTag = if (block.stitchedJs.isNotBlank()) "\n<script>\n${block.stitchedJs}\n</script>\n" else ""
@@ -632,19 +643,37 @@ fun LiveCanvasSheet(
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
+    val tashkeelState = LocalTashkeelRenderState.current
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    val hasEligibleArabic = remember(block) {
+        TashkeelKitabEngine.containsArabicScript(block.source) &&
+            !TashkeelKitabEngine.isSacredQuranOrTajweedText(block.source)
+    }
+    var canvasTashkeelMode by remember(block, tashkeelState.mode) { mutableStateOf(tashkeelState.mode) }
     var showCode by remember(block) { mutableStateOf(false) }
     var renderGeneration by remember(block) { mutableIntStateOf(0) }
     var blockedCount by remember(block) { mutableIntStateOf(0) }
     var statusNotice by remember(block) { mutableStateOf("") }
     var runtimeError by remember(block) { mutableStateOf<String?>(null) }
 
-    val htmlDoc = remember(block, isDark) {
-        LiveCanvasSandboxPolicy.buildSandboxedDocument(block = block, isDarkTheme = isDark)
+    val tashkeelStyleBlock = remember(block, isDark, tashkeelState, canvasTashkeelMode) {
+        TashkeelKitabEngine.buildWebViewStyleBlockForState(
+            state = tashkeelState,
+            htmlContent = block.source,
+            isDarkTheme = isDark,
+            modeOverride = canvasTashkeelMode,
+        )
+    }
+    val htmlDoc = remember(block, isDark, tashkeelStyleBlock) {
+        LiveCanvasSandboxPolicy.buildSandboxedDocument(
+            block = block,
+            isDarkTheme = isDark,
+            tashkeelStyleBlock = tashkeelStyleBlock,
+        )
     }
     val saveMimeType = sourceArtifact?.mimeType ?: if (block.kind == LiveCanvasBlock.Kind.SVG) "image/svg+xml" else "text/html"
     val saveDocumentLauncher = rememberLauncherForActivityResult(
@@ -744,6 +773,17 @@ fun LiveCanvasSheet(
                     leadingIcon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text(if (strings.isArabic) "المصدر" else "Source") },
                 )
+                if (hasEligibleArabic && tashkeelState.hasWebViewFont) {
+                    FilterChip(
+                        selected = canvasTashkeelMode.isEnabled,
+                        onClick = {
+                            val next = canvasTashkeelMode.nextMode()
+                            canvasTashkeelMode = next
+                            onToast(strings.autoTashkeelModeLabel(next))
+                        },
+                        label = { Text(strings.autoTashkeelModeShortLabel(canvasTashkeelMode)) },
+                    )
+                }
                 IconButton(
                     onClick = {
                         clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("canvas_source", block.displaySource))

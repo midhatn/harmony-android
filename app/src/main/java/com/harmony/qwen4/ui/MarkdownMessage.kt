@@ -53,8 +53,10 @@ import androidx.compose.ui.unit.em
 import com.harmony.qwen4.arabic.ArabicProsodyEngine
 import com.harmony.qwen4.arabic.BaytProsodyResult
 import com.harmony.qwen4.arabic.BrokenSide
+import com.harmony.qwen4.arabic.LocalTashkeelRenderState
 import com.harmony.qwen4.arabic.PoetryCouplet
 import com.harmony.qwen4.arabic.ProsodyVerdict
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import kotlin.math.PI
 import kotlin.math.sin
 import androidx.compose.runtime.Composable
@@ -1394,6 +1396,14 @@ private fun MdHeadingBlock(
         2 -> MaterialTheme.typography.titleSmall
         else -> MaterialTheme.typography.labelLarge
     }
+    val tashkeelState = LocalTashkeelRenderState.current
+    val resolvedStyle = remember(style, block.text, tashkeelState) {
+        TashkeelKitabEngine.resolveTextStyle(
+            baseStyle = style.copy(textDirection = TextDirection.Content),
+            text = block.text,
+            state = tashkeelState,
+        )
+    }
     val blockDir = remember(block.text) {
         if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
     }
@@ -1403,7 +1413,7 @@ private fun MdHeadingBlock(
     CompositionLocalProvider(LocalLayoutDirection provides blockDir) {
         Text(
             text = annotated,
-            style = style.copy(textDirection = TextDirection.Content),
+            style = resolvedStyle,
             fontWeight = FontWeight.Bold,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1419,6 +1429,8 @@ private fun MdBulletListBlock(
     inlineFg: Color,
     isTail: Boolean,
 ) {
+    val tashkeelState = LocalTashkeelRenderState.current
+    val baseBodyStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         block.items.forEachIndexed { itemIdx, item ->
             val itemTail = isTail && itemIdx == block.items.lastIndex
@@ -1427,6 +1439,9 @@ private fun MdBulletListBlock(
             }
             val annotated = remember(item, inlineBg, inlineFg, itemTail) {
                 buildInlineMarkdown(item, inlineBg, inlineFg, itemTail)
+            }
+            val itemStyle = remember(baseBodyStyle, item, tashkeelState) {
+                TashkeelKitabEngine.resolveTextStyle(baseBodyStyle, item, tashkeelState)
             }
             CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
                 Row(modifier = Modifier.fillMaxWidth()) {
@@ -1438,7 +1453,7 @@ private fun MdBulletListBlock(
                     )
                     Text(
                         text = annotated,
-                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                        style = itemStyle,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1454,6 +1469,8 @@ private fun MdNumberedListBlock(
     inlineFg: Color,
     isTail: Boolean,
 ) {
+    val tashkeelState = LocalTashkeelRenderState.current
+    val baseBodyStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         block.items.forEachIndexed { itemIdx, (num, item) ->
             val itemTail = isTail && itemIdx == block.items.lastIndex
@@ -1462,6 +1479,9 @@ private fun MdNumberedListBlock(
             }
             val annotated = remember(item, inlineBg, inlineFg, itemTail) {
                 buildInlineMarkdown(item, inlineBg, inlineFg, itemTail)
+            }
+            val itemStyle = remember(baseBodyStyle, item, tashkeelState) {
+                TashkeelKitabEngine.resolveTextStyle(baseBodyStyle, item, tashkeelState)
             }
             CompositionLocalProvider(LocalLayoutDirection provides itemDir) {
                 Row(modifier = Modifier.fillMaxWidth()) {
@@ -1474,7 +1494,7 @@ private fun MdNumberedListBlock(
                     )
                     Text(
                         text = annotated,
-                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                        style = itemStyle,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1490,6 +1510,11 @@ private fun MdQuoteBlock(
     inlineFg: Color,
     isTail: Boolean,
 ) {
+    val tashkeelState = LocalTashkeelRenderState.current
+    val baseQuoteStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content)
+    val quoteStyle = remember(baseQuoteStyle, block.text, tashkeelState) {
+        TashkeelKitabEngine.resolveTextStyle(baseQuoteStyle, block.text, tashkeelState)
+    }
     val quoteDir = remember(block.text) {
         if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
     }
@@ -1515,7 +1540,7 @@ private fun MdQuoteBlock(
             Spacer(Modifier.width(8.dp))
             Text(
                 text = annotated,
-                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                style = quoteStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
@@ -1538,6 +1563,11 @@ private fun MdParagraphBlock(
                 .padding(vertical = 4.dp),
         )
     } else {
+        val tashkeelState = LocalTashkeelRenderState.current
+        val baseParaStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content)
+        val paraStyle = remember(baseParaStyle, block.text, tashkeelState) {
+            TashkeelKitabEngine.resolveTextStyle(baseParaStyle, block.text, tashkeelState)
+        }
         val paraDir = remember(block.text) {
             if (isRtlContent(block.text)) LayoutDirection.Rtl else LayoutDirection.Ltr
         }
@@ -1547,7 +1577,7 @@ private fun MdParagraphBlock(
         CompositionLocalProvider(LocalLayoutDirection provides paraDir) {
             Text(
                 text = annotated,
-                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                style = paraStyle,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

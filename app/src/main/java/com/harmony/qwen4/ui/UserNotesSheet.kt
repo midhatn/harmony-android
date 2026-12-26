@@ -56,6 +56,8 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.harmony.qwen4.arabic.LocalTashkeelRenderState
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import com.harmony.qwen4.data.UserNoteEntry
 import com.harmony.qwen4.data.UserNotesClient
 
@@ -359,6 +361,15 @@ private fun UserNoteCardRow(
     onErase: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
+    val tashkeelState = LocalTashkeelRenderState.current
+    val baseSubjectStyle = MaterialTheme.typography.titleSmall.copy(textDirection = TextDirection.Content)
+    val baseBodyStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content)
+    val subjectStyle = remember(baseSubjectStyle, note.subject, tashkeelState) {
+        TashkeelKitabEngine.resolveTextStyle(baseSubjectStyle, note.subject, tashkeelState)
+    }
+    val bodyStyle = remember(baseBodyStyle, note.body, tashkeelState) {
+        TashkeelKitabEngine.resolveTextStyle(baseBodyStyle, note.body, tashkeelState)
+    }
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
         shape = RoundedCornerShape(14.dp),
@@ -374,7 +385,7 @@ private fun UserNoteCardRow(
                 if (note.subject.isNotBlank()) {
                     Text(
                         text = note.subject,
-                        style = MaterialTheme.typography.titleSmall.copy(textDirection = TextDirection.Content),
+                        style = subjectStyle,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
@@ -382,7 +393,7 @@ private fun UserNoteCardRow(
                 if (note.body.isNotBlank()) {
                     Text(
                         text = note.body,
-                        style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                        style = bodyStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }

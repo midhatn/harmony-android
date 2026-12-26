@@ -58,6 +58,11 @@ import com.harmony.qwen4.agent.SqliteAgentDatabase
 import com.harmony.qwen4.agent.TaskCapabilityEnvelope
 import com.harmony.qwen4.agent.TaskRiskTier
 import com.harmony.qwen4.agent.WebViewCuaWorker
+import com.harmony.qwen4.arabic.AutoTashkeelMode
+import com.harmony.qwen4.arabic.TashkeelFontFormat
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
+import com.harmony.qwen4.arabic.TashkeelPaletteChoice
+import com.harmony.qwen4.arabic.TashkeelRenderState
 import com.harmony.qwen4.data.AndroidFullDuplexAudioDriver
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
@@ -464,6 +469,12 @@ data class HarmonyUiState(
     val reflexModelFilename: String = "",
     val sideloadCuaState: SideloadCuaUiState = SideloadCuaUiState(),
     val arabicTypographyHarmonizerEnabled: Boolean = HarmonyPreferences.DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER,
+    val autoTashkeelMode: AutoTashkeelMode = HarmonyPreferences.DEFAULT_AUTO_TASHKEEL_MODE,
+    val autoTashkeelPalette: TashkeelPaletteChoice = HarmonyPreferences.DEFAULT_AUTO_TASHKEEL_PALETTE,
+    val tashkeelTtfInstalled: Boolean = false,
+    val tashkeelWoff2Installed: Boolean = false,
+    val tashkeelBusy: Boolean = false,
+    val tashkeelStatusMessage: String = "",
     val mingPromptEnhanceEnabled: Boolean = HarmonyPreferences.DEFAULT_MING_PROMPT_ENHANCE,
     val imageTransparentRgbaEnabled: Boolean = HarmonyPreferences.DEFAULT_IMAGE_TRANSPARENT_RGBA,
     val visionFreedNotice: Boolean = false,
@@ -935,6 +946,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ocrUthmaniNormalizeEnabled = prefs.ocrUthmaniNormalizeEnabled,
                 sideloadCuaState = SideloadCuaController.uiState.value,
                 arabicTypographyHarmonizerEnabled = prefs.arabicTypographyHarmonizerEnabled,
+                autoTashkeelMode = AutoTashkeelMode.fromWire(prefs.autoTashkeelModeWire),
+                autoTashkeelPalette = TashkeelPaletteChoice.fromWire(prefs.autoTashkeelPaletteWire),
                 mingPromptEnhanceEnabled = prefs.mingPromptEnhanceEnabled,
                 imageTransparentRgbaEnabled = prefs.imageTransparentRgbaEnabled,
                 contextMaxTokens = prefs.maxContext,
@@ -1013,6 +1026,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         },
     )
     val ui: StateFlow<HarmonyUiState> = _ui.asStateFlow()
+
+    private val _tashkeelRenderState = MutableStateFlow(
+        TashkeelRenderState(
+            mode = AutoTashkeelMode.fromWire(prefs.autoTashkeelModeWire),
+            paletteChoice = TashkeelPaletteChoice.fromWire(prefs.autoTashkeelPaletteWire),
+        ),
+    )
+    val tashkeelRenderState: StateFlow<TashkeelRenderState> = _tashkeelRenderState.asStateFlow()
 
     private var streamJob: Job? = null
     private var pollJob: Job? = null
@@ -1772,9 +1793,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (SideloadCuaController.isSupported) {
                 runCatching { SideloadCuaController.refreshDeveloperOptionsState(appContext) }
             }
+            val hydratedTashkeel = resolveTashkeelRenderStateIo(
+                mode = _ui.value.autoTashkeelMode,
+                paletteChoice = _ui.value.autoTashkeelPalette,
+            )
+            _tashkeelRenderState.update { cur ->
+                hydratedTashkeel.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            }
 
             _ui.update { cur ->
                 cur.copy(
+                    tashkeelTtfInstalled = hydratedTashkeel.ttfInstalled,
+                    tashkeelWoff2Installed = hydratedTashkeel.woff2Installed,
                     apiKey = if (userMutatedApiKey.get()) cur.apiKey else cur.apiKey.ifEmpty { loadedApiKey },
                     customEndpointApiKey = if (userMutatedCustomEndpointKey.get()) {
                         cur.customEndpointApiKey
@@ -2502,6 +2532,163 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         prefs.ocrUthmaniNormalizeEnabled = enabled
         WaraqaOcrService.setUthmaniNormalize(enabled)
         _ui.update { it.copy(ocrUthmaniNormalizeEnabled = enabled) }
+    }
+
+    fun setAutoTashkeelMode(mode: AutoTashkeelMode) {
+        prefs.autoTashkeelModeWire = mode.wire
+        _ui.update { it.copy(autoTashkeelMode = mode) }
+        _tashkeelRenderState.update { it.copy(mode = mode) }
+        if (mode.isEnabled && (!_tashkeelRenderState.value.ttfInstalled || !_tashkeelRenderState.value.hasWebViewFont)) {
+            refreshTashkeelFontAvailability()
+        }
+    }
+
+    fun cycleAutoTashkeelMode(): AutoTashkeelMode {
+        val next = _ui.value.autoTashkeelMode.nextMode()
+        setAutoTashkeelMode(next)
+        return next
+    }
+
+    fun setAutoTashkeelPalette(choice: TashkeelPaletteChoice) {
+        prefs.autoTashkeelPaletteWire = choice.wire
+        _ui.update { it.copy(autoTashkeelPalette = choice) }
+        _tashkeelRenderState.update { it.copy(paletteChoice = choice) }
+    }
+
+    fun refreshTashkeelFontAvailability() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = resolveTashkeelRenderStateIo(
+                mode = _ui.value.autoTashkeelMode,
+                paletteChoice = _ui.value.autoTashkeelPalette,
+            )
+            _tashkeelRenderState.update { cur ->
+                resolved.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            }
+            _ui.update {
+                it.copy(
+                    tashkeelTtfInstalled = resolved.ttfInstalled,
+                    tashkeelWoff2Installed = resolved.woff2Installed,
+                )
+            }
+        }
+    }
+
+    fun importTashkeelFontFromUri(
+        uri: Uri,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(tashkeelBusy = true, tashkeelStatusMessage = "") }
+            val result = runCatching {
+                val fontsDir = TashkeelKitabEngine.fontsDir(appContext)
+                appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    TashkeelKitabEngine.importVerifiedFont(
+                        input = stream,
+                        fontsDir = fontsDir,
+                    )
+                } ?: com.harmony.qwen4.arabic.TashkeelFontVerificationResult(
+                    valid = false,
+                    format = TashkeelFontFormat.TTF,
+                    errorReason = "Unable to open selected file",
+                )
+            }.getOrElse { err ->
+                com.harmony.qwen4.arabic.TashkeelFontVerificationResult(
+                    valid = false,
+                    format = TashkeelFontFormat.TTF,
+                    errorReason = err.message ?: "Import error",
+                )
+            }
+            val resolved = resolveTashkeelRenderStateIo(
+                mode = _ui.value.autoTashkeelMode,
+                paletteChoice = _ui.value.autoTashkeelPalette,
+            )
+            _tashkeelRenderState.update { cur ->
+                resolved.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            }
+            val msg = if (result.valid) {
+                "Verified & installed ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
+            } else {
+                result.errorReason.ifBlank { "Font SHA-256 verification failed" }
+            }
+            _ui.update {
+                it.copy(
+                    tashkeelBusy = false,
+                    tashkeelTtfInstalled = resolved.ttfInstalled,
+                    tashkeelWoff2Installed = resolved.woff2Installed,
+                    tashkeelStatusMessage = msg,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                onResult(result.valid, msg)
+            }
+        }
+    }
+
+    fun removeInstalledTashkeelFonts(onResult: (Int) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val fontsDir = TashkeelKitabEngine.fontsDir(appContext)
+            var removed = 0
+            for (fmt in TashkeelFontFormat.entries) {
+                val f = File(fontsDir, fmt.filename)
+                if (f.isFile && f.delete()) removed++
+            }
+            TashkeelKitabEngine.clearVerificationCache()
+            val resolved = resolveTashkeelRenderStateIo(
+                mode = _ui.value.autoTashkeelMode,
+                paletteChoice = _ui.value.autoTashkeelPalette,
+            )
+            _tashkeelRenderState.update { cur ->
+                resolved.copy(mode = cur.mode, paletteChoice = cur.paletteChoice)
+            }
+            _ui.update {
+                it.copy(
+                    tashkeelTtfInstalled = resolved.ttfInstalled,
+                    tashkeelWoff2Installed = resolved.woff2Installed,
+                    tashkeelStatusMessage = "",
+                )
+            }
+            withContext(Dispatchers.Main) {
+                onResult(removed)
+            }
+        }
+    }
+
+    private fun resolveTashkeelRenderStateIo(
+        mode: AutoTashkeelMode,
+        paletteChoice: TashkeelPaletteChoice,
+    ): TashkeelRenderState {
+        val fontsDir = TashkeelKitabEngine.fontsDir(appContext)
+        val modelsDir = repo.modelsDir
+        val verifiedTtf = TashkeelKitabEngine.resolveVerifiedFont(
+            fontsDir = fontsDir,
+            modelsDir = modelsDir,
+            format = TashkeelFontFormat.TTF,
+        )
+        val verifiedWoff2 = TashkeelKitabEngine.resolveVerifiedFont(
+            fontsDir = fontsDir,
+            modelsDir = modelsDir,
+            format = TashkeelFontFormat.WOFF2,
+        )
+        val composeFamily = TashkeelKitabEngine.loadComposeFontFamily(verifiedTtf)
+        val webFormat = when {
+            verifiedWoff2 != null -> TashkeelFontFormat.WOFF2
+            verifiedTtf != null -> TashkeelFontFormat.TTF
+            else -> null
+        }
+        val webBase64 = when (webFormat) {
+            TashkeelFontFormat.WOFF2 -> verifiedWoff2?.let { TashkeelKitabEngine.encodeVerifiedFontBase64(it, TashkeelFontFormat.WOFF2) }
+            TashkeelFontFormat.TTF -> verifiedTtf?.let { TashkeelKitabEngine.encodeVerifiedFontBase64(it, TashkeelFontFormat.TTF) }
+            null -> null
+        }
+        return TashkeelRenderState(
+            mode = mode,
+            paletteChoice = paletteChoice,
+            composeFontFamily = composeFamily,
+            ttfInstalled = verifiedTtf != null,
+            woff2Installed = verifiedWoff2 != null,
+            webViewFontFormat = if (webBase64 != null) webFormat else null,
+            webViewFontBase64 = webBase64,
+        )
     }
 
     fun downloadOptionalCatalogPack(filename: String): Boolean {

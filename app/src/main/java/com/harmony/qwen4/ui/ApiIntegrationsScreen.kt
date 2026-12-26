@@ -106,6 +106,8 @@ import com.harmony.app.cua.SideloadCuaBackend
 import com.harmony.app.cua.SideloadCuaController
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.R
+import com.harmony.qwen4.arabic.AutoTashkeelMode
+import com.harmony.qwen4.arabic.TashkeelPaletteChoice
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.DiagnosticsReportBuilder
@@ -606,6 +608,15 @@ fun DeveloperOptionsScreen(
     ) { uri ->
         if (uri != null) {
             vm.importByomImagePackFromSaf(uri = uri, isArabic = strings.isArabic) { _, msg ->
+                onToast(msg)
+            }
+        }
+    }
+    val devTashkeelFontPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.importTashkeelFontFromUri(uri) { _, msg ->
                 onToast(msg)
             }
         }
@@ -2770,6 +2781,132 @@ fun DeveloperOptionsScreen(
                                     checked = state.arabicTypographyHarmonizerEnabled,
                                     onCheckedChange = null,
                                 )
+                            }
+
+                            // v4.1 Live Arabic Auto-Tashkeel (TashkeelKitab-Harmony · Off / Internal ss01 / Full)
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = strings.devAutoTashkeelTitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = strings.devAutoTashkeelSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    AutoTashkeelMode.entries.forEach { mode ->
+                                        FilterChip(
+                                            selected = state.autoTashkeelMode == mode,
+                                            onClick = {
+                                                vm.setAutoTashkeelMode(mode)
+                                                onToast(strings.autoTashkeelModeLabel(mode))
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = strings.autoTashkeelModeLabel(mode),
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.devAutoTashkeelPaletteTitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    TashkeelPaletteChoice.entries.forEach { paletteChoice ->
+                                        FilterChip(
+                                            selected = state.autoTashkeelPalette == paletteChoice,
+                                            onClick = {
+                                                vm.setAutoTashkeelPalette(paletteChoice)
+                                                onToast(strings.autoTashkeelPaletteLabel(paletteChoice))
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = strings.autoTashkeelPaletteLabel(paletteChoice),
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.autoTashkeelFontStatusLabel(
+                                        ttfInstalled = state.tashkeelTtfInstalled,
+                                        woff2Installed = state.tashkeelWoff2Installed,
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (state.tashkeelTtfInstalled || state.tashkeelWoff2Installed) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                                if (state.tashkeelStatusMessage.isNotBlank()) {
+                                    Text(
+                                        text = state.tashkeelStatusMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                devTashkeelFontPicker.launch(
+                                                    arrayOf("font/ttf", "font/woff2", "application/octet-stream", "*/*"),
+                                                )
+                                            }.onFailure {
+                                                onToast(if (strings.isArabic) "تعذّر فتح منتقي الملفات" else "Unable to open file picker")
+                                            }
+                                        },
+                                        enabled = !state.tashkeelBusy,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Text(strings.devAutoTashkeelImportBtn)
+                                    }
+                                    if (state.tashkeelTtfInstalled || state.tashkeelWoff2Installed) {
+                                        TextButton(
+                                            onClick = {
+                                                vm.removeInstalledTashkeelFonts { count ->
+                                                    onToast(
+                                                        if (strings.isArabic) {
+                                                            "تمت إزالة $count ملف خط"
+                                                        } else {
+                                                            "Removed $count TashkeelKitab font file(s)"
+                                                        },
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text(strings.devAutoTashkeelRemoveBtn)
+                                        }
+                                    }
+                                }
                             }
 
                             // Context Memory Length (8K / 32K / 128K / 256K / 1M Native Lazy UFS Spill)

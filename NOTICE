@@ -102,15 +102,35 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
 
 7. Typography
    - Fasila Sans (variable Arabic + Latin font with native Saudi Riyal U+20C1)
-   - License:  SIL Open Font License, Version 1.1 (OFL-1.1)
-   - Source:   https://github.com/MohAlkurdi/fasila
-   - File:     app/src/main/res/font/fasila_sans_variable.ttf
-   - Upstream notices:
-     * Copyright 2026 The Fasila Project Authors
-     * Copyright 2026 The Katagami Project Authors
-     * Copyright 2016 The Inter Project Authors
-     * Copyright 2022 The Noto Project Authors
-     * Copyright 2025 Emran Alhaddad / Saudi-Riyal-Font
+     * License:   SIL Open Font License, Version 1.1 (OFL-1.1)
+     * Full Text: app/src/main/assets/licenses/SIL_OFL_1_1.txt (bundled verbatim in APK/AAB)
+     * Source:    https://github.com/MohAlkurdi/fasila
+     * File:      app/src/main/res/font/fasila_sans_variable.ttf
+     * Upstream notices:
+       - Copyright 2026 The Fasila Project Authors
+       - Copyright 2026 The Katagami Project Authors
+       - Copyright 2016 The Inter Project Authors
+       - Copyright 2022 The Noto Project Authors
+       - Copyright 2025 Emran Alhaddad / Saudi-Riyal-Font
+   - Tashkeel Kitab Harmony (`iEasyBooks / Tashkeel Kitab` — live OpenType Arabic auto-diacritization)
+     * Source:    https://github.com/ieasybooks/tashkeel-kitab
+     * License:   MIT License (OpenType diacritization rules & build scripts, Copyright (c) 2026
+                  iEasyBooks) + SIL Open Font License, Version 1.1 (OFL-1.1) for font outlines
+                  derived from Kitab / Scheherazade New
+     * Full Text: app/src/main/assets/licenses/SIL_OFL_1_1.txt (bundled verbatim in APK/AAB)
+     * Upstream font notices (preserved verbatim; Reserved Font Names "Scheherazade" and "SIL"
+       are NOT used in the modified font family name "Tashkeel Kitab Harmony"):
+       - Copyright (c) 1994 - 2015 by SIL International. All rights reserved.
+       - Copyright (c) 2018 - 2019 by Khaled Hosny. All rights reserved.
+     * On-demand verified files (stored in app-private `noBackupFilesDir/fonts/`, zero APK bloat):
+       - `TashkeelKitab-Harmony.ttf` (`10,870,504 B`,
+         SHA-256 `ee906ff98eb7c6a86cd3558fad1f78141844a688188850b6941bca8e41e0e4c5`)
+       - `TashkeelKitab-Harmony.woff2` (`1,854,144 B`,
+         SHA-256 `505102fa0715edbb0c5ca4c96c32f600655f7b4434b7b0961fb3778c5c2fcb19`)
+     * Role:      Optional live zero-mutation Arabic auto-diacritization (`Internal · ss01` / `Full`)
+                  for non-Quran Arabic chat prose, Personal Notes, and Sandboxed Live Canvas,
+                  with strict Sacred Quran exclusion preserving canonical `hqur_v1.q4qr` and
+                  Tajweed v2 rendering untouched.
 
 8. Offline Arabic OCR (Waraqa v1 Day-One + Nuqta-Arabic-OCR-0.8B V8 Core)
    - Nuqta-Arabic-OCR-0.8B (`SalahALHaismawi/Nuqta-Arabic-OCR-0.8B`)
