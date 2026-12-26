@@ -1301,7 +1301,7 @@ val EnglishStrings = AppStrings(
         voicePresetLabel = "Voice Persona (6 Built-In Synthetic Voices)",
         voicePresetSyntheticCaption = "Built-in interpolated synthetic non-real voices only (zero real-person cloning or impersonation).",
         aboutModelLicensesTitle = "Open-Source & Open-Weight Model Attributions",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).",
         openAudarLicenseBtn = "AudarAI Open License v1.0",
     ),
     webResearchSectionTitle = "Web Research",
@@ -1823,7 +1823,7 @@ val ArabicStrings = AppStrings(
         voicePresetLabel = "شخصية الصوت (6 أصوات اصطناعية مدمجة)",
         voicePresetSyntheticCaption = "أصوات اصطناعية غير حقيقية مدمجة فقط (بدون تقليد أو استنساخ لأي شخص حقيقي).",
         aboutModelLicensesTitle = "تراخيص وإسنادات النماذج مفتوحة الأوزان",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B و Qwen3-4B (Qwen Team): رخصة Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): رخصة Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): رخصة Apache-2.0.\n• Supertonic-3 (Supertone Inc.): رخصة BigScience Open RAIL-M 1.0 (مع قيود الملحق A المرفقة في assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): رخصة BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B و Waraqa OCR: رخصة Apache-2.0.\n• نص القرآن العثماني (Tanzil — tanzil.net): رخصة CC BY 3.0 (حرفي 100%).\n• محرك العروض العربي (ieasybooks/poetry-kitab): رخصة MIT.\n• التوافق المحلي السابق Audar-TTS-V1-Flash: رخصة AudarAI Open License v1.0.",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B و Qwen3-4B (Qwen Team): رخصة Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): رخصة Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): رخصة Apache-2.0.\n• Supertonic-3 (Supertone Inc.): رخصة BigScience Open RAIL-M 1.0 (مع قيود الملحق A المرفقة في assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): رخصة BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B و Waraqa OCR: رخصة Apache-2.0.\n• نص القرآن العثماني (Tanzil — tanzil.net): رخصة CC BY 3.0 (حرفي 100%).\n• محرك العروض العربي (ieasybooks/poetry-kitab): رخصة MIT.\n• التشكيل التلقائي الحي (iEasyBooks / Tashkeel Kitab المشتق من Kitab / Scheherazade New): رخصة MIT + SIL OFL 1.1 (مرفقة في assets/licenses/SIL_OFL_1_1.txt).\n• التوافق المحلي السابق Audar-TTS-V1-Flash: رخصة AudarAI Open License v1.0.",
         openAudarLicenseBtn = "رخصة AudarAI Open v1.0",
     ),
     webResearchSectionTitle = "بحث الويب",
@@ -2321,4 +2321,90 @@ fun AppStrings.formatDownloadEtaLabel(etaSeconds: Long): String {
             else -> "${s}s left"
         }
     }
+}
+
+// =========================================================================
+// v4.1 Live Arabic Auto-Tashkeel (TashkeelKitab-Harmony) Localization
+// =========================================================================
+
+val AppStrings.devAutoTashkeelTitle: String get() = if (isArabic) {
+    "التشكيل التلقائي الحي للعربية (TashkeelKitab-Harmony)"
+} else {
+    "Live Arabic Auto-Tashkeel (TashkeelKitab-Harmony)"
+}
+
+val AppStrings.devAutoTashkeelSubtitle: String get() = if (isArabic) {
+    "تشكيل OpenType حي دون تعديل النص للرسائل العربية والملاحظات والمعاينة التفاعلية — يستثني الآيات القرآنية الموثّقة وألوان التجويد تلقائياً."
+} else {
+    "Zero-mutation OpenType live diacritization for non-Quran Arabic chat, Personal Notes & Live Canvas — never overrides verified Quran quotes or Tajweed."
+}
+
+fun AppStrings.autoTashkeelModeLabel(mode: com.harmony.qwen4.arabic.AutoTashkeelMode): String = when (mode) {
+    com.harmony.qwen4.arabic.AutoTashkeelMode.OFF -> if (isArabic) "إيقاف" else "Off"
+    com.harmony.qwen4.arabic.AutoTashkeelMode.INTERNAL_SS01 ->
+        if (isArabic) "داخلي · ss01 (96.9%)" else "Internal · ss01 (96.9%)"
+    com.harmony.qwen4.arabic.AutoTashkeelMode.FULL ->
+        if (isArabic) "كامل (93.7%)" else "Full (93.7%)"
+}
+
+fun AppStrings.autoTashkeelModeShortLabel(mode: com.harmony.qwen4.arabic.AutoTashkeelMode): String = when (mode) {
+    com.harmony.qwen4.arabic.AutoTashkeelMode.OFF -> if (isArabic) "تشكيل: إيقاف" else "Tashkeel: Off"
+    com.harmony.qwen4.arabic.AutoTashkeelMode.INTERNAL_SS01 -> if (isArabic) "تشكيل: داخلي" else "Tashkeel: ss01"
+    com.harmony.qwen4.arabic.AutoTashkeelMode.FULL -> if (isArabic) "تشكيل: كامل" else "Tashkeel: Full"
+}
+
+val AppStrings.devAutoTashkeelPaletteTitle: String get() = if (isArabic) {
+    "لوحة ألوان الحركات (COLR/CPAL)"
+} else {
+    "Haraka Color Palette (COLR/CPAL)"
+}
+
+fun AppStrings.autoTashkeelPaletteLabel(choice: com.harmony.qwen4.arabic.TashkeelPaletteChoice): String = when (choice) {
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.AUTO -> if (isArabic) "تلقائي (فاتح/داكن/سيبيا)" else "Auto (Light/Dark/Sepia)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.BLUE -> if (isArabic) "أزرق (0)" else "Blue (0)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.BLACK -> if (isArabic) "أسود (1)" else "Black (1)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.WHITE -> if (isArabic) "أبيض (2)" else "White (2)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.AMBER -> if (isArabic) "كهرماني (3)" else "Amber (3)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.EMERALD -> if (isArabic) "زمردي (4)" else "Emerald (4)"
+}
+
+fun AppStrings.autoTashkeelFontStatusLabel(ttfInstalled: Boolean, woff2Installed: Boolean): String = when {
+    ttfInstalled && woff2Installed -> if (isArabic) {
+        "مثبّت وموثّق SHA-256: خط التطبيق (.ttf) + خط المعاينة (.woff2)"
+    } else {
+        "SHA-256 Verified: Compose (.ttf) + Live Canvas (.woff2) installed"
+    }
+    ttfInstalled -> if (isArabic) {
+        "مثبّت وموثّق SHA-256: خط التطبيق (.ttf) — يعمل للدردشة والملاحظات والمعاينة"
+    } else {
+        "SHA-256 Verified: .ttf installed (Chat, Notes & Live Canvas ready)"
+    }
+    woff2Installed -> if (isArabic) {
+        "مثبّت وموثّق SHA-256: خط المعاينة (.woff2) — يعمل للمعاينة التفاعلية؛ استورد .ttf للدردشة"
+    } else {
+        "SHA-256 Verified: .woff2 installed (Live Canvas ready; import .ttf for Chat/Notes)"
+    }
+    else -> if (isArabic) {
+        "الخط غير مثبّت محلياً بعد — يتم الرجوع بأمان إلى Fasila Sans دون أخطاء."
+    } else {
+        "Font not installed yet — safely falling back to Fasila Sans."
+    }
+}
+
+val AppStrings.devAutoTashkeelImportBtn: String get() = if (isArabic) {
+    "استيراد خط TashkeelKitab (.ttf / .woff2)"
+} else {
+    "Import TashkeelKitab Font (.ttf / .woff2)"
+}
+
+val AppStrings.devAutoTashkeelRemoveBtn: String get() = if (isArabic) {
+    "إزالة الخط"
+} else {
+    "Remove Font"
+}
+
+val AppStrings.autoTashkeelToggleDesc: String get() = if (isArabic) {
+    "تبديل التشكيل التلقائي الحي للعربية"
+} else {
+    "Toggle live Arabic Auto-Tashkeel"
 }

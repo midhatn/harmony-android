@@ -102,6 +102,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.harmony.qwen4.arabic.AutoTashkeelMode
+import com.harmony.qwen4.arabic.LocalTashkeelRenderState
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import com.harmony.qwen4.data.MediaCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -109,6 +112,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class WebArtifact(
@@ -229,7 +233,7 @@ object ArtifactExtractor {
     const val HARMONY_BASE_URL = "https://harmony.local/"
     const val ERROR_CONSOLE_PREFIX = "[HARMONY_PREVIEW_ERR] "
     const val STRICT_OFFLINE_CSP =
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';"
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';"
 
     private val HTML_LANGS = setOf("html", "htm")
     private val SVG_LANGS = setOf("svg")
@@ -633,11 +637,20 @@ object ArtifactExtractor {
         artifact: WebArtifact,
         desktopViewport: Boolean = false,
         isDarkTheme: Boolean = true,
+        tashkeelStyleBlock: String = "",
     ): String {
         val viewportContent = if (desktopViewport) {
             "width=1024, initial-scale=0.38, user-scalable=yes"
         } else {
             "width=device-width, initial-scale=1.0, user-scalable=yes"
+        }
+        val safeTashkeelStyle = if (
+            tashkeelStyleBlock.isNotBlank() &&
+            !TashkeelKitabEngine.isSacredQuranOrTajweedText(artifact.htmlBody)
+        ) {
+            "\n$tashkeelStyleBlock"
+        } else {
+            ""
         }
         val securityHead = """
             <meta charset="utf-8">
@@ -654,7 +667,7 @@ object ArtifactExtractor {
                 console.error("$ERROR_CONSOLE_PREFIX" + r);
               });
             })();
-            </script>
+            </script>$safeTashkeelStyle
         """.trimIndent()
 
         val bg = if (isDarkTheme) "#0E1015" else "#FFFFFF"
@@ -1299,6 +1312,15 @@ fun LiveArtifactPaneContent(
     val codeFg = if (isDark) Color(0xFFE2E8F0) else Color(0xFF0F172A)
 
     val artifactKey = remember(artifact) { "${artifact.resolvedFileName}:${artifact.displaySource.hashCode()}" }
+    val tashkeelState = LocalTashkeelRenderState.current
+    val tashkeelStateRef = remember { AtomicReference(tashkeelState) }
+    tashkeelStateRef.set(tashkeelState)
+    val hasEligibleArabic = remember(artifact) {
+        artifact.supportsRichPreview &&
+            TashkeelKitabEngine.containsArabicScript(artifact.htmlBody) &&
+            !TashkeelKitabEngine.isSacredQuranOrTajweedText(artifact.htmlBody)
+    }
+    var canvasTashkeelMode by remember(artifactKey, tashkeelState.mode) { mutableStateOf(tashkeelState.mode) }
     var showCode by rememberSaveable(artifactKey) { mutableStateOf(!artifact.supportsRichPreview) }
     var desktopMode by rememberSaveable(artifactKey) { mutableStateOf(false) }
     var reloadNonce by remember(artifactKey) { mutableIntStateOf(0) }
@@ -1307,8 +1329,21 @@ fun LiveArtifactPaneContent(
     var runtimeError by remember(artifactKey) { mutableStateOf<String?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
-    val sandboxedHtml = remember(artifact, desktopMode, isDark) {
-        ArtifactExtractor.buildSandboxedHtml(artifact, desktopViewport = desktopMode, isDarkTheme = isDark)
+    val tashkeelStyleBlock = remember(artifact, isDark, tashkeelState, canvasTashkeelMode) {
+        TashkeelKitabEngine.buildWebViewStyleBlockForState(
+            state = tashkeelState,
+            htmlContent = artifact.htmlBody,
+            isDarkTheme = isDark,
+            modeOverride = canvasTashkeelMode,
+        )
+    }
+    val sandboxedHtml = remember(artifact, desktopMode, isDark, tashkeelStyleBlock) {
+        ArtifactExtractor.buildSandboxedHtml(
+            artifact = artifact,
+            desktopViewport = desktopMode,
+            isDarkTheme = isDark,
+            tashkeelStyleBlock = tashkeelStyleBlock,
+        )
     }
     val exportableContent = remember(artifact) {
         ArtifactExtractor.buildExportableContent(artifact)
@@ -1567,9 +1602,54 @@ fun LiveArtifactPaneContent(
                                             reloadPreview()
                                         },
                                     )
+                                    if (hasEligibleArabic && tashkeelState.hasWebViewFont) {
+                                        DropdownMenuItem(
+                                            text = { Text(strings.autoTashkeelModeShortLabel(canvasTashkeelMode)) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                val next = canvasTashkeelMode.nextMode()
+                                                canvasTashkeelMode = next
+                                                onToast(strings.autoTashkeelModeLabel(next))
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         } else {
+                            if (hasEligibleArabic && tashkeelState.hasWebViewFont) {
+                                Surface(
+                                    color = if (canvasTashkeelMode.isEnabled) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        pillBg
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, pillBorder),
+                                    onClick = {
+                                        val next = canvasTashkeelMode.nextMode()
+                                        canvasTashkeelMode = next
+                                        onToast(strings.autoTashkeelModeLabel(next))
+                                    },
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = strings.autoTashkeelModeShortLabel(canvasTashkeelMode),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (canvasTashkeelMode.isEnabled) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                subFg
+                                            },
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
                             IconButton(onClick = saveArtifact) {
                                 Icon(
                                     Icons.Default.Download,
@@ -1704,6 +1784,10 @@ fun LiveArtifactPaneContent(
                                             request: WebResourceRequest?,
                                         ): WebResourceResponse? {
                                             val url = request?.url?.toString().orEmpty()
+                                            TashkeelKitabEngine.interceptSandboxedFontRequest(
+                                                url = url,
+                                                state = tashkeelStateRef.get(),
+                                            )?.let { return it }
                                             if (ArtifactExtractor.isAllowedSandboxRequestUrl(url)) {
                                                 return super.shouldInterceptRequest(view, request)
                                             }
@@ -1803,7 +1887,8 @@ fun LiveArtifactPaneContent(
                             },
                             update = { view ->
                                 view.setBackgroundColor(webBgColor)
-                                val loadSig = "${sandboxedHtml.hashCode()}:$desktopMode:$isDark:$reloadNonce:$renderGeneration"
+                                val fontStamp = tashkeelState.webViewFontFile?.lastModified() ?: 0L
+                                val loadSig = "${sandboxedHtml.hashCode()}:$desktopMode:$isDark:$reloadNonce:$renderGeneration:$fontStamp"
                                 if (view.tag != loadSig) {
                                     view.tag = loadSig
                                     runtimeError = null

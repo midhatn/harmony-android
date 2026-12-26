@@ -214,6 +214,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import com.harmony.qwen4.R
+import com.harmony.qwen4.arabic.LocalTashkeelRenderState
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AgentStepStatus
@@ -944,6 +946,10 @@ fun ChatScreen(
                                         }
                                     },
                                     onOpenSource = { src -> previewSource = src },
+                                    onCycleAutoTashkeel = {
+                                        val next = vm.cycleAutoTashkeelMode()
+                                        onToast(strings.autoTashkeelModeLabel(next))
+                                    },
                                     onFollowUpClick = { prompt ->
                                         stickToBottom = true
                                         vm.sendMessageWithPrompt(prompt)
@@ -4160,10 +4166,12 @@ private fun ChatMessageCard(
     onShareOfficeFile: (String) -> Unit = {},
     onSaveOfficeFileToWorkspace: (String) -> Unit = {},
     onOpenSource: (WebSource) -> Unit,
+    onCycleAutoTashkeel: (() -> Unit)? = null,
     onFollowUpClick: (String) -> Unit,
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
+    val tashkeelState = LocalTashkeelRenderState.current
     val isUser = msg.role == "user"
     var userPinnedReasoning by remember(msg.id) { mutableStateOf<Boolean?>(null) }
     val showReasoning = userPinnedReasoning ?: (isStreaming && !msg.hasAnswerStarted && msg.reasoning.isNotBlank())
@@ -4297,12 +4305,16 @@ private fun ChatMessageCard(
                     }
 
                     if (msg.content.isNotBlank()) {
+                        val baseUserStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = bubbleFg,
+                            textDirection = TextDirection.Content,
+                        )
+                        val userTextStyle = remember(baseUserStyle, msg.content, tashkeelState) {
+                            TashkeelKitabEngine.resolveTextStyle(baseUserStyle, msg.content, tashkeelState)
+                        }
                         Text(
                             text = msg.content,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                color = bubbleFg,
-                                textDirection = TextDirection.Content,
-                            ),
+                            style = userTextStyle,
                         )
                     }
                 }
@@ -4652,6 +4664,55 @@ private fun ChatMessageCard(
                         tint = if (msg.flagged) MaterialTheme.colorScheme.error else actionTint,
                         modifier = Modifier.size(18.dp),
                     )
+                }
+                val showArabicTashkeelToggle = remember(msg.content, tashkeelState.ttfInstalled) {
+                    onCycleAutoTashkeel != null &&
+                        tashkeelState.ttfInstalled &&
+                        msg.content.isNotBlank() &&
+                        TashkeelKitabEngine.containsArabicScript(msg.content) &&
+                        !TashkeelKitabEngine.isSacredQuranOrTajweedText(msg.content)
+                }
+                if (showArabicTashkeelToggle && onCycleAutoTashkeel != null) {
+                    Surface(
+                        color = if (tashkeelState.mode.isEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.82f)
+                        } else {
+                            Color.Transparent
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (tashkeelState.mode.isEnabled) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                        ),
+                        onClick = onCycleAutoTashkeel,
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                contentDescription = strings.autoTashkeelToggleDesc
+                            },
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = strings.autoTashkeelModeShortLabel(tashkeelState.mode),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = if (tashkeelState.mode.isEnabled) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    actionTint
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
                 if (showPerformanceStats && msg.tokPerSec != null) {
                     Text(

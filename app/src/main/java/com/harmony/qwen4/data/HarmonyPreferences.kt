@@ -229,6 +229,23 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_ARABIC_TYPOGRAPHY_HARMONIZER, DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER)
         set(value) = prefs.edit().putBoolean(KEY_ARABIC_TYPOGRAPHY_HARMONIZER, value).apply()
 
+    // v4.1 Live Arabic Auto-Tashkeel (TashkeelKitab-Harmony) mode & COLR/CPAL palette
+    var autoTashkeelModeWire: String
+        get() = com.harmony.qwen4.arabic.AutoTashkeelMode.fromWire(
+            prefs.getString(KEY_AUTO_TASHKEEL_MODE, DEFAULT_AUTO_TASHKEEL_MODE.wire),
+        ).wire
+        set(value) = prefs.edit()
+            .putString(KEY_AUTO_TASHKEEL_MODE, com.harmony.qwen4.arabic.AutoTashkeelMode.fromWire(value).wire)
+            .apply()
+
+    var autoTashkeelPaletteWire: String
+        get() = com.harmony.qwen4.arabic.TashkeelPaletteChoice.fromWire(
+            prefs.getString(KEY_AUTO_TASHKEEL_PALETTE, DEFAULT_AUTO_TASHKEEL_PALETTE.wire),
+        ).wire
+        set(value) = prefs.edit()
+            .putString(KEY_AUTO_TASHKEEL_PALETTE, com.harmony.qwen4.arabic.TashkeelPaletteChoice.fromWire(value).wire)
+            .apply()
+
     var mingPromptEnhanceEnabled: Boolean
         get() = prefs.getBoolean(KEY_MING_PROMPT_ENHANCE, DEFAULT_MING_PROMPT_ENHANCE)
         set(value) = prefs.edit().putBoolean(KEY_MING_PROMPT_ENHANCE, value).apply()
@@ -514,6 +531,10 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_OCR_UTHMANI_NORMALIZE = false
         const val DEFAULT_NEURAL_VOICE_TTS_ENABLED = true
         const val DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER = true
+        val DEFAULT_AUTO_TASHKEEL_MODE: com.harmony.qwen4.arabic.AutoTashkeelMode =
+            com.harmony.qwen4.arabic.AutoTashkeelMode.OFF
+        val DEFAULT_AUTO_TASHKEEL_PALETTE: com.harmony.qwen4.arabic.TashkeelPaletteChoice =
+            com.harmony.qwen4.arabic.TashkeelPaletteChoice.AUTO
         const val DEFAULT_MING_PROMPT_ENHANCE = true
         const val DEFAULT_IMAGE_TRANSPARENT_RGBA = false
         const val DEFAULT_SUPERTONIC3_STEPS = 5
@@ -647,6 +668,8 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_SELECTED_WARAQA_OCR_PACK = "selected_waraqa_ocr_pack"
         private const val KEY_OCR_UTHMANI_NORMALIZE = "ocr_uthmani_normalize"
         private const val KEY_ARABIC_TYPOGRAPHY_HARMONIZER = "arabic_typography_harmonizer"
+        private const val KEY_AUTO_TASHKEEL_MODE = "v41_auto_tashkeel_mode"
+        private const val KEY_AUTO_TASHKEEL_PALETTE = "v41_auto_tashkeel_palette"
         private const val KEY_MING_PROMPT_ENHANCE = "ming_prompt_enhance"
         private const val KEY_IMAGE_TRANSPARENT_RGBA = "image_transparent_rgba"
         private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"

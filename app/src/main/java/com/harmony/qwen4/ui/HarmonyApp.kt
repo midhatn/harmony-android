@@ -96,6 +96,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.harmony.qwen4.arabic.LocalTashkeelRenderState
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.FeatureConsent
@@ -166,6 +167,11 @@ fun HarmonyApp(
     isArabic: Boolean? = null,
 ) {
     val state by vm.ui.collectAsStateWithLifecycle()
+    val tashkeelState by vm.tashkeelRenderState.collectAsStateWithLifecycle()
+    val effectiveDarkTheme = LocalHarmonyDarkTheme.current
+    LaunchedEffect(effectiveDarkTheme) {
+        vm.setEffectiveDarkThemeForTashkeel(effectiveDarkTheme)
+    }
     val context = LocalContext.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
     var dest by rememberSaveable { mutableStateOf(AppDestination.CHAT) }
@@ -210,6 +216,7 @@ fun HarmonyApp(
         LocalAppStrings provides strings,
         LocalIsArabic provides effectiveArabic,
         LocalLayoutDirection provides layoutDir,
+        LocalTashkeelRenderState provides tashkeelState,
     ) {
         // Predictive-back for secondary destinations and modal drawer.
         // Compose BackHandler uses LIFO precedence: later handler runs first, so closing
