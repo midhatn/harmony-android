@@ -7,6 +7,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.system.Os
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
@@ -16,7 +17,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.min
@@ -50,6 +54,39 @@ data class VideoAudioTranscriptResult(
     val totalAudioDurationMs: Long,
     val truncatedByDurationCap: Boolean,
 )
+
+/**
+ * Metadata for an owner-only (`0600`) temporary `16 kHz` mono PCM16 WAV extracted from a video's
+ * audio track for v4.1 Audio-Visual analysis (`CED-Tiny` + `CAM++` + `LR-ASD` + per-turn ASR).
+ */
+data class ExtractedVideoWav(
+    val wavFile: File,
+    val durationMs: Long,
+    val sampleCount: Long,
+    val sampleRateHz: Int = VideoAudioTrackTranscriber.TARGET_SAMPLE_RATE_HZ,
+    val truncatedByDurationCap: Boolean = false,
+    val rms: Float = 0f,
+)
+
+/**
+ * Parsed header layout of a RIFF/WAVE PCM16 file for zero-overhead random-access turn slicing.
+ */
+data class ParsedMonoPcm16WavHeader(
+    val sampleRateHz: Int,
+    val channels: Int,
+    val bitsPerSample: Int,
+    val dataOffset: Long,
+    val dataBytes: Long,
+) {
+    val frameBytes: Int
+        get() = (channels * (bitsPerSample / 8)).coerceAtLeast(1)
+
+    val totalFrames: Long
+        get() = (dataBytes / frameBytes.toLong()).coerceAtLeast(0L)
+
+    val durationMs: Long
+        get() = if (sampleRateHz > 0) (totalFrames * 1_000L) / sampleRateHz.toLong() else 0L
+}
 
 /**
  * Configuration for lightweight pure-Kotlin RMS-energy VAD natural speech-pause splitting.
@@ -335,7 +372,278 @@ object VideoAudioTrackTranscriber {
     const val DEFAULT_MAX_DURATION_SEC: Int = 600 // 10 minutes max cap
     const val DEFAULT_SILENCE_RMS_THRESHOLD: Float = 0.003f
     const val MAX_TRANSCRIPT_CHARS: Int = 6_000
+    const val WAV_HEADER_BYTES: Int = 44
+    private const val MODE_OWNER_RW_0600: Int = 0x180 // octal 0600
     internal const val MAX_DECODER_STALL_POLLS: Int = 400
+
+    /**
+     * Enforces owner-only read/write permissions (`0600`) on a temporary WAV file both on Android
+     * (`Os.chmod`) and on pure-JVM hosts (`File.setReadable`/`setWritable` owner-only).
+     */
+    fun applyOwnerOnlyPermissions0600(file: File) {
+        runCatching {
+            file.setReadable(false, false)
+            file.setWritable(false, false)
+            file.setExecutable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(true, true)
+        }
+        runCatching {
+            Os.chmod(file.absolutePath, MODE_OWNER_RW_0600)
+        }
+    }
+
+    private fun buildPcm16MonoWavHeader(dataBytes: Long, sampleRateHz: Int): ByteArray {
+        val sr = sampleRateHz.coerceIn(8_000, 96_000)
+        val clampedData = dataBytes.coerceIn(0L, 0x7FFF_FF00L)
+        val riffSize = (36L + clampedData).toInt()
+        val byteRate = sr * 2
+        val bb = ByteBuffer.allocate(WAV_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put('R'.code.toByte()).put('I'.code.toByte()).put('F'.code.toByte()).put('F'.code.toByte())
+        bb.putInt(riffSize)
+        bb.put('W'.code.toByte()).put('A'.code.toByte()).put('V'.code.toByte()).put('E'.code.toByte())
+        bb.put('f'.code.toByte()).put('m'.code.toByte()).put('t'.code.toByte()).put(' '.code.toByte())
+        bb.putInt(16) // PCM fmt chunk size
+        bb.putShort(1) // PCM format tag
+        bb.putShort(1) // mono
+        bb.putInt(sr)
+        bb.putInt(byteRate)
+        bb.putShort(2) // block align (1 ch * 16 bit)
+        bb.putShort(16) // bits per sample
+        bb.put('d'.code.toByte()).put('a'.code.toByte()).put('t'.code.toByte()).put('a'.code.toByte())
+        bb.putInt(clampedData.toInt())
+        return bb.array()
+    }
+
+    /**
+     * Writes `16 kHz` mono PCM16 samples to [wavFile] with a canonical 44-byte RIFF/WAVE header
+     * and owner-only `0600` permissions.
+     */
+    fun writePcm16kMonoWav0600(
+        pcm16: ShortArray,
+        wavFile: File,
+        sampleRateHz: Int = TARGET_SAMPLE_RATE_HZ,
+    ): File {
+        wavFile.parentFile?.mkdirs()
+        val dataBytes = pcm16.size.toLong() * 2L
+        val header = buildPcm16MonoWavHeader(dataBytes, sampleRateHz)
+        val chunkBytes = ByteArray(16_384)
+        FileOutputStream(wavFile).use { fos ->
+            BufferedOutputStream(fos, 32_768).use { bos ->
+                bos.write(header)
+                var idx = 0
+                while (idx < pcm16.size) {
+                    var outPos = 0
+                    while (idx < pcm16.size && outPos + 1 < chunkBytes.size) {
+                        val s = pcm16[idx++].toInt()
+                        chunkBytes[outPos++] = (s and 0xFF).toByte()
+                        chunkBytes[outPos++] = ((s ushr 8) and 0xFF).toByte()
+                    }
+                    bos.write(chunkBytes, 0, outPos)
+                }
+                bos.flush()
+            }
+        }
+        applyOwnerOnlyPermissions0600(wavFile)
+        return wavFile
+    }
+
+    /**
+     * Resamples (if needed) and writes normalized float PCM samples to a `0600` `16 kHz` mono
+     * PCM16 WAV file.
+     */
+    fun writeFloatPcmToWav0600(
+        samples: FloatArray,
+        wavFile: File,
+        sampleRateHz: Int = TARGET_SAMPLE_RATE_HZ,
+    ): File {
+        val mono16k = resampleMonoToTargetRate(samples, sampleRateHz, TARGET_SAMPLE_RATE_HZ)
+        return writePcm16kMonoWav0600(floatToPcm16(mono16k), wavFile, TARGET_SAMPLE_RATE_HZ)
+    }
+
+    /**
+     * Parses a RIFF/WAVE PCM16 header (handling arbitrary chunk order such as `LIST`/`JUNK`) so
+     * callers can seek directly to arbitrary `[startMs, endMs]` speech or visual-burst windows
+     * without loading the entire WAV file into memory.
+     */
+    fun parseMonoPcm16WavHeader(wavFile: File): ParsedMonoPcm16WavHeader? {
+        if (!wavFile.isFile || wavFile.length() < WAV_HEADER_BYTES.toLong()) return null
+        return runCatching {
+            RandomAccessFile(wavFile, "r").use { raf ->
+                val fileLen = raf.length()
+                val riff = ByteArray(12)
+                if (raf.read(riff) != 12) return@use null
+                if (String(riff, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                    String(riff, 8, 4, Charsets.US_ASCII) != "WAVE"
+                ) {
+                    return@use null
+                }
+                var audioFormat = 0
+                var channels = 0
+                var sampleRate = 0
+                var bitsPerSample = 0
+                var dataOffset = -1L
+                var dataBytes = 0L
+                val chunkHdr = ByteArray(8)
+                var pos = 12L
+                while (pos + 8L <= fileLen) {
+                    raf.seek(pos)
+                    if (raf.read(chunkHdr) != 8) break
+                    val tag = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                    val chunkSize = ByteBuffer.wrap(chunkHdr, 4, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .int.toLong() and 0xFFFF_FFFFL
+                    val bodyStart = pos + 8L
+                    if (tag == "fmt " && chunkSize >= 16L && bodyStart + 16L <= fileLen) {
+                        val fmt = ByteArray(16)
+                        raf.readFully(fmt)
+                        val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
+                        audioFormat = bb.short.toInt() and 0xFFFF
+                        channels = bb.short.toInt() and 0xFFFF
+                        sampleRate = bb.int
+                        bb.int // byteRate
+                        bb.short // blockAlign
+                        bitsPerSample = bb.short.toInt() and 0xFFFF
+                    } else if (tag == "data") {
+                        dataOffset = bodyStart
+                        dataBytes = min(chunkSize, (fileLen - bodyStart).coerceAtLeast(0L))
+                        break
+                    }
+                    val paddedSize = chunkSize + (chunkSize and 1L)
+                    if (paddedSize < 0L || bodyStart + paddedSize <= pos) break
+                    pos = bodyStart + paddedSize
+                }
+                if (audioFormat != 1 || channels !in 1..8 || sampleRate !in 8_000..192_000 ||
+                    bitsPerSample != 16 || dataOffset < 0L || dataBytes <= 0L
+                ) {
+                    return@use null
+                }
+                ParsedMonoPcm16WavHeader(
+                    sampleRateHz = sampleRate,
+                    channels = channels,
+                    bitsPerSample = bitsPerSample,
+                    dataOffset = dataOffset,
+                    dataBytes = dataBytes,
+                )
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Reads only the `[startMs, endMs]` PCM16 mono window from [wavFile] via direct `RandomAccessFile`
+     * seek (`0` whole-file heap allocation). Downmixes multi-channel PCM16 to mono if needed.
+     */
+    fun readWavPcm16WindowShortArray(
+        wavFile: File,
+        startMs: Long,
+        endMs: Long,
+    ): ShortArray {
+        val hdr = parseMonoPcm16WavHeader(wavFile) ?: return ShortArray(0)
+        val totalFrames = hdr.totalFrames
+        if (totalFrames <= 0L) return ShortArray(0)
+        val safeStartMs = startMs.coerceAtLeast(0L)
+        val safeEndMs = endMs.coerceAtLeast(safeStartMs)
+        val startFrame = ((safeStartMs * hdr.sampleRateHz.toLong()) / 1_000L).coerceIn(0L, totalFrames)
+        val endFrame = ((safeEndMs * hdr.sampleRateHz.toLong()) / 1_000L).coerceIn(startFrame, totalFrames)
+        val frameCount = (endFrame - startFrame).coerceAtMost(Int.MAX_VALUE.toLong() / hdr.frameBytes.toLong()).toInt()
+        if (frameCount <= 0) return ShortArray(0)
+        val rawByteCount = frameCount * hdr.frameBytes
+        val raw = runCatching {
+            RandomAccessFile(wavFile, "r").use { raf ->
+                val buf = ByteArray(rawByteCount)
+                raf.seek(hdr.dataOffset + startFrame * hdr.frameBytes.toLong())
+                var off = 0
+                while (off < rawByteCount) {
+                    val n = raf.read(buf, off, rawByteCount - off)
+                    if (n <= 0) break
+                    off += n
+                }
+                if (off == rawByteCount) buf else buf.copyOf(off)
+            }
+        }.getOrNull() ?: return ShortArray(0)
+        val actualFrames = raw.size / hdr.frameBytes
+        if (actualFrames <= 0) return ShortArray(0)
+        val out = ShortArray(actualFrames)
+        val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        if (hdr.channels == 1) {
+            for (i in 0 until actualFrames) out[i] = bb.short
+        } else {
+            val ch = hdr.channels
+            for (f in 0 until actualFrames) {
+                var sum = 0
+                for (c in 0 until ch) sum += bb.short.toInt()
+                out[f] = (sum / ch).coerceIn(-32768, 32767).toShort()
+            }
+        }
+        return out
+    }
+
+    /**
+     * Reads only the `[startMs, endMs]` window from [wavFile] as normalized `16 kHz` mono float PCM.
+     */
+    fun readWavPcm16WindowFloat(
+        wavFile: File,
+        startMs: Long,
+        endMs: Long,
+    ): FloatArray {
+        val hdr = parseMonoPcm16WavHeader(wavFile) ?: return FloatArray(0)
+        val pcm16 = readWavPcm16WindowShortArray(wavFile, startMs, endMs)
+        if (pcm16.isEmpty()) return FloatArray(0)
+        val mono = FloatArray(pcm16.size) { i -> (pcm16[i].toFloat() / 32768f).coerceIn(-1f, 1f) }
+        return resampleMonoToTargetRate(mono, hdr.sampleRateHz, TARGET_SAMPLE_RATE_HZ)
+    }
+
+    /**
+     * Transcribes explicit diarized turn windows `[startMs, endMs]` directly from an extracted
+     * `16 kHz` PCM WAV file, sub-chunking any turn longer than [maxWindowMs] (`25 s`), skipping
+     * silent windows, propagating [CancellationException], and preserving exact turn alignment.
+     */
+    suspend fun transcribeWavTimeWindows(
+        wavFile: File,
+        windowsMs: List<Pair<Long, Long>>,
+        maxWindowMs: Long = DEFAULT_HARD_MAX_UTTERANCE_MS.toLong(),
+        silenceRmsThreshold: Float = DEFAULT_SILENCE_RMS_THRESHOLD,
+        transcriber: suspend (FloatArray, Int) -> String?,
+    ): List<VideoAudioTranscriptSegment> {
+        if (windowsMs.isEmpty() || !wavFile.isFile) return emptyList()
+        val safeMaxWindowMs = maxWindowMs.coerceIn(5_000L, 60_000L)
+        val out = ArrayList<VideoAudioTranscriptSegment>(windowsMs.size)
+        for ((rawStart, rawEnd) in windowsMs) {
+            currentCoroutineContext().ensureActive()
+            val startMs = rawStart.coerceAtLeast(0L)
+            val endMs = rawEnd.coerceAtLeast(startMs)
+            if (endMs <= startMs) continue
+            val parts = ArrayList<String>()
+            var cursor = startMs
+            while (cursor < endMs) {
+                currentCoroutineContext().ensureActive()
+                val sliceEnd = min(endMs, cursor + safeMaxWindowMs)
+                val samples = readWavPcm16WindowFloat(wavFile, cursor, sliceEnd)
+                if (samples.isNotEmpty() && computeRms(samples) >= silenceRmsThreshold) {
+                    val text = try {
+                        transcriber(samples, TARGET_SAMPLE_RATE_HZ)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        parts += text
+                    }
+                }
+                cursor = sliceEnd
+            }
+            val joined = parts.joinToString(" ").trim()
+            if (joined.isNotEmpty()) {
+                out += VideoAudioTranscriptSegment(
+                    startMs = startMs,
+                    endMs = endMs,
+                    text = joined,
+                )
+            }
+        }
+        return out
+    }
 
     /**
      * Pure-JVM bounded stall guard ensuring corrupt/wedged `MediaCodec` streams exit cleanly
@@ -780,6 +1088,115 @@ object VideoAudioTrackTranscriber {
         )
     }
 
+    /**
+     * Extracts a local video [Uri]'s audio track to a scoped owner-only (`0600`) temporary `16 kHz`
+     * mono PCM16 WAV file inside [scratchDir], invokes [block], and **unconditionally deletes**
+     * the temporary WAV file in `finally` (even on cancellation or exception).
+     */
+    suspend fun <T> withExtractedTempWav(
+        context: Context,
+        uri: Uri,
+        scratchDir: File,
+        maxDurationSec: Int = DEFAULT_MAX_DURATION_SEC,
+        block: suspend (ExtractedVideoWav) -> T,
+    ): T? = withContext(Dispatchers.IO) {
+        withExtractedTempWavFromExtractor(
+            configureExtractor = { setDataSource(context, uri, null) },
+            scratchDir = scratchDir,
+            maxDurationSec = maxDurationSec,
+            block = block,
+        )
+    }
+
+    /**
+     * Extracts a local video [File]'s audio track to a scoped owner-only (`0600`) temporary `16 kHz`
+     * mono PCM16 WAV file inside [scratchDir], invokes [block], and **unconditionally deletes**
+     * the temporary WAV file in `finally`.
+     */
+    suspend fun <T> withExtractedTempWav(
+        videoFile: File,
+        scratchDir: File,
+        maxDurationSec: Int = DEFAULT_MAX_DURATION_SEC,
+        block: suspend (ExtractedVideoWav) -> T,
+    ): T? = withContext(Dispatchers.IO) {
+        if (!videoFile.isFile || videoFile.length() <= 0L) return@withContext null
+        withExtractedTempWavFromExtractor(
+            configureExtractor = { setDataSource(videoFile.absolutePath) },
+            scratchDir = scratchDir,
+            maxDurationSec = maxDurationSec,
+            block = block,
+        )
+    }
+
+    private suspend fun <T> withExtractedTempWavFromExtractor(
+        configureExtractor: MediaExtractor.() -> Unit,
+        scratchDir: File,
+        maxDurationSec: Int,
+        block: suspend (ExtractedVideoWav) -> T,
+    ): T? {
+        scratchDir.mkdirs()
+        val tempWav = runCatching {
+            File.createTempFile("harmony_av_", ".wav", scratchDir)
+        }.getOrNull() ?: return null
+        applyOwnerOnlyPermissions0600(tempWav)
+
+        return try {
+            var totalSamples = 0L
+            var sumSq = 0.0
+            val streamOutcome: Pair<Long, Boolean>? = FileOutputStream(tempWav).use { fos ->
+                BufferedOutputStream(fos, 32_768).use { bos ->
+                    bos.write(buildPcm16MonoWavHeader(0L, TARGET_SAMPLE_RATE_HZ))
+                    val writeScratch = ByteArray(16_384)
+                    val res = streamDecodedPcm16kFromExtractor(
+                        configureExtractor = configureExtractor,
+                        maxDurationSec = maxDurationSec.coerceIn(5, 3_600),
+                    ) { pcm16k, length ->
+                        var idx = 0
+                        while (idx < length) {
+                            var outPos = 0
+                            while (idx < length && outPos + 1 < writeScratch.size) {
+                                val f = pcm16k[idx++].coerceIn(-1f, 1f)
+                                sumSq += f.toDouble() * f.toDouble()
+                                val s = (f * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                writeScratch[outPos++] = (s and 0xFF).toByte()
+                                writeScratch[outPos++] = ((s ushr 8) and 0xFF).toByte()
+                            }
+                            bos.write(writeScratch, 0, outPos)
+                        }
+                        totalSamples += length.toLong()
+                    }
+                    bos.flush()
+                    res
+                }
+            }
+            if (streamOutcome == null || totalSamples <= 0L) return null
+            val dataBytes = totalSamples * 2L
+            RandomAccessFile(tempWav, "rw").use { raf ->
+                raf.seek(0L)
+                raf.write(buildPcm16MonoWavHeader(dataBytes, TARGET_SAMPLE_RATE_HZ))
+            }
+            applyOwnerOnlyPermissions0600(tempWav)
+            val durationMs = (totalSamples * 1_000L) / TARGET_SAMPLE_RATE_HZ.toLong()
+            val rms = sqrt(sumSq / totalSamples.toDouble()).toFloat()
+            block(
+                ExtractedVideoWav(
+                    wavFile = tempWav,
+                    durationMs = durationMs,
+                    sampleCount = totalSamples,
+                    sampleRateHz = TARGET_SAMPLE_RATE_HZ,
+                    truncatedByDurationCap = streamOutcome.second,
+                    rms = rms,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { if (tempWav.exists()) tempWav.delete() }
+        }
+    }
+
     private suspend fun transcribeFromExtractor(
         configureExtractor: MediaExtractor.() -> Unit,
         maxDurationSec: Int,
@@ -788,6 +1205,60 @@ object VideoAudioTrackTranscriber {
     ): VideoAudioTranscriptResult? {
         val safeHardSec = (segmentationConfig.hardMaxUtteranceMs / 1_000).coerceIn(5, 60)
         val safeMaxSec = maxDurationSec.coerceIn(safeHardSec, 3_600)
+        val segmenter = StreamingPauseSegmenter(
+            sampleRateHz = TARGET_SAMPLE_RATE_HZ,
+            config = segmentationConfig,
+        )
+        val segments = ArrayList<VideoAudioTranscriptSegment>()
+
+        suspend fun onUtterance(slice: SpeechUtteranceSlice) {
+            currentCoroutineContext().ensureActive()
+            val text = try {
+                transcriber(slice.samples, TARGET_SAMPLE_RATE_HZ)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }?.trim().orEmpty()
+            if (text.isNotEmpty()) {
+                segments += VideoAudioTranscriptSegment(
+                    startMs = slice.startMs,
+                    endMs = slice.endMs,
+                    text = text,
+                )
+            }
+        }
+
+        val outcome = streamDecodedPcm16kFromExtractor(
+            configureExtractor = configureExtractor,
+            maxDurationSec = safeMaxSec,
+        ) { pcm16k, length ->
+            segmenter.feed(pcm16k, offset = 0, length = length, onUtterance = ::onUtterance)
+        } ?: return null
+
+        segmenter.flush(onUtterance = ::onUtterance)
+        if (segments.isEmpty()) return null
+        val totalDurMs = (outcome.first * 1_000L) / TARGET_SAMPLE_RATE_HZ.toLong()
+        val formatted = formatTranscriptBlock(
+            segments = segments,
+            totalDurationMs = totalDurMs,
+            truncatedByDurationCap = outcome.second,
+        )
+        if (formatted.isBlank()) return null
+        return VideoAudioTranscriptResult(
+            segments = segments,
+            formattedBlock = formatted,
+            totalAudioDurationMs = totalDurMs,
+            truncatedByDurationCap = outcome.second,
+        )
+    }
+
+    private suspend fun streamDecodedPcm16kFromExtractor(
+        configureExtractor: MediaExtractor.() -> Unit,
+        maxDurationSec: Int,
+        onPcm16kChunk: suspend (FloatArray, Int) -> Unit,
+    ): Pair<Long, Boolean>? {
+        val safeMaxSec = maxDurationSec.coerceIn(5, 3_600)
         val maxTotalSamples = safeMaxSec.toLong() * TARGET_SAMPLE_RATE_HZ.toLong()
 
         var extractor: MediaExtractor? = null
@@ -827,32 +1298,8 @@ object VideoAudioTrackTranscriber {
                 start()
             }
 
-            // Streaming pause-based VAD segmenter (~1.6 MiB constant buffer — strictly zero OOM!)
-            val segmenter = StreamingPauseSegmenter(
-                sampleRateHz = TARGET_SAMPLE_RATE_HZ,
-                config = segmentationConfig,
-            )
             var totalSamplesProcessed = 0L
             var truncatedByCap = false
-            val segments = ArrayList<VideoAudioTranscriptSegment>()
-
-            suspend fun onUtterance(slice: SpeechUtteranceSlice) {
-                currentCoroutineContext().ensureActive()
-                val text = try {
-                    transcriber(slice.samples, TARGET_SAMPLE_RATE_HZ)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
-                }?.trim().orEmpty()
-                if (text.isNotEmpty()) {
-                    segments += VideoAudioTranscriptSegment(
-                        startMs = slice.startMs,
-                        endMs = slice.endMs,
-                        text = text,
-                    )
-                }
-            }
 
             val info = MediaCodec.BufferInfo()
             val stallGuard = DecoderStallGuard(MAX_DECODER_STALL_POLLS)
@@ -923,8 +1370,10 @@ object VideoAudioTrackTranscriber {
                                     if (toFeed < pcm16k.size) {
                                         truncatedByCap = true
                                     }
-                                    segmenter.feed(pcm16k, offset = 0, length = toFeed, onUtterance = ::onUtterance)
-                                    totalSamplesProcessed += toFeed.toLong()
+                                    if (toFeed > 0) {
+                                        onPcm16kChunk(pcm16k, toFeed)
+                                        totalSamplesProcessed += toFeed.toLong()
+                                    }
                                 }
                             }
                         }
@@ -940,21 +1389,7 @@ object VideoAudioTrackTranscriber {
                 }
             }
 
-            segmenter.flush(onUtterance = ::onUtterance)
-            if (segments.isEmpty()) return null
-            val totalDurMs = (totalSamplesProcessed * 1_000L) / TARGET_SAMPLE_RATE_HZ.toLong()
-            val formatted = formatTranscriptBlock(
-                segments = segments,
-                totalDurationMs = totalDurMs,
-                truncatedByDurationCap = truncatedByCap,
-            )
-            if (formatted.isBlank()) return null
-            VideoAudioTranscriptResult(
-                segments = segments,
-                formattedBlock = formatted,
-                totalAudioDurationMs = totalDurMs,
-                truncatedByDurationCap = truncatedByCap,
-            )
+            totalSamplesProcessed to truncatedByCap
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {

@@ -81,21 +81,27 @@ class SimplifiedThreePackUxUnitTest {
         assertFalse("Core AI must NOT include Image Generation files", core.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse("Core AI must NOT include Voice files", core.any { it.role == ModelRole.AUDIO_PACK })
 
-        // Voice Pack (3 files): Cohere Transcribe 2.0 2B + Supertonic-3 Q8 + Smart Turn v3.2
-        assertEquals(3, voice.size)
+        // Voice Pack (7 files): Cohere Transcribe 2.0 2B + Supertonic-3 Q8 + Smart Turn v3.2 +
+        // 4 v4.1 Audio-Visual Video Pack Q4AU v1 artifacts (14.394 MiB transparently bundled under Option 2)
+        assertEquals(7, voice.size)
         assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
         assertEquals(
             setOf(
                 AudioModelCatalog.V4_COHERE_2B_FILENAME,
                 AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
+                AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
+                AudioModelCatalog.V41_AV_CAMPP_FILENAME,
+                AudioModelCatalog.V41_AV_YUNET_FILENAME,
+                AudioModelCatalog.V41_AV_LRASD_FILENAME,
             ),
             voice.map { it.filename }.toSet(),
         )
         assertEquals(
             AudioModelCatalog.V4_COHERE_2B_SIZE_BYTES +
                 AudioModelCatalog.V4_SUPERTONIC3_Q8_SIZE_BYTES +
-                AudioModelCatalog.V4_SMART_TURN_SIZE_BYTES,
+                AudioModelCatalog.V4_SMART_TURN_SIZE_BYTES +
+                AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES,
             voice.sumOf { it.sizeBytes },
         )
 
@@ -230,11 +236,10 @@ class SimplifiedThreePackUxUnitTest {
     @Test
     fun unifiedPackProgressComputesNotInstalledDownloadingPausedAndInstalledAccurately() {
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(3, voiceArts.size)
+        assertEquals(7, voiceArts.size)
         val total = voiceArts.sumOf { it.sizeBytes }
         val asr = voiceArts[0]
         val tts = voiceArts[1]
-        val st = voiceArts[2]
 
         // 1. Not installed
         val pNone = HarmonyPackCatalog.computePackProgress(
@@ -278,15 +283,11 @@ class SimplifiedThreePackUxUnitTest {
         assertEquals(asr.sizeBytes + 50_000_000L, pPaused.downloadedBytes)
         assertEquals(total - (asr.sizeBytes + 50_000_000L), pPaused.remainingBytes)
 
-        // 4. Installed (all 3 files present)
+        // 4. Installed (all 7 Option 2 Voice & Video Audio Pack files present)
         val pDone = HarmonyPackCatalog.computePackProgress(
             packId = HarmonyPackId.VOICE,
             artifacts = voiceArts,
-            installedSizesByFilename = mapOf(
-                asr.filename to asr.sizeBytes,
-                tts.filename to tts.sizeBytes,
-                st.filename to st.sizeBytes,
-            ),
+            installedSizesByFilename = voiceArts.associate { it.filename to it.sizeBytes },
         )
         assertEquals(HarmonyPackStatus.INSTALLED, pDone.status)
         assertEquals(100, pDone.percent)

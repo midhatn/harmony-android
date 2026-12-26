@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.harmony.qwen4.agent.AgentRecoverySettings
 import com.harmony.qwen4.engine.MoeCacheMode
+import com.harmony.qwen4.engine.VoiceNpuStatusResolver
 
 enum class ThemeMode {
     SYSTEM,
@@ -567,7 +568,8 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_V8_NOTES_DB = true
         val DEFAULT_MOE_CACHE_MODE: MoeCacheMode = MoeCacheMode.LOSSLESS
         const val DEFAULT_ACE_COLD_MISS_SKIP = false
-        const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD = true
+        const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD =
+            VoiceNpuStatusResolver.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD
 
         fun parseMoeCacheMode(raw: String?): MoeCacheMode = MoeCacheMode.fromWire(raw)
 

@@ -240,32 +240,37 @@ class V41DeveloperOptionsControlsUnitTest {
     fun v41PreferencesPersistRoundTripAndFailClosedOnUnknownWireValues() {
         assertEquals(MoeCacheMode.LOSSLESS, HarmonyPreferences.DEFAULT_MOE_CACHE_MODE)
         assertFalse(HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP)
-        assertTrue(HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
+        assertFalse(HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
+        assertFalse(VoiceNpuStatusResolver.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
 
         val defaultUi = HarmonyUiState()
         assertEquals(MoeCacheMode.LOSSLESS, defaultUi.moeCacheMode)
         assertFalse(defaultUi.aceColdMissSkipEnabled)
         assertFalse(defaultUi.aceGspVerified)
-        assertTrue(defaultUi.voiceHexagonNpuOffloadEnabled)
+        assertFalse(defaultUi.voiceHexagonNpuOffloadEnabled)
         assertEquals(VoiceNpuStatus.AUTO_CPU_FALLBACK, defaultUi.voiceNpuStatus)
 
         val (sp, rawStore) = createInMemorySharedPreferences()
         val prefs = HarmonyPreferences(createMockContextWithPrefs(sp))
 
-        // Initial defaults
+        // Initial defaults (Voice Hexagon NPU Offload is opt-in OFF per merged Engine PR #263)
         assertEquals(MoeCacheMode.LOSSLESS, prefs.moeCacheMode)
         assertFalse(prefs.aceColdMissSkipEnabled)
-        assertTrue(prefs.voiceHexagonNpuOffloadEnabled)
+        assertFalse(prefs.voiceHexagonNpuOffloadEnabled)
 
-        // Round-trip Balanced (CECAR) + ACE ON + Voice NPU OFF
+        // Round-trip Balanced (CECAR) + ACE ON + explicit Voice NPU opt-in ON
         prefs.moeCacheMode = MoeCacheMode.BALANCED_CECAR
         prefs.aceColdMissSkipEnabled = true
-        prefs.voiceHexagonNpuOffloadEnabled = false
+        prefs.voiceHexagonNpuOffloadEnabled = true
 
         val prefsReloaded = HarmonyPreferences(createMockContextWithPrefs(sp))
         assertEquals(MoeCacheMode.BALANCED_CECAR, prefsReloaded.moeCacheMode)
         assertTrue(prefsReloaded.aceColdMissSkipEnabled)
-        assertFalse(prefsReloaded.voiceHexagonNpuOffloadEnabled)
+        assertTrue(prefsReloaded.voiceHexagonNpuOffloadEnabled)
+
+        // Round-trip Voice NPU back OFF
+        prefsReloaded.voiceHexagonNpuOffloadEnabled = false
+        assertFalse(prefs.voiceHexagonNpuOffloadEnabled)
 
         // Round-trip Max Speed (Primal-Dual LRU)
         prefsReloaded.moeCacheMode = MoeCacheMode.MAX_SPEED_PD_LRU
@@ -545,8 +550,8 @@ class V41DeveloperOptionsControlsUnitTest {
             ),
         )
 
-        // Env flag wiring in HarmonyEngineService.buildV11EnvPlan
-        val envAuto = HarmonyEngineService.buildV11EnvPlan(
+        // Env flag wiring in HarmonyEngineService.buildV11EnvPlan (aligned with Engine PR #263: explicit "1" opt-in, "0" default/off)
+        val envOptIn = HarmonyEngineService.buildV11EnvPlan(
             HarmonyEngineService.StartConfig(
                 modelPath = "", engramPath = "", tokenizerPath = "", dflash2Path = "", visionPath = "",
                 bindHost = "127.0.0.1", port = 8080, apiKey = "", maxContext = 32_768,
@@ -556,7 +561,7 @@ class V41DeveloperOptionsControlsUnitTest {
             ),
             memTotalMb = 12_288L,
         )
-        assertEquals("auto", envAuto[HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD])
+        assertEquals("1", envOptIn[HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD])
 
         val envOff = HarmonyEngineService.buildV11EnvPlan(
             HarmonyEngineService.StartConfig(

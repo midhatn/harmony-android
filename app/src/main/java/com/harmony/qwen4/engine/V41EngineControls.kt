@@ -300,8 +300,15 @@ enum class VoiceNpuStatus(val wire: String) {
 }
 
 object VoiceNpuStatusResolver {
-    const val ENV_AUTO: String = "auto"
+    /**
+     * Production default aligned with merged Engine PR `#263` (`cd39c9d`):
+     * `false` so fast 6-thread ARM64 CPU NEON (`0.10–0.51 RTF`) is the production default and
+     * CDSP HMX audio offload remains strictly opt-in via Developer Options.
+     */
+    const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD: Boolean = false
+    const val ENV_ENABLED: String = "1"
     const val ENV_CPU_ONLY: String = "0"
+    const val ENV_AUTO: String = "auto"
 
     fun resolve(
         offloadEnabled: Boolean,
@@ -316,10 +323,16 @@ object VoiceNpuStatusResolver {
         else -> VoiceNpuStatus.AUTO_CPU_FALLBACK
     }
 
+    /**
+     * Maps the Developer Options Voice Hexagon NPU toggle to `HARMONY_VOICE_NPU_OFFLOAD` matching
+     * `q4_audio_npu_env_enabled()` in `src_audio/q4_audio_pipeline.c` (Engine PR `#263`):
+     * - Explicit opt-in (`offloadEnabled == true && !forceCpuFallback`) -> `"1"`
+     * - Default / disabled / forced CPU fallback -> `"0"` (note: `"auto"` resolves to `false` in C)
+     */
     fun resolveEnvValue(
         offloadEnabled: Boolean,
         forceCpuFallback: Boolean = false,
-    ): String = if (offloadEnabled && !forceCpuFallback) ENV_AUTO else ENV_CPU_ONLY
+    ): String = if (offloadEnabled && !forceCpuFallback) ENV_ENABLED else ENV_CPU_ONLY
 
     fun formatDiagnosticStatus(status: VoiceNpuStatus, audioBackend: String = ""): String {
         val cleanBackend = audioBackend.trim().take(48)
