@@ -184,12 +184,20 @@ class McpWave0203AndAud01UnitTest {
         assertEquals("https://pc.tail.ts.net/mcp", official.tailscaleUrl)
 
         val shorthand = McpPairUriParser.parse(
-            "harmony-mcp://pair?host=my-mac.local&port=9001&scheme=http&pin=651904&handle=mac",
+            "harmony-mcp://pair?host=my-mac.local&port=9001&scheme=https&pin=651904&handle=mac",
         )
         assertNotNull(shorthand)
-        assertEquals("http://my-mac.local:9001/mcp", shorthand!!.endpointUrl)
+        assertEquals("https://my-mac.local:9001/mcp", shorthand!!.endpointUrl)
         assertEquals("651904", shorthand.pin)
         assertEquals("@mac", shorthand.handle)
+
+        val loopbackHttpShorthand = McpPairUriParser.parse(
+            "harmony-mcp://pair?host=127.0.0.1&port=9001&scheme=http&pin=651904&handle=mac",
+        )
+        assertNotNull(loopbackHttpShorthand)
+        assertEquals("http://127.0.0.1:9001/mcp", loopbackHttpShorthand!!.endpointUrl)
+        // Cleartext non-loopback LAN HTTP rejected to match Android network_security_config.xml
+        assertNull(McpPairUriParser.parse("harmony-mcp://pair?host=my-mac.local&port=9001&scheme=http&pin=651904&handle=mac"))
 
         assertNull(McpPairUriParser.parse("javascript:alert(1)"))
         assertNull(McpPairUriParser.parse("harmony-mcp://pair?url=file:///etc/passwd&pin=123456"))

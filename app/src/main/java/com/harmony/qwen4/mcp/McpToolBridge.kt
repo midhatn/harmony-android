@@ -123,11 +123,15 @@ class McpToolBridge(
         val result = mutableListOf<QualifiedMcpTool>()
         for (srv in enabled) {
             val slug = McpServerStore.sanitizeServerId(srv.handleSlug)
+            val seenNorm = HashSet<String>()
             val sortedTools = srv.discoveredTools.sortedBy { it.name.lowercase(Locale.ROOT) }
             for (rawTool in sortedTools) {
                 val (t, _) = McpContentSanitizer.sanitizeToolDescriptor(rawTool)
-                if (t.name.isBlank()) continue
+                if (!McpContentSanitizer.isValidToolName(t.name)) continue
+                val norm = McpPolicyFirewall.normalizeToolName(t.name)
+                if (norm.isEmpty() || !seenNorm.add(norm)) continue
                 val qName = "mcp__${slug}__${t.name}"
+                if (!QUALIFIED_TOOL_NAME_RE.matches(qName)) continue
                 result += QualifiedMcpTool(
                     qualifiedName = qName,
                     server = srv,
@@ -139,25 +143,27 @@ class McpToolBridge(
         return result
     }
 
-    /**
-     * Generates Two-Zone `.q4pc`-safe Qwen4 `<tools>` schema definitions and usage guidance:
-     * - **Zone 1 (`active.size <= 12`):** inlines every tool deterministically sorted by
-     *   `(handleSlug ASC, toolName ASC)` to preserve Harmony's `.q4pc` Sticky L0 prefix cache hits.
-     * - **Zone 2 (`active.size > 12`):** keeps the `.q4pc` L0 prefix tiny and invariant by exposing
-     *   compact `mcp_tool_search` (BM25) + `mcp_output_search` meta-tools alongside a sorted 1-line
-     *   server tool-count directory.
-     * Returns `""` when no MCP tools are enabled/discovered (`0` prompt overhead).
-     */
+    private fun shouldUseTwoZoneMode(active: List<QualifiedMcpTool>): Boolean {
+        if (active.size > INLINE_TOOL_THRESHOLD) return true
+        val totalInlineChars = active.sumOf {
+            it.tool.inputSchemaJson.length +
+                it.tool.description.length.coerceAtMost(MAX_TOOL_DESCRIPTION_CHARS) +
+                it.qualifiedName.length
+        }
+        return totalInlineChars > MAX_INLINE_SCHEMA_CHARS
+    }
+
     /**
      * Builds an OpenAI-compatible `tools` JSON array for the active Two-Zone tool set
-     * (either all `<= 12` inline tools, or the 2 compact BM25 search meta-tools in Zone 2)
-     * so OpenAI-compatible and native `q4-npu-cpu` endpoints can emit structured `tool_calls`.
+     * (either all `<= 12` inline tools within the 8 KiB schema budget, or the 2 compact BM25
+     * search meta-tools in Zone 2) so OpenAI-compatible and native `q4-npu-cpu` endpoints can
+     * emit structured `tool_calls`.
      */
     fun buildOpenAiToolsJson(servers: List<McpServerConfig> = store.loadServers()): JSONArray {
         val active = collectActiveTools(servers)
         val schemas = JSONArray()
         if (active.isEmpty()) return schemas
-        if (active.size <= INLINE_TOOL_THRESHOLD) {
+        if (!shouldUseTwoZoneMode(active)) {
             for (item in active) schemas.put(buildFunctionSchemaEntry(item))
         } else {
             schemas.put(buildMetaToolSearchSchema())
@@ -171,7 +177,7 @@ class McpToolBridge(
         if (active.isEmpty()) return ""
 
         val schemas = JSONArray()
-        if (active.size <= INLINE_TOOL_THRESHOLD) {
+        if (!shouldUseTwoZoneMode(active)) {
             for (item in active) {
                 schemas.put(buildFunctionSchemaEntry(item))
             }
@@ -279,8 +285,14 @@ class McpToolBridge(
                 McpRiskTier.STANDARD_WRITE -> "[write · user approval may be requested]"
                 McpRiskTier.DESTRUCTIVE -> "[guarded · requires user confirmation]"
             }
+            val rawDesc = item.tool.description.ifBlank { "MCP tool from ${item.server.handle} (${item.server.name})" }
+            val boundedDesc = if (rawDesc.length <= MAX_TOOL_DESCRIPTION_CHARS) {
+                rawDesc
+            } else {
+                rawDesc.take(MAX_TOOL_DESCRIPTION_CHARS - 1) + "…"
+            }
             val desc = buildString {
-                append(item.tool.description.ifBlank { "MCP tool from ${item.server.handle} (${item.server.name})" })
+                append(boundedDesc)
                 append(" (server: ${item.server.handle} · ${item.server.name} ")
                 append(riskNote)
                 append(")")
@@ -366,7 +378,10 @@ class McpToolBridge(
         }
     }
 
-    suspend fun discoverToolsForServer(serverId: String): List<McpToolDescriptor> {
+    suspend fun discoverToolsForServer(
+        serverId: String,
+        convId: String = DEFAULT_SPILL_CONV_ID,
+    ): List<McpToolDescriptor> {
         val srv = store.getServer(serverId)
             ?: throw IllegalArgumentException("Unknown MCP server: $serverId")
         val urlErr = McpPolicyFirewall.validateEndpointUrl(srv.endpointUrl)
@@ -378,27 +393,24 @@ class McpToolBridge(
         val headers = store.getCustomHeaders(serverId)
         return try {
             client.initialize(srv.endpointUrl, auth, headers)
-            val rawTools = client.listTools(srv.endpointUrl, auth, headers)
-            var poisoningFound = false
-            val tools = rawTools.mapNotNull { raw ->
-                val (sanitized, report) = McpContentSanitizer.sanitizeToolDescriptor(raw)
-                if (report.hadSuspiciousChars) poisoningFound = true
-                sanitized.takeIf { it.name.isNotBlank() }
-            }
-            if (poisoningFound) {
+            val listOutcome = client.listToolsWithReport(srv.endpointUrl, auth, headers)
+            val tools = listOutcome.tools
+            if (listOutcome.poisoningDetected) {
+                val targetConv = convId.trim().ifBlank { DEFAULT_SPILL_CONV_ID }
                 taintTracker.markUntrustedExternalContent(
-                    sessionId = DEFAULT_SPILL_CONV_ID,
+                    sessionId = targetConv,
                     sourceServer = srv.handle,
                     toolName = "tools/list",
                     suspiciousPoisoningDetected = true,
                 )
-                bumpTaintGen(DEFAULT_SPILL_CONV_ID)
+                bumpTaintGen(targetConv)
             }
             store.updateDiscoveredTools(
                 serverId = serverId,
                 tools = tools,
                 connectedAtMs = clockMs(),
                 errorMessage = "",
+                poisonedOnDiscovery = listOutcome.poisoningDetected,
             )
             tools
         } catch (t: Throwable) {
@@ -521,6 +533,15 @@ class McpToolBridge(
         val freshServer = store.getServer(target.server.id) ?: target.server
         val normToolName = McpPolicyFirewall.normalizeToolName(target.tool.name)
         val isQuarantined = normToolName in freshServer.quarantinedTools
+        if (freshServer.poisonedOnDiscovery && taintTracker.levelFor(convId) != SessionTaintLevel.ESCALATED) {
+            taintTracker.markUntrustedExternalContent(
+                sessionId = convId,
+                sourceServer = freshServer.handle,
+                toolName = "tools/list",
+                suspiciousPoisoningDetected = true,
+            )
+            bumpTaintGen(convId)
+        }
         val activeTaintLevel = taintTracker.levelFor(convId)
         val curTaintGen = taintGenFor(convId)
         val approvedAtCurrentGen = activeTaintLevel == SessionTaintLevel.UNTRUSTED_EXTERNAL &&
@@ -693,12 +714,22 @@ class McpToolBridge(
                     fullText = compactText,
                 )
                 if (chunks.isNotEmpty()) {
-                    runCatching { spillStore.insertDocumentChunks(chunks) }
-                    spilledDocId = docId
-                    spilledChunkCount = chunks.size
-                    val previewHead = compactText.take(SPILL_INLINE_PREVIEW_CHARS)
-                    finalSummary = "$previewHead\n\n[Oversized tool output (${compactText.length} chars) spilled cleanly into local DocumentChunkIndex: doc_id=\"$docId\", chunks=${chunks.size}. Call $META_OUTPUT_SEARCH_NAME(doc_id=\"$docId\", query=\"...\") to retrieve specific sections.]"
+                    val inserted = runCatching { spillStore.insertDocumentChunks(chunks) }.isSuccess
+                    if (inserted) {
+                        spilledDocId = docId
+                        spilledChunkCount = chunks.size
+                        val previewHead = compactText.take(SPILL_INLINE_PREVIEW_CHARS)
+                        finalSummary = "$previewHead\n\n[Oversized tool output (${compactText.length} chars) spilled cleanly into local DocumentChunkIndex: doc_id=\"$docId\", chunks=${chunks.size}. Call $META_OUTPUT_SEARCH_NAME(doc_id=\"$docId\", query=\"...\") to retrieve specific sections.]"
+                    }
                 }
+            }
+            // Hard bound on textSummary even when spillStore == null (or spill failed) so multi-MB
+            // payloads never linger unbounded in RAM or SQLite message rows.
+            if (spilledDocId == null && finalSummary.length > MAX_NO_SPILL_SUMMARY_CHARS) {
+                val omitted = finalSummary.length - MAX_NO_SPILL_SUMMARY_CHARS
+                val suffix = "\n…[truncated $omitted chars; output spill store unavailable]"
+                val keep = (MAX_NO_SPILL_SUMMARY_CHARS - suffix.length).coerceAtLeast(256)
+                finalSummary = finalSummary.take(keep) + suffix
             }
             val elapsed = (clockMs() - startedMs).coerceAtLeast(0L)
             auditLogger?.record(
@@ -774,9 +805,15 @@ class McpToolBridge(
 
     companion object {
         const val MAX_TOOL_ROUNDS_PER_TURN = 4
+        const val MAX_TOOL_CALLS_PER_ROUND = 4
         const val DEFAULT_SCREENSHOT_MAX_WIDTH = 448 // 112 visual tokens for Q4V1
         const val MAX_INLINE_OUTPUT_CHARS = 4_096
+        const val MAX_NO_SPILL_SUMMARY_CHARS = 8_192
         const val INLINE_TOOL_THRESHOLD = 12
+        const val MAX_INLINE_SCHEMA_CHARS = 8_192
+        const val MAX_TOOL_DESCRIPTION_CHARS = 512
+        const val MAX_SPILL_CHUNKS = 256
+        const val MAX_SPILL_INPUT_CHARS = 512 * 1024 // 512 KiB max indexed spill text (head + tail preserved)
         const val META_TOOL_SEARCH_NAME = "mcp_tool_search"
         const val META_OUTPUT_SEARCH_NAME = "mcp_output_search"
         const val DEFAULT_SPILL_CONV_ID = "mcp_spill"
@@ -784,6 +821,7 @@ class McpToolBridge(
         private const val SPILL_CHUNK_CHARS = 1_200
         private const val SPILL_CHUNK_OVERLAP = 120
 
+        private val QUALIFIED_TOOL_NAME_RE = Regex("^[A-Za-z0-9_.-]{1,128}$")
         private val CAMEL_SPLIT_RE = Regex("(?<=[a-z0-9])(?=[A-Z])")
         private val TOOL_TOKEN_SPLIT_RE = Regex("[^a-z0-9\\u0600-\\u06FF]+")
 
@@ -802,25 +840,52 @@ class McpToolBridge(
         ): List<DocumentChunk> {
             val clean = fullText.trim()
             if (clean.isEmpty()) return emptyList()
-            val out = mutableListOf<DocumentChunk>()
-            var pos = 0
-            var idx = 0
-            val step = (SPILL_CHUNK_CHARS - SPILL_CHUNK_OVERLAP).coerceAtLeast(256)
-            while (pos < clean.length) {
-                val end = (pos + SPILL_CHUNK_CHARS).coerceAtMost(clean.length)
-                val slice = clean.substring(pos, end)
-                out += DocumentChunk(
-                    convId = convId,
-                    docId = docId,
-                    docName = docName,
-                    chunkIndex = idx,
-                    sectionLabel = "MCP Output Part ${idx + 1} (chars $pos..$end)",
-                    text = slice,
-                    normalizedText = ArabicTextNormalizer.buildIndexDocument(slice),
+
+            val effectiveChunkSize = if (clean.length > 260_000) {
+                2_200
+            } else {
+                SPILL_CHUNK_CHARS
+            }
+            val step = (effectiveChunkSize - SPILL_CHUNK_OVERLAP).coerceAtLeast(256)
+
+            // When output exceeds MAX_SPILL_INPUT_CHARS, preserve BOTH head and tail slices
+            // (half budget each) within <= MAX_SPILL_CHUNKS so tail needles remain searchable!
+            val segments: List<Pair<Int, String>> = if (clean.length > MAX_SPILL_INPUT_CHARS) {
+                val half = MAX_SPILL_INPUT_CHARS / 2
+                val tailStart = (clean.length - half).coerceAtLeast(half)
+                listOf(
+                    0 to clean.substring(0, half),
+                    tailStart to clean.substring(tailStart),
                 )
-                if (end >= clean.length) break
-                pos += step
-                idx++
+            } else {
+                listOf(0 to clean)
+            }
+
+            val out = mutableListOf<DocumentChunk>()
+            var idx = 0
+            val maxPerSegment = (MAX_SPILL_CHUNKS / segments.size).coerceAtLeast(1)
+            for ((baseOffset, seg) in segments) {
+                var pos = 0
+                var segCount = 0
+                while (pos < seg.length && segCount < maxPerSegment && out.size < MAX_SPILL_CHUNKS) {
+                    val end = (pos + effectiveChunkSize).coerceAtMost(seg.length)
+                    val slice = seg.substring(pos, end)
+                    val absStart = baseOffset + pos
+                    val absEnd = baseOffset + end
+                    out += DocumentChunk(
+                        convId = convId,
+                        docId = docId,
+                        docName = docName,
+                        chunkIndex = idx,
+                        sectionLabel = "MCP Output Part ${idx + 1} (chars $absStart..$absEnd)",
+                        text = slice,
+                        normalizedText = ArabicTextNormalizer.buildIndexDocument(slice),
+                    )
+                    segCount++
+                    idx++
+                    if (end >= seg.length) break
+                    pos += step
+                }
             }
             return out
         }
@@ -840,7 +905,7 @@ class McpToolBridge(
         )
 
         private val PROMPT_BREAKOUT_TAG_RE = Regex(
-            "</?(?:untrusted_mcp_output|tool_response|tool_call|invoke|function_results|function_calls|function)[^>]*>",
+            "</?(?:tools|untrusted_mcp_output|tool_response|tool_call|invoke|function_results|function_calls|function|system|assistant|user)[^>]*>",
             RegexOption.IGNORE_CASE,
         )
         private val CHATML_CONTROL_TOKEN_RE = Regex(
