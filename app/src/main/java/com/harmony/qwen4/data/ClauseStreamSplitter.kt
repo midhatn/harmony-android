@@ -22,17 +22,21 @@ import com.harmony.qwen4.arabic.ArabicProsodyEngine
 class ClauseStreamSplitter(
     private val softClauseMinChars: Int = 28,
     private val hardClauseMaxChars: Int = DEFAULT_MAX_CLAUSE_CHARS,
+    private val firstClauseMinChars: Int = DEFAULT_FIRST_CLAUSE_MIN_CHARS,
+    private val firstClauseMaxChars: Int = DEFAULT_FIRST_CLAUSE_MAX_CHARS,
 ) {
     private val buf = StringBuilder()
     private var insideThinkBlock: Boolean = false
     private var insideCodeFence: Boolean = false
     private var insidePoetryFence: Boolean = false
+    private var emittedClauseCount: Int = 0
 
     fun reset() {
         buf.clear()
         insideThinkBlock = false
         insideCodeFence = false
         insidePoetryFence = false
+        emittedClauseCount = 0
     }
 
     fun pushDelta(delta: String): List<String> {
@@ -52,6 +56,7 @@ class ClauseStreamSplitter(
                     val formatted = OfflineTtsController.formatFencedPoetryLineForSpeech(rawLine)
                     if (formatted.isNotBlank() && hasSpokenText(formatted)) {
                         clauses += formatted
+                        emittedClauseCount++
                     }
                     continue
                 }
@@ -61,6 +66,7 @@ class ClauseStreamSplitter(
                     val formatted = OfflineTtsController.formatFencedPoetryLineForSpeech(beforeClose)
                     if (formatted.isNotBlank() && hasSpokenText(formatted)) {
                         clauses += formatted
+                        emittedClauseCount++
                     }
                     insidePoetryFence = false
                     continue
@@ -109,6 +115,7 @@ class ClauseStreamSplitter(
                 val formatted = OfflineTtsController.formatFencedPoetryLineForSpeech(line)
                 if (formatted.isNotBlank() && hasSpokenText(formatted)) {
                     clauses += formatted
+                    emittedClauseCount++
                 }
             }
             return clauses
@@ -134,6 +141,7 @@ class ClauseStreamSplitter(
         if (cleaned.isEmpty()) return
         if (cleaned.length <= hardClauseMaxChars) {
             out += cleaned
+            emittedClauseCount++
             return
         }
         var remaining = cleaned
@@ -145,12 +153,14 @@ class ClauseStreamSplitter(
             val head = sanitizeExpressionTags(remaining.substring(0, cut).trim())
             if (hasSpokenText(head)) {
                 out += head
+                emittedClauseCount++
             }
             remaining = remaining.substring(cut).trim()
         }
         val tail = sanitizeExpressionTags(remaining)
         if (hasSpokenText(tail)) {
             out += tail
+            emittedClauseCount++
         }
     }
 
@@ -252,6 +262,9 @@ class ClauseStreamSplitter(
         val len = minOf(sb.length, maxEnd)
         // Avoid splitting inside an incomplete "<think" or "``" prefix at tail
         val safeScanEnd = minOf(computeSafeScanEnd(sb), len)
+        val isFirstClause = emittedClauseCount == 0
+        val effectiveFirstMin = minOf(firstClauseMinChars.coerceAtLeast(1), softClauseMinChars.coerceAtLeast(1))
+        val effectiveFirstMax = firstClauseMaxChars.coerceAtLeast(effectiveFirstMin)
         for (i in 0 until safeScanEnd) {
             val ch = sb[i]
             if (ch == '\n') {
@@ -271,6 +284,22 @@ class ClauseStreamSplitter(
                 if (i + 3 < len && sb[i + 1] == ' ' && sb[i + 2] == ' ' && sb[i + 3] == ' ') continue
                 if (i + 1 < len && (sb[i + 1].isWhitespace() || sb[i + 1] == '"' || sb[i + 1] == '”' || sb[i + 1] == '»')) {
                     return i + 1
+                }
+            }
+            // [P1-1] Fast first-clause TTFA (clause #0 only): emit early at comma/semicolon/colon/
+            // Arabic `،`/`؛` pause within <= 60 chars to cut perceived voice TTFA in half while
+            // keeping all later clauses natural at full softClauseMinChars cadence.
+            val isFirstClausePause = ch == ',' || ch == ';' || ch == ':' || isArabicClauseEnd
+            if (isFirstClause && isFirstClausePause &&
+                i + 1 in effectiveFirstMin..effectiveFirstMax &&
+                i + 1 < len && sb[i + 1].isWhitespace()
+            ) {
+                val isHemistichGap = i + 3 < len && sb[i + 1] == ' ' && sb[i + 2] == ' ' && sb[i + 3] == ' '
+                if (!isHemistichGap) {
+                    val candidateCleaned = cleanClausePreservingTashkeel(sb.substring(0, i + 1))
+                    if (candidateCleaned.isNotEmpty() && candidateCleaned.length <= effectiveFirstMax) {
+                        return i + 1
+                    }
                 }
             }
             if (isArabicClauseEnd && i + 1 >= softClauseMinChars / 2) {
@@ -319,6 +348,8 @@ class ClauseStreamSplitter(
 
     companion object {
         const val DEFAULT_MAX_CLAUSE_CHARS: Int = 220
+        const val DEFAULT_FIRST_CLAUSE_MIN_CHARS: Int = 5
+        const val DEFAULT_FIRST_CLAUSE_MAX_CHARS: Int = 60
 
         /** Exact 8 single-token expression tags supported by `Audar-TTS-V1-Flash` (`217660..217667`). */
         val VALID_AUDAR_EXPRESSION_TAGS: Set<String> = setOf(
