@@ -74,14 +74,15 @@ class OfficeDocumentToolset(
         put(
             fnSchema(
                 name = TOOL_READ,
-                description = "Read structured content from a local .docx (by path like /body, /body/p[1], /body/tbl[1]/tr[1]/tc[1]), .xlsx (by sheet + A1 range, returning rows/CSV/Markdown), or .pptx (by slide number or full deck including speaker notes).",
+                description = "Read structured content from a local .docx (by path like /body, /body/p[1], /body/tbl[1]/tr[1]/tc[1]), .xlsx (by sheet + A1 range, returning compact requested format: default markdown, or csv/rows/cells/full), or .pptx (by slide number or full deck including speaker notes).",
                 properties = JSONObject()
                     .put("file", strProp("Workspace filename (.docx, .xlsx, .pptx)."))
                     .put("path", strProp("Optional DOCX path (/body, /body/p[N], /body/tbl[N], /body/tbl[N]/tr[R]/tc[C]) or Excel /Sheet1/A1:D10."))
                     .put("sheet", strProp("Optional Excel sheet name or 1-based index."))
                     .put("range", strProp("Optional Excel A1 range (e.g., A1:D20 or Sheet1!A1:C5)."))
+                    .put("format", enumProp("Optional Excel output format (default markdown).", listOf("markdown", "csv", "rows", "cells", "full")))
                     .put("slide", intProp("Optional 1-based PowerPoint slide number (omit to read full deck)."))
-                    .put("max_rows", intProp("Optional max Excel rows / Word paragraphs to return (default 200).")),
+                    .put("max_rows", intProp("Optional max Excel rows / Word paragraphs to return (default 100, max 200).")),
                 required = listOf("file"),
             ),
         )
@@ -93,9 +94,10 @@ class OfficeDocumentToolset(
                     .put("file", strProp("Output filename ending in .docx, .xlsx, or .pptx."))
                     .put("title", strProp("Document or presentation title."))
                     .put("rtl", boolProp("Optional explicit RTL direction (auto-detected automatically for Arabic text)."))
+                    .put("allow_formulas", boolProp("Optional XLSX flag (default true with safe-formula allowlist; set false for untrusted CSV/data imports)."))
                     .put("paragraphs", arrProp("DOCX: array of strings or {text, style, heading_level, is_bullet, bold, italic, rtl} objects."))
                     .put("tables", arrProp("DOCX: array of {rows: [[...]], header_bold, rtl} objects or 2D row arrays."))
-                    .put("sheets", arrProp("XLSX: array of {name, rows: [[...]], header_bold, rtl} sheet objects (formulas start with '=')."))
+                    .put("sheets", arrProp("XLSX: array of {name, rows: [[...]], header_bold, rtl, allow_formulas} sheet objects (safe formulas start with '=')."))
                     .put("sheet_name", strProp("XLSX shorthand: single sheet name when using top-level 'rows'."))
                     .put("rows", arrProp("XLSX shorthand: 2D array of cell values/formulas for single-sheet creation."))
                     .put("slides", arrProp("PPTX: array of {title, bullets: [...], body, notes, background, rtl} slide objects."))
@@ -295,13 +297,21 @@ class OfficeDocumentToolset(
                     .put("match_count", hits.length())
                     .put("matches", hits)
             }
-            "outline", "stats" -> {
+            "outline" -> {
                 val res = when (fmt) {
                     OfficeFormat.DOCX -> DocxEngine.inspect(file).toJson()
                     OfficeFormat.XLSX -> XlsxEngine.inspect(file)
                     OfficeFormat.PPTX -> PptxEngine.inspect(file)
                 }
-                res.put("ok", true).put("size_bytes", file.length())
+                res.put("ok", true).put("mode", "outline").put("size_bytes", file.length())
+            }
+            "stats" -> {
+                val res = when (fmt) {
+                    OfficeFormat.DOCX -> DocxEngine.stats(file)
+                    OfficeFormat.XLSX -> XlsxEngine.stats(file)
+                    OfficeFormat.PPTX -> PptxEngine.stats(file)
+                }
+                res.put("ok", true).put("mode", "stats").put("size_bytes", file.length())
             }
             else -> throw IllegalArgumentException("Unsupported inspect mode '$mode' (expected outline, stats, validate, or query)")
         }
@@ -312,7 +322,7 @@ class OfficeDocumentToolset(
         val (file, fmt) = resolveWorkspaceFile(fileName)
         if (!file.isFile) throw IllegalArgumentException("Office file '$fileName' does not exist in workspace")
 
-        val maxRows = args.optInt("max_rows", 200).coerceIn(1, 500)
+        val maxRows = args.optInt("max_rows", DEFAULT_TOOL_READ_ROWS).coerceIn(1, MAX_TOOL_READ_ROWS)
         val res = when (fmt) {
             OfficeFormat.DOCX -> DocxEngine.read(
                 file = file,
@@ -325,6 +335,7 @@ class OfficeDocumentToolset(
                 sheetSelector = args.optString("sheet", "").ifBlank { null },
                 rangeA1 = args.optString("range", "").ifBlank { args.optString("path", "").ifBlank { null } },
                 maxRows = maxRows,
+                format = args.optString("format", XlsxEngine.FORMAT_MARKDOWN).ifBlank { XlsxEngine.FORMAT_MARKDOWN },
             )
             OfficeFormat.PPTX -> {
                 val slideNum = if (args.has("slide") && !args.isNull("slide")) args.optInt("slide", -1) else -1
@@ -574,6 +585,7 @@ class OfficeDocumentToolset(
                         file = file,
                         sheetSelector = args.optString("sheet", "").ifBlank { null },
                         cells = map,
+                        allowFormulas = args.optBoolean("allow_formulas", true),
                     )
                 }
                 "append_rows" -> {
@@ -582,13 +594,24 @@ class OfficeDocumentToolset(
                         file = file,
                         sheetSelector = args.optString("sheet", "").ifBlank { null },
                         rows = rows,
+                        allowFormulas = args.optBoolean("allow_formulas", true),
                     )
                 }
                 "add_sheet" -> {
                     val name = args.optString("sheet_name", args.optString("sheet", "")).trim()
                     val rows = parseAnyMatrix(args.optJSONArray("rows"))
                     val headerBold = args.optBoolean("header_bold", true)
-                    XlsxEngine.addSheet(file, XlsxSheetInput(name = name, rows = rows, headerBold = headerBold, rtl = rtl))
+                    val allowFormulas = args.optBoolean("allow_formulas", true)
+                    XlsxEngine.addSheet(
+                        file,
+                        XlsxSheetInput(
+                            name = name,
+                            rows = rows,
+                            headerBold = headerBold,
+                            rtl = rtl,
+                            allowFormulas = allowFormulas,
+                        ),
+                    )
                 }
                 else -> throw IllegalArgumentException("Unsupported XLSX edit op '$op'")
             }
@@ -715,6 +738,7 @@ class OfficeDocumentToolset(
     }
 
     private fun parseXlsxSheetInputs(args: JSONObject): List<XlsxSheetInput> {
+        val defaultAllowFormulas = args.optBoolean("allow_formulas", true)
         val sheetsArr = args.optJSONArray("sheets")
         if (sheetsArr != null && sheetsArr.length() > 0) {
             val out = ArrayList<XlsxSheetInput>(sheetsArr.length())
@@ -725,6 +749,7 @@ class OfficeDocumentToolset(
                     rows = parseAnyMatrix(obj.optJSONArray("rows")),
                     headerBold = obj.optBoolean("header_bold", true),
                     rtl = if (obj.has("rtl") && !obj.isNull("rtl")) obj.optBoolean("rtl") else null,
+                    allowFormulas = obj.optBoolean("allow_formulas", defaultAllowFormulas),
                 )
             }
             if (out.isNotEmpty()) return out
@@ -732,7 +757,7 @@ class OfficeDocumentToolset(
         val singleName = args.optString("sheet_name", "Sheet1").ifBlank { "Sheet1" }
         val rows = parseAnyMatrix(args.optJSONArray("rows"))
         val rtl = if (args.has("rtl") && !args.isNull("rtl")) args.optBoolean("rtl") else null
-        return listOf(XlsxSheetInput(name = singleName, rows = rows, rtl = rtl))
+        return listOf(XlsxSheetInput(name = singleName, rows = rows, rtl = rtl, allowFormulas = defaultAllowFormulas))
     }
 
     private fun parsePptxSlideInputs(arr: JSONArray?): List<PptxSlideInput> {
@@ -814,6 +839,8 @@ class OfficeDocumentToolset(
         const val LOCAL_OFFICE_SERVER_ID = "harmony_office_local"
         const val LOCAL_OFFICE_SERVER_NAME = "Harmony Office"
         const val MAX_BATCH_OPS = 64
+        const val DEFAULT_TOOL_READ_ROWS = 100
+        const val MAX_TOOL_READ_ROWS = 200
 
         const val TOOL_LIST_FILES = "office_list_files"
         const val TOOL_INSPECT = "office_inspect"
@@ -890,8 +917,19 @@ class OfficeDocumentToolset(
                 baos.write(buf, 0, n)
             }
             val bytes = baos.toByteArray()
-            // Verify ZIP security (zip-slip, zip-bomb, entry limits) before writing to workspace
-            OfficePackageSecurity.readZipSafely(bytes)
+            if (bytes.isEmpty()) {
+                throw OfficeSecurityException("Attached Office file '$displayName' is empty")
+            }
+            // Enforce full package security validation (PK magic header, ZIP-bomb, zip-slip, required
+            // OOXML parts, UTF-8/16/32 XXE pre-scan, XML nesting depth cap & relationship integrity)
+            // before writing a single byte into the workspace!
+            val validation = OfficePackageSecurity.validatePackage(bytes, expectedFormat = fmt)
+            if (!validation.ok) {
+                throw OfficeSecurityException(
+                    "Rejected invalid or unsafe ${fmt.label} attachment '$displayName': " +
+                        (validation.errors.firstOrNull() ?: "package validation failed"),
+                )
+            }
 
             workspaceDir.mkdirs()
             val target = OfficePackageSecurity.resolveSafeWorkspaceFile(workspaceDir, safeName)

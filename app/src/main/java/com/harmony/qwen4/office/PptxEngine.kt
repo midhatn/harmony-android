@@ -253,6 +253,51 @@ object PptxEngine {
         }
     }
 
+    /**
+     * Returns genuine presentation numeric statistics distinct from [inspect] outline.
+     */
+    fun stats(file: File): JSONObject {
+        val entries = OfficePackageSecurity.readZipSafely(file)
+        val slides = resolveOrderedSlides(entries)
+        var totalShapes = 0
+        var slidesWithNotes = 0
+        var wordCount = 0
+        var charCount = 0
+        var notesWordCount = 0
+        val wordSplit = Regex("\\s+")
+
+        for (sl in slides) {
+            val shapes = extractSlideShapes(sl.slideNumber, sl.bytes)
+            totalShapes += shapes.size
+            for (sh in shapes) {
+                val t = sh.text.trim()
+                if (t.isNotEmpty()) {
+                    charCount += t.length
+                    wordCount += t.split(wordSplit).count { it.isNotEmpty() }
+                }
+            }
+            val notesText = sl.notesBytes?.let { extractNotesText(it) }.orEmpty().trim()
+            if (notesText.isNotEmpty()) {
+                slidesWithNotes++
+                notesWordCount += notesText.split(wordSplit).count { it.isNotEmpty() }
+            }
+        }
+        val avgWords = if (slides.isNotEmpty()) wordCount.toDouble() / slides.size.toDouble() else 0.0
+
+        return JSONObject().apply {
+            put("file", file.name)
+            put("format", "pptx")
+            put("mode", "stats")
+            put("slide_count", slides.size)
+            put("total_shapes", totalShapes)
+            put("slides_with_notes", slidesWithNotes)
+            put("word_count", wordCount)
+            put("char_count", charCount)
+            put("notes_word_count", notesWordCount)
+            put("avg_words_per_slide", String.format(java.util.Locale.US, "%.2f", avgWords).toDouble())
+        }
+    }
+
     fun readSlide(file: File, slideNumber: Int): JSONObject {
         val entries = OfficePackageSecurity.readZipSafely(file)
         val slides = resolveOrderedSlides(entries)

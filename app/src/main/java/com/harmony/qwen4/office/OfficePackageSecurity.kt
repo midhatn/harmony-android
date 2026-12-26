@@ -6,8 +6,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.w3c.dom.Document
 import org.w3c.dom.Element
+import org.xml.sax.Attributes
 import org.xml.sax.EntityResolver
 import org.xml.sax.InputSource
+import org.xml.sax.ext.LexicalHandler
+import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -15,6 +18,7 @@ import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.PushbackInputStream
 import java.io.StringWriter
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -26,6 +30,7 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.parsers.SAXParserFactory
 import javax.xml.transform.OutputKeys
 import javax.xml.transform.TransformerFactory
 import javax.xml.transform.dom.DOMSource
@@ -122,6 +127,7 @@ object OfficePackageSecurity {
     const val MAX_ENTRIES: Int = 500
     const val MAX_COMPRESSION_RATIO: Double = 100.0
     const val RATIO_CHECK_MIN_BYTES: Long = 64L * 1024L
+    const val MAX_XML_DEPTH: Int = 256
     // Java ZipInputStream wraps the underlying stream in a 512 B PushbackInputStream prefetch buffer.
     private const val ZIP_PREFETCH_BUFFER_BYTES: Long = 512L
 
@@ -312,16 +318,34 @@ object OfficePackageSecurity {
         maxEntries: Int = MAX_ENTRIES,
     ): LinkedHashMap<String, ByteArray> {
         val bounded = BoundedCountingInputStream(input, maxCompressedBytes)
+        val pushback = PushbackInputStream(bounded, 4)
+        val magic = ByteArray(4)
+        var magicRead = 0
+        while (magicRead < 4) {
+            val n = pushback.read(magic, magicRead, 4 - magicRead)
+            if (n <= 0) break
+            magicRead += n
+        }
+        val isZipMagic = magicRead == 4 &&
+            (magic[0].toInt() and 0xFF) == 0x50 &&
+            (magic[1].toInt() and 0xFF) == 0x4B &&
+            (magic[2].toInt() and 0xFF) == 0x03 &&
+            (magic[3].toInt() and 0xFF) == 0x04
+        if (!isZipMagic) {
+            throw OfficeSecurityException("Invalid or non-ZIP Office archive (missing ZIP PK header)")
+        }
+        pushback.unread(magic, 0, magicRead)
+
         val entries = LinkedHashMap<String, ByteArray>()
         var entryCount = 0
         var totalUncompressed = 0L
         val buf = ByteArray(8192)
 
-        ZipInputStream(bounded).use { zis ->
+        ZipInputStream(pushback).use { zis ->
             while (true) {
                 // Sample compressed byte count BEFORE nextEntry so ZipInputStream's local-header +
                 // 512 B PushbackInputStream prefetch doesn't under-count compressed bytes on normal XML entries.
-                val compressedBefore = bounded.bytesRead
+                val compressedBefore = if (entryCount == 0) 0L else bounded.bytesRead
                 val entry = zis.nextEntry ?: break
                 entryCount++
                 if (entryCount > maxEntries) {
@@ -374,6 +398,9 @@ object OfficePackageSecurity {
                 zis.closeEntry()
                 entries[safePath] = baos.toByteArray()
             }
+        }
+        if (entries.isEmpty()) {
+            throw OfficeSecurityException("Office ZIP archive contains zero entries")
         }
         return entries
     }
@@ -485,32 +512,157 @@ object OfficePackageSecurity {
         }
     }
 
-    internal fun detectXmlCharset(xmlBytes: ByteArray): java.nio.charset.Charset {
+    private enum class DetectedXmlEncoding { UTF8, UTF16_LE, UTF16_BE, UTF32_LE, UTF32_BE }
+
+    private fun detectXmlEncoding(xmlBytes: ByteArray): DetectedXmlEncoding {
+        fun isXmlLeadAscii(b: Int): Boolean =
+            b == '<'.code || b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
+
+        // Check 4-byte UTF-32 BOMs & BOM-less patterns FIRST (FF FE 00 00 shares prefix with UTF-16LE BOM!)
+        if (xmlBytes.size >= 4) {
+            val b0 = xmlBytes[0].toInt() and 0xFF
+            val b1 = xmlBytes[1].toInt() and 0xFF
+            val b2 = xmlBytes[2].toInt() and 0xFF
+            val b3 = xmlBytes[3].toInt() and 0xFF
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) return DetectedXmlEncoding.UTF32_BE
+            if (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00) return DetectedXmlEncoding.UTF32_LE
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0x00 && isXmlLeadAscii(b3)) return DetectedXmlEncoding.UTF32_BE
+            if (isXmlLeadAscii(b0) && b1 == 0x00 && b2 == 0x00 && b3 == 0x00) return DetectedXmlEncoding.UTF32_LE
+        }
         if (xmlBytes.size >= 2) {
             val b0 = xmlBytes[0].toInt() and 0xFF
             val b1 = xmlBytes[1].toInt() and 0xFF
-            if (b0 == 0xFF && b1 == 0xFE) return Charsets.UTF_16LE
-            if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
+            if (b0 == 0xFF && b1 == 0xFE) return DetectedXmlEncoding.UTF16_LE
+            if (b0 == 0xFE && b1 == 0xFF) return DetectedXmlEncoding.UTF16_BE
         }
         if (xmlBytes.size >= 4) {
-            fun isXmlLeadAscii(b: Int): Boolean =
-                b == '<'.code || b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
             val b0 = xmlBytes[0].toInt() and 0xFF
             val b1 = xmlBytes[1].toInt() and 0xFF
             val b2 = xmlBytes[2].toInt() and 0xFF
             val b3 = xmlBytes[3].toInt() and 0xFF
             if (b0 == 0x00 && isXmlLeadAscii(b1) && b2 == 0x00 && (isXmlLeadAscii(b3) || b3 in 0x20..0x7E)) {
-                return Charsets.UTF_16BE
+                return DetectedXmlEncoding.UTF16_BE
             }
             if (isXmlLeadAscii(b0) && b1 == 0x00 && (isXmlLeadAscii(b2) || b2 in 0x20..0x7E) && b3 == 0x00) {
-                return Charsets.UTF_16LE
+                return DetectedXmlEncoding.UTF16_LE
             }
         }
-        return Charsets.UTF_8
+        return DetectedXmlEncoding.UTF8
     }
 
-    private fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String =
-        String(xmlBytes, detectXmlCharset(xmlBytes))
+    private fun decodeUtf32Portable(bytes: ByteArray, bigEndian: Boolean): String {
+        val sb = StringBuilder(bytes.size / 4)
+        var i = 0
+        if (bytes.size >= 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            if ((bigEndian && b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) ||
+                (!bigEndian && b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00)
+            ) {
+                i = 4
+            }
+        }
+        while (i + 3 < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val b1 = bytes[i + 1].toInt() and 0xFF
+            val b2 = bytes[i + 2].toInt() and 0xFF
+            val b3 = bytes[i + 3].toInt() and 0xFF
+            val cp = if (bigEndian) {
+                (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+            } else {
+                (b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0
+            }
+            if (cp in 0..0x10FFFF && cp !in 0xD800..0xDFFF) {
+                sb.appendCodePoint(cp)
+            } else {
+                sb.append('\uFFFD')
+            }
+            i += 4
+        }
+        return sb.toString()
+    }
+
+    internal fun detectXmlCharset(xmlBytes: ByteArray): java.nio.charset.Charset = when (detectXmlEncoding(xmlBytes)) {
+        DetectedXmlEncoding.UTF32_BE -> runCatching { java.nio.charset.Charset.forName("UTF-32BE") }.getOrDefault(Charsets.UTF_8)
+        DetectedXmlEncoding.UTF32_LE -> runCatching { java.nio.charset.Charset.forName("UTF-32LE") }.getOrDefault(Charsets.UTF_8)
+        DetectedXmlEncoding.UTF16_BE -> Charsets.UTF_16BE
+        DetectedXmlEncoding.UTF16_LE -> Charsets.UTF_16LE
+        DetectedXmlEncoding.UTF8 -> Charsets.UTF_8
+    }
+
+    internal fun decodeXmlBytesForSecurityScan(xmlBytes: ByteArray): String = when (detectXmlEncoding(xmlBytes)) {
+        DetectedXmlEncoding.UTF32_BE -> decodeUtf32Portable(xmlBytes, bigEndian = true)
+        DetectedXmlEncoding.UTF32_LE -> decodeUtf32Portable(xmlBytes, bigEndian = false)
+        DetectedXmlEncoding.UTF16_BE -> String(xmlBytes, Charsets.UTF_16BE)
+        DetectedXmlEncoding.UTF16_LE -> String(xmlBytes, Charsets.UTF_16LE)
+        DetectedXmlEncoding.UTF8 -> String(xmlBytes, Charsets.UTF_8)
+    }
+
+    /**
+     * Fast linear pre-parse XML nesting-depth guard (`<= maxDepth`) that aborts pathological
+     * deeply-nested XML (e.g. 12k nested elements) in `< 1 ms` BEFORE DOM/SAX allocation.
+     */
+    internal fun enforceXmlNestingDepth(xmlText: String, maxDepth: Int = MAX_XML_DEPTH) {
+        val len = xmlText.length
+        var i = 0
+        var depth = 0
+        while (i < len) {
+            val lt = xmlText.indexOf('<', i)
+            if (lt < 0 || lt + 1 >= len) break
+            val next = xmlText[lt + 1]
+            when {
+                next == '!' -> {
+                    if (xmlText.startsWith("<!--", lt)) {
+                        val end = xmlText.indexOf("-->", lt + 4)
+                        i = if (end >= 0) end + 3 else len
+                    } else if (xmlText.startsWith("<![CDATA[", lt)) {
+                        val end = xmlText.indexOf("]]>", lt + 9)
+                        i = if (end >= 0) end + 3 else len
+                    } else {
+                        val end = xmlText.indexOf('>', lt + 2)
+                        i = if (end >= 0) end + 1 else len
+                    }
+                }
+                next == '?' -> {
+                    val end = xmlText.indexOf("?>", lt + 2)
+                    i = if (end >= 0) end + 2 else len
+                }
+                next == '/' -> {
+                    val end = xmlText.indexOf('>', lt + 2)
+                    if (depth > 0) depth--
+                    i = if (end >= 0) end + 1 else len
+                }
+                else -> {
+                    var j = lt + 1
+                    var quote: Char = '\u0000'
+                    while (j < len) {
+                        val ch = xmlText[j]
+                        if (quote != '\u0000') {
+                            if (ch == quote) quote = '\u0000'
+                        } else if (ch == '"' || ch == '\'') {
+                            quote = ch
+                        } else if (ch == '>') {
+                            break
+                        }
+                        j++
+                    }
+                    if (j >= len) break
+                    var prev = j - 1
+                    while (prev > lt && xmlText[prev].isWhitespace()) prev--
+                    val selfClosing = prev > lt && xmlText[prev] == '/'
+                    if (!selfClosing) {
+                        depth++
+                        if (depth > maxDepth) {
+                            throw OfficeSecurityException("XML nesting depth exceeds maximum $maxDepth levels")
+                        }
+                    }
+                    i = j + 1
+                }
+            }
+        }
+    }
 
     fun createHardenedDocumentBuilderFactory(): DocumentBuilderFactory =
         DocumentBuilderFactory.newInstance().apply {
@@ -526,14 +678,15 @@ object OfficePackageSecurity {
         }
 
     /**
-     * Parses XML into a namespace-aware DOM [Document] with strict XXE/DTD blocking across UTF-8
-     * and UTF-16 encodings.
+     * Parses XML into a namespace-aware DOM [Document] with strict XXE/DTD blocking across UTF-8,
+     * UTF-16, and UTF-32 encodings plus a hard [MAX_XML_DEPTH] nesting guard.
      */
     fun parseXmlDomSafe(xmlBytes: ByteArray): Document {
         val preScan = decodeXmlBytesForSecurityScan(xmlBytes)
         if (DOCTYPE_OR_ENTITY_RE.containsMatchIn(preScan)) {
             throw OfficeSecurityException("XML contains disallowed DOCTYPE or ENTITY declaration (XXE guard)")
         }
+        enforceXmlNestingDepth(preScan, MAX_XML_DEPTH)
         val builder = createHardenedDocumentBuilderFactory().newDocumentBuilder()
         builder.setEntityResolver(
             EntityResolver { _, _ ->
@@ -545,6 +698,71 @@ object OfficePackageSecurity {
             throw OfficeSecurityException("XML DTD declaration blocked (XXE guard)")
         }
         return doc
+    }
+
+    /**
+     * Streaming SAX XML parser hardened identically to [parseXmlDomSafe] (UTF-8/16/32 XXE pre-scan,
+     * LexicalHandler DTD blocker, external entity blocker, and [MAX_XML_DEPTH] nesting cap).
+     * Ideal for large worksheets (`sheet*.xml` / `sharedStrings.xml`) without building full W3C DOMs.
+     */
+    fun parseXmlSaxSafe(xmlBytes: ByteArray, handler: DefaultHandler) {
+        val preScan = decodeXmlBytesForSecurityScan(xmlBytes)
+        if (DOCTYPE_OR_ENTITY_RE.containsMatchIn(preScan)) {
+            throw OfficeSecurityException("XML contains disallowed DOCTYPE or ENTITY declaration (XXE guard)")
+        }
+        enforceXmlNestingDepth(preScan, MAX_XML_DEPTH)
+        val factory = SAXParserFactory.newInstance().apply {
+            isNamespaceAware = true
+            isValidating = false
+            runCatching { isXIncludeAware = false }
+            runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        }
+        val parser = factory.newSAXParser()
+        runCatching {
+            parser.xmlReader.setProperty(
+                "http://xml.org/sax/properties/lexical-handler",
+                object : LexicalHandler {
+                    override fun startDTD(name: String?, publicId: String?, systemId: String?) {
+                        throw OfficeSecurityException("XML DTD declaration blocked (XXE guard)")
+                    }
+                    override fun endDTD() = Unit
+                    override fun startEntity(name: String?) = Unit
+                    override fun endEntity(name: String?) = Unit
+                    override fun startCDATA() = Unit
+                    override fun endCDATA() = Unit
+                    override fun comment(ch: CharArray?, start: Int, length: Int) = Unit
+                },
+            )
+        }
+        val guarded = object : DefaultHandler() {
+            private var depth = 0
+
+            override fun resolveEntity(publicId: String?, systemId: String?): InputSource {
+                throw OfficeSecurityException("External XML entity resolution blocked (XXE guard)")
+            }
+
+            override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                depth++
+                if (depth > MAX_XML_DEPTH) {
+                    throw OfficeSecurityException("XML nesting depth exceeds maximum $MAX_XML_DEPTH levels")
+                }
+                handler.startElement(uri, localName, qName, attributes)
+            }
+
+            override fun endElement(uri: String?, localName: String?, qName: String?) {
+                depth = (depth - 1).coerceAtLeast(0)
+                handler.endElement(uri, localName, qName)
+            }
+
+            override fun characters(ch: CharArray?, start: Int, length: Int) {
+                handler.characters(ch, start, length)
+            }
+        }
+        parser.parse(ByteArrayInputStream(xmlBytes), guarded)
     }
 
     /**

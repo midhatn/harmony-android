@@ -5933,12 +5933,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        // [P1-4] Move SQLite FTS4 memory recall & document follow-up chunk retrieval strictly onto Dispatchers.IO
-        // so tapping Send NEVER executes synchronous SQLite queries on the UI Main thread.
+        // [P0-1] Move SQLite FTS4 memory recall, Turn-0 large-document scoring, AND follow-up document
+        // retrieval (both SQLite AND Incognito RAM index) strictly onto Dispatchers.IO so tapping Send
+        // NEVER runs document BM25 or SQLite queries on the UI Main thread.
         val needsZoneBRecallIo = !state.isIncognito && state.memoryEnabled && prompt.isNotBlank() && state.memories.isNotEmpty()
-        val needsFollowUpDocIo = !state.isIncognito && prompt.isNotBlank() && largeDocs.isEmpty() && state.activeConversationId.isNotBlank()
+        val needsLargeDocTurn0Io = largeDocs.isNotEmpty()
+        val needsFollowUpDocIo = prompt.isNotBlank() && largeDocs.isEmpty() && (
+            if (state.isIncognito) {
+                incognitoDocIndex.hasDocumentChunks(state.activeConversationId)
+            } else {
+                state.activeConversationId.isNotBlank()
+            }
+            )
 
-        if (!needsAsyncDocChunkJoin && !needsZoneBRecallIo && !needsFollowUpDocIo) {
+        if (!needsAsyncDocChunkJoin && !needsLargeDocTurn0Io && !needsZoneBRecallIo && !needsFollowUpDocIo) {
             try {
                 completeSendMessageInternal(
                     state = state,
@@ -5956,8 +5964,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // Join any in-flight speculative document chunking AND run SQLite FTS4 recall off-main-thread
-        // on Dispatchers.IO so tapping Send stays 100% jank-free on 120 Hz displays!
+        // Join any in-flight speculative document chunking AND run SQLite/InMemory document & memory
+        // retrieval off-main-thread on Dispatchers.IO so tapping Send stays 100% jank-free!
         val initialConvId = state.activeConversationId
         val launchEpoch = chatSessionEpoch.get()
         val launchIncognito = state.isIncognito
@@ -5983,7 +5991,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         prewarmedChunksByDocId[doc.id] = payload.chunks
                     }
                 }
-                val (preFetchedZoneB, preFetchedFollowUp) = withContext(Dispatchers.IO) {
+                val (preFetchedZoneB, preFetchedLargeDocBlocks, preFetchedFollowUp) = withContext(Dispatchers.IO) {
                     val zoneB = if (needsZoneBRecallIo) {
                         val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
                             memorySnapshot = initialSessionMemorySnapshot,
@@ -6000,11 +6008,49 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         MemoryPromptComposer.ZoneBRecall("", emptyList(), 0)
                     }
+
+                    val alreadyInjectedChunkIds = DocumentPromptComposer.collectAlreadyInjectedChunkIds(initialPriorRecalled).toMutableSet()
+                    val largeDocBlocks = ArrayList<String>(largeDocs.size)
+                    for (doc in largeDocs) {
+                        val rawPrewarmed = prewarmedChunksByDocId[doc.id]
+                        val chunks = if (rawPrewarmed != null) {
+                            if (rawPrewarmed.firstOrNull()?.convId == targetConvId) {
+                                rawPrewarmed
+                            } else {
+                                rawPrewarmed.map { it.copy(convId = targetConvId) }
+                            }
+                        } else {
+                            DocumentChunker.chunkDocument(convId = targetConvId, doc = doc)
+                        }
+                        if (chunks.isNotEmpty()) {
+                            val queryBackend = if (launchIncognito) {
+                                incognitoDocIndex.insertDocumentChunks(chunks)
+                                incognitoDocIndex
+                            } else {
+                                runCatching { historyStore.insertDocumentChunks(chunks) }
+                                InMemoryDocumentChunkIndex().apply { insertDocumentChunks(chunks) }
+                            }
+                            val block = DocumentPromptComposer.selectAndBuildLargeDocumentBlock(
+                                doc = doc,
+                                allChunks = chunks,
+                                backend = queryBackend,
+                                convId = targetConvId,
+                                userPrompt = prompt,
+                                alreadyInjectedIds = alreadyInjectedChunkIds,
+                                isInitialAttach = true,
+                            )
+                            if (block.isNotBlank()) {
+                                largeDocBlocks += block
+                                alreadyInjectedChunkIds += DocumentPromptComposer.collectAlreadyInjectedChunkIds(listOf(block))
+                            }
+                        }
+                    }
+
                     val followUp = if (needsFollowUpDocIo) {
-                        val alreadyInjectedChunkIds = DocumentPromptComposer.collectAlreadyInjectedChunkIds(initialPriorRecalled)
+                        val followUpBackend = if (launchIncognito) incognitoDocIndex else historyStore
                         runCatching {
                             DocumentPromptComposer.retrieveFollowUpChunksBlock(
-                                backend = historyStore,
+                                backend = followUpBackend,
                                 convId = targetConvId,
                                 userPrompt = prompt,
                                 alreadyInjectedIds = alreadyInjectedChunkIds,
@@ -6013,7 +6059,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         ""
                     }
-                    zoneB to followUp
+                    Triple(zoneB, largeDocBlocks, followUp)
                 }
                 val freshState = _ui.value
                 if (
@@ -6035,6 +6081,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     prewarmedChunksByDocId = prewarmedChunksByDocId,
                     overrideConvId = targetConvId,
                     preFetchedZoneBRecall = preFetchedZoneB,
+                    preFetchedLargeDocBlocks = preFetchedLargeDocBlocks,
                     preFetchedFollowUpDocBlock = preFetchedFollowUp,
                 )
             } finally {
@@ -6054,6 +6101,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         prewarmedChunksByDocId: Map<String, List<DocumentChunk>>,
         overrideConvId: String? = null,
         preFetchedZoneBRecall: MemoryPromptComposer.ZoneBRecall? = null,
+        preFetchedLargeDocBlocks: List<String>? = null,
         preFetchedFollowUpDocBlock: String? = null,
     ) {
         val incognito = state.isIncognito
@@ -6096,8 +6144,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
 
         // Universal On-Device File Reader: silent wire-only context (0 leakage to UI/export/WebSearch!)
-        val priorRecalled = state.messages.map { it.recalledContext }
-        val alreadyInjectedChunkIds = DocumentPromptComposer.collectAlreadyInjectedChunkIds(priorRecalled).toMutableSet()
+        // Large-doc BM25 scoring & follow-up retrieval are pre-fetched strictly on Dispatchers.IO above.
         val docContextParts = ArrayList<String>()
         var attachedLargeDocThisTurn = false
 
@@ -6107,59 +6154,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 docContextParts += DocumentPromptComposer.buildSmallDocumentBlock(doc)
             } else {
                 attachedLargeDocThisTurn = true
-                val rawPrewarmed = prewarmedChunksByDocId[doc.id]
-                val chunks = if (rawPrewarmed != null) {
-                    if (rawPrewarmed.firstOrNull()?.convId == convId) {
-                        rawPrewarmed
-                    } else {
-                        rawPrewarmed.map { it.copy(convId = convId) }
-                    }
-                } else {
-                    DocumentChunker.chunkDocument(convId = convId, doc = doc)
-                }
-                if (chunks.isNotEmpty()) {
-                    val queryBackend = if (incognito) {
-                        incognitoDocIndex.insertDocumentChunks(chunks)
-                        incognitoDocIndex
-                    } else {
-                        // Score Turn 0 instantly in RAM (0 main-thread DB write) and persist FTS5 on Dispatchers.IO
-                        viewModelScope.launch(Dispatchers.IO) {
-                            runCatching { historyStore.insertDocumentChunks(chunks) }
-                        }
-                        InMemoryDocumentChunkIndex().apply { insertDocumentChunks(chunks) }
-                    }
-                    val block = DocumentPromptComposer.selectAndBuildLargeDocumentBlock(
-                        doc = doc,
-                        allChunks = chunks,
-                        backend = queryBackend,
-                        convId = convId,
-                        userPrompt = prompt,
-                        alreadyInjectedIds = alreadyInjectedChunkIds,
-                        isInitialAttach = true,
-                    )
-                    if (block.isNotBlank()) {
-                        docContextParts += block
-                        alreadyInjectedChunkIds += DocumentPromptComposer.collectAlreadyInjectedChunkIds(listOf(block))
-                    }
-                }
             }
         }
-        if (!attachedLargeDocThisTurn && prompt.isNotBlank()) {
-            val followUpBlock = if (incognito) {
-                runCatching {
-                    DocumentPromptComposer.retrieveFollowUpChunksBlock(
-                        backend = incognitoDocIndex,
-                        convId = convId,
-                        userPrompt = prompt,
-                        alreadyInjectedIds = alreadyInjectedChunkIds,
-                    )
-                }.getOrDefault("")
-            } else {
-                preFetchedFollowUpDocBlock.orEmpty()
-            }
-            if (followUpBlock.isNotBlank()) {
-                docContextParts += followUpBlock
-            }
+        if (!preFetchedLargeDocBlocks.isNullOrEmpty()) {
+            docContextParts += preFetchedLargeDocBlocks
+        }
+        if (!attachedLargeDocThisTurn && !preFetchedFollowUpDocBlock.isNullOrBlank()) {
+            docContextParts += preFetchedFollowUpDocBlock
         }
 
         val combinedRecalledContext = listOfNotNull(

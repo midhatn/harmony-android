@@ -16,9 +16,10 @@ import java.security.MessageDigest
  */
 object ArabicTextNormalizer {
 
-    private val WORD_RE = Regex("[\\p{L}\\p{N}_]+")
-    private val MULTI_SPACE_RE = Regex("\\s+")
-    private val FTS_RESERVED = setOf("AND", "OR", "NOT", "NEAR")
+    const val TRIGRAM_PREFIX = "grx"
+    const val LEGACY_TRIGRAM_PREFIX = "g_"
+
+    private val FTS_RESERVED_LOWER = setOf("and", "or", "not", "near")
     private val ARABIC_PROCLITICS = listOf("وال", "بال", "كال", "فال", "لل", "ال")
     private const val MAX_INDEX_TRIGRAMS = 96
     private const val MAX_QUERY_TERMS = 16
@@ -33,13 +34,23 @@ object ArabicTextNormalizer {
     }
 
     /**
-     * Canonicalizes Arabic + English text into a clean lowercase normalized string.
+     * Canonicalizes Arabic + English text into a clean lowercase normalized string in a single
+     * allocation-free pass (collapses runs of whitespace inline without regex overhead).
      */
     fun normalize(raw: String): String {
         if (raw.isEmpty()) return ""
         val sb = StringBuilder(raw.length)
-        for (ch in raw) {
+        var prevSpace = true
+        for (i in 0 until raw.length) {
+            val ch = raw[i]
             if (isArabicDiacriticOrTatweel(ch)) continue
+            if (ch.isWhitespace()) {
+                if (!prevSpace) {
+                    sb.append(' ')
+                    prevSpace = true
+                }
+                continue
+            }
             val mapped = when (ch) {
                 'أ', 'إ', 'آ', 'ٱ' -> 'ا'
                 'ى' -> 'ي'
@@ -53,8 +64,13 @@ object ArabicTextNormalizer {
                 else -> ch.lowercaseChar()
             }
             sb.append(mapped)
+            prevSpace = false
         }
-        return MULTI_SPACE_RE.replace(sb.toString(), " ").trim()
+        val len = sb.length
+        if (len > 0 && sb[len - 1] == ' ') {
+            sb.setLength(len - 1)
+        }
+        return sb.toString()
     }
 
     /**
@@ -73,76 +89,158 @@ object ArabicTextNormalizer {
     }
 
     /**
-     * Emits deduplicated normalized tokens including BOTH full token AND proclitic-stripped stem.
+     * Scans a normalized string and invokes [onWord] for every strictly alphanumeric token
+     * (never emitting underscores `_` so Android SQLite FTS4 `unicode61` never splits a token
+     * into an implicit-AND multi-token phrase). For underscore-joined identifiers like `rec_450`,
+     * emits BOTH the joined alphanumeric identifier (`rec450`) and its split segments (`rec`, `450`).
+     */
+    internal fun forEachNormalizedWord(norm: String, onWord: (String) -> Unit) {
+        val len = norm.length
+        var i = 0
+        while (i < len) {
+            while (i < len && !norm[i].isLetterOrDigit() && norm[i] != '_') i++
+            if (i >= len) break
+            val runStart = i
+            var hasUnderscore = false
+            var alnumCount = 0
+            while (i < len && (norm[i].isLetterOrDigit() || norm[i] == '_')) {
+                if (norm[i] == '_') hasUnderscore = true else alnumCount++
+                i++
+            }
+            if (alnumCount < 2) continue
+            if (!hasUnderscore) {
+                val tok = norm.substring(runStart, i)
+                onWord(tok)
+                val stem = stripArabicProclitic(tok)
+                if (stem != tok) onWord(stem)
+            } else {
+                // Emit underscore-free joined identifier (e.g. "rec_450" -> "rec450") for high-IDF exact match
+                val joined = StringBuilder(alnumCount)
+                var segStart = -1
+                var segCount = 0
+                for (j in runStart until i) {
+                    val c = norm[j]
+                    if (c == '_') {
+                        if (segStart >= 0 && j - segStart >= 2) {
+                            segCount++
+                        }
+                        segStart = -1
+                    } else {
+                        joined.append(c)
+                        if (segStart < 0) segStart = j
+                    }
+                }
+                if (segStart >= 0 && i - segStart >= 2) segCount++
+
+                val joinedStr = joined.toString()
+                if (joinedStr.length >= 2) {
+                    onWord(joinedStr)
+                    val joinedStem = stripArabicProclitic(joinedStr)
+                    if (joinedStem != joinedStr) onWord(joinedStem)
+                }
+                // Also emit each individual alphanumeric segment of length >= 2
+                var s = -1
+                for (j in runStart..i) {
+                    val isAlnum = j < i && norm[j] != '_'
+                    if (isAlnum) {
+                        if (s < 0) s = j
+                    } else if (s >= 0) {
+                        if (j - s >= 2) {
+                            val seg = norm.substring(s, j)
+                            if (seg != joinedStr) {
+                                onWord(seg)
+                                val segStem = stripArabicProclitic(seg)
+                                if (segStem != seg) onWord(segStem)
+                            }
+                        }
+                        s = -1
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Emits deduplicated strictly alphanumeric normalized tokens (zero `_` characters!)
+     * including BOTH full tokens, underscore-free joined identifiers, AND proclitic-stripped stems.
      */
     fun tokenize(raw: String): List<String> {
         val norm = normalize(raw)
         if (norm.isEmpty()) return emptyList()
+        return tokenizeNormalized(norm)
+    }
+
+    internal fun tokenizeNormalized(norm: String): List<String> {
+        if (norm.isEmpty()) return emptyList()
         val seen = LinkedHashSet<String>()
-        for (m in WORD_RE.findAll(norm)) {
-            val tok = m.value
-            if (tok.length < 2) continue
-            seen += tok
-            val stem = stripArabicProclitic(tok)
-            if (stem != tok) {
-                seen += stem
-            }
-        }
+        forEachNormalizedWord(norm) { tok -> seen += tok }
         return seen.toList()
     }
 
     /**
-     * Extracts overlapping 3-character grams from normalized word tokens (`len >= 3`).
+     * Extracts overlapping 3-character strictly alphanumeric grams from normalized word tokens (`len >= 3`).
      */
     fun charTrigrams(raw: String, maxGrams: Int = MAX_INDEX_TRIGRAMS): Set<String> {
         val norm = normalize(raw)
-        if (norm.isEmpty()) return emptySet()
+        if (norm.isEmpty() || maxGrams <= 0) return emptySet()
+        return charTrigramsFromTokens(tokenizeNormalized(norm), maxGrams)
+    }
+
+    private fun charTrigramsFromTokens(tokens: List<String>, maxGrams: Int): Set<String> {
+        if (tokens.isEmpty() || maxGrams <= 0) return emptySet()
         val grams = LinkedHashSet<String>()
-        for (m in WORD_RE.findAll(norm)) {
-            val tok = m.value
-            val stem = stripArabicProclitic(tok)
-            val targets = if (stem != tok) listOf(tok, stem) else listOf(tok)
-            for (word in targets) {
-                if (word.length < 3) continue
-                for (i in 0..(word.length - 3)) {
-                    grams += word.substring(i, i + 3)
-                    if (grams.size >= maxGrams) return grams
-                }
+        for (word in tokens) {
+            if (word.length < 3) continue
+            for (i in 0..(word.length - 3)) {
+                grams += word.substring(i, i + 3)
+                if (grams.size >= maxGrams) return grams
             }
         }
         return grams
     }
 
     /**
-     * Builds the space-separated `normalized_text` payload indexed by SQLite `memories_fts`
-     * (full normalized tokens + proclitic-stripped stems + compact `g_<trigram>` markers).
+     * Builds the space-separated `normalized_text` payload indexed by SQLite FTS4/FTS5
+     * (full normalized alphanumeric tokens + proclitic-stripped stems + compact `grx<trigram>` markers
+     * with ZERO underscores so Android SQLite `unicode61` never splits trigram terms).
      */
     fun buildIndexDocument(raw: String): String {
-        val tokens = tokenize(raw)
-        val grams = charTrigrams(raw, maxGrams = MAX_INDEX_TRIGRAMS)
-        if (tokens.isEmpty() && grams.isEmpty()) return normalize(raw)
-        val parts = ArrayList<String>(tokens.size + grams.size)
-        parts.addAll(tokens)
-        for (g in grams) {
-            parts += "g_$g"
+        val norm = normalize(raw)
+        if (norm.isEmpty()) return ""
+        val tokens = tokenizeNormalized(norm)
+        val grams = charTrigramsFromTokens(tokens, maxGrams = MAX_INDEX_TRIGRAMS)
+        if (tokens.isEmpty() && grams.isEmpty()) return norm
+        val estChars = tokens.sumOf { it.length + 1 } + grams.size * (TRIGRAM_PREFIX.length + 4)
+        val sb = StringBuilder(estChars)
+        for (t in tokens) {
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(t)
         }
-        return parts.joinToString(" ")
+        for (g in grams) {
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(TRIGRAM_PREFIX).append(g)
+        }
+        return sb.toString()
     }
 
     /**
      * Sanitizes user input into a safe `OR`-joined SQLite FTS5/FTS4 match expression.
-     * Immune to punctuation, quotes, boolean operator injection, and empty queries.
+     * Every emitted term is strictly alphanumeric (+ optional `*` prefix) with ZERO underscores,
+     * eliminating Android SQLite FTS4 `unicode61` implicit-AND query failures.
      */
     fun buildFtsOrQuery(raw: String, includeTrigrams: Boolean = true): String {
+        val norm = normalize(raw)
+        if (norm.isEmpty()) return ""
+        val tokens = tokenizeNormalized(norm)
         val terms = LinkedHashSet<String>()
-        for (tok in tokenize(raw)) {
-            if (tok.uppercase() in FTS_RESERVED) continue
+        for (tok in tokens) {
+            if (tok in FTS_RESERVED_LOWER) continue
             terms += "$tok*"
             if (terms.size >= MAX_QUERY_TERMS) break
         }
         if (includeTrigrams && terms.size < MAX_QUERY_TERMS) {
-            for (g in charTrigrams(raw, maxGrams = 12)) {
-                terms += "g_$g"
+            for (g in charTrigramsFromTokens(tokens, maxGrams = 12)) {
+                terms += "$TRIGRAM_PREFIX$g"
                 if (terms.size >= MAX_QUERY_TERMS) break
             }
         }
@@ -154,11 +252,13 @@ object ArabicTextNormalizer {
      * and secondary FTS re-ranking.
      */
     fun jaccardSimilarity(a: String, b: String): Double {
-        val tokA = tokenize(a).toSet()
-        val tokB = tokenize(b).toSet()
+        val normA = normalize(a)
+        val normB = normalize(b)
+        val tokListA = tokenizeNormalized(normA)
+        val tokListB = tokenizeNormalized(normB)
+        val tokA = tokListA.toSet()
+        val tokB = tokListB.toSet()
         if (tokA.isEmpty() && tokB.isEmpty()) {
-            val normA = normalize(a)
-            val normB = normalize(b)
             return if (normA == normB) 1.0 else 0.0
         }
         if (tokA.isEmpty() || tokB.isEmpty()) return 0.0
@@ -167,8 +267,8 @@ object ArabicTextNormalizer {
         val tokUnion = (tokA.size + tokB.size - tokInter).coerceAtLeast(1.0)
         val tokJ = tokInter / tokUnion
 
-        val gA = charTrigrams(a, maxGrams = 64)
-        val gB = charTrigrams(b, maxGrams = 64)
+        val gA = charTrigramsFromTokens(tokListA, maxGrams = 64)
+        val gB = charTrigramsFromTokens(tokListB, maxGrams = 64)
         if (gA.isEmpty() || gB.isEmpty()) return tokJ
         val gInter = gA.count { it in gB }.toDouble()
         val gUnion = (gA.size + gB.size - gInter).coerceAtLeast(1.0)

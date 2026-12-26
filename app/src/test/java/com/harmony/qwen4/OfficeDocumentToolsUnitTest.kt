@@ -225,8 +225,8 @@ class OfficeDocumentToolsUnitTest {
         assertEquals("A1:C6", sh0.getString("dimension"))
         assertEquals(2, sh0.getInt("formulas"))
 
-        // Read & verify cached formula auto-evaluation
-        val rangeRead = XlsxEngine.readRange(xlsxFile, sheetSelector = "Q4 Budget", rangeA1 = "A1:C6")
+        // Read & verify cached formula auto-evaluation (explicit full format for multi-view round-trip check)
+        val rangeRead = XlsxEngine.readRange(xlsxFile, sheetSelector = "Q4 Budget", rangeA1 = "A1:C6", format = XlsxEngine.FORMAT_FULL)
         val rows = rangeRead.getJSONArray("rows")
         assertEquals(6, rows.length())
         assertEquals("2500", rows.getJSONArray(4).getString(1))
@@ -240,7 +240,7 @@ class OfficeDocumentToolsUnitTest {
             sheetSelector = "Q4 Budget",
             cells = mapOf("B3" to 1300, "D1" to "DoubleTotal", "D2" to "=B5*2"),
         )
-        val afterSet = XlsxEngine.readRange(xlsxFile, rangeA1 = "Q4 Budget!A1:D6")
+        val afterSet = XlsxEngine.readRange(xlsxFile, rangeA1 = "Q4 Budget!A1:D6", format = XlsxEngine.FORMAT_ROWS)
         assertEquals("3000", afterSet.getJSONArray("rows").getJSONArray(4).getString(1))
         assertEquals("6000", afterSet.getJSONArray("rows").getJSONArray(1).getString(3))
 
@@ -267,7 +267,7 @@ class OfficeDocumentToolsUnitTest {
         // Search & replace
         val sr = XlsxEngine.searchReplace(xlsxFile, find = "Draft", replace = "Final")
         assertEquals(1, sr.getInt("replaced"))
-        val summaryRead = XlsxEngine.readRange(xlsxFile, rangeA1 = "/Summary/A1:B2")
+        val summaryRead = XlsxEngine.readRange(xlsxFile, rangeA1 = "/Summary/A1:B2", format = XlsxEngine.FORMAT_ROWS)
         assertEquals("Final Plan", summaryRead.getJSONArray("rows").getJSONArray(1).getString(1))
 
         // Re-validate + verify existing OfficeDocumentExtractor reads both sheets cleanly
@@ -499,7 +499,7 @@ class OfficeDocumentToolsUnitTest {
         assertTrue(OfficePackageSecurity.validateFile(arXlsx).ok)
         val xlsxInspect = XlsxEngine.inspect(arXlsx)
         assertTrue("Arabic XLSX sheet must enable rightToLeft", xlsxInspect.getJSONArray("sheets").getJSONObject(0).getBoolean("rtl"))
-        val xlsxRead = XlsxEngine.readRange(arXlsx, sheetSelector = "الميزانية")
+        val xlsxRead = XlsxEngine.readRange(arXlsx, sheetSelector = "الميزانية", format = XlsxEngine.FORMAT_ROWS)
         assertEquals("خوادم & شبكة <أ>", xlsxRead.getJSONArray("rows").getJSONArray(1).getString(0))
         assertEquals("4500", xlsxRead.getJSONArray("rows").getJSONArray(2).getString(1))
 
@@ -670,7 +670,7 @@ class OfficeDocumentToolsUnitTest {
                 ),
             ),
         )
-        val readChain = XlsxEngine.readRange(xlsxFile, sheetSelector = "Calc")
+        val readChain = XlsxEngine.readRange(xlsxFile, sheetSelector = "Calc", format = XlsxEngine.FORMAT_ROWS)
         assertEquals("120", readChain.getJSONArray("rows").getJSONArray(4).getString(1))
 
         // Inject existing string-result formula (t="str") & boolean-result formula (t="b") into worksheet XML,
@@ -691,7 +691,7 @@ class OfficeDocumentToolsUnitTest {
         assertTrue("String formula cell MUST preserve t=\"str\" on re-save", afterXml.contains("<c r=\"A6\" t=\"str\"><f>"))
         assertTrue("Boolean formula cell MUST preserve t=\"b\" on re-save", afterXml.contains("<c r=\"B6\" t=\"b\"><f>"))
         // 4-hop chain also recalculated from B1=20: 20 -> 25 -> 50 -> 60 -> 180!
-        val afterRead = XlsxEngine.readRange(xlsxFile, sheetSelector = "Calc")
+        val afterRead = XlsxEngine.readRange(xlsxFile, sheetSelector = "Calc", format = XlsxEngine.FORMAT_ROWS)
         assertEquals("180", afterRead.getJSONArray("rows").getJSONArray(4).getString(1))
         assertEquals("Pass", afterRead.getJSONArray("rows").getJSONArray(5).getString(0))
         assertEquals("TRUE", afterRead.getJSONArray("rows").getJSONArray(5).getString(1))
