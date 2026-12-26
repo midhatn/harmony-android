@@ -3,6 +3,7 @@ package com.harmony.qwen4.data
 
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.video.VideoTimelineFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -106,8 +107,11 @@ data class ToolCallRecord(
 data class MediaAttachment(
     val kind: Kind,
     val label: String,
-    val dataUris: List<String>, // 1 URI for IMAGE, up to 4 frame URIs for VIDEO
+    val dataUris: List<String>, // 1 URI for IMAGE, up to 16 adaptive frame URIs for VIDEO
     val fps: Double = 1.0,
+    val frameTimestampsMs: List<Long> = emptyList(),
+    val durationMs: Long = 0L,
+    val audioTranscript: String? = null,
 ) {
     enum class Kind { IMAGE, VIDEO }
 }
@@ -720,6 +724,8 @@ class HarmonyApiClient {
                                 }
                             }
                             MediaAttachment.Kind.VIDEO -> {
+                                // Strictly emit the video part BEFORE its [MM:SS] grounding text
+                                // and BEFORE the user's text prompt (Qwen3-VL/Qwen4-VL & Gemini best practice).
                                 val framesArr = JSONArray()
                                 att.dataUris.forEach { framesArr.put(it) }
                                 parts.put(
@@ -729,6 +735,21 @@ class HarmonyApiClient {
                                         put("fps", att.fps)
                                     },
                                 )
+                                val grounding = VideoTimelineFormatter.formatVideoGroundingBlock(
+                                    frameTimestampsMs = att.frameTimestampsMs,
+                                    frameCount = att.dataUris.size,
+                                    durationMs = att.durationMs,
+                                    audioTranscript = att.audioTranscript,
+                                )
+                                if (grounding.isNotEmpty()) {
+                                    val textPayload = if (m.content.isNotBlank()) "$grounding\n" else grounding
+                                    parts.put(
+                                        JSONObject().apply {
+                                            put("type", "text")
+                                            put("text", textPayload)
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
