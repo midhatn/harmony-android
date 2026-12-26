@@ -620,6 +620,10 @@ class ForensicAuditP0FixesUnitTest {
                 AudioModelCatalog.V4_COHERE_2B_FILENAME,
                 AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
+                AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
+                AudioModelCatalog.V41_AV_CAMPP_FILENAME,
+                AudioModelCatalog.V41_AV_YUNET_FILENAME,
+                AudioModelCatalog.V41_AV_LRASD_FILENAME,
             ),
             voiceNames,
         )

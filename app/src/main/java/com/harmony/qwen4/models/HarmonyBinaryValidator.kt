@@ -623,10 +623,13 @@ object HarmonyBinaryValidator {
                     )
                 } else {
                     val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
+                    val sampleRateValid = hdr != null && hdr.modelKind != null &&
+                        hdr.sampleRate >= 0 &&
+                        (hdr.sampleRate > 0 || !hdr.modelKind.requiresPositiveSampleRate)
                     if (hdr != null &&
                         hdr.version == AudioModelCatalog.Q4AU_VERSION_1 &&
                         hdr.modelKind != null &&
-                        hdr.sampleRate > 0 &&
+                        sampleRateValid &&
                         hdr.nTensors > 0
                     ) {
                         ValidationResult(

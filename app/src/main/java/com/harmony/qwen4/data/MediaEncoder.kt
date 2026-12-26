@@ -9,7 +9,9 @@ import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Base64
+import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.video.AdaptiveVideoKeyframeSelector
+import com.harmony.qwen4.video.AudioVisualVideoAnalyzer
 import com.harmony.qwen4.video.CandidateVideoFrame
 import com.harmony.qwen4.video.VideoAudioTrackTranscriber
 import kotlinx.coroutines.CancellationException
@@ -412,6 +414,7 @@ object MediaEncoder {
         preset: VisionPreset = VisionPreset.BALANCED,
         maxDim: Int = preset.maxDim,
         audioTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
+        enableAudioVisualAnalysis: Boolean = true,
     ): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
@@ -518,13 +521,27 @@ object MediaEncoder {
                     timestampsMs = extractedTimestampsMs,
                 ) ?: return@withContext Result.failure(IllegalStateException("Could not extract video frames"))
 
-                val audioTranscript = if (finalized.kind == MediaAttachment.Kind.VIDEO && audioTranscriber != null) {
+                val audioTranscript = if (finalized.kind == MediaAttachment.Kind.VIDEO) {
                     try {
-                        VideoAudioTrackTranscriber.transcribeVideoUri(
-                            context = context,
-                            uri = uri,
-                            transcriber = audioTranscriber,
-                        )?.formattedBlock?.takeIf { it.isNotBlank() }
+                        val audioDir = AudioModelCatalog.audioModelsDir(context)
+                        if (enableAudioVisualAnalysis &&
+                            AudioVisualVideoAnalyzer.isNativePipelineReady(audioDir)
+                        ) {
+                            AudioVisualVideoAnalyzer.analyzeVideoUri(
+                                context = context,
+                                uri = uri,
+                                audioModelsDir = audioDir,
+                                speechTranscriber = audioTranscriber,
+                            )?.formattedBlock?.takeIf { it.isNotBlank() }
+                        } else if (audioTranscriber != null) {
+                            VideoAudioTrackTranscriber.transcribeVideoUri(
+                                context = context,
+                                uri = uri,
+                                transcriber = audioTranscriber,
+                            )?.formattedBlock?.takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {

@@ -29,6 +29,12 @@
     public boolean onPcmChunk(short[], int, boolean);
 }
 
+# Keep exact JNI entrypoints for libharmony_av_video_engine.so (v4.1 Audio-Visual Video Pack)
+-keep,includedescriptorclasses class com.harmony.qwen4.service.HarmonyAvVideoNative {
+    native <methods>;
+    public static <methods>;
+}
+
 # Keep exact JNI entrypoints for Day-One bundled libharmony_ocr_engine.so (Waraqa v1 Arabic OCR,
 # including additive nativeSetUthmaniNormalize and waraqa#26 nativeExportSearchablePdf)
 -keep,includedescriptorclasses class com.harmony.qwen4.ocr.WaraqaNativeBridge {

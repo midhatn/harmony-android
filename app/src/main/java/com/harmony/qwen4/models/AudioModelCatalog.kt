@@ -18,7 +18,11 @@ enum class AudioModelKind(val headerCode: Int, val wire: String) {
     SILMA_TTS_V1_VOCOS(2, "silma_tts_v1_vocos"),
     COHERE_ASR2(3, "cohere_asr2"),
     AUDAR_TTS_NEUCODEC(4, "audar_tts_neucodec"),
-    SUPERTONIC3_TTS(5, "supertonic3_tts");
+    SUPERTONIC3_TTS(5, "supertonic3_tts"),
+    AV_CED_TINY(6, "av_ced_tiny"),
+    AV_CAMPP(7, "av_campp"),
+    AV_YUNET(8, "av_yunet"),
+    AV_LRASD(9, "av_lrasd");
 
     val isAsr: Boolean
         get() = this == COHERE_ASR2 || this == QWEN3_ASR_06B
@@ -26,11 +30,19 @@ enum class AudioModelKind(val headerCode: Int, val wire: String) {
     val isTts: Boolean
         get() = this == AUDAR_TTS_NEUCODEC || this == SILMA_TTS_V1_VOCOS || this == SUPERTONIC3_TTS
 
+    val isAvVideo: Boolean
+        get() = this == AV_CED_TINY || this == AV_CAMPP || this == AV_YUNET || this == AV_LRASD
+
+    /** Visual-only `Q4AU` v1 containers (YuNet face detector) intentionally store `sample_rate = 0`. */
+    val requiresPositiveSampleRate: Boolean
+        get() = this != AV_YUNET
+
     val nativeSampleRateHz: Int
         get() = when (this) {
             SUPERTONIC3_TTS -> 44_100
             AUDAR_TTS_NEUCODEC, SILMA_TTS_V1_VOCOS -> 24_000
-            COHERE_ASR2, QWEN3_ASR_06B -> 16_000
+            COHERE_ASR2, QWEN3_ASR_06B, AV_CED_TINY, AV_CAMPP, AV_LRASD -> 16_000
+            AV_YUNET -> 0
         }
 
     companion object {
@@ -89,6 +101,30 @@ data class AudioPackValidationResult(
     val error: String = "",
 )
 
+data class InstalledAvVideoPackStatus(
+    val cedFile: File? = null,
+    val camppFile: File? = null,
+    val yunetFile: File? = null,
+    val lrasdFile: File? = null,
+    val cedValid: Boolean = false,
+    val camppValid: Boolean = false,
+    val yunetValid: Boolean = false,
+    val lrasdValid: Boolean = false,
+) {
+    /** Minimum audio-only diarization readiness (`CAM++` required; `CED-Tiny` adds events + Speech-VAD). */
+    val isDiarizationReady: Boolean
+        get() = camppValid && camppFile != null
+
+    /** Visual left/right active-speaker burst attribution readiness (`YuNet` + `LR-ASD`). */
+    val isVisualAttributionReady: Boolean
+        get() = yunetValid && yunetFile != null && lrasdValid && lrasdFile != null
+
+    /** Complete 4-file `14.394 MiB` Audio-Visual Video Pack verified on disk. */
+    val isCompletePackReady: Boolean
+        get() = cedValid && camppValid && yunetValid && lrasdValid &&
+            cedFile != null && camppFile != null && yunetFile != null && lrasdFile != null
+}
+
 data class InstalledAudioPacksStatus(
     val asrPackFile: File? = null,
     val ttsPackFile: File? = null,
@@ -99,6 +135,7 @@ data class InstalledAudioPacksStatus(
     val ttsSampleRateHz: Int = 24_000,
     val smartTurnModelFile: File? = null,
     val smartTurnValid: Boolean = false,
+    val avVideoPack: InstalledAvVideoPackStatus = InstalledAvVideoPackStatus(),
 ) {
     val isSupertonic3Tts: Boolean
         get() = ttsValid && ttsModelKind == AudioModelKind.SUPERTONIC3_TTS
@@ -144,6 +181,39 @@ object AudioModelCatalog {
     const val V4_SMART_TURN_SHA256: String =
         "2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d"
     const val LEGACY_SMART_TURN_V3_FILENAME: String = "smart_turn_v3.q4st"
+
+    // Harmony v4.1 Pure-C11 Audio-Visual Video Understanding Pack (14.394 MiB, 100% Apache-2.0/MIT)
+    // Transparently bundled inside Option 2 (Voice Pack) while keeping USER_VISIBLE_PACKS.size == 3.
+    const val V41_AV_CED_TINY_FILENAME: String = "ced_tiny_q8.q4aud"
+    const val V41_AV_CED_TINY_RELPATH: String = "voice/ced_tiny_q8.q4aud"
+    const val V41_AV_CED_TINY_SIZE_BYTES: Long = 6_072_064L
+    const val V41_AV_CED_TINY_SHA256: String =
+        "e65b8793796edec474e334efb5bb1f17d4914b0cce96efa8e11c497bab59302a"
+
+    const val V41_AV_CAMPP_FILENAME: String = "campp_voxceleb_q8.q4aud"
+    const val V41_AV_CAMPP_RELPATH: String = "voice/campp_voxceleb_q8.q4aud"
+    const val V41_AV_CAMPP_SIZE_BYTES: Long = 8_001_344L
+    const val V41_AV_CAMPP_SHA256: String =
+        "4e84ab9ac0a4a5acb0c2d406448fc993253325118bdb1f3a7947fea4c028cc5d"
+
+    const val V41_AV_YUNET_FILENAME: String = "yunet_q8.q4aud"
+    const val V41_AV_YUNET_RELPATH: String = "voice/yunet_q8.q4aud"
+    const val V41_AV_YUNET_SIZE_BYTES: Long = 85_376L
+    const val V41_AV_YUNET_SHA256: String =
+        "525bff803fb28a8db79f1cd91ae15538286ed39c66ef34e6447bb2406f5f769e"
+
+    const val V41_AV_LRASD_FILENAME: String = "lrasd_q8.q4aud"
+    const val V41_AV_LRASD_RELPATH: String = "voice/lrasd_q8.q4aud"
+    const val V41_AV_LRASD_SIZE_BYTES: Long = 934_656L
+    const val V41_AV_LRASD_SHA256: String =
+        "4ca04a4be659a91ec94b618db142a1e00661365fd8e27c8607e441938a50f7a3"
+
+    /** Exact total byte size of the 4-file v4.1 Audio-Visual Video Pack (`15,093,440 B` / `14.394 MiB`). */
+    const val AV_VIDEO_PACK_TOTAL_BYTES: Long =
+        V41_AV_CED_TINY_SIZE_BYTES +
+            V41_AV_CAMPP_SIZE_BYTES +
+            V41_AV_YUNET_SIZE_BYTES +
+            V41_AV_LRASD_SIZE_BYTES
 
     const val BYOM_SUPERTONIC3_FILENAME: String = V4_SUPERTONIC3_Q8_FILENAME
     const val BYOM_SUPERTONIC3_Q4_FILENAME: String = "supertonic3_q4.q4aud"
@@ -287,22 +357,99 @@ object AudioModelCatalog {
     val DEFAULT_ASR_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_2B_V4_PACK
     val DEFAULT_TTS_PACK: AudioModelPack = SUPERTONIC3_Q8_V4_PACK
 
-    /** Combined size of Harmony v4.0.0's 3-file Voice Pack (`1,279,792,000 + 107,584,448 + 8,289,280 = 1,395,665,728 B`, `~1.30 GiB`). */
+    /**
+     * Harmony v4.1 Audio-Visual Video Pack (4 `Q4AU v1` files, `15,093,440 B` / `14.394 MiB`,
+     * 100% Apache-2.0 / MIT) transparently bundled inside Option 2 (Voice & Video Audio Pack).
+     */
+    val V41_AV_CED_TINY_ARTIFACT = ModelArtifact(
+        id = "av_ced_tiny_q8",
+        name = "Audio-Visual Soundscape: CED-Tiny Q8 (5.79 MiB · Apache-2.0)",
+        filename = V41_AV_CED_TINY_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V41_AV_CED_TINY_SIZE_BYTES,
+        sha256 = V41_AV_CED_TINY_SHA256,
+        description = "100% offline AudioSet-527 acoustic event tagger & Speech-VAD gate (mispeech/ced-tiny, Apache-2.0, Q4AU v1 model_kind=6).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V8,
+        remoteRelativePath = V41_AV_CED_TINY_RELPATH,
+    )
+
+    val V41_AV_CAMPP_ARTIFACT = ModelArtifact(
+        id = "av_campp_voxceleb_q8",
+        name = "Audio-Visual Diarizer: CAM++ Q8 (7.63 MiB · Apache-2.0)",
+        filename = V41_AV_CAMPP_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V41_AV_CAMPP_SIZE_BYTES,
+        sha256 = V41_AV_CAMPP_SHA256,
+        description = "100% offline speaker embedding & spectral diarization model (3D-Speaker CAM++, Apache-2.0, Q4AU v1 model_kind=7).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V8,
+        remoteRelativePath = V41_AV_CAMPP_RELPATH,
+    )
+
+    val V41_AV_YUNET_ARTIFACT = ModelArtifact(
+        id = "av_yunet_q8",
+        name = "Audio-Visual Face Detector: YuNet Q8 (83.4 KiB · MIT)",
+        filename = V41_AV_YUNET_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V41_AV_YUNET_SIZE_BYTES,
+        sha256 = V41_AV_YUNET_SHA256,
+        description = "100% offline 5-landmark face detector for active-speaker localization (OpenCV Zoo YuNet, MIT, Q4AU v1 model_kind=8).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V8,
+        remoteRelativePath = V41_AV_YUNET_RELPATH,
+    )
+
+    val V41_AV_LRASD_ARTIFACT = ModelArtifact(
+        id = "av_lrasd_q8",
+        name = "Audio-Visual Active Speaker Scorer: LR-ASD Q8 (912.8 KiB · MIT)",
+        filename = V41_AV_LRASD_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V41_AV_LRASD_SIZE_BYTES,
+        sha256 = V41_AV_LRASD_SHA256,
+        description = "100% offline audio-visual lip-motion active speaker attribution scorer (LR-ASD, MIT, Q4AU v1 model_kind=9).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V8,
+        remoteRelativePath = V41_AV_LRASD_RELPATH,
+    )
+
+    /** The 4 verified `Q4AU v1` Audio-Visual Video Pack artifacts (`15,093,440 B` / `14.394 MiB`). */
+    val AV_VIDEO_PACK_ARTIFACTS: List<ModelArtifact> = listOf(
+        V41_AV_CED_TINY_ARTIFACT,
+        V41_AV_CAMPP_ARTIFACT,
+        V41_AV_YUNET_ARTIFACT,
+        V41_AV_LRASD_ARTIFACT,
+    )
+
+    /**
+     * Combined size of Option 2 (Voice & Video Audio Pack):
+     * `1,279,792,000 + 107,584,448 + 8,289,280 + 15,093,440 = 1,410,759,168 B` (`~1.31 GiB`).
+     */
     val DEFAULT_VOICE_BUNDLE_TOTAL_BYTES: Long =
         COHERE_TRANSCRIBE_2_2B_V4_PACK.sizeBytes +
             SUPERTONIC3_Q8_V4_PACK.sizeBytes +
-            SMART_TURN_V32_ARTIFACT.sizeBytes
+            SMART_TURN_V32_ARTIFACT.sizeBytes +
+            AV_VIDEO_PACK_TOTAL_BYTES
 
     /**
      * Official v4.0.0 `.q4aud` Voice Packs (`Cohere Transcribe 2.0 2B` ASR + `Supertonic-3 Q8` TTS).
-     * Paired with [SMART_TURN_V32_ARTIFACT] (`voice/smart_turn_v32_i8.q4st`) in [VOICE_PACK_ARTIFACTS].
+     * Paired with [SMART_TURN_V32_ARTIFACT] and [AV_VIDEO_PACK_ARTIFACTS] in [VOICE_PACK_ARTIFACTS].
      */
     val OFFICIAL_PACKS: List<AudioModelPack> = listOf(
         COHERE_TRANSCRIBE_2_2B_V4_PACK,
         SUPERTONIC3_Q8_V4_PACK,
     )
 
-    /** Complete 3-file Harmony v4.0.0 Voice Pack downloaded atomically under Option 2 (Voice Pack). */
+    /**
+     * Complete 7-file Option 2 (Voice & Video Audio Pack) downloaded atomically under one button
+     * (keeping `HarmonyPackCatalog.USER_VISIBLE_PACKS.size == 3` strictly unchanged):
+     * - `Cohere Transcribe 2.0` (ASR) + `Supertonic-3 Q8` (TTS) + `Smart Turn v3.2` (EoT)
+     * - `CED-Tiny` + `CAM++` + `YuNet` + `LR-ASD` (`14.394 MiB` Audio-Visual Video Pack)
+     */
     val VOICE_PACK_ARTIFACTS: List<ModelArtifact> = listOf(
         ModelArtifact(
             id = COHERE_TRANSCRIBE_2_2B_V4_PACK.id,
@@ -331,7 +478,7 @@ object AudioModelCatalog {
             remoteRelativePath = SUPERTONIC3_Q8_V4_PACK.remoteRelativePath,
         ),
         SMART_TURN_V32_ARTIFACT,
-    )
+    ) + AV_VIDEO_PACK_ARTIFACTS
 
     /** No separate sub-pack picker in v4.0.0 — Cohere 2B is already the single unified Voice Pack ASR! */
     val PRO_OPTIONAL_PACKS: List<AudioModelPack> = emptyList()
@@ -484,7 +631,10 @@ object AudioModelCatalog {
                 error = "Q4AU model_kind mismatch: expected ${expectedKind.wire}, got ${actualKind?.wire ?: "unknown"}",
             )
         }
-        if (header.sampleRate <= 0 || header.nTensors <= 0) {
+        if ((actualKind.requiresPositiveSampleRate && header.sampleRate <= 0) ||
+            header.sampleRate < 0 ||
+            header.nTensors <= 0
+        ) {
             return AudioPackValidationResult(
                 valid = false,
                 file = file,
@@ -493,13 +643,15 @@ object AudioModelCatalog {
             )
         }
 
-        // Enforce pinned SHA-256 strictly on exact official filenames so BYOM packs (e.g. Cohere 2B)
-        // sharing model_kind=3 are never falsely rejected by Nano's pinned digest.
-        val exactOfficialPack = ALL_KNOWN_PACKS.firstOrNull {
+        // Enforce pinned SHA-256 strictly on exact official filenames (both ASR/TTS packs and v4.1
+        // AV Video Pack artifacts) so BYOM packs sharing a model_kind are never falsely rejected.
+        val exactOfficialPackSha = ALL_KNOWN_PACKS.firstOrNull {
             it.kind == actualKind && it.filename.equals(file.name, ignoreCase = true)
-        }
+        }?.expectedSha256 ?: AV_VIDEO_PACK_ARTIFACTS.firstOrNull {
+            it.filename.equals(file.name, ignoreCase = true)
+        }?.sha256
         val pinnedSha = expectedSha256Override.trim()
-            .ifBlank { exactOfficialPack?.expectedSha256?.trim().orEmpty() }
+            .ifBlank { exactOfficialPackSha?.trim().orEmpty() }
             .lowercase(Locale.ROOT)
         if (pinnedSha.isNotEmpty()) {
             val observed = computeFileSha256Cached(file)
@@ -601,6 +753,7 @@ object AudioModelCatalog {
         }
 
         val smartTurnFile = findValidSmartTurnModel(audioDir)
+        val avVideoPack = inspectInstalledAvVideoPack(audioDir)
 
         return InstalledAudioPacksStatus(
             asrPackFile = chosenAsr,
@@ -612,6 +765,57 @@ object AudioModelCatalog {
             ttsSampleRateHz = chosenTtsSampleRate,
             smartTurnModelFile = smartTurnFile,
             smartTurnValid = smartTurnFile != null,
+            avVideoPack = avVideoPack,
+        )
+    }
+
+    /**
+     * Validates one of the 4 v4.1 Audio-Visual Video Pack `.q4aud` files (`model_kind = 6..9`),
+     * enforcing exact `Q4AU v1` header kind and pinned SHA-256 on official filenames.
+     */
+    fun validateAvVideoPackFile(
+        file: File,
+        expectedKind: AudioModelKind,
+        expectedSha256Override: String = "",
+    ): AudioPackValidationResult {
+        if (!expectedKind.isAvVideo) {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                error = "Expected an AV video model kind, got ${expectedKind.wire}",
+            )
+        }
+        return validatePackFile(
+            file = file,
+            expectedKind = expectedKind,
+            expectedSha256Override = expectedSha256Override,
+        )
+    }
+
+    /**
+     * Inspects [audioDir] for the 4 verified v4.1 Audio-Visual Video Pack `.q4aud` artifacts
+     * (`ced_tiny_q8.q4aud`, `campp_voxceleb_q8.q4aud`, `yunet_q8.q4aud`, `lrasd_q8.q4aud`).
+     */
+    fun inspectInstalledAvVideoPack(audioDir: File): InstalledAvVideoPackStatus {
+        if (!audioDir.isDirectory) return InstalledAvVideoPackStatus()
+        fun verifyOfficial(filename: String, kind: AudioModelKind): File? {
+            val f = File(audioDir, filename)
+            if (!f.isFile) return null
+            return f.takeIf { validateAvVideoPackFile(it, kind).valid }
+        }
+        val ced = verifyOfficial(V41_AV_CED_TINY_FILENAME, AudioModelKind.AV_CED_TINY)
+        val campp = verifyOfficial(V41_AV_CAMPP_FILENAME, AudioModelKind.AV_CAMPP)
+        val yunet = verifyOfficial(V41_AV_YUNET_FILENAME, AudioModelKind.AV_YUNET)
+        val lrasd = verifyOfficial(V41_AV_LRASD_FILENAME, AudioModelKind.AV_LRASD)
+        return InstalledAvVideoPackStatus(
+            cedFile = ced,
+            camppFile = campp,
+            yunetFile = yunet,
+            lrasdFile = lrasd,
+            cedValid = ced != null,
+            camppValid = campp != null,
+            yunetValid = yunet != null,
+            lrasdValid = lrasd != null,
         )
     }
 

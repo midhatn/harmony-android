@@ -63,7 +63,7 @@ class V400CatalogAndComplianceUnitTest {
             HarmonyPackCatalog.resolvePackArtifacts(pack.id)
         }
         val combined = (ModelCatalog.defaultArtifacts + allPackArtifacts).distinctBy { it.filename }
-        assertEquals("Expected exact 16 primary MidhatN/Harmony-v4 artifacts (9 Core + 3 Voice + 4 Image, plus 3 .q4img.json companions = 19 files)", 16, combined.size)
+        assertEquals("Expected exact 20 primary MidhatN/Harmony-v4 artifacts (9 Core + 7 Voice/AV Video + 4 Image, plus 3 .q4img.json companions = 23 files)", 20, combined.size)
         assertTrue("HarmonyPackCatalog.CORE_PACK must be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
 
         val trunk = combined.firstOrNull { it.filename == "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm" }
