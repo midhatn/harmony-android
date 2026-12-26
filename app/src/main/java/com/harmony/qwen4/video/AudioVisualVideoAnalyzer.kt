@@ -645,18 +645,18 @@ object AudioVisualVideoAnalyzer {
         config: AvVideoAnalysisConfig = AvVideoAnalysisConfig(),
         backend: HarmonyAvVideoBackend = NativeHarmonyAvVideoBackend,
         speechTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
+        fallbackToStreamingSpeechOnWavFailure: Boolean = true,
     ): AvVideoAnalysisResult? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
-        val packStatus = AudioModelCatalog.inspectInstalledAvVideoPack(audioModelsDir)
-        if (!backend.isAvailable || !packStatus.isDiarizationReady) {
-            val transcriber = speechTranscriber ?: return@withContext null
+        suspend fun runStreamingSpeechFallback(): AvVideoAnalysisResult? {
+            val transcriber = speechTranscriber ?: return null
             val fallback = VideoAudioTrackTranscriber.transcribeVideoUri(
                 context = context,
                 uri = uri,
                 maxDurationSec = config.maxDurationSec,
                 transcriber = transcriber,
-            ) ?: return@withContext null
-            return@withContext AvVideoAnalysisResult(
+            ) ?: return null
+            return AvVideoAnalysisResult(
                 mode = AvVideoAnalysisMode.FALLBACK_SPEECH_ONLY,
                 formattedBlock = fallback.formattedBlock,
                 nSpeakers = 0,
@@ -668,12 +668,19 @@ object AudioVisualVideoAnalyzer {
             )
         }
 
-        VideoAudioTrackTranscriber.withExtractedTempWav(
+        val packStatus = AudioModelCatalog.inspectInstalledAvVideoPack(audioModelsDir)
+        if (!backend.isAvailable || !packStatus.isDiarizationReady) {
+            return@withContext runStreamingSpeechFallback()
+        }
+
+        var wavBlockInvoked = false
+        val avResult = VideoAudioTrackTranscriber.withExtractedTempWav(
             context = context,
             uri = uri,
             scratchDir = scratchDir,
             maxDurationSec = config.maxDurationSec,
         ) { extracted ->
+            wavBlockInvoked = true
             val extractor = if (packStatus.isVisualAttributionReady) {
                 createRetrieverBurstExtractor { setDataSource(context, uri) }
             } else {
@@ -691,6 +698,11 @@ object AudioVisualVideoAnalyzer {
                 packStatusOverride = packStatus,
             )
         }
+        if (avResult != null) return@withContext avResult
+        if (!wavBlockInvoked && fallbackToStreamingSpeechOnWavFailure) {
+            return@withContext runStreamingSpeechFallback()
+        }
+        null
     }
 
     /**
@@ -704,18 +716,18 @@ object AudioVisualVideoAnalyzer {
         config: AvVideoAnalysisConfig = AvVideoAnalysisConfig(),
         backend: HarmonyAvVideoBackend = NativeHarmonyAvVideoBackend,
         speechTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
+        fallbackToStreamingSpeechOnWavFailure: Boolean = true,
     ): AvVideoAnalysisResult? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         if (!videoFile.isFile || videoFile.length() <= 0L) return@withContext null
-        val packStatus = AudioModelCatalog.inspectInstalledAvVideoPack(audioModelsDir)
-        if (!backend.isAvailable || !packStatus.isDiarizationReady) {
-            val transcriber = speechTranscriber ?: return@withContext null
+        suspend fun runStreamingSpeechFallback(): AvVideoAnalysisResult? {
+            val transcriber = speechTranscriber ?: return null
             val fallback = VideoAudioTrackTranscriber.transcribeVideoFile(
                 videoFile = videoFile,
                 maxDurationSec = config.maxDurationSec,
                 transcriber = transcriber,
-            ) ?: return@withContext null
-            return@withContext AvVideoAnalysisResult(
+            ) ?: return null
+            return AvVideoAnalysisResult(
                 mode = AvVideoAnalysisMode.FALLBACK_SPEECH_ONLY,
                 formattedBlock = fallback.formattedBlock,
                 nSpeakers = 0,
@@ -727,11 +739,18 @@ object AudioVisualVideoAnalyzer {
             )
         }
 
-        VideoAudioTrackTranscriber.withExtractedTempWav(
+        val packStatus = AudioModelCatalog.inspectInstalledAvVideoPack(audioModelsDir)
+        if (!backend.isAvailable || !packStatus.isDiarizationReady) {
+            return@withContext runStreamingSpeechFallback()
+        }
+
+        var wavBlockInvoked = false
+        val avResult = VideoAudioTrackTranscriber.withExtractedTempWav(
             videoFile = videoFile,
             scratchDir = scratchDir,
             maxDurationSec = config.maxDurationSec,
         ) { extracted ->
+            wavBlockInvoked = true
             val extractor = if (packStatus.isVisualAttributionReady) {
                 createRetrieverBurstExtractor { setDataSource(videoFile.absolutePath) }
             } else {
@@ -749,6 +768,11 @@ object AudioVisualVideoAnalyzer {
                 packStatusOverride = packStatus,
             )
         }
+        if (avResult != null) return@withContext avResult
+        if (!wavBlockInvoked && fallbackToStreamingSpeechOnWavFailure) {
+            return@withContext runStreamingSpeechFallback()
+        }
+        null
     }
 
     private fun createRetrieverBurstExtractor(

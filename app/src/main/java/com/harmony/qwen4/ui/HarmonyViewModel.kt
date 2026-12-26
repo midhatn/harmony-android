@@ -239,6 +239,7 @@ import com.harmony.qwen4.mcp.McpToolApprovalRequest
 import com.harmony.qwen4.mcp.McpToolBridge
 import com.harmony.qwen4.mcp.McpToolCallResult
 import com.harmony.qwen4.mcp.PcControlLiveState
+import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.EngramChoice
@@ -291,10 +292,17 @@ import com.harmony.qwen4.studio.PreviewViewportPreset
 import com.harmony.qwen4.studio.SlideToPptxEngine
 import com.harmony.qwen4.studio.UiAssetCropper
 import com.harmony.qwen4.studio.WebProjectZipExporter
+import com.harmony.qwen4.video.ActiveVideoHandle
+import com.harmony.qwen4.video.AudioVisualVideoAnalyzer
+import com.harmony.qwen4.video.VideoAudioTrackTranscriber
+import com.harmony.qwen4.video.VideoTimelineFormatter
+import com.harmony.qwen4.video.VideoZoomToolset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -1146,6 +1154,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     // — NEVER raw base64 JPEG data URIs — and cleared on every Send / delete / reset.
     private val pendingAttachmentSourceUris = ConcurrentHashMap<String, String>()
     private val pendingDocSourceUris = ConcurrentHashMap<String, String>()
+    // Session-scoped active video handles keyed by persisted user message ID (never populated for Incognito).
+    private val sessionVideoHandlesByMessageId = ConcurrentHashMap<String, List<ActiveVideoHandle>>()
     private val preparingSendTurn = AtomicBoolean(false)
 
     private fun clearPendingAttachmentSourceTracking(
@@ -4379,6 +4389,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
+        sessionVideoHandlesByMessageId.clear()
         memoryReflectionJob?.cancel()
         draftDebounceJob?.cancel()
         selectConversationJob?.cancel()
@@ -5081,40 +5092,82 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val launchEpoch = chatSessionEpoch.get()
         val launchIncognito = _ui.value.isIncognito
         val preset = _ui.value.visionPreset
+        val isArUi = resolveIsArabic(_ui.value.appLanguage)
+        val lastTurnAr = isLastTurnArabic()
         viewModelScope.launch {
-            val extractingMsg = if (resolveIsArabic(_ui.value.appLanguage)) {
+            val extractingMsg = if (isArUi) {
                 "جارٍ استخراج إطارات الفيديو…"
             } else {
                 "Extracting video frames…"
             }
             _ui.update { it.copy(engineStatusBanner = extractingMsg) }
-            val res = MediaEncoder.encodeVideoFrames(appContext, uri, preset = preset, maxDim = preset.maxDim)
-            if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
-                _ui.update { cur ->
-                    if (cur.engineStatusBanner == extractingMsg) cur.copy(engineStatusBanner = "") else cur
+            var bannerHandled = false
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    val audioDir = AudioModelCatalog.audioModelsDir(appContext)
+                    val asrReady = offlineAudioOrchestrator.isNativeEngineAvailable &&
+                        runCatching { offlineAudioOrchestrator.inspectPacks().asrValid }.getOrDefault(false)
+                    val audioTranscriber: (suspend (FloatArray, Int) -> String?)? = if (asrReady) {
+                        VideoAudioTrackTranscriber.createOrchestratorTranscriber(
+                            orchestrator = offlineAudioOrchestrator,
+                            isArabicUi = isArUi,
+                            lastTurnWasArabic = lastTurnAr,
+                            releaseWeightsAfterChunk = false,
+                        )
+                    } else {
+                        null
+                    }
+                    try {
+                        MediaEncoder.encodeVideoFrames(
+                            context = appContext,
+                            uri = uri,
+                            preset = preset,
+                            maxDim = preset.maxDim,
+                            audioTranscriber = audioTranscriber,
+                            enableAudioVisualAnalysis = true,
+                            audioModelsDir = audioDir,
+                            audioVisualAnalyzer = AudioVisualVideoAnalyzer,
+                        )
+                    } finally {
+                        if (asrReady && (!_ui.value.isLiveVoiceActive || offlineAudioOrchestrator.isTurnTakingSingleComponentMode)) {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
+                            }
+                        }
+                    }
                 }
-                return@launch
-            }
-            res.onSuccess { att ->
-                cacheAttachmentAsync(att, isIncognitoOverride = launchIncognito)
-                _ui.update {
-                    if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) return@update it
-                    it.copy(
-                        pendingAttachments = it.pendingAttachments + att,
-                        engineStatusBanner = "",
-                        visionFreedNotice = false,
-                    )
+                if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                    return@launch
                 }
-                autoStartColdEngineIfReady()
-            }.onFailure { err ->
-                _ui.update {
-                    it.copy(
-                        engineStatusBanner = formatFriendlyMediaError(
-                            kind = "video",
-                            rawMessage = err.message,
-                            isArabic = resolveIsArabic(it.appLanguage),
-                        ),
-                    )
+                res.onSuccess { att ->
+                    cacheAttachmentAsync(att, isIncognitoOverride = launchIncognito)
+                    bannerHandled = true
+                    _ui.update {
+                        if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) return@update it
+                        it.copy(
+                            pendingAttachments = it.pendingAttachments + att,
+                            engineStatusBanner = resolveBannerAfterAttachmentSuccess(it.engineStatusBanner),
+                            visionFreedNotice = false,
+                        )
+                    }
+                    autoStartColdEngineIfReady()
+                }.onFailure { err ->
+                    bannerHandled = true
+                    _ui.update {
+                        it.copy(
+                            engineStatusBanner = formatFriendlyMediaError(
+                                kind = "video",
+                                rawMessage = err.message,
+                                isArabic = resolveIsArabic(it.appLanguage),
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                if (!bannerHandled) {
+                    _ui.update { cur ->
+                        if (cur.engineStatusBanner == extractingMsg) cur.copy(engineStatusBanner = "") else cur
+                    }
                 }
             }
         }
@@ -5813,6 +5866,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (existingConv != null) {
                 lastDeletedSnapshot = Triple(existingConv, existingMsgs, existingChunks)
             }
+            existingMsgs.forEach { sessionVideoHandlesByMessageId.remove(it.id) }
             runCatching { historyStore.deleteConversation(convId) }
             runCatching { localLscSearch.deleteByConversationId(convId) }
             runCatching { Q4pcCacheManager.deleteConversationSnapshots(repo.stateCacheDir, convId) }
@@ -6709,6 +6763,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             attachmentLabels = combinedAttachmentLabels,
             recalledContext = combinedRecalledContext,
         )
+        if (!incognito) {
+            val videoHandles = collectActiveVideoHandles(listOf(userMsg))
+            if (videoHandles.isNotEmpty()) {
+                if (sessionVideoHandlesByMessageId.size >= MAX_SESSION_VIDEO_HANDLE_ENTRIES) {
+                    sessionVideoHandlesByMessageId.clear()
+                }
+                sessionVideoHandlesByMessageId[userMsg.id] = videoHandles
+            }
+        }
 
         // Google Play AI-Generated Content policy: deterministic on-device pre-inference guard for severe harms
         val safety = ContentSafetyFilter.evaluate(prompt)
@@ -6803,7 +6866,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val imgIntent = if (!voiceMode) {
             ImageOrchestrator.detectUserImageIntent(
                 prompt = prompt,
-                hasAttachedPhoto = atts.isNotEmpty() || !pinnedEditImageRef.isNullOrBlank(),
+                hasAttachedPhoto = atts.any { it.kind == MediaAttachment.Kind.IMAGE } || !pinnedEditImageRef.isNullOrBlank(),
                 latestGeneratedImageRef = latestGenRef,
             )
         } else {
@@ -7833,6 +7896,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     null
                 }
 
+                // Built-in 100% offline Agentic Video Temporal Zoom (`video_inspect_clip`)
+                // Scoped strictly to conversations with an active attached video so non-video chats
+                // pay 0 extra prompt tokens and keep Harmony's `.q4pc` Sticky L0 prefix cache intact!
+                val activeConversationVideos = collectActiveVideoHandles(
+                    messages = effectivePromptHistory,
+                    sessionFallbackByMessageId = if (isIncognitoTurn) emptyMap() else sessionVideoHandlesByMessageId,
+                )
+                val turnVideoZoomToolset = VideoZoomToolset(
+                    activeVideosProvider = { activeConversationVideos },
+                    frameExtractor = VideoZoomToolset.createAndroidExtractor(appContext),
+                    maxDim = maxOf(state.visionPreset.maxDim, VideoZoomToolset.DEFAULT_ZOOM_MAX_DIM),
+                    maxCallsPerTurn = VideoZoomToolset.MAX_CALLS_PER_TURN,
+                )
+                val exposeVideoZoomTool = shouldExposeVideoZoomToolForTurn(
+                    endpointMode = endpoint.mode,
+                    activeVideos = activeConversationVideos,
+                )
+                val videoZoomSystemPrompt = if (exposeVideoZoomTool) {
+                    turnVideoZoomToolset.buildQwenToolSystemPrompt()
+                } else {
+                    ""
+                }
+                val videoZoomOpenAiTools = if (exposeVideoZoomTool) {
+                    turnVideoZoomToolset.buildOpenAiToolsJson()
+                } else {
+                    null
+                }
+
                 // Temporary / Incognito Chat NEVER exposes external remote MCP tools!
                 val mcpSystemPrompt = if (!isIncognitoTurn && endpoint.mode != EndpointMode.DEMO_REPLAY) {
                     mcpToolBridge.buildQwenToolSystemPrompt()
@@ -7844,10 +7935,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     null
                 }
-                val combinedToolPrompt = listOf(officeSystemPrompt, prosodySystemPrompt, mcpSystemPrompt)
+                val combinedToolPrompt = listOf(
+                    officeSystemPrompt,
+                    prosodySystemPrompt,
+                    videoZoomSystemPrompt,
+                    mcpSystemPrompt,
+                )
                     .filter { it.isNotBlank() }
                     .joinToString("\n\n")
-                val combinedOpenAiTools = mergeOpenAiToolsJson(officeOpenAiTools, prosodyOpenAiTools, mcpOpenAiTools)
+                var combinedOpenAiTools = mergeOpenAiToolsJson(
+                    officeOpenAiTools,
+                    prosodyOpenAiTools,
+                    videoZoomOpenAiTools,
+                    mcpOpenAiTools,
+                )
                 val toolHallucinatedResultStops = if (combinedToolPrompt.isNotBlank()) {
                     listOf("<function_results>", "<tool_response>")
                 } else {
@@ -8148,6 +8249,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     var roundContent = coalescer.currentContentString()
                     var roundStreamTools = toolCallsAcc.toList()
                     var round = 0
+                    var videoZoomDispatchesThisTurn = 0
                     var executedAnyToolRound = false
                     while (round < McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN && activeTurnId.get() == turnId) {
                         val parsedCalls = McpToolBridge.parseToolCalls(roundContent, roundStreamTools)
@@ -8168,12 +8270,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
                         val responseBlocks = mutableListOf<String>()
                         val toolAttachments = mutableListOf<MediaAttachment>()
+                        val ocrCandidateAttachments = mutableListOf<MediaAttachment>()
                         for (call in cappedCalls) {
                             if (activeTurnId.get() != turnId) break
                             val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
                                 withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
                             } else if (exposeProsodyTool && ArabicProsodyToolset.isProsodyTool(call.rawName)) {
                                 withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }
+                            } else if (exposeVideoZoomTool && VideoZoomToolset.isVideoZoomTool(call.rawName)) {
+                                videoZoomDispatchesThisTurn++
+                                executeCappedVideoZoomCall(
+                                    toolset = turnVideoZoomToolset,
+                                    call = call,
+                                    dispatchCountIncludingCurrent = videoZoomDispatchesThisTurn,
+                                    maxCallsPerTurn = VideoZoomToolset.MAX_CALLS_PER_TURN,
+                                )
                             } else if (mcpSystemPrompt.isNotBlank()) {
                                 val mcpRes = mcpToolBridge.executeToolCall(call, convId = convId) { req ->
                                     requestMcpToolApproval(req)
@@ -8194,6 +8305,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                             responseBlocks += outcome.toQwenToolResponseBlock()
                             toolAttachments += outcome.mediaAttachments
+                            if (outcome.serverId != VideoZoomToolset.LOCAL_VIDEO_ZOOM_SERVER_ID) {
+                                ocrCandidateAttachments += outcome.mediaAttachments
+                            }
                         }
                         if (touchedOfficePaths.isNotEmpty()) {
                             val snapshotPaths = touchedOfficePaths.toList()
@@ -8205,9 +8319,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
                         // Optional Waraqa Arabic OCR grounding on returned PC screenshots (off Main thread #163 [C5-AND-5])
                         var ocrNote = ""
-                        if (toolAttachments.isNotEmpty() && _ui.value.hybridArabicVisionGrounding && WaraqaOcrService.isAvailable(appContext)) {
+                        if (ocrCandidateAttachments.isNotEmpty() && _ui.value.hybridArabicVisionGrounding && WaraqaOcrService.isAvailable(appContext)) {
                             val ocrPages = mutableListOf<WaraqaPageResult>()
-                            for (att in toolAttachments) {
+                            for (att in ocrCandidateAttachments) {
                                 val uri = att.dataUris.firstOrNull() ?: continue
                                 val bmp = withContext(Dispatchers.Default) { decodeDataUriBitmap(uri) } ?: continue
                                 val res = try {
@@ -8230,6 +8344,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         } else {
                             ""
                         }
+                        val zoomCapReached = exposeVideoZoomTool && (
+                            turnVideoZoomToolset.isZoomBudgetExhausted ||
+                                videoZoomDispatchesThisTurn >= VideoZoomToolset.MAX_CALLS_PER_TURN
+                            )
+                        val zoomCapDirective = if (
+                            zoomCapReached &&
+                            !isFinalToolRound &&
+                            cappedCalls.any { VideoZoomToolset.isVideoZoomTool(it.rawName) }
+                        ) {
+                            "\n\n[Video zoom limit (${VideoZoomToolset.MAX_CALLS_PER_TURN}) reached for this turn. Do NOT call video_inspect_clip again; write your concise final answer using the keyframes and zoomed frames above.]"
+                        } else {
+                            ""
+                        }
                         val finalRoundDirective = if (isFinalToolRound) {
                             "\n\n[Tool step limit (${McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN}) reached. Do NOT call any further tools; write your concise final natural-language answer summarizing the tool findings above.]"
                         } else {
@@ -8242,7 +8369,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         roundWire += WireChatMessage(role = "assistant", content = assistantToolWireContent)
                         roundWire += WireChatMessage(
                             role = "user",
-                            content = responseBlocks.joinToString("\n") + ocrNote + fanoutNote + finalRoundDirective,
+                            content = responseBlocks.joinToString("\n") + ocrNote + fanoutNote + zoomCapDirective + finalRoundDirective,
                             attachments = toolAttachments,
                         )
                         val boundedRoundWire = ConversationCompactor.enforcePromptWindowOnWireMessages(
@@ -8256,6 +8383,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         val nextRoundTools = mutableListOf<ToolCallRecord>()
                         val roundBaseToolIdx = toolCallsAcc.size
                         var roundFailed = false
+                        if (zoomCapReached) {
+                            combinedOpenAiTools = mergeOpenAiToolsJson(officeOpenAiTools, prosodyOpenAiTools, mcpOpenAiTools)
+                        }
+                        val nextRoundStops = if (isFinalToolRound || (zoomCapReached && combinedOpenAiTools == null)) {
+                            emptyList()
+                        } else {
+                            toolHallucinatedResultStops
+                        }
                         val roundVisionLease = if (toolAttachments.isNotEmpty() && endpoint.mode == EndpointMode.LOCAL_NPU) {
                             runCatching { leaseScheduler.prepareForVisionTurn("tool_round_$round") }.getOrNull()
                         } else {
@@ -8273,7 +8408,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                                 draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                                 toolsJson = if (isFinalToolRound) null else combinedOpenAiTools,
-                                stopSequences = if (isFinalToolRound) emptyList() else toolHallucinatedResultStops,
+                                stopSequences = nextRoundStops,
                             ).collect { ev ->
                                 val now2 = SystemClock.elapsedRealtime()
                                 when (ev) {
@@ -8927,7 +9062,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         flagged = flagged,
         redacted = redacted,
         flagCategory = flagCategory,
-        recalledContext = recalledContext,
+        recalledContext = buildPersistedRecalledContextWithVideoGrounding(recalledContext, attachments),
         generatedImageRefs = generatedImageRefs,
         generatedImageAspect = generatedImageAspect,
         harmonizedArabicText = harmonizedArabicText,
@@ -13229,6 +13364,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
+        sessionVideoHandlesByMessageId.clear()
         pendingSendPrepJob?.cancel()
         pendingSendPrepJob = null
         mcpServerReconfigJob?.cancel()
@@ -13627,6 +13763,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 trimmed.startsWith("Media error:", ignoreCase = true) ||
                 trimmed.startsWith("Unsupported binary file", ignoreCase = true) ||
                 trimmed.startsWith("Extracting video frames", ignoreCase = true) ||
+                trimmed.startsWith("جارٍ استخراج إطارات الفيديو", ignoreCase = true) ||
                 trimmed.startsWith("Could not read selected audio file", ignoreCase = true) ||
                 trimmed.startsWith("Could not transcribe", ignoreCase = true)
             return if (isStaleAttachmentBanner) "" else currentBanner
@@ -13904,6 +14041,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             startOrRunning: Boolean,
         ): Boolean = serverLazyInitialized || startOrRunning
 
+        internal const val MAX_SESSION_VIDEO_HANDLE_ENTRIES: Int = 64
+
         internal fun hasConversationOfficeContext(messages: List<ChatMessage>): Boolean =
             messages.any { msg ->
                 msg.officeArtifactPaths.isNotEmpty() ||
@@ -13912,6 +14051,141 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
         internal fun hasConversationPoetryContext(messages: List<ChatMessage>): Boolean =
             messages.any { msg -> ArabicProsodyToolset.shouldExposeToolForTurn(msg.content) }
+
+        /**
+         * Collects path-safe [ActiveVideoHandle]s strictly scoped to the active conversation's
+         * non-redacted messages (combining live in-memory [ChatMessage.attachments] with bounded
+         * session-scoped fallback handles for SQLite-reloaded messages). Rejects malformed/traversal
+         * URIs and assigns deterministic safe IDs (`video_1`, `video_2`, ...).
+         */
+        internal fun collectActiveVideoHandles(
+            messages: List<ChatMessage>,
+            sessionFallbackByMessageId: Map<String, List<ActiveVideoHandle>> = emptyMap(),
+        ): List<ActiveVideoHandle> {
+            val bySourceUri = LinkedHashMap<String, ActiveVideoHandle>()
+            var nextIdx = 1
+
+            fun registerValidHandle(sourceUriRaw: String, label: String, durationMs: Long, localFile: File? = null) {
+                val cleanUri = sourceUriRaw.trim()
+                if (cleanUri.isEmpty() || durationMs <= 0L) return
+                if (cleanUri.contains("..") || cleanUri.contains('\u0000')) return
+                val lowerUri = cleanUri.lowercase()
+                if (!lowerUri.startsWith("content://") && !lowerUri.startsWith("file://")) return
+                if (bySourceUri.containsKey(cleanUri)) return
+                val id = "video_${nextIdx++}"
+                bySourceUri[cleanUri] = ActiveVideoHandle(
+                    videoId = id,
+                    displayLabel = label.ifBlank { "Video" },
+                    durationMs = durationMs,
+                    sourceUri = cleanUri,
+                    localFile = localFile,
+                )
+            }
+
+            for (msg in messages) {
+                if (msg.redacted) continue
+                val inlineVideos = msg.attachments.filter {
+                    it.kind == MediaAttachment.Kind.VIDEO && it.sourceUri.isNotBlank() && it.durationMs > 0L
+                }
+                if (inlineVideos.isNotEmpty()) {
+                    for (att in inlineVideos) {
+                        registerValidHandle(
+                            sourceUriRaw = att.sourceUri,
+                            label = att.label,
+                            durationMs = att.durationMs,
+                        )
+                    }
+                } else {
+                    for (cached in sessionFallbackByMessageId[msg.id].orEmpty()) {
+                        registerValidHandle(
+                            sourceUriRaw = cached.sourceUri,
+                            label = cached.displayLabel,
+                            durationMs = cached.durationMs,
+                            localFile = cached.localFile,
+                        )
+                    }
+                }
+            }
+            return bySourceUri.values.toList()
+        }
+
+        /**
+         * Registers `video_inspect_clip` strictly when the active conversation has at least one
+         * attached video handle (and endpoint is not `DEMO_REPLAY`) so non-video chats pay `0`
+         * extra prompt tokens and keep `.q4pc` Sticky L0 prefix caching intact.
+         */
+        internal fun shouldExposeVideoZoomToolForTurn(
+            endpointMode: EndpointMode,
+            activeVideos: List<ActiveVideoHandle>,
+        ): Boolean = endpointMode != EndpointMode.DEMO_REPLAY && activeVideos.isNotEmpty()
+
+        /**
+         * Executes `video_inspect_clip` strictly on [ioDispatcher] with a hard per-turn dispatch
+         * cap (`[VideoZoomToolset.MAX_CALLS_PER_TURN]`) so neither valid nor malformed repeated
+         * calls can ever infinite-loop.
+         */
+        internal suspend fun executeCappedVideoZoomCall(
+            toolset: VideoZoomToolset,
+            call: com.harmony.qwen4.mcp.ParsedMcpToolCall,
+            dispatchCountIncludingCurrent: Int,
+            maxCallsPerTurn: Int = VideoZoomToolset.MAX_CALLS_PER_TURN,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): com.harmony.qwen4.mcp.McpToolExecutionOutcome {
+            val safeCap = maxCallsPerTurn.coerceAtLeast(1)
+            if (dispatchCountIncludingCurrent > safeCap || toolset.isZoomBudgetExhausted) {
+                val errObj = JSONObject()
+                    .put("ok", false)
+                    .put("tool", VideoZoomToolset.TOOL_VIDEO_INSPECT_CLIP)
+                    .put(
+                        "error",
+                        "Video zoom call cap ($safeCap per turn) reached. Do not call video_inspect_clip again; answer using the keyframes and zoomed clips already inspected.",
+                    )
+                return com.harmony.qwen4.mcp.McpToolExecutionOutcome(
+                    callId = call.id,
+                    serverId = VideoZoomToolset.LOCAL_VIDEO_ZOOM_SERVER_ID,
+                    serverName = VideoZoomToolset.LOCAL_VIDEO_ZOOM_SERVER_NAME,
+                    serverHandle = McpServerStore.LOCAL_PHONE_HANDLE,
+                    toolName = VideoZoomToolset.TOOL_VIDEO_INSPECT_CLIP,
+                    allowed = false,
+                    decisionLabel = "BLOCKED_ZOOM_CALL_LIMIT",
+                    isError = true,
+                    textSummary = errObj.toString(),
+                )
+            }
+            return withContext(ioDispatcher) { toolset.execute(call) }
+        }
+
+        /**
+         * Persists compact `[Video timeline: ...]` + `[Audio-visual timeline]` / `[Audio transcript]`
+         * metadata cleanly into `StoredMessage.recalledContext` on SQLite write so follow-up turns
+         * after conversation reload retain grounded audio-visual context without duplicating onto
+         * live Turn-1 wire prompts (which serialize `MediaAttachment` directly before user text).
+         */
+        internal fun buildPersistedRecalledContextWithVideoGrounding(
+            recalledContext: String,
+            attachments: List<MediaAttachment>,
+        ): String {
+            val videoBlocks = attachments
+                .asSequence()
+                .filter { it.kind == MediaAttachment.Kind.VIDEO }
+                .map { att ->
+                    VideoTimelineFormatter.formatVideoGroundingBlock(
+                        frameTimestampsMs = att.frameTimestampsMs,
+                        frameCount = att.dataUris.size,
+                        durationMs = att.durationMs,
+                        audioTranscript = att.audioTranscript,
+                    )
+                }
+                .filter { it.isNotBlank() }
+                .toList()
+            if (videoBlocks.isEmpty()) return recalledContext
+            val existing = recalledContext.trim()
+            val toAppend = videoBlocks.filter { block -> !existing.contains(block) }
+            if (toAppend.isEmpty()) return recalledContext
+            return listOf(existing, toAppend.joinToString("\n\n"))
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+        }
 
         internal fun mergeOpenAiToolsJson(vararg arrays: JSONArray?): JSONArray? {
             val merged = JSONArray()

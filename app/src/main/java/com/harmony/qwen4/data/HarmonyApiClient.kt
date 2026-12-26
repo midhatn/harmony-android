@@ -113,6 +113,7 @@ data class MediaAttachment(
     val frameTimestampsMs: List<Long> = emptyList(),
     val durationMs: Long = 0L,
     val audioTranscript: String? = null,
+    val sourceUri: String = "",
 ) {
     enum class Kind { IMAGE, VIDEO }
 }
