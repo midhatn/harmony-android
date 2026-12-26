@@ -3,9 +3,7 @@ package com.harmony.qwen4.ui
 
 import android.app.Application
 import android.app.LocaleManager
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -30,7 +28,6 @@ import android.provider.CalendarContract
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -274,7 +271,9 @@ import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
 import com.harmony.qwen4.ocr.WaraqaPageResult
 import com.harmony.qwen4.ocr.WaraqaVisionGrounder
 import com.harmony.qwen4.reflex.ReflexNativeEngine
+import com.harmony.qwen4.service.HarmonyApprovalNotificationBus
 import com.harmony.qwen4.service.HarmonyImageService
+import com.harmony.qwen4.service.HarmonyNotificationCenter
 import com.harmony.qwen4.service.HarmonyStreamKeepAliveService
 import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.AssetObjectFit
@@ -2063,11 +2062,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setUiForeground(foreground: Boolean) {
         uiForeground.value = foreground
         if (foreground) {
+            HarmonyNotificationCenter.clearPendingUnlockReveals()
+            HarmonyNotificationCenter.cancelAllApprovalNotifications(appContext)
             memoryPressureController.onForegroundResumed()
             parallelOrchestrator.onScreenLockChanged(false)
             _ui.update { it.copy(ignoringBatteryOpt = readBatteryOptIgnored()) }
             startTelemetryPolling()
         } else {
+            val pendingReq = _ui.value.pendingMcpApproval
+            if (pendingReq != null) {
+                HarmonyApprovalNotificationBus.peekTicket(pendingReq.requestId)?.let { ticket ->
+                    HarmonyNotificationCenter.postToolApprovalRequired(
+                        context = appContext,
+                        ticket = ticket,
+                    )
+                }
+            }
             val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val screenOff = pm != null && !pm.isInteractive
             if (screenOff) {
@@ -6191,7 +6201,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     historyStore.upsertMessages(storedBatch)
                 }
                 if (checkpointCoordinator != null) {
-                    checkpointCoordinator.runFinalWrite(writeTurnToDb)
+                    HarmonyStreamKeepAliveService.withTeardownWakeLockGrace(appContext) {
+                        checkpointCoordinator.runFinalWrite(writeTurnToDb)
+                    }
                 } else {
                     writeTurnToDb()
                 }
@@ -6234,7 +6246,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 if (checkpointCoordinator != null) {
-                    checkpointCoordinator.runFinalWrite(writeConvToDb)
+                    HarmonyStreamKeepAliveService.withTeardownWakeLockGrace(appContext) {
+                        checkpointCoordinator.runFinalWrite(writeConvToDb)
+                    }
                 } else {
                     writeConvToDb()
                 }
@@ -8395,7 +8409,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val finalContent = coalescer.currentContentString()
                 if (sameActiveChat && !isIncognitoTurn && !uiForeground.value && finalContent.isNotBlank()) {
-                    postBackgroundReplyReadyNotification(convTitle, finalContent)
+                    postBackgroundReplyReadyNotification(convId, convTitle, finalContent)
                 }
                 if (sameActiveChat && finalContent.isNotBlank() && !isIncognitoTurn && !_ui.value.isIncognito) {
                     turnsSinceLastReflection++
@@ -8548,39 +8562,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun postBackgroundReplyReadyNotification(title: String, replyBody: String) {
-        runCatching {
-            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val ch = NotificationChannel(
-                REPLY_CHANNEL_ID,
-                "Harmony Replies",
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply {
-                description = "Notifies when an on-device reply finishes while Harmony is in the background."
-            }
-            nm.createNotificationChannel(ch)
-            val openIntent = Intent(appContext, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            val pi = PendingIntent.getActivity(
-                appContext,
-                REPLY_NOTIF_ID,
-                openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            val preview = replyBody.replace('\n', ' ').trim().take(160)
-            val notif = NotificationCompat.Builder(appContext, REPLY_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_tile_harmony)
-                .setContentTitle("Harmony reply ready")
-                .setContentText(preview)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
-                .setSubText(title)
-                .setAutoCancel(true)
-                .setContentIntent(pi)
-                .addAction(0, "Open", pi)
-                .build()
-            nm.notify(REPLY_NOTIF_ID, notif)
-        }
+    private fun postBackgroundReplyReadyNotification(convId: String, title: String, replyBody: String) {
+        HarmonyNotificationCenter.postBackgroundReplyReady(
+            context = appContext,
+            convId = convId,
+            convTitle = title,
+            replyBody = replyBody,
+            isArabic = resolveIsArabic(_ui.value.appLanguage),
+        )
     }
 
     private fun computeContextTokens(
@@ -10912,13 +10901,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         expectedRequestId: String? = null,
     ) {
         val (resolvedEntry, nextRequest) = synchronized(mcpApprovalQueueLock) {
-            val head = pendingMcpApprovals.firstOrNull() ?: return
-            if (expectedRequestId != null && head.request.requestId != expectedRequestId) {
-                return
+            val entry = if (expectedRequestId == null) {
+                pendingMcpApprovals.removeFirstOrNull() ?: return
+            } else {
+                val idx = pendingMcpApprovals.indexOfFirst { it.request.requestId == expectedRequestId }
+                if (idx < 0) return
+                pendingMcpApprovals.removeAt(idx)
             }
-            pendingMcpApprovals.removeFirst()
-            head to pendingMcpApprovals.firstOrNull()?.request
+            entry to pendingMcpApprovals.firstOrNull()?.request
         }
+        HarmonyApprovalNotificationBus.cancelTicket(resolvedEntry.request.requestId)
+        HarmonyNotificationCenter.cancelToolApprovalNotification(appContext, resolvedEntry.request.requestId)
         _ui.update { it.copy(pendingMcpApproval = nextRequest) }
         resolvedEntry.deferred.complete(choice)
     }
@@ -11003,6 +10996,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun requestMcpToolApproval(request: McpToolApprovalRequest): McpApprovalChoice {
         val entry = PendingMcpApprovalEntry(request, CompletableDeferred())
+        val isArabic = resolveIsArabic(_ui.value.appLanguage)
+        val ticket = HarmonyApprovalNotificationBus.registerTicket(
+            request = request,
+            isArabic = isArabic,
+        ) { shadeChoice ->
+            resolveMcpApproval(choice = shadeChoice, expectedRequestId = request.requestId)
+        }
         val shouldDisplayNow = synchronized(mcpApprovalQueueLock) {
             pendingMcpApprovals.addLast(entry)
             pendingMcpApprovals.size == 1
@@ -11010,11 +11010,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (shouldDisplayNow) {
             _ui.update { it.copy(pendingMcpApproval = request) }
         }
+        if (!uiForeground.value) {
+            HarmonyNotificationCenter.postToolApprovalRequired(
+                context = appContext,
+                ticket = ticket,
+            )
+        }
         return try {
             entry.deferred.await()
         } catch (_: Throwable) {
             McpApprovalChoice.DENY
         } finally {
+            HarmonyApprovalNotificationBus.cancelTicket(request.requestId)
+            HarmonyNotificationCenter.cancelToolApprovalNotification(appContext, request.requestId)
             val nextRequest = synchronized(mcpApprovalQueueLock) {
                 pendingMcpApprovals.remove(entry)
                 pendingMcpApprovals.firstOrNull()?.request
@@ -12749,6 +12757,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val approvalsToDeny = synchronized(mcpApprovalQueueLock) {
             pendingMcpApprovals.toList().also { pendingMcpApprovals.clear() }
         }
+        HarmonyNotificationCenter.cancelAllApprovalNotifications(appContext)
+        HarmonyApprovalNotificationBus.cancelAll()
+        HarmonyNotificationCenter.clearPendingUnlockReveals()
         approvalsToDeny.forEach { it.deferred.complete(McpApprovalChoice.DENY) }
         val elicitationsToCancel = synchronized(mcpElicitationQueueLock) {
             pendingMcpElicitations.toList().also { pendingMcpElicitations.clear() }

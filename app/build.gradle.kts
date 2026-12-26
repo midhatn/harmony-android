@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import com.android.build.gradle.internal.tasks.ExtractNativeDebugMetadataTask
+import groovy.json.JsonSlurper
+import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.Properties
 
 plugins {
@@ -226,6 +230,158 @@ composeCompiler {
 }
 
 val prebuiltNativeDebugSymbolsDir: File = layout.projectDirectory.dir("src/main/nativeDebugSymbols").asFile
+
+val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
+    group = "verification"
+    description = "Verifies every staged native .so and .q4ocr binary against ENGINE_VERSION.json before packaging."
+
+    val repoRootDir = rootProject.rootDir
+    val rootManifestFile = File(repoRootDir, "ENGINE_VERSION.json")
+    val assetsManifestFile = layout.projectDirectory.file("src/main/assets/ENGINE_VERSION.json").asFile
+    val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs").asFile
+    val assetsDir = layout.projectDirectory.dir("src/main/assets").asFile
+    val requireAllStaged = project.findProperty("harmony.requireAllStagedEngineArtifacts")
+        ?.toString()
+        ?.equals("true", ignoreCase = true) == true
+
+    inputs.file(rootManifestFile).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(fileTree(jniLibsDir) { include("**/*.so", "**/*.q4ocr") })
+        .optional()
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(fileTree(assetsDir) { include("**/*.so", "**/*.q4ocr", "ENGINE_VERSION.json") })
+        .optional()
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+
+    doLast {
+        fun sha256Hex(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(65_536)
+            file.inputStream().use { inp ->
+                while (true) {
+                    val read = inp.read(buf)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                }
+            }
+            return md.digest().joinToString("") { b -> String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF) }
+        }
+
+        val stagedFiles = buildList {
+            for (dir in listOf(jniLibsDir, assetsDir)) {
+                if (!dir.isDirectory) continue
+                dir.walkTopDown()
+                    .filter { f ->
+                        f.isFile && (
+                            f.name.endsWith(".so", ignoreCase = true) ||
+                                f.name.endsWith(".q4ocr", ignoreCase = true)
+                            )
+                    }
+                    .forEach { add(it) }
+            }
+        }.sortedBy { it.relativeTo(repoRootDir).invariantSeparatorsPath }
+
+        if (stagedFiles.isEmpty() && !requireAllStaged) {
+            logger.lifecycle(
+                "[verifyStagedEngineSha256] No staged native .so / .q4ocr binaries present; skipping SHA-256 gate (source-only / CI build).",
+            )
+            return@doLast
+        }
+
+        if (!rootManifestFile.isFile) {
+            throw GradleException("Missing ENGINE_VERSION.json at ${rootManifestFile.path}")
+        }
+        val parsed = JsonSlurper().parse(rootManifestFile) as? Map<*, *>
+            ?: throw GradleException("Malformed ENGINE_VERSION.json: expected root JSON object")
+        val releaseTag = parsed["engine_release_tag"]?.toString()?.trim().orEmpty()
+        val artifacts = parsed["artifacts"] as? Map<*, *>
+            ?: throw GradleException("Malformed ENGINE_VERSION.json: missing 'artifacts' object")
+
+        val hex64Regex = Regex("^[0-9a-f]{64}$")
+        data class ExpectedStagedBinary(
+            val key: String,
+            val sha256: String,
+            val sizeBytes: Long,
+            val required: Boolean,
+        )
+
+        val expectedByRelPath = LinkedHashMap<String, ExpectedStagedBinary>()
+        val failures = mutableListOf<String>()
+
+        for ((rawKey, rawVal) in artifacts) {
+            val key = rawKey?.toString()?.trim().orEmpty()
+            val art = rawVal as? Map<*, *> ?: continue
+            val stageRel = art["stage_relpath"]?.toString()?.trim()?.replace('\\', '/').orEmpty()
+            if (!stageRel.endsWith(".so", ignoreCase = true) && !stageRel.endsWith(".q4ocr", ignoreCase = true)) {
+                continue
+            }
+            val sha = art["sha256"]?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (!hex64Regex.matches(sha)) {
+                failures += "Malformed sha256 in ENGINE_VERSION.json for artifact '$key' ($stageRel)"
+                continue
+            }
+            val sizeBytes = (art["size_bytes"] as? Number)?.toLong() ?: -1L
+            val required = art["required"] as? Boolean ?: false
+            expectedByRelPath[stageRel] = ExpectedStagedBinary(
+                key = key,
+                sha256 = sha,
+                sizeBytes = sizeBytes,
+                required = required,
+            )
+        }
+
+        if (assetsManifestFile.isFile) {
+            val rootSha = sha256Hex(rootManifestFile)
+            val assetsSha = sha256Hex(assetsManifestFile)
+            if (rootSha != assetsSha) {
+                failures += "Stale app/src/main/assets/ENGINE_VERSION.json (sha256=$assetsSha != root sha256=$rootSha)"
+            }
+        }
+
+        val presentRelPaths = HashSet<String>()
+        for (stagedFile in stagedFiles) {
+            val relPath = stagedFile.relativeTo(repoRootDir).invariantSeparatorsPath
+            presentRelPaths += relPath
+            val expected = expectedByRelPath[relPath]
+            if (expected == null) {
+                failures += "Unexpected staged native binary not pinned in ENGINE_VERSION.json: $relPath"
+                continue
+            }
+            val actualSize = stagedFile.length()
+            val actualSha = sha256Hex(stagedFile)
+            if (expected.sizeBytes > 0L && actualSize != expected.sizeBytes) {
+                failures += "Size mismatch for $relPath (${expected.key}): expected ${expected.sizeBytes} B, actual $actualSize B (sha256=$actualSha)"
+            } else if (actualSha != expected.sha256) {
+                failures += "SHA-256 mismatch for $relPath (${expected.key}): expected ${expected.sha256}, actual $actualSha"
+            }
+        }
+
+        if (requireAllStaged) {
+            for ((relPath, expected) in expectedByRelPath) {
+                if (expected.required && relPath !in presentRelPaths) {
+                    failures += "Missing required staged native binary (${expected.key}): $relPath"
+                }
+            }
+        }
+
+        if (failures.isNotEmpty()) {
+            throw GradleException(
+                "Staged native engine SHA-256 verification FAILED (${failures.size} error(s)) against ENGINE_VERSION.json ($releaseTag):\n - " +
+                    failures.joinToString("\n - "),
+            )
+        }
+
+        logger.lifecycle(
+            "[verifyStagedEngineSha256] Verified ${stagedFiles.size} staged native binary file(s) against ENGINE_VERSION.json (tag=$releaseTag).",
+        )
+    }
+}
+
+tasks.matching { task ->
+    task.name.startsWith("merge") &&
+        (task.name.endsWith("JniLibFolders") || task.name.endsWith("Assets"))
+}.configureEach {
+    dependsOn(verifyStagedEngineSha256)
+}
 
 tasks.withType<ExtractNativeDebugMetadataTask>().configureEach {
     inputs.files(fileTree(prebuiltNativeDebugSymbolsDir))

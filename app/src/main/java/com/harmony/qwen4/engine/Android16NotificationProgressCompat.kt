@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import com.harmony.qwen4.service.HarmonyNotificationPrivacy
 import kotlin.math.roundToInt
 
 /**
@@ -161,12 +162,24 @@ object Android16NotificationProgressCompat {
         sdkInt: Int = Build.VERSION.SDK_INT,
     ): Notification {
         if (sdkInt >= ANDROID_16_SDK_INT && progress != null && progress.isActive) {
+            val publicFrameworkNotif = HarmonyNotificationPrivacy.buildRedactedFrameworkPublicVersion(
+                context = context,
+                channelId = channelId,
+                smallIconRes = smallIconRes,
+                title = HarmonyNotificationPrivacy.PUBLIC_APP_TITLE_EN,
+                text = HarmonyNotificationPrivacy.PUBLIC_ENGINE_TEXT_EN,
+                ongoing = true,
+                category = Notification.CATEGORY_SERVICE,
+            )
             val frameworkBuilder = Notification.Builder(context, channelId)
                 .setSmallIcon(smallIconRes)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicFrameworkNotif)
                 .setContentIntent(openIntent)
                 .addAction(Notification.Action.Builder(null, stopActionLabel, stopIntent).build())
                 .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -175,12 +188,24 @@ object Android16NotificationProgressCompat {
             }
         }
 
+        val publicCompatNotif = HarmonyNotificationPrivacy.buildRedactedCompatPublicVersion(
+            context = context,
+            channelId = channelId,
+            smallIconRes = smallIconRes,
+            title = HarmonyNotificationPrivacy.PUBLIC_APP_TITLE_EN,
+            text = HarmonyNotificationPrivacy.PUBLIC_ENGINE_TEXT_EN,
+            ongoing = true,
+            category = NotificationCompat.CATEGORY_SERVICE,
+        )
         val compat = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(smallIconRes)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicCompatNotif)
             .setContentIntent(openIntent)
             .addAction(0, stopActionLabel, stopIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

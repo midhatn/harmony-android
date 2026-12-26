@@ -4648,9 +4648,14 @@ internal fun sanitizeDevSnippetForDisplay(
     return rawSnippet.replace(liveApiKey, LocalApiSnippetBuilder.SAFE_API_KEY_PLACEHOLDER)
 }
 
-internal fun formatEngineFamilyDiagnostic(raw: String): String =
+internal fun formatEngineFamilyDiagnostic(
+    raw: String,
+    versionName: String = BuildConfig.VERSION_NAME,
+): String =
     if (raw.contains("arm30a-ready", ignoreCase = true)) {
-        "v4.0.0 (V8 · V6-B/V5-A compatible)"
+        val cleanVersion = versionName.trim().removePrefix("v").removePrefix("V")
+            .ifBlank { BuildConfig.VERSION_NAME }
+        "v$cleanVersion (V8 · V6-B/V5-A compatible)"
     } else {
         raw
     }
