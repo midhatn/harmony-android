@@ -85,7 +85,7 @@ class V41McpRoamingSseSupervisorUnitTest {
     private class LoopbackHttpServer(
         private val rawHandler: (Req, OutputStream) -> Unit,
     ) : Closeable {
-        private val ss = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        private val ss = bindNonEphemeralLoopbackSocket(backlog = 32)
         private val pool = Executors.newCachedThreadPool()
         private val running = AtomicBoolean(true)
 
@@ -186,8 +186,30 @@ class V41McpRoamingSseSupervisorUnitTest {
     }
 
     private fun allocateClosedLoopbackUrl(): String {
-        val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val port = bindNonEphemeralLoopbackSocket(backlog = 1).use { it.localPort }
         return "http://127.0.0.1:$port/mcp"
+    }
+
+    companion object {
+        private val nextTestPortCursor = AtomicInteger(21_000 + (System.nanoTime().toInt() and 0x0FFF))
+
+        /**
+         * Binds a loopback [ServerSocket] strictly inside `20000..29999` (below Linux's
+         * `32768..60999` and Windows' `49152..65535` client ephemeral port ranges) so closing
+         * a server socket and immediately dialing it can NEVER trigger Linux TCP self-connect!
+         */
+        private fun bindNonEphemeralLoopbackSocket(backlog: Int): ServerSocket {
+            val loopback = InetAddress.getByName("127.0.0.1")
+            repeat(512) {
+                val candidate = 20_000 + Math.floorMod(nextTestPortCursor.getAndIncrement(), 10_000)
+                try {
+                    return ServerSocket(candidate, backlog, loopback)
+                } catch (_: IOException) {
+                    // Port in use; advance cursor
+                }
+            }
+            return ServerSocket(0, backlog, loopback)
+        }
     }
 
     private fun resolveAppFile(rel: String): File {
