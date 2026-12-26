@@ -860,7 +860,16 @@ object ImageOrchestrator {
                     activePlan != null &&
                     activePlan.hasRequestedArabicText
                 ) {
-                    val baseScene = bb.scenePrompt.ifBlank { bb.userPrompt }
+                    val rawScene = bb.scenePrompt.trim()
+                    val isStructuredJsonScene = bb.extras["mingPromptEnhancedUsed"] == true ||
+                        rawScene.startsWith("{") ||
+                        rawScene.startsWith("[") ||
+                        rawScene.contains("\"layers\"")
+                    val baseScene = if (isStructuredJsonScene || rawScene.isBlank()) {
+                        bb.userPrompt
+                    } else {
+                        rawScene
+                    }
                     val f2Prompt = ArabicPromptTypographyParser.buildNativeF2EditPrompt(activePlan, baseScene)
                     bb.scenePrompt = f2Prompt
                     bb.extras["arabicF2NativeEditUsed"] = true

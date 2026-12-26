@@ -536,15 +536,20 @@ class V41BilingualTypographyGuardUnitTest {
         assertTrue("Must require unobstructed crystal-clear letters & dots: $qalamF2Prompt", qalamLower.contains("unobstructed"))
         assertFalse("Must never emit diffusion text-rewriting trigger 'calligraphy'", qalamLower.contains("calligraphy"))
 
-        // 2. Unquoted Arabic handwriting prompt ("يد تكتب بسم الله على ورق")
-        val arWritePlan = ArabicPromptTypographyParser.parseAndRewrite("يد تكتب بسم الله على ورق")
+        // 2. Explicit literal-marker Arabic handwriting prompts ("يد تكتب: بسم الله على ورق", "يد تكتب عبارة بسم الله على ورق")
+        val arWritePlan = ArabicPromptTypographyParser.parseAndRewrite("يد تكتب: بسم الله على ورق")
         assertTrue(arWritePlan.hasRequestedArabicText)
         assertEquals("بسم الله", arWritePlan.requestedArabicText)
         assertEquals(ArabicTypographyPreset.CLASSIC_NASKH, arWritePlan.inferredPreset)
         assertEquals(PaperWritingSurface.HAND_QALAM_PAPER, ArabicPromptTypographyParser.detectPaperWritingSurface(arWritePlan.originalPrompt))
 
-        // 3. Unquoted Arabic calligraphy phrase ("خط عربي بسم الله الرحمن الرحيم")
-        val arCalligPlan = ArabicPromptTypographyParser.parseAndRewrite("خط عربي بسم الله الرحمن الرحيم على ورق عتيق")
+        val arWritePhrasePlan = ArabicPromptTypographyParser.parseAndRewrite("يد تكتب عبارة العلم نور على ورق")
+        assertTrue(arWritePhrasePlan.hasRequestedArabicText)
+        assertEquals("العلم نور", arWritePhrasePlan.requestedArabicText)
+        assertEquals(PaperWritingSurface.HAND_QALAM_PAPER, ArabicPromptTypographyParser.detectPaperWritingSurface(arWritePhrasePlan.originalPrompt))
+
+        // 3. Explicit literal-marker Arabic calligraphy phrase ("خط عربي: بسم الله الرحمن الرحيم على ورق عتيق")
+        val arCalligPlan = ArabicPromptTypographyParser.parseAndRewrite("خط عربي: بسم الله الرحمن الرحيم على ورق عتيق")
         assertTrue(arCalligPlan.hasRequestedArabicText)
         assertEquals("بسم الله الرحمن الرحيم", arCalligPlan.requestedArabicText)
         assertEquals(ArabicTypographyPreset.CLASSIC_NASKH, arCalligPlan.inferredPreset)
@@ -780,5 +785,132 @@ class V41BilingualTypographyGuardUnitTest {
             sampledSurfaceArgb = 0xFF6B4226.toInt(),
         )
         assertEquals(0xEB6B4226.toInt(), sampledBrown.plateColorArgb)
+    }
+
+    @Test
+    fun round2AuditRegressionFixesDescriptiveScenesPresetPrecedenceWcagMidLumaAndFigmaJsonGuard() = runBlocking<Unit> {
+        // 1. Everyday descriptive Arabic scenes with NO literal requested text MUST stay 100% untouched!
+        val descriptiveScenes = listOf(
+            "صورة طالب يكتب واجبه في الدفتر",
+            "صورة فتاة تكتب رسالة على ورق",
+            "شاعر يكتب قصيدة عند الغروب",
+            "صورة مسجد مزين بخط عربي جميل على الجدران",
+        )
+        for (scene in descriptiveScenes) {
+            val plan = ArabicPromptTypographyParser.parseAndRewrite(scene)
+            assertFalse("Descriptive scene '$scene' must NOT hijack into rendered Arabic text (got '${plan.requestedArabicText}')", plan.hasRequestedArabicText)
+            assertEquals(scene, plan.diffusionPrompt)
+        }
+
+        // 2. Explicit non-paper sign presets MUST NOT be hijacked into parchment cards by "بخط عربي", "بورق الشجر", or "handwritten"!
+        val neonWithCalligStyle = "لافتة مقهى نيون مكتوب عليها \"قهوة عربية\" بخط عربي"
+        val neonPlan = ArabicPromptTypographyParser.parseAndRewrite(neonWithCalligStyle)
+        assertEquals(ArabicTypographyPreset.NEON_SIGN, neonPlan.inferredPreset)
+        assertEquals(PaperWritingSurface.NONE, ArabicPromptTypographyParser.detectPaperWritingSurface(neonWithCalligStyle))
+        assertTrue(ArabicPromptTypographyParser.buildNativeF2EditPrompt(neonPlan).lowercase().contains("neon"))
+
+        val highwayWithCalligStyle = "لوحة طريق زرقاء مكتوب عليها \"الرياض\" بخط عربي"
+        val highwayPlan = ArabicPromptTypographyParser.parseAndRewrite(highwayWithCalligStyle)
+        assertEquals(ArabicTypographyPreset.HIGHWAY_SIGN, highwayPlan.inferredPreset)
+        assertEquals(PaperWritingSurface.NONE, ArabicPromptTypographyParser.detectPaperWritingSurface(highwayWithCalligStyle))
+
+        val woodHandwritten = "Wooden cafe sign with handwritten \"قهوة عربية\""
+        val woodPlan = ArabicPromptTypographyParser.parseAndRewrite(woodHandwritten)
+        assertEquals(ArabicTypographyPreset.WOOD_CAFE, woodPlan.inferredPreset)
+        assertEquals(PaperWritingSurface.NONE, ArabicPromptTypographyParser.detectPaperWritingSurface(woodHandwritten))
+        assertFalse(ArabicPromptTypographyParser.buildNativeF2EditPrompt(woodPlan).lowercase().contains("parchment"))
+
+        val woodTreeLeaves = "لافتة خشبية مزينة بورق الشجر مكتوب عليها \"قهوة عربية\""
+        val leavesPlan = ArabicPromptTypographyParser.parseAndRewrite(woodTreeLeaves)
+        assertEquals(ArabicTypographyPreset.WOOD_CAFE, leavesPlan.inferredPreset)
+        assertEquals(PaperWritingSurface.NONE, ArabicPromptTypographyParser.detectPaperWritingSurface(woodTreeLeaves))
+
+        // 3. Mid-luminance sampled road signs (#4CAF50 green, #9E9E9E grey, #B09B7C sandstone, #767676 exact crossover)
+        // MUST maximize WCAG contrastRatio >= 4.5:1 (never picking 2.5:1 white text on L in (0.183, 0.45]!)
+        val midLuminanceSamples = listOf(
+            0xFF4CAF50.toInt(), // Material green (L ~ 0.36) -> dark ink ~7.1:1
+            0xFF9E9E9E.toInt(), // Mid grey (L ~ 0.34) -> dark ink ~6.7:1
+            0xFFB09B7C.toInt(), // Sandstone (L ~ 0.35) -> dark ink ~6.8:1
+            0xFF767676.toInt(), // Crossover grey (L ~ 0.18) -> white ink ~4.54:1
+            0xFF0A4D8C.toInt(), // Deep highway blue -> white ink ~8.9:1
+        )
+        for (bg in midLuminanceSamples) {
+            val spec = ArabicTextOverlayCompositor.computeLayoutSpec(
+                imageWidth = 512,
+                imageHeight = 512,
+                arabicText = "مخرج ١٢",
+                userPrompt = "Highway sign",
+                sampledSurfaceArgb = bg,
+            )
+            val opaquePlate = (0xFF shl 24) or (spec.plateColorArgb and 0x00FFFFFF)
+            val ratio = ArabicTextOverlayCompositor.contrastRatio(spec.textColorArgb, opaquePlate)
+            assertTrue(
+                "Sampled surface 0x${bg.toUInt().toString(16)} MUST achieve WCAG >= 4.5:1, got $ratio",
+                ratio >= 4.5f,
+            )
+        }
+
+        // 4A. Non-greedy F2_BLANK_SURFACE_BOILERPLATE_RE preserves trailing custom scene clauses (e.g. "on cream paper")!
+        val unquotedQalam = "Close-up of a hand holding a bamboo qalam pen writing السلام عليكم on cream paper"
+        val rewrittenPlan = ArabicPromptTypographyParser.parseAndRewrite(unquotedQalam)
+        assertTrue(rewrittenPlan.diffusionPrompt.contains("on cream paper"))
+        val extractedFromRewritten = ArabicPromptTypographyParser.extractSafeCustomSceneContext(
+            rawScenePrompt = rewrittenPlan.diffusionPrompt,
+            plan = rewrittenPlan,
+        )
+        assertTrue(
+            "Trailing 'on cream paper' after blank-surface clause MUST survive: '$extractedFromRewritten'",
+            extractedFromRewritten.contains("on cream paper", ignoreCase = true),
+        )
+        assertFalse("Blank-surface boilerplate must be stripped", extractedFromRewritten.contains("blank empty", ignoreCase = true))
+
+        // 4B. Raw Figma JSON bb.scenePrompt MUST NEVER leak into buildNativeF2EditPrompt (both direct guard & ImageOrchestrator!)
+        val figmaJson = """{"image_description":"A modern bakery storefront with pastries","layers":[{"type":"background","description":"Warm limestone storefront with striped awning and fresh bread display in the window"},{"type":"text","description":"A clean blank empty panel for Arabic lettering"}]}"""
+        val bakeryUserPrompt = "Modern bakery storefront with striped awning and fresh bread in the window, sign reading \"مخبز الياسمين\" above \"Jasmine Bakery\""
+        val bakeryPlan = ArabicPromptTypographyParser.parseAndRewrite(bakeryUserPrompt)
+        val fromFigmaF2 = ArabicPromptTypographyParser.buildNativeF2EditPrompt(bakeryPlan, figmaJson)
+        assertFalse("Raw JSON braces must NEVER leak into F=2 prompt: $fromFigmaF2", fromFigmaF2.contains("{") || fromFigmaF2.contains("}"))
+        assertFalse("Raw JSON keys must NEVER leak into F=2 prompt: $fromFigmaF2", fromFigmaF2.contains("\"layers\"") || fromFigmaF2.contains("\"image_description\""))
+        assertTrue("Clean user prose storefront must survive fallback: $fromFigmaF2", fromFigmaF2.contains("fresh bread in the window", ignoreCase = true))
+
+        // End-to-end ImageOrchestrator check with mingPromptEnhancedUsed=true + canonical Figma JSON in bb.scenePrompt
+        var capturedF2Prompt = ""
+        val exec = object : HardwareLeaseExecutor {
+            override fun readThermalAndBattery() = ThermalAndBatterySnapshot(0, 0.1f, 95, false)
+            override fun readMemAvailableMb(): Long = 8_000L
+            override suspend fun suspendEngine(isIncognito: Boolean) = true
+            override suspend fun awaitEphemeralWorkerDeath(workerProcessSuffix: String) = true
+            override suspend fun resumeEngine(isIncognito: Boolean) = true
+            override suspend fun runLlmStage(stage: AgentStage.LlmStage, messages: List<WireChatMessage>, blackboard: PipelineBlackboard): String =
+                """{"safety_ok":true,"anatomy_ok":true,"arabic_text_ok":true,"prompt_match":0.95}"""
+            override suspend fun runEphemeralImageBatch(
+                jobs: List<ImageRenderJob>,
+                blackboard: PipelineBlackboard,
+                onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
+            ): List<ImageRenderSlotResult> {
+                capturedF2Prompt = jobs.first().prompt
+                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "figma_guard.png"))
+            }
+        }
+        val stages = ImageOrchestrator.buildImageStudioPipeline(
+            defaultSteps = 4,
+            includePromptDrafting = false,
+            enableArabicTypographyHarmonizer = true,
+            renderArabicReferenceCard = { _, _, _, _ -> "/cache/exports/arabic_ref_figma.png" },
+            readF2OcrText = { "مخبز الياسمين\nJasmine Bakery" },
+        )
+        val bb = PipelineBlackboard(
+            runId = 2007L,
+            userPrompt = bakeryUserPrompt,
+            isIncognito = false,
+            isArabicUi = false,
+        ).apply {
+            scenePrompt = figmaJson
+            extras["mingPromptEnhancedUsed"] = true
+        }
+        val res = HardwareLeaseScheduler(exec).run(stages, bb)
+        assertTrue(res.success)
+        assertFalse("ImageOrchestrator must NOT feed Figma JSON into F=2 prompt: $capturedF2Prompt", capturedF2Prompt.contains("{") || capturedF2Prompt.contains("\"layers\""))
+        assertTrue("ImageOrchestrator must preserve user prose bakery scene: $capturedF2Prompt", capturedF2Prompt.contains("fresh bread in the window", ignoreCase = true))
     }
 }

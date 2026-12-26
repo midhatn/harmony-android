@@ -88,10 +88,12 @@ object ArabicPromptTypographyParser {
         """((?:مكتوب\s+(?:عليها|عليه|فيها|فيه)|مكتوباً?\s+(?:عليها|عليه)?|بعنوان|تقول|يكتب\s+(?:فيها|عليها)|بنص|بعبارة|عبارة|بكتابة|نصها|عليها\s+نص))\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
     )
 
-    // Hand-writing, qalam calligraphy, parchment, notebook, whiteboard & chalkboard Arabic text directives
-    // (e.g., "يد تكتب بسم الله على ورق", "خط عربي بسم الله الرحمن الرحيم على ورق قديم")
+    // Hand-writing, qalam calligraphy, parchment, notebook, whiteboard & chalkboard Arabic text directives:
+    // requires an explicit literal phrase marker ("عبارة"/"نص"/"كلمة"/"جملة") or delimiter (":"/"-"/"–")
+    // so ordinary descriptive Arabic scenes (e.g. "صورة طالب يكتب واجبه", "فتاة تكتب رسالة",
+    // "مسجد مزين بخط عربي جميل") are NEVER hijacked into parchment cards.
     private val AR_WRITING_DIRECTIVE_RE = Regex(
-        """((?:(?:يد\s+)?(?:تكتب|يكتب|تخط|يخط)(?:\s+(?:عبارة|نص|كلمة|جملة))?|كتابة(?:\s+(?:خط\s+عربي|عبارة|نص))?|خط\s+عربي|بخط\s+عربي))\s*[:\-]?\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
+        """((?:(?:يد\s+)?(?:تكتب|يكتب|تخط|يخط)|كتابة|(?<![\u0621-\u064A])خط\s+عربي)(?:\s+(?:عبارة|نص|كلمة|جملة)\s*[:\-–]?|\s*[:\-–]))\s*([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9][\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF0-9\u0660-\u0669\u06F0-\u06F9\s\-–،!؟/]{0,96})""",
     )
 
     private val AR_WRITING_TRAILING_SURFACE_SPLIT_RE = Regex(
@@ -131,7 +133,7 @@ object ArabicPromptTypographyParser {
     )
 
     private val F2_BLANK_SURFACE_BOILERPLATE_RE = Regex(
-        """(?is)\.?\s*Leave\s+a\s+[^.\n]*\bblank\s+empty\b.*$|(?i)\b(?:with\s+)?a\s+clean\s+blank\s+empty\s+(?:panel|space)\b""",
+        """(?i)(?:\.?\s*Leave\s+a\s+[^.\n]*?\bblank\s+empty\b[^.\n]*?\.(?:\s*(?:Keep\s+any\s+requested\s+English\s+text[^.\n]*?\.|Do\s+not\s+render\s+any[^.\n]*?\.))?|\b(?:with\s+)?a\s+clean\s+blank\s+empty\s+(?:panel|space)\b)""",
     )
 
     private val F2_DANGLING_DIRECTIVE_RE = Regex(
@@ -178,7 +180,7 @@ object ArabicPromptTypographyParser {
     )
 
     private val CLASSIC_NASKH_RE = Regex(
-        """(?i)(?:\b(?:naskh|calligraphy|manuscript|parchment|paper|notebook|journal|sketchbook|notepad|whiteboard|chalkboard|blackboard|qalam|reed\s+pen|hand[\s\-]*writ(?:ing|ten)|greeting\s+card|invitation\s+card|cardstock|certificate|diploma)\b|نسخ|خط\s+عربي|مخطوطة|ورق(?:ة)?|دفتر|كراسة|سبورة|لوح\s*(?:أبيض|أسود)|قلم\s*قصب|يد\s+(?:تكتب|تخط)|بطاقة\s*(?:تهنئة|دعوة|معايدة)?|شهادة)""",
+        """(?i)(?:\b(?:naskh|calligraphy|manuscript|parchment|paper|notebook|journal|sketchbook|notepad|whiteboard|chalkboard|blackboard|qalam|reed\s+pen|hand[\s\-]+writing|greeting\s+card|invitation\s+card|cardstock|certificate|diploma)\b|نسخ|(?<![\u0621-\u064A])خط\s+عربي|مخطوطة|على\s+ورق(?:ة)?|دفتر|كراسة|سبورة|لوح\s*(?:أبيض|أسود)|قلم\s*قصب|يد\s+(?:تكتب|تخط)|بطاقة\s*(?:تهنئة|دعوة|معايدة)?|شهادة)""",
     )
 
     private val WHITEBOARD_SURFACE_RE = Regex(
@@ -194,15 +196,19 @@ object ArabicPromptTypographyParser {
     )
 
     private val HAND_QALAM_WRITING_RE = Regex(
-        """(?i)(?:\b(?:hand[\s\-]*writ(?:ing|ten)|hand\s+(?:holding\s+[^,\n]{0,40}\s+)?(?:writing|penning|inscribing)|qalam|reed\s+pen|bamboo\s+pen|fountain\s+pen|ink\s+pen)\b|يد\s+(?:تحمل\s+[^،\n]{0,30}\s+)?(?:تكتب|تخط)|(?:تكتب|يكتب|تخط|يخط)\s+[^\n]{0,60}(?:ورق|رق|قلم|حبر)|قلم\s*قصب)""",
+        """(?i)(?:\b(?:hand[\s\-]+writing|hand\s+(?:holding\s+[^,\n]{0,40}\s+)?(?:writing|penning|inscribing)|qalam|reed\s+pen|bamboo\s+pen|fountain\s+pen|ink\s+pen)\b|يد\s+(?:تحمل\s+[^،\n]{0,30}\s+)?(?:تكتب|تخط)|(?:تكتب|يكتب|تخط|يخط)\s+[^\n]{0,60}(?:على\s+ورق|بقلم|بالحبر)|قلم\s*قصب)""",
     )
 
     private val PARCHMENT_PAPER_SURFACE_RE = Regex(
-        """(?i)(?:\b(?:parchment|manuscript|scroll|cream\s+paper|aged\s+paper|calligraphy\s+paper|paper\s+sheet|on\s+paper)\b|مخطوطة|ورق(?:ة)?|رقعة|خط\s+عربي)""",
+        """(?i)(?:\b(?:parchment|manuscript|scroll|cream\s+paper|aged\s+paper|calligraphy\s+paper|paper\s+sheet|on\s+(?:cream\s+|aged\s+|vintage\s+)?paper)\b|مخطوطة|رقعة|على\s+ورق(?:ة)?(?!\s+الشجر)|ورق\s*(?:عتيق|قديم|كتابة|خط|مخطوطة)|(?<![\u0621-\u064A])ورقة\s*(?:كتابة|عتيقة|قديمة|بيضاء|كريمية)|(?:^|[,،]\s*)خط\s+عربي\s*(?:[:\-–]|عبارة|نص))""",
     )
 
     private val GREETING_CARD_EXCLUSION_RE = Regex(
         """(?i)(?:\b(?:greeting\s+card|invitation\s+card|cardstock)\b|بطاقة\s*(?:تهنئة|دعوة|معايدة)?)""",
+    )
+
+    private val NON_PAPER_SIGN_EXCLUSION_RE = Regex(
+        """(?i)(?:\b(?:neon(?:\s+(?:sign|tube|light|glow|board))?|enamel(?:\s+(?:street\s+)?(?:sign|plaque|plate))?|highway|road\s+sign|street\s+sign|traffic\s+sign|exit\s+sign|book\s+cover|hardcover|wooden\s+(?:cafe\s+|shop\s+)?sign|cafe\s+sign|coffee\s+shop\s+sign|storefront)\b|لافتة\s*(?:مقهى|محل|متجر|طريق|شارع|نيون|خشبية)|لوحة\s*(?:طريق|شارع|مقهى|نيون|مينا|بلدية)|غلاف\s*كتاب)""",
     )
 
     private val MODERN_POSTER_RE = Regex(
@@ -218,14 +224,19 @@ object ArabicPromptTypographyParser {
      * Detects hand-writing, qalam calligraphy, parchment/paper, notebook, whiteboard, or chalkboard
      * writing prompts so Mode B HarfBuzz Reference-Card Edit renders crisp ink-on-paper / board
      * reference cards instead of falling back to Mode A pseudo-Arabic strokes.
+     *
+     * Explicit non-paper signs (neon, highway, enamel, wooden cafe sign, book cover) and greeting
+     * cards are excluded so `"بخط عربي"` / `"handwritten"` style adjectives on signs NEVER hijack
+     * sign presets into parchment paper cards.
      */
     fun detectPaperWritingSurface(prompt: String): PaperWritingSurface {
         if (prompt.isBlank()) return PaperWritingSurface.NONE
         if (GREETING_CARD_EXCLUSION_RE.containsMatchIn(prompt)) return PaperWritingSurface.NONE
+        if (WHITEBOARD_SURFACE_RE.containsMatchIn(prompt)) return PaperWritingSurface.WHITEBOARD
+        if (CHALKBOARD_SURFACE_RE.containsMatchIn(prompt)) return PaperWritingSurface.CHALKBOARD
+        if (NOTEBOOK_SURFACE_RE.containsMatchIn(prompt)) return PaperWritingSurface.NOTEBOOK
+        if (NON_PAPER_SIGN_EXCLUSION_RE.containsMatchIn(prompt)) return PaperWritingSurface.NONE
         return when {
-            WHITEBOARD_SURFACE_RE.containsMatchIn(prompt) -> PaperWritingSurface.WHITEBOARD
-            CHALKBOARD_SURFACE_RE.containsMatchIn(prompt) -> PaperWritingSurface.CHALKBOARD
-            NOTEBOOK_SURFACE_RE.containsMatchIn(prompt) -> PaperWritingSurface.NOTEBOOK
             HAND_QALAM_WRITING_RE.containsMatchIn(prompt) -> PaperWritingSurface.HAND_QALAM_PAPER
             PARCHMENT_PAPER_SURFACE_RE.containsMatchIn(prompt) -> PaperWritingSurface.PARCHMENT_PAPER
             else -> PaperWritingSurface.NONE
@@ -233,12 +244,15 @@ object ArabicPromptTypographyParser {
     }
 
     fun inferPreset(prompt: String): ArabicTypographyPreset = when {
-        detectPaperWritingSurface(prompt) != PaperWritingSurface.NONE -> ArabicTypographyPreset.CLASSIC_NASKH
+        WHITEBOARD_SURFACE_RE.containsMatchIn(prompt) ||
+            CHALKBOARD_SURFACE_RE.containsMatchIn(prompt) ||
+            NOTEBOOK_SURFACE_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.CLASSIC_NASKH
         NEON_SIGN_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.NEON_SIGN
         ENAMEL_STREET_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.ENAMEL_STREET
         BOOK_COVER_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.BOOK_COVER
         HIGHWAY_SIGN_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.HIGHWAY_SIGN
         WOOD_CAFE_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.WOOD_CAFE
+        detectPaperWritingSurface(prompt) != PaperWritingSurface.NONE -> ArabicTypographyPreset.CLASSIC_NASKH
         CLASSIC_NASKH_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.CLASSIC_NASKH
         MODERN_POSTER_RE.containsMatchIn(prompt) -> ArabicTypographyPreset.MODERN_POSTER
         else -> ArabicTypographyPreset.MODERN_POSTER
@@ -403,7 +417,16 @@ object ArabicPromptTypographyParser {
         plan: ArabicTypographyPlan,
     ): String {
         if (rawScenePrompt.isBlank()) return ""
-        var s = rawScenePrompt.replace(Regex("[\\r\\n]+"), " ").trim()
+        val trimmedRaw = rawScenePrompt.trim()
+        // Never leak raw Figma/structured JSON payloads (e.g. MingPromptEnhancer canonical JSON) into F=2 prose!
+        if (trimmedRaw.startsWith("{") ||
+            trimmedRaw.startsWith("[") ||
+            trimmedRaw.contains("\"layers\"") ||
+            trimmedRaw.contains("\"image_description\"")
+        ) {
+            return ""
+        }
+        var s = trimmedRaw.replace(Regex("[\\r\\n]+"), " ").trim()
         s = F2_BLANK_SURFACE_BOILERPLATE_RE.replace(s, " ")
         s = QUOTED_SEGMENT_RE.replace(s, " ")
         if (plan.requestedArabicText.isNotBlank()) {

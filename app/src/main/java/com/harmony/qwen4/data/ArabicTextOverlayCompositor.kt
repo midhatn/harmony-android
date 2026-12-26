@@ -467,16 +467,17 @@ object ArabicTextOverlayCompositor {
             ArabicOverlayStyle.ROAD_SIGN -> {
                 val resolvedPlate = resolveRoadSignPlateColorArgb(userPrompt, sampledSurfaceArgb)
                 val opaquePlate = (0xFF shl 24) or (resolvedPlate and 0x00FFFFFF)
-                val resolvedInk = if (relativeLuminance(opaquePlate) > 0.45f) {
-                    0xFF111827.toInt()
+                val darkInk = 0xFF111827.toInt()
+                val whiteInk = 0xFFFFFFFF.toInt()
+                val darkContrast = contrastRatio(darkInk, opaquePlate)
+                val whiteContrast = contrastRatio(whiteInk, opaquePlate)
+                val useDarkInk = darkContrast >= whiteContrast
+                val resolvedInk = if (useDarkInk) {
+                    if (darkContrast >= 4.5f) darkInk else 0xFF000000.toInt()
                 } else {
-                    0xFFFFFFFF.toInt()
+                    whiteInk
                 }
-                val resolvedBorder = if (relativeLuminance(opaquePlate) > 0.45f) {
-                    0xFF1E293B.toInt()
-                } else {
-                    0xFFF8FAFC.toInt()
-                }
+                val resolvedBorder = if (useDarkInk) 0xFF1E293B.toInt() else 0xFFF8FAFC.toInt()
                 StylePalette(
                     textColor = resolvedInk,
                     plateColor = resolvedPlate,
