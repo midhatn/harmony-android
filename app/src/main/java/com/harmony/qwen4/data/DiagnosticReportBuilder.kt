@@ -1,10 +1,154 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import android.app.NotificationManager
+import android.content.Context
+import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
+import androidx.core.app.NotificationManagerCompat
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.engine.ThermalTelemetryCache
 import java.util.Locale
+
+/**
+ * Immutable zero-PII cold-start stage timeline computed from monotonic `Process.getStartElapsedRealtime()`.
+ */
+data class StartupStageTimelineSnapshot(
+    val processStartElapsedMs: Long = 0L,
+    val activityCreateElapsedMs: Long = 0L,
+    val uiContentSetElapsedMs: Long = 0L,
+    val firstResumeElapsedMs: Long = 0L,
+    val engineReadyElapsedMs: Long = 0L,
+    val modelReadyElapsedMs: Long = 0L,
+) {
+    val appCreateMs: Long?
+        get() = deltaOrNull(processStartElapsedMs, activityCreateElapsedMs)
+
+    val uiContentSetMs: Long?
+        get() = deltaOrNull(processStartElapsedMs, uiContentSetElapsedMs)
+
+    val firstResumeMs: Long?
+        get() = deltaOrNull(processStartElapsedMs, firstResumeElapsedMs)
+
+    val engineReadyMs: Long?
+        get() = deltaOrNull(processStartElapsedMs, engineReadyElapsedMs)
+
+    val modelReadyMs: Long?
+        get() = deltaOrNull(processStartElapsedMs, modelReadyElapsedMs)
+
+    fun formatSummaryLine(): String {
+        fun fmt(value: Long?): String = if (value != null) "${value}ms" else "n/a"
+        return "app_create=${fmt(appCreateMs)} | ui_set=${fmt(uiContentSetMs)} | " +
+            "first_resume=${fmt(firstResumeMs)} | engine_ready=${fmt(engineReadyMs)} | " +
+            "model_ready=${fmt(modelReadyMs)}"
+    }
+
+    companion object {
+        private fun deltaOrNull(startMs: Long, stageMs: Long): Long? {
+            if (startMs <= 0L || stageMs <= 0L || stageMs < startMs) return null
+            return stageMs - startMs
+        }
+    }
+}
+
+/**
+ * Thread-safe process-wide startup stage recorder fed by `MainActivity` via
+ * `Process.getStartElapsedRealtime()` and `SystemClock.elapsedRealtime()`.
+ */
+object StartupStageTimeline {
+    private val lock = Any()
+    private var current = StartupStageTimelineSnapshot()
+
+    fun markActivityCreated(
+        processStartElapsedMs: Long = safeProcessStartElapsedMs(),
+        nowElapsedMs: Long = safeElapsedRealtimeMs(),
+    ): StartupStageTimelineSnapshot = synchronized(lock) {
+        if (current.activityCreateElapsedMs == 0L) {
+            current = current.copy(
+                processStartElapsedMs = processStartElapsedMs.coerceAtLeast(0L),
+                activityCreateElapsedMs = nowElapsedMs.coerceAtLeast(0L),
+            )
+        }
+        current
+    }
+
+    fun markUiContentSet(
+        nowElapsedMs: Long = safeElapsedRealtimeMs(),
+    ): StartupStageTimelineSnapshot = synchronized(lock) {
+        if (current.uiContentSetElapsedMs == 0L) {
+            current = current.copy(uiContentSetElapsedMs = nowElapsedMs.coerceAtLeast(0L))
+        }
+        current
+    }
+
+    fun markFirstResumed(
+        nowElapsedMs: Long = safeElapsedRealtimeMs(),
+    ): StartupStageTimelineSnapshot? = synchronized(lock) {
+        if (current.firstResumeElapsedMs != 0L) return null
+        current = current.copy(firstResumeElapsedMs = nowElapsedMs.coerceAtLeast(0L))
+        current
+    }
+
+    fun markEngineReady(
+        nowElapsedMs: Long = safeElapsedRealtimeMs(),
+    ): StartupStageTimelineSnapshot = synchronized(lock) {
+        if (current.engineReadyElapsedMs == 0L) {
+            current = current.copy(engineReadyElapsedMs = nowElapsedMs.coerceAtLeast(0L))
+        }
+        current
+    }
+
+    fun markModelReady(
+        nowElapsedMs: Long = safeElapsedRealtimeMs(),
+    ): StartupStageTimelineSnapshot = synchronized(lock) {
+        if (current.modelReadyElapsedMs == 0L) {
+            current = current.copy(modelReadyElapsedMs = nowElapsedMs.coerceAtLeast(0L))
+        }
+        current
+    }
+
+    fun snapshot(): StartupStageTimelineSnapshot = synchronized(lock) { current }
+
+    fun resetForTest() = synchronized(lock) {
+        current = StartupStageTimelineSnapshot()
+    }
+
+    private fun safeProcessStartElapsedMs(): Long =
+        runCatching { Process.getStartElapsedRealtime() }.getOrDefault(0L)
+
+    private fun safeElapsedRealtimeMs(): Long =
+        runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+}
+
+/**
+ * Strictly non-PII diagnostic state of a single Android notification channel.
+ */
+data class NotificationChannelDiagnostic(
+    val channelId: String,
+    val importance: Int,
+    val blocked: Boolean = importance == NotificationManager.IMPORTANCE_NONE,
+)
+
+/**
+ * Strictly non-PII Android OS policy, network-block, notification-channel, thermal-hysteresis,
+ * and startup-timeline snapshot appended to [DiagnosticReportBuilder.buildRedactedReport].
+ */
+data class OsPolicyDiagnosticsSnapshot(
+    val ignoringBatteryOptimizations: Boolean? = null,
+    val dataSaverStatus: String = "UNKNOWN",
+    val uidNetworkBlocked: Boolean = false,
+    val uidNetworkBlockTransitions: Int = 0,
+    val notificationsEnabled: Boolean? = null,
+    val notificationChannels: List<NotificationChannelDiagnostic> = emptyList(),
+    val thermalRawStatus: Int? = null,
+    val thermalEffectiveStatus: Int? = null,
+    val thermalCoolingHoldActive: Boolean = false,
+    val thermalCoolingHoldRemainingMs: Long = 0L,
+    val startupTimeline: StartupStageTimelineSnapshot? = null,
+)
 
 /**
  * Privacy-hardened `<= 160 KB` diagnostic report builder (zero user prompts/answers, UTF-16
@@ -134,6 +278,99 @@ object DiagnosticReportBuilder {
         else -> 4
     }
 
+    private val CHANNEL_ID_SANITIZE_RE = Regex("""[^A-Za-z0-9._-]""")
+
+    /**
+     * Collects live, strictly non-PII OS policy telemetry (Doze whitelist, Data Saver,
+     * `onBlockedStatusChanged` OEM firewall state, notification channel statuses, thermal cooling
+     * hysteresis, and startup stage timeline) with zero additional permissions.
+     */
+    fun collectOsPolicyDiagnostics(context: Context): OsPolicyDiagnosticsSnapshot {
+        val appCtx = context.applicationContext
+        val pm = runCatching { appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+        val dozeWhitelisted = runCatching { pm?.isIgnoringBatteryOptimizations(appCtx.packageName) }.getOrNull()
+        val dataSaver = NetworkMonitor.formatRestrictBackgroundStatus(
+            NetworkMonitor.readRestrictBackgroundStatus(appCtx),
+        )
+        val blockState = NetworkMonitor.currentBlockState()
+        val notifEnabled = runCatching {
+            NotificationManagerCompat.from(appCtx).areNotificationsEnabled()
+        }.getOrNull()
+        val nm = runCatching {
+            appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        }.getOrNull()
+        val channels = runCatching {
+            nm?.notificationChannels.orEmpty().map { ch ->
+                NotificationChannelDiagnostic(
+                    channelId = sanitizeChannelId(ch.id),
+                    importance = ch.importance,
+                    blocked = ch.importance == NotificationManager.IMPORTANCE_NONE,
+                )
+            }.sortedBy { it.channelId }
+        }.getOrDefault(emptyList())
+        val hyst = ThermalTelemetryCache.shared.currentHysteresisSnapshot()
+        val timeline = StartupStageTimeline.snapshot()
+
+        return OsPolicyDiagnosticsSnapshot(
+            ignoringBatteryOptimizations = dozeWhitelisted,
+            dataSaverStatus = dataSaver,
+            uidNetworkBlocked = blockState.blocked,
+            uidNetworkBlockTransitions = blockState.blockTransitionCount,
+            notificationsEnabled = notifEnabled,
+            notificationChannels = channels,
+            thermalRawStatus = hyst.rawStatus,
+            thermalEffectiveStatus = hyst.effectiveStatus,
+            thermalCoolingHoldActive = hyst.coolingHoldActive,
+            thermalCoolingHoldRemainingMs = hyst.coolingHoldRemainingMs,
+            startupTimeline = timeline,
+        )
+    }
+
+    fun formatOsPolicySection(policy: OsPolicyDiagnosticsSnapshot): String = buildString {
+        val dozeLabel = policy.ignoringBatteryOptimizations?.toString() ?: "unknown"
+        val dataSaverClean = policy.dataSaverStatus.trim().ifEmpty { "UNKNOWN" }
+        val notifLabel = policy.notificationsEnabled?.toString() ?: "unknown"
+        appendLine(
+            "OS Policy: doze_whitelist=$dozeLabel | data_saver=$dataSaverClean | " +
+                "oem_fw_uid_blocked=${policy.uidNetworkBlocked} (transitions=${policy.uidNetworkBlockTransitions.coerceAtLeast(0)}) | " +
+                "notifications_enabled=$notifLabel",
+        )
+        if (policy.notificationChannels.isNotEmpty()) {
+            val chSummary = policy.notificationChannels.joinToString(", ") { ch ->
+                val safeId = sanitizeChannelId(ch.channelId)
+                val stateTag = if (ch.blocked) "blocked" else "ok"
+                "$safeId:imp=${ch.importance}($stateTag)"
+            }
+            appendLine("Notification Channels: $chSummary")
+        }
+        if (policy.thermalRawStatus != null || policy.thermalEffectiveStatus != null) {
+            val rawLabel = policy.thermalRawStatus?.let(::formatThermalStatusName) ?: "UNKNOWN"
+            val effLabel = policy.thermalEffectiveStatus?.let(::formatThermalStatusName) ?: "UNKNOWN"
+            appendLine(
+                "Thermal Hysteresis: raw=$rawLabel | effective=$effLabel | " +
+                    "cooling_hold=${policy.thermalCoolingHoldActive} | " +
+                    "hold_remaining_ms=${policy.thermalCoolingHoldRemainingMs.coerceAtLeast(0L)}",
+            )
+        }
+        if (policy.startupTimeline != null) {
+            appendLine("Startup Timeline: ${policy.startupTimeline.formatSummaryLine()}")
+        }
+    }.trimEnd()
+
+    private fun sanitizeChannelId(raw: String?): String =
+        CHANNEL_ID_SANITIZE_RE.replace(raw.orEmpty().trim(), "_").take(48).ifEmpty { "unknown" }
+
+    private fun formatThermalStatusName(status: Int): String = when (status) {
+        PowerManager.THERMAL_STATUS_NONE -> "NONE"
+        PowerManager.THERMAL_STATUS_LIGHT -> "LIGHT"
+        PowerManager.THERMAL_STATUS_MODERATE -> "MODERATE"
+        PowerManager.THERMAL_STATUS_SEVERE -> "SEVERE"
+        PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL"
+        PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY"
+        PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN"
+        else -> "UNKNOWN($status)"
+    }
+
     /**
      * Builds a complete, PII-free, redacted, `<= 160 KB` technical diagnostics snapshot.
      * Deliberately accepts ZERO chat prompts or assistant responses.
@@ -156,6 +393,7 @@ object DiagnosticReportBuilder {
         contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
         extraLogLines: List<String> = emptyList(),
         maxBytes: Int = MAX_REPORT_BYTES,
+        osPolicy: OsPolicyDiagnosticsSnapshot? = null,
     ): String {
         val raw = buildString {
             appendLine("=== Harmony: Chat with Qwen4 — Redacted Diagnostics (PII-Free) ===")
@@ -186,6 +424,9 @@ object DiagnosticReportBuilder {
             }
             appendLine("FlashAdapter-KV: ${telemetry.flashAdapterKv.formatRedactedReportLine(contextMaxTokens)}")
             appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
+            if (osPolicy != null) {
+                appendLine(formatOsPolicySection(osPolicy))
+            }
             if (extraLogLines.isNotEmpty()) {
                 appendLine("--- Recent Engine Events (Redacted) ---")
                 for (line in extraLogLines) {

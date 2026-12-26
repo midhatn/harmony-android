@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -82,6 +84,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -902,6 +905,7 @@ private fun CalmStreamingArtifactBar(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MarkdownMessageBody(
     text: String,
@@ -1066,7 +1070,7 @@ fun MarkdownMessageBody(
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 ) {
                                                     Text(
-                                                        text = resolvedArtifact.title,
+                                                        text = strings.localizedArtifactTitle(resolvedArtifact.title, resolvedArtifact.kind),
                                                         style = MaterialTheme.typography.labelLarge,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = MaterialTheme.colorScheme.onSurface,
@@ -1097,12 +1101,10 @@ fun MarkdownMessageBody(
                                                 )
                                             }
                                         }
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
                                             Surface(
                                                 color = MaterialTheme.colorScheme.primary,
@@ -1126,6 +1128,8 @@ fun MarkdownMessageBody(
                                                         fontSize = 11.5.sp,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = MaterialTheme.colorScheme.onPrimary,
+                                                        maxLines = 1,
+                                                        softWrap = false,
                                                     )
                                                 }
                                             }
@@ -1153,6 +1157,8 @@ fun MarkdownMessageBody(
                                                             fontSize = 11.5.sp,
                                                             fontWeight = FontWeight.Medium,
                                                             color = MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            softWrap = false,
                                                         )
                                                     }
                                                 }
@@ -1199,6 +1205,8 @@ fun MarkdownMessageBody(
                                                         } else {
                                                             MaterialTheme.colorScheme.onSurface
                                                         },
+                                                        maxLines = 1,
+                                                        softWrap = false,
                                                     )
                                                 }
                                             }
@@ -1781,6 +1789,7 @@ private fun MdArabicPoetryBlock(
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 )
                             }
@@ -1900,6 +1909,55 @@ private fun MdArabicPoetryBlock(
     }
 }
 
+internal data class PoetryLineMetrics(
+    val left: Float,
+    val right: Float,
+    val bottom: Float,
+)
+
+internal data class PoetryWaveSegment(
+    val startX: Float,
+    val endX: Float,
+    val baselineY: Float,
+)
+
+/**
+ * Computes wavy broken-meter underline segments strictly spanning each line's actual rendered
+ * glyph bounds (`[left, right]`) — NEVER trailing empty whitespace — with clean vertical
+ * clearance below lower Arabic kasra/tanween diacritics and descenders (`[P1-5]`).
+ */
+internal fun computePoetryWaveSegments(
+    lines: List<PoetryLineMetrics>,
+    bottomClearancePx: Float,
+    ampPx: Float,
+    strokeWidthPx: Float,
+    maxHeightPx: Float,
+): List<PoetryWaveSegment> {
+    if (lines.isEmpty()) return emptyList()
+    val halfStroke = strokeWidthPx * 0.5f
+    val maxY = (maxHeightPx - ampPx - halfStroke).coerceAtLeast(ampPx + halfStroke)
+    val result = ArrayList<PoetryWaveSegment>(lines.size)
+    lines.forEachIndexed { idx, line ->
+        val startX = minOf(line.left, line.right).coerceAtLeast(0f)
+        val endX = maxOf(line.left, line.right)
+        if (endX - startX > 1f) {
+            val isLastLine = idx == lines.lastIndex
+            val rawY = if (isLastLine) {
+                line.bottom + bottomClearancePx + ampPx
+            } else {
+                // Keep wrapped upper-line waves cleanly below diacritics without touching the next line
+                line.bottom - ampPx - halfStroke
+            }
+            result += PoetryWaveSegment(
+                startX = startX,
+                endX = endX,
+                baselineY = rawY.coerceIn(ampPx + halfStroke, maxY),
+            )
+        }
+    }
+    return result
+}
+
 @Composable
 private fun PoetryHemistichText(
     text: String,
@@ -1909,40 +1967,63 @@ private fun PoetryHemistichText(
     waveColor: Color,
     modifier: Modifier = Modifier,
 ) {
+    var textLayout by remember(text, style, textAlign) { mutableStateOf<TextLayoutResult?>(null) }
     Text(
         text = text,
         style = style,
         textAlign = textAlign,
         color = MaterialTheme.colorScheme.onSurface,
+        onTextLayout = { textLayout = it },
         modifier = modifier.then(
             if (isBroken) {
                 Modifier
-                    .padding(bottom = 3.dp)
                     .drawBehind {
-                        val amp = 1.6.dp.toPx()
+                        val layout = textLayout ?: return@drawBehind
+                        val amp = 1.5.dp.toPx()
                         val wavelength = 7.dp.toPx().coerceAtLeast(4f)
                         val strokeW = 1.4.dp.toPx()
-                        val baseY = size.height - amp - strokeW * 0.5f
-                        val path = Path()
-                        var x = 0f
-                        val step = 2f
-                        var first = true
-                        while (x <= size.width) {
-                            val y = baseY + amp * sin((2.0 * PI * x) / wavelength).toFloat()
-                            if (first) {
-                                path.moveTo(x, y)
-                                first = false
-                            } else {
-                                path.lineTo(x, y)
-                            }
-                            x += step
+                        val clearance = 2.5.dp.toPx()
+                        val lineMetrics = List(layout.lineCount) { i ->
+                            PoetryLineMetrics(
+                                left = layout.getLineLeft(i).coerceIn(0f, size.width),
+                                right = layout.getLineRight(i).coerceIn(0f, size.width),
+                                bottom = layout.getLineBottom(i),
+                            )
                         }
-                        drawPath(
-                            path = path,
-                            color = waveColor,
-                            style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                        val segments = computePoetryWaveSegments(
+                            lines = lineMetrics,
+                            bottomClearancePx = clearance,
+                            ampPx = amp,
+                            strokeWidthPx = strokeW,
+                            maxHeightPx = size.height,
                         )
+                        val step = 2f
+                        for (seg in segments) {
+                            val path = Path()
+                            var x = seg.startX
+                            var first = true
+                            while (x <= seg.endX) {
+                                val y = seg.baselineY + amp * sin((2.0 * PI * (x - seg.startX)) / wavelength).toFloat()
+                                if (first) {
+                                    path.moveTo(x, y)
+                                    first = false
+                                } else {
+                                    path.lineTo(x, y)
+                                }
+                                x += step
+                            }
+                            if (x - step < seg.endX) {
+                                val yEnd = seg.baselineY + amp * sin((2.0 * PI * (seg.endX - seg.startX)) / wavelength).toFloat()
+                                path.lineTo(seg.endX, yEnd)
+                            }
+                            drawPath(
+                                path = path,
+                                color = waveColor,
+                                style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                            )
+                        }
                     }
+                    .padding(bottom = 8.dp)
             } else {
                 Modifier
             },

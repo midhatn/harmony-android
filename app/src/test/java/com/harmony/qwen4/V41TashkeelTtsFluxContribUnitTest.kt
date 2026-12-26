@@ -601,8 +601,8 @@ class V41TashkeelTtsFluxContribUnitTest {
                     TashkeelCpalPalette.BLUE -> 0xFF2563EB.toInt()
                     TashkeelCpalPalette.BLACK -> 0xFF111827.toInt()
                     TashkeelCpalPalette.WHITE -> 0xFFF3F4F6.toInt()
-                    TashkeelCpalPalette.AMBER -> 0xFFD97706.toInt()
-                    TashkeelCpalPalette.EMERALD -> 0xFF059669.toInt()
+                    TashkeelCpalPalette.AMBER -> 0xFF9A4D00.toInt()
+                    TashkeelCpalPalette.EMERALD -> 0xFF047857.toInt()
                 }
                 val contrast = ArabicTextOverlayCompositor.contrastRatio(cpalArgb, palette.panelBgArgb)
                 assertTrue(

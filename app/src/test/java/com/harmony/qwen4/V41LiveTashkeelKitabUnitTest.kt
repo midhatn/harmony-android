@@ -241,9 +241,9 @@ class V41LiveTashkeelKitabUnitTest {
         assertEquals(2, TashkeelCpalPalette.WHITE.index)
         assertEquals("#F3F4F6", TashkeelCpalPalette.WHITE.hexColor)
         assertEquals(3, TashkeelCpalPalette.AMBER.index)
-        assertEquals("#D97706", TashkeelCpalPalette.AMBER.hexColor)
+        assertEquals("#9A4D00", TashkeelCpalPalette.AMBER.hexColor)
         assertEquals(4, TashkeelCpalPalette.EMERALD.index)
-        assertEquals("#059669", TashkeelCpalPalette.EMERALD.hexColor)
+        assertEquals("#047857", TashkeelCpalPalette.EMERALD.hexColor)
 
         // Automatic Light / Dark / Sepia surface mapping
         assertEquals(
@@ -272,10 +272,12 @@ class V41LiveTashkeelKitabUnitTest {
         assertEquals(TashkeelSurfaceTheme.DARK, TashkeelSurfaceTheme.fromTajweedTheme(TajweedPaletteTheme.DARK))
         assertEquals(TashkeelSurfaceTheme.SEPIA, TashkeelSurfaceTheme.fromTajweedTheme(TajweedPaletteTheme.SEPIA))
 
-        // Explicit user overrides lock all 5 CPAL palettes cleanly
+        // Explicit user overrides lock all 5 CPAL palettes cleanly while contrast-guarding
+        // invisible pairings (BLACK on DARK -> WHITE, WHITE on LIGHT/SEPIA -> BLACK).
         assertEquals(TashkeelCpalPalette.BLUE, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.DARK, TashkeelPaletteChoice.BLUE))
         assertEquals(TashkeelCpalPalette.BLACK, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.LIGHT, TashkeelPaletteChoice.BLACK))
-        assertEquals(TashkeelCpalPalette.WHITE, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.LIGHT, TashkeelPaletteChoice.WHITE))
+        assertEquals(TashkeelCpalPalette.BLACK, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.LIGHT, TashkeelPaletteChoice.WHITE))
+        assertEquals(TashkeelCpalPalette.WHITE, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.DARK, TashkeelPaletteChoice.BLACK))
         assertEquals(TashkeelCpalPalette.AMBER, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.DARK, TashkeelPaletteChoice.AMBER))
         assertEquals(TashkeelCpalPalette.EMERALD, TashkeelKitabEngine.resolveCpalPalette(TashkeelSurfaceTheme.DARK, TashkeelPaletteChoice.EMERALD))
     }
