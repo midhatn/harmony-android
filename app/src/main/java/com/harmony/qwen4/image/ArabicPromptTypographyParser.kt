@@ -571,32 +571,8 @@ object ArabicPromptTypographyParser {
             }
         }
 
-        // Unquoted Arabic directive introducing lettering (e.g., "لوحة طريق مكتوب عليها أهلاً بكم في الرياض")
-        AR_DIRECTIVE_RE.find(trimmed)?.let { m ->
-            val rawCandidate = AR_TRAILING_SCENE_SPLIT_RE.replace(m.groupValues[2], "")
-            val cleaned = cleanExtractedArabic(rawCandidate)
-            if (cleaned.isNotEmpty() && containsArabicScript(cleaned)) {
-                val blankReplacement = buildBlankSurfaceClause(preset, hasEnglishCaptions = englishQuotes.isNotEmpty())
-                val matchedEndInSource = m.groups[2]?.range?.first?.plus(rawCandidate.length) ?: (m.range.last + 1)
-                val safeEnd = matchedEndInSource.coerceIn(m.range.first, trimmed.length)
-                val prefix = trimmed.substring(0, m.range.first).trimEnd()
-                val suffix = trimmed.substring(safeEnd).trimStart()
-                val rewritten = listOf(prefix, blankReplacement, suffix)
-                    .filter { it.isNotBlank() }
-                    .joinToString(", ")
-                    .replace(Regex("\\s{2,}"), " ")
-                    .trim()
-                return ArabicTypographyPlan(
-                    originalPrompt = raw,
-                    diffusionPrompt = rewritten,
-                    requestedArabicText = cleaned,
-                    preservedEnglishTexts = englishQuotes.distinct(),
-                    inferredPreset = preset,
-                )
-            }
-        }
-
-        // Unquoted Arabic hand-writing / calligraphy / paper directive (e.g., "يد تكتب بسم الله على ورق", "خط عربي بسم الله الرحمن الرحيم")
+        // Unquoted Arabic hand-writing / calligraphy / paper directive with explicit literal phrase marker or delimiter
+        // (e.g., "يد تكتب: بسم الله على ورق", "يد تكتب عبارة العلم نور على ورق", "خط عربي: بسم الله الرحمن الرحيم")
         AR_WRITING_DIRECTIVE_RE.find(trimmed)?.let { m ->
             val rawCandidate = AR_WRITING_TRAILING_SURFACE_SPLIT_RE.replace(
                 AR_TRAILING_SCENE_SPLIT_RE.replace(m.groupValues[2], ""),
@@ -626,6 +602,31 @@ object ArabicPromptTypographyParser {
                     requestedArabicText = cleaned,
                     preservedEnglishTexts = englishQuotes.distinct(),
                     inferredPreset = ArabicTypographyPreset.CLASSIC_NASKH,
+                )
+            }
+        }
+
+        // Unquoted Arabic directive introducing lettering (e.g., "لوحة طريق مكتوب عليها أهلاً بكم في الرياض")
+        AR_DIRECTIVE_RE.find(trimmed)?.let { m ->
+            val rawCandidate = AR_TRAILING_SCENE_SPLIT_RE.replace(m.groupValues[2], "")
+            val cleaned = cleanExtractedArabic(rawCandidate)
+            if (cleaned.isNotEmpty() && containsArabicScript(cleaned)) {
+                val blankReplacement = buildBlankSurfaceClause(preset, hasEnglishCaptions = englishQuotes.isNotEmpty())
+                val matchedEndInSource = m.groups[2]?.range?.first?.plus(rawCandidate.length) ?: (m.range.last + 1)
+                val safeEnd = matchedEndInSource.coerceIn(m.range.first, trimmed.length)
+                val prefix = trimmed.substring(0, m.range.first).trimEnd()
+                val suffix = trimmed.substring(safeEnd).trimStart()
+                val rewritten = listOf(prefix, blankReplacement, suffix)
+                    .filter { it.isNotBlank() }
+                    .joinToString(", ")
+                    .replace(Regex("\\s{2,}"), " ")
+                    .trim()
+                return ArabicTypographyPlan(
+                    originalPrompt = raw,
+                    diffusionPrompt = rewritten,
+                    requestedArabicText = cleaned,
+                    preservedEnglishTexts = englishQuotes.distinct(),
+                    inferredPreset = preset,
                 )
             }
         }
