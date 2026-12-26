@@ -10,9 +10,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -50,6 +53,8 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 enum class McpTransportEra(val wire: String) {
     DISCOVER_2026("2026-07-28"),
@@ -898,6 +903,8 @@ class McpEndpointRoamer(
         val headStart = lanHeadStartMs.coerceAtLeast(0L)
         return supervisorScope {
             val winnerClaimed = AtomicBoolean(false)
+            val committedValueRef = AtomicReference<T?>(null)
+            val returnedToCaller = AtomicBoolean(false)
             val winnerDeferred = CompletableDeferred<McpRoamedEndpointResult<T>>()
             val primaryFailedEarly = CompletableDeferred<Unit>()
             val primaryErrorRef = AtomicReference<Throwable?>(null)
@@ -919,6 +926,7 @@ class McpEndpointRoamer(
                 refreshedViaMdns: Boolean,
             ) {
                 if (winnerClaimed.compareAndSet(false, true)) {
+                    committedValueRef.set(value)
                     runCatching { notifyPromoted(winnerUrl, usedFallback, refreshedViaMdns) }
                     winnerDeferred.complete(
                         McpRoamedEndpointResult(
@@ -1014,10 +1022,17 @@ class McpEndpointRoamer(
             }
 
             try {
-                winnerDeferred.await()
+                val res = winnerDeferred.await()
+                returnedToCaller.set(true)
+                res
             } finally {
                 completionWatcher.cancel()
                 cancelAllJobs()
+                if (!returnedToCaller.get()) {
+                    committedValueRef.getAndSet(null)?.let { unreturned ->
+                        runCatching { onDiscardLoser(unreturned) }
+                    }
+                }
             }
         }
     }
@@ -1372,21 +1387,49 @@ class McpStreamableHttpClient(
             .build()
     }
 
-    private suspend inline fun <T> executeCallCancellable(call: Call, crossinline block: (Response) -> T): T {
-        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
+    private suspend fun awaitOkHttpResponse(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
                 runCatching { call.cancel() }
             }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response) { _, discardedResp, _ ->
+                                runCatching { discardedResp.close() }
+                                runCatching { call.cancel() }
+                            }
+                        } else {
+                            runCatching { response.close() }
+                            runCatching { call.cancel() }
+                        }
+                    }
+                },
+            )
         }
-        return try {
-            call.execute().use(block)
-        } catch (t: Throwable) {
+
+    private suspend inline fun <T> executeCallCancellable(call: Call, crossinline block: (Response) -> T): T {
+        val resp = awaitOkHttpResponse(call)
+        return resp.use { response ->
             if (!coroutineContext.isActive) {
-                throw CancellationException("MCP request cancelled", t)
+                runCatching { call.cancel() }
+                throw CancellationException("MCP request cancelled")
             }
-            throw t
-        } finally {
-            handle?.dispose()
+            try {
+                block(response)
+            } catch (t: Throwable) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("MCP request cancelled", t)
+                }
+                throw t
+            }
         }
     }
 
@@ -1477,13 +1520,23 @@ class McpStreamableHttpClient(
                 route = route,
                 onDiscardLoser = { loser -> clearSingleEndpointSession(loser.first) },
             ) { candidateUrl ->
-                candidateUrl to initializeSingleEndpoint(candidateUrl, auth, customHeaders)
+                try {
+                    candidateUrl to initializeSingleEndpoint(candidateUrl, auth, customHeaders)
+                } catch (ce: CancellationException) {
+                    clearSingleEndpointSession(candidateUrl)
+                    throw ce
+                }
             }
             promotedEndpoints[primaryKey] = outcome.endpointUrl
             return@withContext outcome.value.second
         }
         promotedEndpoints.remove(primaryKey)
-        initializeSingleEndpoint(endpointUrl, auth, customHeaders)
+        try {
+            initializeSingleEndpoint(endpointUrl, auth, customHeaders)
+        } catch (ce: CancellationException) {
+            clearSingleEndpointSession(endpointUrl)
+            throw ce
+        }
     }
 
     private fun clearSingleEndpointSession(endpointUrl: String) {
@@ -1783,10 +1836,37 @@ class McpStreamableHttpClient(
         readerThread.start()
 
         val postUrl = try {
-            endpointFuture.get(10, TimeUnit.SECONDS)
+            withTimeout(10_000L) {
+                suspendCancellableCoroutine<String> { cont ->
+                    cont.invokeOnCancellation {
+                        runCatching { call.cancel() }
+                        endpointFuture.cancel(true)
+                    }
+                    endpointFuture.whenComplete { url, err ->
+                        if (!cont.isActive) return@whenComplete
+                        if (err != null) {
+                            cont.resumeWithException(err)
+                        } else if (url != null) {
+                            cont.resume(url)
+                        } else {
+                            cont.resumeWithException(McpProtocolException("Legacy SSE endpoint was null"))
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            runCatching { call.cancel() }
+            throw ce
         } catch (t: Throwable) {
             runCatching { call.cancel() }
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Legacy SSE init cancelled", t)
+            }
             throw McpProtocolException("Legacy SSE endpoint negotiation failed: ${t.message}", cause = t)
+        }
+        if (!currentCoroutineContext().isActive) {
+            runCatching { call.cancel() }
+            throw CancellationException("Legacy SSE init cancelled")
         }
 
         val channel = LegacySseChannel(postEndpointUrl = postUrl, call = call, pending = pendingMap)
@@ -1848,6 +1928,10 @@ class McpStreamableHttpClient(
                 auth = auth,
                 customHeaders = customHeaders,
             )
+
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Legacy SSE init cancelled")
+            }
 
             McpInitializeResult(
                 protocolVersion = negotiatedVersion,

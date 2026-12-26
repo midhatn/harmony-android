@@ -10022,13 +10022,29 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private val pcControlSupervisor: com.harmony.qwen4.mcp.PcControlEventSupervisor by lazy {
+    private val pcControlSupervisorLazy = lazy {
         com.harmony.qwen4.mcp.PcControlEventSupervisor(
             client = mcpPcControlClient,
             scope = viewModelScope,
             isForegroundFlow = uiForeground,
             networkStatusFlow = NetworkMonitor.observeNetworkStatus(appContext),
             endpointRoamer = mcpEndpointRoamer,
+        )
+    }
+
+    private val pcControlSupervisor: com.harmony.qwen4.mcp.PcControlEventSupervisor
+        get() = pcControlSupervisorLazy.value
+
+    private val fastConnectOAuthClient: McpOAuthPkceClient by lazy {
+        McpOAuthPkceClient(
+            httpClient = com.harmony.qwen4.mcp.McpNetworkSecurityGuard.buildSecureOkHttpClient(
+                tier = com.harmony.qwen4.mcp.McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+                connectTimeoutSec = 3L,
+                readTimeoutSec = 10L,
+                writeTimeoutSec = 10L,
+                callTimeoutSec = 15L,
+            ),
+            tofuPinStore = mcpTofuPinStore,
         )
     }
 
@@ -10347,7 +10363,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun stopPcControlEvents(serverId: String) {
         pcControlCalls.remove(serverId)?.cancel()
-        pcControlSupervisor.stop(serverId)
+        if (pcControlSupervisorLazy.isInitialized()) {
+            pcControlSupervisorLazy.value.stop(serverId)
+        }
         _ui.update { st ->
             val cur = st.pcControlStates[serverId] ?: return@update st
             st.copy(pcControlStates = st.pcControlStates + (serverId to cur.copy(connected = false)))
@@ -10395,8 +10413,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         _ui.update { it.copy(mcpServers = updated) }
                     },
                 )
-                if (action == McpPcControlClient.ACTION_CANCEL_ALL) {
-                    pcControlSupervisor.updateActiveJobs(serverId, 0)
+                if (action == McpPcControlClient.ACTION_CANCEL_ALL && pcControlSupervisorLazy.isInitialized()) {
+                    pcControlSupervisorLazy.value.updateActiveJobs(serverId, 0)
                 }
                 _ui.update { st ->
                     val cur = st.pcControlStates[serverId] ?: PcControlLiveState(serverId)
@@ -10430,20 +10448,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     // Strictly sequential single-use 6-digit PIN pairing: LAN first (fast 3 s
                     // connect timeout) -> optional mDNS re-resolve -> Tailscale fallback ONLY on
                     // unreachable error (never racing a single-use PIN in parallel!).
-                    val fastConnectOAuth = McpOAuthPkceClient(
-                        httpClient = com.harmony.qwen4.mcp.McpNetworkSecurityGuard.buildSecureOkHttpClient(
-                            tier = com.harmony.qwen4.mcp.McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
-                            connectTimeoutSec = 3L,
-                            readTimeoutSec = 10L,
-                            writeTimeoutSec = 10L,
-                            callTimeoutSec = 15L,
-                        ),
-                        tofuPinStore = mcpTofuPinStore,
-                    )
                     val paired = mcpEndpointRoamer.executePairingSequentially(
                         route = srv.toEndpointRouteConfig(),
                     ) { candidateUrl ->
-                        fastConnectOAuth.pairWithPinAndExchangeToken(
+                        fastConnectOAuthClient.pairWithPinAndExchangeToken(
                             mcpEndpointUrl = candidateUrl,
                             pairingPin = pin,
                         )
@@ -12366,6 +12374,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val voiceNotePath = _ui.value.activeVoiceNoteTranscript?.audioFilePath
         if (mcpLanDiscoveryLazy.isInitialized()) {
             runCatching { mcpLanDiscoveryLazy.value.stop() }
+        }
+        if (pcControlSupervisorLazy.isInitialized()) {
+            runCatching { pcControlSupervisorLazy.value.stopAll() }
         }
         for (call in pcControlCalls.values) runCatching { call.cancel() }
         pcControlCalls.clear()

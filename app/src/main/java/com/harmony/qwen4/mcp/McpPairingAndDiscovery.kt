@@ -8,9 +8,11 @@ import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.data.NetworkStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -28,6 +30,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -50,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Parsed payload from a `harmony-mcp://pair?...` QR code or deep link.
@@ -712,13 +716,41 @@ class McpPcControlClient(
         return reqBuilder.build()
     }
 
+    private suspend fun executeCallCancellable(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response) { _, discardedResp, _ ->
+                                runCatching { discardedResp.close() }
+                                runCatching { call.cancel() }
+                            }
+                        } else {
+                            runCatching { response.close() }
+                            runCatching { call.cancel() }
+                        }
+                    }
+                },
+            )
+        }
+
     internal suspend fun openEventsStreamWithAuthRetry(
         mcpEndpointUrl: String,
         authProvider: suspend (forceRefresh: Boolean) -> String?,
         customHeaders: Map<String, String> = emptyMap(),
         tlsFingerprintSha256: String? = null,
         readTimeoutMs: Long = DEFAULT_SSE_KEEPALIVE_WATCHDOG_MS,
-    ): OpenedSseStream = withContext(Dispatchers.IO) {
+    ): OpenedSseStream {
         val cleanEndpoint = mcpEndpointUrl.trim()
         McpPolicyFirewall.validateEndpointUrl(cleanEndpoint)?.let { err ->
             throw IllegalArgumentException(err)
@@ -729,20 +761,27 @@ class McpPcControlClient(
         var attempt = 0
         var authHeader = runCatching { authProvider(false) }.getOrNull()
         while (true) {
-            val call = sseClient.newCall(buildEventsRequest(eventsUrl, authHeader, customHeaders))
-            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause is CancellationException) runCatching { call.cancel() }
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("PC control SSE open cancelled")
             }
+            val call = sseClient.newCall(buildEventsRequest(eventsUrl, authHeader, customHeaders))
             val resp = try {
-                call.execute()
+                executeCallCancellable(call)
+            } catch (ce: CancellationException) {
+                runCatching { call.cancel() }
+                throw ce
             } catch (t: Throwable) {
-                cancelHandle?.dispose()
                 if (!currentCoroutineContext().isActive) {
+                    runCatching { call.cancel() }
                     throw CancellationException("PC control SSE open cancelled", t)
                 }
                 throw t
             }
-            cancelHandle?.dispose()
+            if (!currentCoroutineContext().isActive) {
+                runCatching { resp.close() }
+                runCatching { call.cancel() }
+                throw CancellationException("PC control SSE open cancelled")
+            }
 
             if (resp.code == 401 && attempt == 0) {
                 resp.close()
@@ -763,7 +802,12 @@ class McpPcControlClient(
                 resp.close()
                 throw McpProtocolException("HTTP $code from /api/v1/events", httpStatus = code)
             }
-            return@withContext OpenedSseStream(
+            if (!currentCoroutineContext().isActive) {
+                runCatching { resp.close() }
+                runCatching { call.cancel() }
+                throw CancellationException("PC control SSE open cancelled")
+            }
+            return OpenedSseStream(
                 endpointUrl = cleanEndpoint,
                 call = call,
                 response = resp,
@@ -838,6 +882,13 @@ class McpPcControlClient(
         val sseClient = buildSseHttpClient(eventsUrl, tlsFingerprintSha256, safeWatchdogMs)
         val call = sseClient.newCall(buildEventsRequest(eventsUrl, authHeader, customHeaders))
         sseCoroutineScope.launch(Dispatchers.IO) {
+            val cancelWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    runCatching { call.cancel() }
+                }
+            }
             val lastActivityMs = AtomicLong(System.currentTimeMillis())
             val watchdogTripped = AtomicBoolean(false)
             val watchdogJob = launch {
@@ -884,6 +935,7 @@ class McpPcControlClient(
                 }
                 onClosed(err)
             } finally {
+                cancelWatcher.cancel()
                 watchdogJob.cancel()
             }
         }
@@ -1236,13 +1288,14 @@ class PcControlEventSupervisor(
         callbacks: PcControlSupervisorCallbacks,
     ) {
         val backoffAttempt = AtomicInteger(0)
-        val isOffline = AtomicBoolean(false)
-        val offlineStateFlow = MutableStateFlow(false)
+        val initialOffline = (networkStatusFlow as? StateFlow<NetworkStatus>)?.value == NetworkStatus.OFFLINE
+        val isOffline = AtomicBoolean(initialOffline)
+        val offlineStateFlow = MutableStateFlow(initialOffline)
         val lastNetStatus = AtomicReference<NetworkStatus?>(null)
         var everNotifiedConnectedOrAttempt = false
 
         supervisorScope {
-            val lifecycleWatcher = launch {
+            val lifecycleWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
                 var prevFg: Boolean? = null
                 isForegroundFlow.collect { fg ->
                     val wasFg = prevFg
@@ -1257,7 +1310,7 @@ class PcControlEventSupervisor(
                 }
             }
 
-            val networkWatcher = launch {
+            val networkWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
                 networkStatusFlow.collect { status ->
                     if (!isCurrentGeneration(serverId, session)) return@collect
                     val prev = lastNetStatus.getAndSet(status)
@@ -1265,8 +1318,29 @@ class PcControlEventSupervisor(
                     isOffline.set(nowOffline)
                     offlineStateFlow.value = nowOffline
                     if (nowOffline) {
-                        session.activeCall.getAndSet(null)?.cancel()
-                        session.wakeupChannel.trySend(Unit)
+                        // Offline local Wi-Fi routers, air-gapped studio LANs, and phone-to-PC local
+                        // hotspots report NetworkStatus.OFFLINE (!NET_CAPABILITY_VALIDATED) even while
+                        // local LAN / loopback endpoints remain reachable. Only kill & park routes with
+                        // NO local LAN, loopback, or mDNS endpoint.
+                        val currentRoute = runCatching { routeProvider() }.getOrNull()
+                        val hasLocalPath = routeHasLocalLanOrLoopback(currentRoute)
+                        val activeUrl = session.activeEndpoint.get()
+                        if (!hasLocalPath) {
+                            session.activeCall.getAndSet(null)?.cancel()
+                            session.wakeupChannel.trySend(Unit)
+                        } else if (activeUrl.isNotBlank() && !isLocalLanOrLoopbackUrl(activeUrl)) {
+                            // Active socket was on Tailscale/WAN while a local LAN path exists:
+                            // recycle immediately so Happy-Eyeballs fails over to local LAN.
+                            backoffAttempt.set(0)
+                            session.networkRecycleFlag.set(true)
+                            session.activeCall.getAndSet(null)?.cancel()
+                            session.wakeupChannel.trySend(Unit)
+                        } else if (prev != null && prev != status) {
+                            // Keep healthy local LAN/loopback stream alive; if sleeping in backoff,
+                            // wake immediately to probe local LAN on the new offline Wi-Fi network.
+                            backoffAttempt.set(0)
+                            session.wakeupChannel.trySend(Unit)
+                        }
                     } else if (prev != null && prev != status) {
                         backoffAttempt.set(0)
                         session.networkRecycleFlag.set(true)
@@ -1298,8 +1372,17 @@ class PcControlEventSupervisor(
                     }
                     session.backgroundPausedFlag.set(false)
 
-                    // 2. Offline pause gate: wait passively until connectivity returns
-                    if (isOffline.get()) {
+                    // 2. Read fresh route config (stops cleanly if server was removed or disabled)
+                    val route = routeProvider()
+                    if (route == null || route.primaryEndpointUrl.isBlank()) {
+                        activeByServer.remove(serverId, session)
+                        break
+                    }
+
+                    // 3. Offline pause gate: wait passively ONLY for public / Tailscale-only routes
+                    // with no local LAN, loopback, or mDNS path.
+                    val hasLocalPath = routeHasLocalLanOrLoopback(route)
+                    if (isOffline.get() && !hasLocalPath) {
                         if (everNotifiedConnectedOrAttempt && isCurrentGeneration(serverId, session)) {
                             callbacks.onDisconnected("Offline — waiting for network", true, false)
                         }
@@ -1307,13 +1390,6 @@ class PcControlEventSupervisor(
                         if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) break
                         backoffAttempt.set(0)
                         continue
-                    }
-
-                    // 3. Read fresh route config (stops cleanly if server was removed or disabled)
-                    val route = routeProvider()
-                    if (route == null || route.primaryEndpointUrl.isBlank()) {
-                        activeByServer.remove(serverId, session)
-                        break
                     }
 
                     // Drain any prior wakeup before starting a fresh connect attempt
@@ -1371,7 +1447,7 @@ class PcControlEventSupervisor(
                     session.activeEndpoint.set(opened.endpointUrl)
                     if (!isCurrentGeneration(serverId, session) ||
                         (!isForegroundFlow.value && session.activeJobs.get() <= 0) ||
-                        isOffline.get()
+                        (isOffline.get() && !hasLocalPath)
                     ) {
                         session.activeCall.compareAndSet(opened.call, null)
                         session.activeEndpoint.compareAndSet(opened.endpointUrl, "")
@@ -1401,6 +1477,20 @@ class PcControlEventSupervisor(
                         }
                     }
 
+                    if (!currentCoroutineContext().isActive) {
+                        watchdogJob.cancel()
+                        session.activeCall.compareAndSet(opened.call, null)
+                        session.activeEndpoint.compareAndSet(opened.endpointUrl, "")
+                        opened.closeQuietly()
+                        throw CancellationException("PC control SSE supervisor cancelled")
+                    }
+                    val readCancelWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            runCatching { opened.call.cancel() }
+                        }
+                    }
                     var streamError: String? = null
                     try {
                         val body = opened.response.body
@@ -1432,7 +1522,7 @@ class PcControlEventSupervisor(
                                 shouldStop = {
                                     !isCurrentGeneration(serverId, session) ||
                                         (!isForegroundFlow.value && session.activeJobs.get() <= 0) ||
-                                        isOffline.get()
+                                        (isOffline.get() && !isLocalLanOrLoopbackUrl(opened.endpointUrl))
                                 },
                             )
                         }
@@ -1446,6 +1536,7 @@ class PcControlEventSupervisor(
                             streamError = t.message ?: t.javaClass.simpleName
                         }
                     } finally {
+                        readCancelWatcher.cancel()
                         watchdogJob.cancel()
                         session.activeCall.compareAndSet(opened.call, null)
                         session.activeEndpoint.compareAndSet(opened.endpointUrl, "")
@@ -1456,7 +1547,7 @@ class PcControlEventSupervisor(
 
                     // If we stopped cleanly for background pause or offline, loop straight to the gate (0 backoff!)
                     if (!isForegroundFlow.value && session.activeJobs.get() <= 0) continue
-                    if (isOffline.get()) continue
+                    if (isOffline.get() && !hasLocalPath) continue
 
                     val sessionDurationMs = (clockMs() - connectedAtMs).coerceAtLeast(0L)
                     if (sessionDurationMs >= stableConnectionResetMs || (receivedEvent.get() && !watchdogTripped.get() && sessionDurationMs >= 500L)) {
@@ -1559,5 +1650,33 @@ class PcControlEventSupervisor(
 
     companion object {
         const val DEFAULT_STABLE_CONNECTION_RESET_MS: Long = 10_000L
+
+        /**
+         * Returns true when [endpointUrl] targets a local LAN (RFC1918 / `*.local` / non-Tailscale ULA)
+         * or loopback host reachable even on offline Wi-Fi routers without validated upstream WAN.
+         */
+        fun isLocalLanOrLoopbackUrl(endpointUrl: String): Boolean {
+            val clean = endpointUrl.trim()
+            if (clean.isEmpty()) return false
+            if (McpEndpointRoamer.isPrivateLanOnlyHost(clean)) return true
+            val host = clean.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]")
+                ?: return false
+            return McpNetworkSecurityGuard.isLoopbackHostname(host)
+        }
+
+        /**
+         * Returns true when [route] contains any local LAN, loopback, or mDNS-discoverable endpoint
+         * that can still connect when Android reports [NetworkStatus.OFFLINE] (`!NET_CAPABILITY_VALIDATED`).
+         */
+        fun routeHasLocalLanOrLoopback(route: McpEndpointRouteConfig?): Boolean {
+            if (route == null) return false
+            if (isLocalLanOrLoopbackUrl(route.primaryEndpointUrl)) return true
+            if (route.lastReachableEndpointUrl.isNotBlank() && isLocalLanOrLoopbackUrl(route.lastReachableEndpointUrl)) {
+                return true
+            }
+            if (route.fallbackEndpointUrls.any { isLocalLanOrLoopbackUrl(it) }) return true
+            if (route.discoveredServiceName.isNotBlank()) return true
+            return false
+        }
     }
 }

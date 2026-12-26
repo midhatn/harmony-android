@@ -28,13 +28,16 @@ import com.harmony.qwen4.mcp.PcControlEvent
 import com.harmony.qwen4.mcp.PcControlEventSupervisor
 import com.harmony.qwen4.mcp.PcControlSupervisorCallbacks
 import com.harmony.qwen4.mcp.StaticBearerMcpProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1395,6 +1398,17 @@ class V41McpRoamingSseSupervisorUnitTest {
 
         val pairSection = vmSrc.substringAfter("fun pairMcpServerWithPin(").substringBefore("fun discoverMcpServerTools(")
         assertTrue("pairMcpServerWithPin must use executePairingSequentially", pairSection.contains("executePairingSequentially("))
+        assertTrue(
+            "[P2] pairMcpServerWithPin must reuse shared fastConnectOAuthClient",
+            pairSection.contains("fastConnectOAuthClient.pairWithPinAndExchangeToken("),
+        )
+
+        val onClearedSection = vmSrc.substringAfter("override fun onCleared()").substringBefore("super.onCleared()")
+        assertTrue(
+            "[P1-1] HarmonyViewModel.onCleared() must stop initialized pcControlSupervisorLazy",
+            onClearedSection.contains("pcControlSupervisorLazy.isInitialized()") &&
+                onClearedSection.contains("pcControlSupervisorLazy.value.stopAll()"),
+        )
 
         val pairingSrc = resolveAppFile("src/main/java/com/harmony/qwen4/mcp/McpPairingAndDiscovery.kt").readText()
         val pcClientSection = pairingSrc.substringAfter("class McpPcControlClient(")
@@ -1406,5 +1420,526 @@ class V41McpRoamingSseSupervisorUnitTest {
             "[P2] unnecessary safe-call activeState.legacySse?.isAlive must be removed",
             protocolSrc.contains("activeState.legacySse?.isAlive"),
         )
+    }
+
+    // =========================================================================
+    // Round-2 Regression Tests ([P1-1] scope.cancel unblock, [P1-2] cancel-race
+    // response/session cleanup, [P1-3] offline local Wi-Fi LAN/loopback survival)
+    // =========================================================================
+
+    @Test
+    fun round2_p1_1_scopeCancelUnblocksActiveSseReadImmediatelyWithoutStop() = runBlocking {
+        val connectedAndReading = CountDownLatch(1)
+        val serverHoldOpen = AtomicBoolean(true)
+
+        LoopbackHttpServer { req, out ->
+            if (req.path == "/api/v1/events") {
+                LoopbackHttpServer.writeSseHeaders(out)
+                out.write("event: connected\ndata: {\"type\":\"connected\",\"active_jobs\":1}\n\n".toByteArray())
+                out.flush()
+                val deadline = System.currentTimeMillis() + 10_000L
+                while (serverHoldOpen.get() && System.currentTimeMillis() < deadline) {
+                    runCatching { Thread.sleep(30L) }
+                }
+            }
+        }.use { srv ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val supervisor = PcControlEventSupervisor(
+                    client = McpPcControlClient(),
+                    scope = scope,
+                    keepaliveWatchdogMs = 15_000L, // long 15 s watchdog — MUST NOT block scope.cancel()!
+                    backoffBaseDelayMs = 50L,
+                    backoffMaxDelayMs = 200L,
+                )
+                supervisor.start(
+                    serverId = "pc_cancel_unblock",
+                    routeProvider = {
+                        McpEndpointRouteConfig(
+                            serverId = "pc_cancel_unblock",
+                            primaryEndpointUrl = "${srv.baseUrl}/mcp",
+                        )
+                    },
+                    authProvider = { "Bearer tok" },
+                    callbacks = PcControlSupervisorCallbacks(
+                        onEvent = { _, _ -> connectedAndReading.countDown() },
+                    ),
+                )
+                assertTrue(
+                    "Supervisor must connect and enter blocking readUtf8Line()",
+                    connectedAndReading.await(3, TimeUnit.SECONDS),
+                )
+                delay(80L) // ensure reader loop is blocked on source.readUtf8Line()
+
+                val t0 = System.currentTimeMillis()
+                // Deliberately cancel scope WITHOUT calling supervisor.stop() (simulating viewModelScope cancel)
+                scope.cancel()
+                scope.coroutineContext[Job]!!.join()
+                val joinMs = System.currentTimeMillis() - t0
+                assertTrue(
+                    "[P1-1] scope.cancel() must unblock active SSE read immediately (took ${joinMs}ms vs 15000ms watchdog)",
+                    joinMs < 1_500L,
+                )
+            } finally {
+                serverHoldOpen.set(false)
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun round2_p1_2_openEventsStreamCancelRaceClosesResponseAndInitializeCleansLoser() = runBlocking {
+        // Part A: Race cancellation against 200 OK headers in openEventsStreamWithAuthRetry
+        val client = McpPcControlClient()
+        val delaysMs = longArrayOf(0L, 0L, 1L, 2L, 5L, 10L, 15L, 25L)
+        var cancelledIterationsObserved = 0
+
+        for (cancelDelayMs in delaysMs) {
+            val serverSocket = bindNonEphemeralLoopbackSocket(backlog = 16)
+            val headersReceived = CountDownLatch(1)
+            val sendHeadersGate = CountDownLatch(1)
+            val clientClosedLatch = CountDownLatch(1)
+            val serverThread = Thread {
+                try {
+                    serverSocket.accept().use { sock ->
+                        sock.soTimeout = 3_000
+                        val input = sock.getInputStream()
+                        val buf = ByteArrayOutputStream()
+                        val b = ByteArray(1024)
+                        while (true) {
+                            val n = input.read(b)
+                            if (n <= 0) break
+                            buf.write(b, 0, n)
+                            if (buf.toString(Charsets.UTF_8.name()).contains("\r\n\r\n")) break
+                        }
+                        headersReceived.countDown()
+                        sendHeadersGate.await(2, TimeUnit.SECONDS)
+                        val out = sock.getOutputStream()
+                        runCatching {
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.flush()
+                        }
+                        // Wait for client FIN/RST proving response body + socket were closed cleanly.
+                        // Explicitly do NOT count SocketTimeoutException as client socket closure!
+                        var closedByClient = false
+                        try {
+                            while (input.read() != -1) { /* drain */ }
+                            closedByClient = true
+                        } catch (_: SocketTimeoutException) {
+                            closedByClient = false
+                        } catch (_: IOException) {
+                            // Connection reset by client cancel also proves socket closure
+                            closedByClient = true
+                        }
+                        if (closedByClient) {
+                            clientClosedLatch.countDown()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Leave clientClosedLatch uncounted on unexpected server errors
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            try {
+                val url = "http://127.0.0.1:${serverSocket.localPort}/mcp"
+                val returnedStream = AtomicReference<McpPcControlClient.OpenedSseStream?>(null)
+                val caughtCancel = AtomicBoolean(false)
+                val job = launch(Dispatchers.Default) {
+                    try {
+                        val s = client.openEventsStreamWithAuthRetry(
+                            mcpEndpointUrl = url,
+                            authProvider = { "Bearer tok" },
+                            readTimeoutMs = 4_000L,
+                        )
+                        returnedStream.set(s)
+                    } catch (_: CancellationException) {
+                        caughtCancel.set(true)
+                    } catch (_: IOException) {
+                        // Acceptable if call.cancel() raced before headers arrived
+                        caughtCancel.set(true)
+                    }
+                }
+
+                assertTrue("Server must receive GET /api/v1/events", headersReceived.await(3, TimeUnit.SECONDS))
+                sendHeadersGate.countDown()
+                if (cancelDelayMs > 0L) delay(cancelDelayMs)
+                job.cancel()
+                job.join()
+
+                val got = returnedStream.getAndSet(null)
+                if (got != null) {
+                    got.closeQuietly()
+                } else {
+                    cancelledIterationsObserved++
+                    assertTrue(
+                        "[P1-2] Cancelled openEventsStreamWithAuthRetry must close ResponseBody/socket (cancelDelayMs=$cancelDelayMs)",
+                        clientClosedLatch.await(2, TimeUnit.SECONDS),
+                    )
+                }
+            } finally {
+                runCatching { serverSocket.close() }
+                runCatching { serverThread.join(1_000L) }
+            }
+        }
+        assertTrue("Expected at least one cancelled openEventsStreamWithAuthRetry iteration", cancelledIterationsObserved >= 1)
+
+        // Part B: Happy-Eyeballs initialize() cancels losing legacy /sse candidate and cleans up sessions + socket
+        val slowSseConnected = CountDownLatch(1)
+        val slowSseClosed = CountDownLatch(1)
+        val slowServerOpen = AtomicBoolean(true)
+
+        val slowSseSocket = bindNonEphemeralLoopbackSocket(backlog = 16)
+        val slowAcceptThread = Thread {
+            val pool = Executors.newCachedThreadPool()
+            try {
+                while (slowServerOpen.get()) {
+                    val sock = try {
+                        slowSseSocket.accept()
+                    } catch (_: IOException) {
+                        break
+                    }
+                    pool.execute {
+                        try {
+                            sock.use { s ->
+                                val input = s.getInputStream()
+                                val buf = ByteArrayOutputStream()
+                                val b = ByteArray(1024)
+                                while (true) {
+                                    val n = input.read(b)
+                                    if (n <= 0) break
+                                    buf.write(b, 0, n)
+                                    if (buf.toString(Charsets.UTF_8.name()).contains("\r\n\r\n")) break
+                                }
+                                val reqLine = buf.toString(Charsets.UTF_8.name()).lineSequence().firstOrNull().orEmpty()
+                                val path = reqLine.split(" ").getOrElse(1) { "/" }
+                                val out = s.getOutputStream()
+                                if (path == "/sse") {
+                                    LoopbackHttpServer.writeSseHeaders(out)
+                                    out.write("event: endpoint\ndata: /messages\n\n".toByteArray())
+                                    out.flush()
+                                    slowSseConnected.countDown()
+                                    try {
+                                        while (slowServerOpen.get() && input.read() != -1) { /* wait for client close */ }
+                                    } catch (_: IOException) {
+                                        // client cancelled socket
+                                    }
+                                    slowSseClosed.countDown()
+                                } else {
+                                    // Stall POST /messages so fallback wins Happy-Eyeballs and cancels this candidate
+                                    runCatching { Thread.sleep(2_500L) }
+                                    LoopbackHttpServer.writeHttpResponse(out, Resp(202, ""))
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            slowSseClosed.countDown()
+                        }
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            LoopbackHttpServer { req, out ->
+                if (req.path == "/mcp") {
+                    val body = JSONObject(req.body)
+                    when (body.optString("method")) {
+                        "initialize" -> LoopbackHttpServer.writeHttpResponse(
+                            out = out,
+                            resp = Resp(
+                                code = 200,
+                                body = JSONObject()
+                                    .put("jsonrpc", "2.0")
+                                    .put("id", body.get("id"))
+                                    .put(
+                                        "result",
+                                        JSONObject()
+                                            .put("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_LATEST)
+                                            .put("serverInfo", JSONObject().put("name", "FastFallback"))
+                                            .put("capabilities", JSONObject()),
+                                    )
+                                    .toString(),
+                                headers = mapOf("Mcp-Session-Id" to "sess-fast-winner"),
+                            ),
+                        )
+                        "notifications/initialized" -> LoopbackHttpServer.writeHttpResponse(out, Resp(202, ""))
+                        else -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, """{"error":"unknown"}"""))
+                    }
+                }
+            }.use { fastSrv ->
+                val slowUrl = "http://127.0.0.1:${slowSseSocket.localPort}/sse"
+                val fastUrl = "${fastSrv.baseUrl}/mcp"
+                val roamer = McpEndpointRoamer(
+                    routeConfigProvider = {
+                        McpEndpointRouteConfig(
+                            serverId = "pc_legacy_race",
+                            primaryEndpointUrl = slowUrl,
+                            fallbackEndpointUrls = listOf(fastUrl),
+                        )
+                    },
+                    lanHeadStartMs = 200L,
+                )
+                val mcpClient = McpStreamableHttpClient(
+                    endpointRoamer = roamer,
+                    unaryCallTimeoutSec = 5L,
+                    discoverProbeTimeoutSec = 1L,
+                )
+                val initRes = mcpClient.initialize(slowUrl)
+                assertEquals("FastFallback", initRes.serverName)
+                assertEquals("sess-fast-winner", mcpClient.currentSessionId(slowUrl))
+                assertTrue("Slow /sse must have connected before losing race", slowSseConnected.await(2, TimeUnit.SECONDS))
+                assertTrue(
+                    "[P1-2] Cancelled losing legacy /sse channel must close its socket promptly",
+                    slowSseClosed.await(2, TimeUnit.SECONDS),
+                )
+            }
+        } finally {
+            slowServerOpen.set(false)
+            runCatching { slowSseSocket.close() }
+            runCatching { slowAcceptThread.join(1_000L) }
+        }
+    }
+
+    @Test
+    fun round2_p1_3_offlineStatusKeepsLocalLanAndLoopbackAliveWhilePausingPublicOrTailscaleOnly() = runBlocking {
+        // Part A: Classification contract for local LAN / loopback vs Tailscale / public endpoints
+        assertTrue(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("http://${lanIp(192, 168, 1, 42)}:8765/mcp"))
+        assertTrue(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("https://10.20.30.40:8765/mcp"))
+        assertTrue(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("https://studio-pc.local:8765/mcp"))
+        assertTrue(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("http://127.0.0.1:21234/mcp"))
+        assertTrue(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("http://[::1]:21234/mcp"))
+        assertTrue(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("http://localhost:8765/mcp"))
+
+        assertFalse(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("https://pc.tail1234.ts.net/mcp"))
+        assertFalse(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("https://100.64.0.10:8765/mcp"))
+        assertFalse(PcControlEventSupervisor.isLocalLanOrLoopbackUrl("https://mcp.example.com/mcp"))
+
+        assertTrue(
+            PcControlEventSupervisor.routeHasLocalLanOrLoopback(
+                McpEndpointRouteConfig(
+                    serverId = "s1",
+                    primaryEndpointUrl = "http://${lanIp(192, 168, 1, 42)}:8765/mcp",
+                    fallbackEndpointUrls = listOf("https://pc.tail1234.ts.net/mcp"),
+                ),
+            ),
+        )
+        assertTrue(
+            PcControlEventSupervisor.routeHasLocalLanOrLoopback(
+                McpEndpointRouteConfig(
+                    serverId = "s2",
+                    primaryEndpointUrl = "https://pc.tail1234.ts.net/mcp",
+                    discoveredServiceName = "StudioPC._harmony-mcp._tcp",
+                ),
+            ),
+        )
+        assertFalse(
+            PcControlEventSupervisor.routeHasLocalLanOrLoopback(
+                McpEndpointRouteConfig(
+                    serverId = "s3",
+                    primaryEndpointUrl = "https://pc.tail1234.ts.net/mcp",
+                ),
+            ),
+        )
+        assertFalse(
+            PcControlEventSupervisor.routeHasLocalLanOrLoopback(
+                McpEndpointRouteConfig(
+                    serverId = "s4",
+                    primaryEndpointUrl = "https://mcp.example.com/mcp",
+                ),
+            ),
+        )
+
+        // Part B: Live local loopback/LAN SSE MUST survive NetworkStatus.OFFLINE without being killed,
+        // receive subsequent live events, AND reconnect cleanly if dropped while still OFFLINE!
+        val netFlowLocal = MutableStateFlow(NetworkStatus.WIFI_UNMETERED)
+        val connectCount = AtomicInteger(0)
+        val disconnectReasons = CopyOnWriteArrayList<String>()
+        val event1Latch = CountDownLatch(1)
+        val event2Latch = CountDownLatch(1)
+        val pushSecondEventGate = CountDownLatch(1)
+        val dropFirstConnGate = CountDownLatch(1)
+        val reconnectWhileOfflineLatch = CountDownLatch(1)
+        val serverOpen = AtomicBoolean(true)
+
+        LoopbackHttpServer { req, out ->
+            if (req.path == "/api/v1/events") {
+                val n = connectCount.incrementAndGet()
+                LoopbackHttpServer.writeSseHeaders(out)
+                if (n == 1) {
+                    out.write("event: connected\ndata: {\"type\":\"connected\",\"active_jobs\":1}\n\n".toByteArray())
+                    out.flush()
+                    if (pushSecondEventGate.await(3, TimeUnit.SECONDS)) {
+                        out.write("event: activity\ndata: {\"type\":\"activity\",\"active_jobs\":1,\"tool\":\"offline_lan_ok\"}\n\n".toByteArray())
+                        out.flush()
+                    }
+                    dropFirstConnGate.await(3, TimeUnit.SECONDS)
+                    // Intentionally close connection #1 while OFFLINE to prove reconnect works too
+                } else {
+                    out.write("event: connected\ndata: {\"type\":\"connected\",\"active_jobs\":0}\n\n".toByteArray())
+                    out.flush()
+                    reconnectWhileOfflineLatch.countDown()
+                    val deadline = System.currentTimeMillis() + 3_000L
+                    while (serverOpen.get() && System.currentTimeMillis() < deadline) {
+                        runCatching { Thread.sleep(30L) }
+                    }
+                }
+            }
+        }.use { srv ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val supervisor = PcControlEventSupervisor(
+                    client = McpPcControlClient(),
+                    scope = scope,
+                    networkStatusFlow = netFlowLocal,
+                    keepaliveWatchdogMs = 5_000L,
+                    backoffBaseDelayMs = 40L,
+                    backoffMaxDelayMs = 160L,
+                )
+                supervisor.start(
+                    serverId = "pc_offline_lan",
+                    routeProvider = {
+                        McpEndpointRouteConfig(
+                            serverId = "pc_offline_lan",
+                            primaryEndpointUrl = "${srv.baseUrl}/mcp",
+                            fallbackEndpointUrls = listOf("https://pc.tail1234.ts.net/mcp"),
+                        )
+                    },
+                    authProvider = { "Bearer tok" },
+                    callbacks = PcControlSupervisorCallbacks(
+                        onEvent = { ev, _ ->
+                            if (ev.type == "connected") event1Latch.countDown()
+                            if (ev.tool == "offline_lan_ok") event2Latch.countDown()
+                        },
+                        onDisconnected = { err, _, _ ->
+                            disconnectReasons += err.orEmpty()
+                        },
+                    ),
+                )
+
+                assertTrue("Initial loopback SSE event must arrive", event1Latch.await(3, TimeUnit.SECONDS))
+                // Simulate offline local Wi-Fi router (!NET_CAPABILITY_VALIDATED -> NetworkStatus.OFFLINE)
+                netFlowLocal.value = NetworkStatus.OFFLINE
+                delay(180L)
+                assertEquals(
+                    "[P1-3] Local LAN/loopback SSE must NOT be killed by NetworkStatus.OFFLINE (disconnects=$disconnectReasons)",
+                    0,
+                    disconnectReasons.size,
+                )
+                assertEquals(1, connectCount.get())
+
+                // Push live event #2 over the SAME socket while OFFLINE
+                pushSecondEventGate.countDown()
+                assertTrue(
+                    "[P1-3] Live SSE event must continue flowing on local LAN/loopback while OFFLINE",
+                    event2Latch.await(3, TimeUnit.SECONDS),
+                )
+                assertEquals(1, connectCount.get())
+
+                // Drop connection #1 while STILL OFFLINE -> supervisor must reconnect cleanly over local loopback!
+                dropFirstConnGate.countDown()
+                assertTrue(
+                    "[P1-3] Local LAN/loopback supervisor must reconnect while still OFFLINE",
+                    reconnectWhileOfflineLatch.await(3, TimeUnit.SECONDS),
+                )
+                assertTrue(connectCount.get() >= 2)
+                supervisor.stop("pc_offline_lan")
+            } finally {
+                serverOpen.set(false)
+                scope.cancel()
+            }
+        }
+
+        // Part C: Pure Tailscale/public route (no LAN/loopback/mDNS) MUST pause passively on OFFLINE,
+        // emit "Offline — waiting for network" when going offline after an attempt, and wake immediately on WIFI!
+        val netFlowPublic = MutableStateFlow(NetworkStatus.OFFLINE)
+        val publicAuthCalls = AtomicInteger(0)
+        val publicWakeupLatch = CountDownLatch(1)
+        val publicOfflineNoticeLatch = CountDownLatch(1)
+        val publicResumeLatch = CountDownLatch(2)
+        val blockedDnsClient = okhttp3.OkHttpClient.Builder()
+            .dns(
+                object : okhttp3.Dns {
+                    override fun lookup(hostname: String): List<InetAddress> =
+                        throw java.net.UnknownHostException("test-blocked-dns: $hostname")
+                },
+            )
+            .build()
+        val publicScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val supervisor = PcControlEventSupervisor(
+                client = McpPcControlClient(httpClient = blockedDnsClient),
+                scope = publicScope,
+                networkStatusFlow = netFlowPublic,
+                backoffBaseDelayMs = 40L,
+                backoffMaxDelayMs = 160L,
+            )
+            supervisor.start(
+                serverId = "pc_ts_only",
+                routeProvider = {
+                    McpEndpointRouteConfig(
+                        serverId = "pc_ts_only",
+                        primaryEndpointUrl = "https://unreachable.tail1234.ts.net/mcp",
+                    )
+                },
+                authProvider = {
+                    publicAuthCalls.incrementAndGet()
+                    publicWakeupLatch.countDown()
+                    publicResumeLatch.countDown()
+                    "Bearer tok"
+                },
+                callbacks = PcControlSupervisorCallbacks(
+                    onDisconnected = { err, _, _ ->
+                        if (err?.contains("Offline", ignoreCase = true) == true) {
+                            publicOfflineNoticeLatch.countDown()
+                        }
+                    },
+                ),
+            )
+            delay(220L)
+            assertEquals(
+                "[P1-3] Pure Tailscale/public route must park passively with 0 attempts while OFFLINE",
+                0,
+                publicAuthCalls.get(),
+            )
+
+            netFlowPublic.value = NetworkStatus.WIFI_UNMETERED
+            assertTrue(
+                "[P1-3] Pure Tailscale/public route must wake immediately when network returns",
+                publicWakeupLatch.await(2, TimeUnit.SECONDS),
+            )
+            assertTrue(publicAuthCalls.get() >= 1)
+
+            // Transition back to OFFLINE -> must emit Offline notice and freeze attempts cleanly
+            netFlowPublic.value = NetworkStatus.OFFLINE
+            assertTrue(
+                "[P1-3] Pure Tailscale/public route must enter offline pause when network drops",
+                publicOfflineNoticeLatch.await(2, TimeUnit.SECONDS),
+            )
+            delay(80L)
+            val frozenAttempts = publicAuthCalls.get()
+            delay(220L)
+            assertEquals(
+                "[P1-3] Pure Tailscale/public route must make 0 reconnect attempts while paused OFFLINE",
+                frozenAttempts,
+                publicAuthCalls.get(),
+            )
+
+            // Return to WIFI_UNMETERED -> resumes immediately
+            netFlowPublic.value = NetworkStatus.WIFI_UNMETERED
+            assertTrue(
+                "[P1-3] Pure Tailscale/public route must resume on subsequent WIFI_UNMETERED",
+                publicResumeLatch.await(2, TimeUnit.SECONDS),
+            )
+            supervisor.stop("pc_ts_only")
+        } finally {
+            publicScope.cancel()
+        }
     }
 }
