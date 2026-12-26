@@ -28,7 +28,6 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.system.Os
-import androidx.core.app.NotificationCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.ApiHubConfig
@@ -96,12 +95,32 @@ class HarmonyEngineService : Service() {
     private val stopping = AtomicBoolean(false)
     private val nativeStopDispatched = AtomicBoolean(false)
     private val q4pcMaintenanceInFlight = AtomicBoolean(false)
+    private val generationFence = ServiceGenerationFence()
+    private val wakeLockGracePolicy = BoundedWakeLockGracePolicy(
+        graceWindowMs = TEARDOWN_WAKELOCK_GRACE_MS,
+        activeTimeoutMs = WAKELOCK_TIMEOUT_MS,
+    )
+    private val lkgStoreLazy = lazy {
+        EngineLkgConfigStore(
+            storageDir = File(noBackupFilesDir, LKG_STORAGE_SUBDIR),
+            isPinnedModelAvailable = { path ->
+                path.isNotBlank() && File(path).let { it.isFile && it.length() > 0L }
+            },
+        )
+    }
+    private val lkgHookLazy = lazy { EngineLkgSessionHook(lkgStoreLazy.value) }
+    private val lkgHook: EngineLkgSessionHook
+        get() = lkgHookLazy.value
+
+    @Volatile
+    private var activeLkgFallbackReason: String = ""
 
     @Volatile
     private var activeImageServiceMessenger: Messenger? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastWakeLockAcquireElapsedMs: Long = 0L
+    private var lastWakeLockInGrace: Boolean = false
     private var wifiLock: WifiManager.WifiLock? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
 
@@ -203,7 +222,20 @@ class HarmonyEngineService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopEngineAndSelf()
+                val expectedGen = intent.getLongExtra(
+                    EXTRA_EXPECTED_GENERATION,
+                    ServiceGenerationFence.UNFENCED_GENERATION,
+                )
+                if (!generationFence.shouldHonorStop(expectedGen)) {
+                    runCatching {
+                        android.util.Log.i(
+                            "HarmonyEngineService",
+                            "Ignoring stale ACTION_STOP (expectedGen=$expectedGen, currentGen=${generationFence.currentGeneration()})",
+                        )
+                    }
+                    return START_NOT_STICKY
+                }
+                stopEngineAndSelf(expectedGeneration = expectedGen)
                 return START_NOT_STICKY
             }
             ACTION_PROBE -> {
@@ -241,6 +273,8 @@ class HarmonyEngineService : Service() {
                 stopping.set(false)
                 nativeStopDispatched.set(false)
                 pendingLocalApiRebindAfterHandoff = false
+                wakeLockGracePolicy.reset()
+                generationFence.nextGeneration()
                 val cfg = StartConfig.fromIntent(intent, this)
                 lastStartConfig = cfg
                 activePort = cfg.port
@@ -347,6 +381,10 @@ class HarmonyEngineService : Service() {
         startJob = scope.launch {
             prevStartJob?.cancelAndJoin()
             currentCoroutineContext().ensureActive()
+            if (lkgHookLazy.isInitialized()) {
+                lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+            }
+            generationFence.nextGeneration()
             recordProcessBreadcrumb("phase=RECONFIG_API;host=$newBindHost;port=$newPort")
             updateNotificationIfChanged(
                 title = "$activeModelLabel • Reconfiguring API…",
@@ -405,6 +443,7 @@ class HarmonyEngineService : Service() {
         currentCoroutineContext().ensureActive()
         if (externalHealth != null && !HarmonyNative.safeIsRunning()) {
             attachedExternal = true
+            activeLkgFallbackReason = ""
             activeModelLabel = externalHealth.modelProfile.ifBlank { "External Daemon" }
             recordProcessBreadcrumb("phase=ATTACHED_EXTERNAL;port=${cfg.port}")
             updateNotificationIfChanged(
@@ -412,9 +451,27 @@ class HarmonyEngineService : Service() {
                 text = "127.0.0.1:${cfg.port}/v1 • MemAvail ${externalHealth.memAvailMb.toInt()} MiB",
             )
             broadcastState(running = true, attached = true, loadStage = "4/4 Ready (External)")
-            startMonitorLoop()
+            startMonitorLoop(startedGeneration = generationFence.currentGeneration())
             requestTileRefresh()
             return
+        }
+
+        // 2b. Reconcile any unhandled native :engine crash exits into EngineLkgConfigStore and
+        // resolve the effective launch config (2 consecutive startup crashes pin LKG for probation).
+        reconcileHistoricalEngineExitsForLkg()
+        val lkgResolution = lkgHook.beginLaunch(cfg)
+        val launchCfg = lkgResolution.effectiveConfig
+        lastStartConfig = launchCfg
+        activeModelLabel = File(launchCfg.modelPath).name.ifBlank { activeModelLabel }
+        activeLkgFallbackReason = if (lkgResolution.usedLkgFallback) lkgResolution.reason else ""
+        if (lkgResolution.usedLkgFallback) {
+            recordProcessBreadcrumb("phase=LKG_FALLBACK;r=${lkgResolution.reason.take(28)}")
+            runCatching {
+                android.util.Log.w(
+                    "HarmonyEngineService",
+                    "Pinned LKG fallback active after ${lkgResolution.consecutiveStartupCrashes} startup crashes (${lkgResolution.reason})",
+                )
+            }
         }
 
         // 3. Stage 1/4: Extract matching Hexagon DSP skeleton atomically (0644)
@@ -425,14 +482,16 @@ class HarmonyEngineService : Service() {
         currentCoroutineContext().ensureActive()
 
         // 4. Verify required model & tokenizer files exist
-        val modelFile = File(cfg.modelPath)
-        val tokFile = File(cfg.tokenizerPath)
+        val modelFile = File(launchCfg.modelPath)
+        val tokFile = File(launchCfg.tokenizerPath)
         if (!modelFile.isFile || modelFile.length() <= 0L) {
+            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
             val msg = "Model file missing. Download Qwen4 in Welcome or Models tab first."
             failAndStop("Harmony Engine Idle", msg)
             return
         }
         if (!tokFile.isFile || tokFile.length() <= 0L) {
+            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
             val msg = "Tokenizer (tokenizer.q4t) missing. Download it in the Models tab."
             failAndStop("Harmony Engine Idle", msg)
             return
@@ -447,25 +506,26 @@ class HarmonyEngineService : Service() {
         val preflight = MemoryGuard.evaluatePreflight(
             memAvailMb = memInfo.memAvailMb,
             modelBytes = modelFile.length(),
-            requestedBudgetMb = cfg.ramBudgetMb,
+            requestedBudgetMb = launchCfg.ramBudgetMb,
             memTotalMb = memInfo.memTotalMb,
             swapTotalMb = memInfo.swapTotalMb,
             allow8GbElasticMode = true,
         )
         if (!preflight.allowed) {
+            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
             failAndStop("Harmony RAM Guard", preflight.reason)
             return
         }
         val effectiveMaxContext = if (
             DeviceMemoryTierPolicy.classifyRamTier(memInfo.memTotalMb) == DeviceRamTier.TIER_8GB
         ) {
-            cfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
+            launchCfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
         } else {
-            cfg.maxContext
+            launchCfg.maxContext
         }
 
         // 6. Stage 3/4: Start native C11 Hexagon / ARM64 engine & loopback HTTP server
-        val dspDir = if (!cfg.forceCpuFallback && skel.skelPresent) skel.dspDirPath else ""
+        val dspDir = if (!launchCfg.forceCpuFallback && skel.skelPresent) skel.dspDirPath else ""
         recordProcessBreadcrumb("phase=LOAD_WEIGHTS;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
         updateNotificationIfChanged(
             title = "Loading $activeModelLabel…",
@@ -479,9 +539,9 @@ class HarmonyEngineService : Service() {
         // sweep orphan *.tmp & >14d TTL entries, and enforce StatFs backpressure before engine startup.
         runCatching { Q4pcCacheManager.migrateAndCleanLegacyCaches(noBackupFilesDir, cacheDir) }
         val (availBytes, totalBytes) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
-        var effectiveCfg = cfg
-        if (cfg.stateCacheEnabled && cfg.stateCacheDir.isNotBlank()) {
-            val stateDirFile = File(cfg.stateCacheDir)
+        var effectiveCfg = launchCfg
+        if (launchCfg.stateCacheEnabled && launchCfg.stateCacheDir.isNotBlank()) {
+            val stateDirFile = File(launchCfg.stateCacheDir)
             val maint = runCatching {
                 Q4pcCacheManager.maintainCacheDir(
                     q4pcDir = stateDirFile,
@@ -490,12 +550,12 @@ class HarmonyEngineService : Service() {
                 )
             }.getOrNull()
             if (maint?.pauseDiskWrites == true) {
-                effectiveCfg = cfg.copy(stateCacheEnabled = false, stateCacheDir = "")
+                effectiveCfg = launchCfg.copy(stateCacheEnabled = false, stateCacheDir = "")
             } else {
                 runCatching { stateDirFile.mkdirs() }
                 val effectiveMaxMb = maint?.let { (it.effectiveCapBytes / (1024L * 1024L)).toInt() }
-                    ?.takeIf { it > 0 } ?: cfg.stateCacheMaxMb
-                effectiveCfg = cfg.copy(stateCacheMaxMb = minOf(cfg.stateCacheMaxMb, effectiveMaxMb))
+                    ?.takeIf { it > 0 } ?: launchCfg.stateCacheMaxMb
+                effectiveCfg = launchCfg.copy(stateCacheMaxMb = minOf(launchCfg.stateCacheMaxMb, effectiveMaxMb))
             }
         }
         // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
@@ -504,21 +564,22 @@ class HarmonyEngineService : Service() {
         applyV11Environment(effectiveCfg, memInfo.memTotalMb)
         val rc = HarmonyNative.safeStartServer(
             modelPath = modelFile.absolutePath,
-            engramPath = cfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
+            engramPath = launchCfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
             tokenizerPath = tokFile.absolutePath,
-            dflash2Path = cfg.dflash2Path.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-            visionPath = cfg.visionPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
+            dflash2Path = launchCfg.dflash2Path.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
+            visionPath = launchCfg.visionPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
             dspLibDir = dspDir,
-            bindHost = cfg.bindHost,
-            port = cfg.port,
-            apiKey = cfg.apiKey,
+            bindHost = launchCfg.bindHost,
+            port = launchCfg.port,
+            apiKey = launchCfg.apiKey,
             maxContext = effectiveMaxContext,
             ramBudgetMb = preflight.recommendedRamBudgetMb,
-            enableShortlist = if (cfg.enableShortlist) 1 else 0,
-            moeTier2Mode = cfg.moeTier2Mode,
+            enableShortlist = if (launchCfg.enableShortlist) 1 else 0,
+            moeTier2Mode = launchCfg.moeTier2Mode,
         )
 
         if (!currentCoroutineContext().isActive || stopping.get()) {
+            lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
             if (rc == 0 || HarmonyNative.safeIsRunning()) {
                 HarmonyNative.safeStopServer()
             }
@@ -527,12 +588,13 @@ class HarmonyEngineService : Service() {
         }
 
         if (rc != 0) {
+            lkgHook.finishActiveBoot(EngineExitKind.STARTUP_CRASH)
             val nativeErr = HarmonyNative.nativeLoadError
             val telemetryErr = runCatching {
                 EngineTelemetry.fromJson(
                     HarmonyNative.safeGetTelemetryJson(),
-                    fallbackPort = cfg.port,
-                    fallbackHost = cfg.bindHost,
+                    fallbackPort = launchCfg.port,
+                    fallbackHost = launchCfg.bindHost,
                 ).errorMsg.trim()
             }.getOrDefault("")
             val msg = formatStartupFailureMessage(
@@ -552,8 +614,33 @@ class HarmonyEngineService : Service() {
         }
 
         broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
-        startMonitorLoop()
+        startMonitorLoop(startedGeneration = generationFence.currentGeneration())
         requestTileRefresh()
+    }
+
+    private fun reconcileHistoricalEngineExitsForLkg() {
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+            val storageDir = File(noBackupFilesDir, LKG_STORAGE_SUBDIR).apply { mkdirs() }
+            val wmFile = File(storageDir, LKG_EXIT_WATERMARK_FILENAME)
+            val lastTs = runCatching { wmFile.readText(Charsets.UTF_8).trim().toLong() }.getOrDefault(0L)
+            val engineProc = "$packageName:engine"
+            val exits = am.getHistoricalProcessExitReasons(packageName, 0, 12).map { info ->
+                HistoricalEngineExit(
+                    processName = info.processName.orEmpty(),
+                    reason = info.reason,
+                    timestampMs = info.timestamp,
+                )
+            }
+            val nextTs = lkgHook.reconcileHistoricalExits(
+                exits = exits,
+                engineProcessName = engineProc,
+                lastHandledTimestampMs = lastTs,
+            )
+            if (nextTs > lastTs) {
+                wmFile.writeText(nextTs.toString(), Charsets.UTF_8)
+            }
+        }
     }
 
     private fun failAndStop(title: String, message: String) {
@@ -567,7 +654,7 @@ class HarmonyEngineService : Service() {
         stopSelf()
     }
 
-    private fun startMonitorLoop() {
+    private fun startMonitorLoop(startedGeneration: Long = generationFence.currentGeneration()) {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             var lastActivityElapsedMs = SystemClock.elapsedRealtime()
@@ -583,7 +670,7 @@ class HarmonyEngineService : Service() {
                 if (attachedExternal) {
                     val h = probeLoopbackHealth(activePort)
                     if (h == null) {
-                        stopEngineAndSelf()
+                        stopEngineAndSelf(expectedGeneration = startedGeneration)
                         break
                     }
                     busy = h.busy
@@ -599,9 +686,16 @@ class HarmonyEngineService : Service() {
                     )
                 } else {
                     if (!HarmonyNative.safeIsRunning()) {
+                        if (!stopping.get()) {
+                            lkgHook.finishActiveBoot(EngineExitKind.STARTUP_CRASH)
+                        }
                         if (lastError.isBlank()) lastError = "Engine stopped."
-                        stopEngineAndSelf()
+                        stopEngineAndSelf(expectedGeneration = startedGeneration)
                         break
+                    }
+                    if (lkgHook.onHealthyHeartbeat(isHealthy = true)) {
+                        activeLkgFallbackReason = ""
+                        recordProcessBreadcrumb("phase=LKG_PINNED")
                     }
                     busy = HarmonyNative.safeIsBusy()
                     syncPowerLocks(busy = busy, lanMode = activeBindHost != "127.0.0.1")
@@ -628,7 +722,7 @@ class HarmonyEngineService : Service() {
                             )
                         }
                         lastError = "Idle 15 min: unloaded model to free RAM (auto-reloads on next prompt)."
-                        stopEngineAndSelf()
+                        stopEngineAndSelf(expectedGeneration = startedGeneration)
                         break
                     }
 
@@ -662,8 +756,8 @@ class HarmonyEngineService : Service() {
                     )
                 }
 
-                // Adaptive wake cadence: 1 s while generating, 30 s when idle (30x fewer wakeups!)
-                delay(if (busy) BUSY_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
+                // Adaptive wake cadence: 1 s while generating or inside bounded 6 s grace window, 30 s when idle
+                delay(if (busy || lastWakeLockInGrace) BUSY_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
             }
         }
     }
@@ -700,26 +794,35 @@ class HarmonyEngineService : Service() {
         engineRunning: Boolean = true,
         charging: Boolean = isDeviceCharging(),
     ) {
-        val holdWake = ApiHubConfig.shouldHoldPartialWakeLock(
+        val baseHoldWake = ApiHubConfig.shouldHoldPartialWakeLock(
             engineRunning = engineRunning,
             apiHubKeepAwakeEnabled = apiHubKeepAwake,
             isBusy = busy,
             isCharging = charging,
         )
-        if (holdWake) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val graceDecision = wakeLockGracePolicy.evaluate(
+            engineRunning = engineRunning,
+            baseShouldHold = baseHoldWake,
+            explicitStop = stopping.get(),
+            nowElapsedMs = nowElapsed,
+        )
+        if (graceDecision.shouldHold) {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
                 wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::InferenceWake")?.apply {
                     setReferenceCounted(false)
                 }
             }
-            val nowElapsed = SystemClock.elapsedRealtime()
+            val enteredGrace = graceDecision.inGraceWindow && !lastWakeLockInGrace
             val needsRenew = wakeLock?.isHeld != true ||
+                enteredGrace ||
                 (nowElapsed - lastWakeLockAcquireElapsedMs) >= WAKELOCK_RENEW_INTERVAL_MS
             if (needsRenew) {
-                wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
+                wakeLock?.acquire(graceDecision.acquireTimeoutMs)
                 lastWakeLockAcquireElapsedMs = nowElapsed
             }
+            lastWakeLockInGrace = graceDecision.inGraceWindow
 
             if (lanMode) {
                 if (wifiLock == null) {
@@ -748,7 +851,9 @@ class HarmonyEngineService : Service() {
         } catch (_: Throwable) {
             // Safe cleanup
         } finally {
+            wakeLockGracePolicy.reset()
             lastWakeLockAcquireElapsedMs = 0L
+            lastWakeLockInGrace = false
         }
     }
 
@@ -1288,12 +1393,18 @@ class HarmonyEngineService : Service() {
         }
     }
 
-    private fun stopEngineAndSelf() {
+    private fun stopEngineAndSelf(
+        expectedGeneration: Long = ServiceGenerationFence.UNFENCED_GENERATION,
+    ) {
+        if (!generationFence.shouldHonorStop(expectedGeneration)) return
         stopping.set(true)
         pendingLocalApiRebindAfterHandoff = false
         apiHubKeepAwake = false
         monitorJob?.cancel()
         startJob?.cancel()
+        if (lkgHookLazy.isInitialized()) {
+            lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+        }
         releaseWakeLock()
         releaseWifiLock()
         if (!attachedExternal) {
@@ -1314,6 +1425,9 @@ class HarmonyEngineService : Service() {
         monitorJob?.cancel()
         startJob?.cancel()
         probeJob?.cancel()
+        if (lkgHookLazy.isInitialized()) {
+            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
+        }
         releaseWakeLock()
         releaseWifiLock()
         unregisterThermalListener()
@@ -1333,6 +1447,7 @@ class HarmonyEngineService : Service() {
         ).apply {
             description = getString(R.string.notif_channel_engine_desc)
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         nm.createNotificationChannel(channel)
     }
@@ -1382,9 +1497,7 @@ class HarmonyEngineService : Service() {
         val stopIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, HarmonyEngineService::class.java).apply {
-                action = ACTION_STOP
-            },
+            buildStopIntent(this, expectedGeneration = generationFence.currentGeneration()),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return Android16NotificationProgressCompat.buildEngineNotification(
@@ -1414,6 +1527,10 @@ class HarmonyEngineService : Service() {
             put("model_profile", activeModelLabel)
             put("load_stage", loadStage)
             put("error_msg", error)
+            if (activeLkgFallbackReason.isNotEmpty()) {
+                put("lkg_fallback", true)
+                put("lkg_reason", activeLkgFallbackReason)
+            }
         }.toString()
         val b = Intent(ACTION_ENGINE_STATE_BROADCAST).apply {
             setPackage(packageName)
@@ -1616,8 +1733,12 @@ class HarmonyEngineService : Service() {
         const val BUSY_POLL_INTERVAL_MS = 1_000L
         const val IDLE_POLL_INTERVAL_MS = 30_000L
         const val IDLE_AUTO_UNLOAD_MS = 15L * 60L * 1000L
+        const val TEARDOWN_WAKELOCK_GRACE_MS = BoundedWakeLockGracePolicy.TEARDOWN_GRACE_MS
+        const val EXTRA_EXPECTED_GENERATION = "extra_expected_generation"
         private const val WAKELOCK_TIMEOUT_MS = 10L * 60L * 1000L
         private const val WAKELOCK_RENEW_INTERVAL_MS = 5L * 60L * 1000L
+        private const val LKG_STORAGE_SUBDIR = "engine_lkg"
+        private const val LKG_EXIT_WATERMARK_FILENAME = "last_exit_ts.txt"
 
         const val ACTION_START = "com.harmony.qwen4.action.START_ENGINE"
         const val ACTION_STOP = "com.harmony.qwen4.action.STOP_ENGINE"
@@ -2077,9 +2198,15 @@ class HarmonyEngineService : Service() {
             }
         }
 
-        fun buildStopIntent(context: Context): Intent {
+        fun buildStopIntent(
+            context: Context,
+            expectedGeneration: Long = ServiceGenerationFence.UNFENCED_GENERATION,
+        ): Intent {
             return Intent(context, HarmonyEngineService::class.java).apply {
                 action = ACTION_STOP
+                if (expectedGeneration > ServiceGenerationFence.UNFENCED_GENERATION) {
+                    putExtra(EXTRA_EXPECTED_GENERATION, expectedGeneration)
+                }
             }
         }
 
