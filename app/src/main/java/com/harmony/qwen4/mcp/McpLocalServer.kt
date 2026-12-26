@@ -345,7 +345,7 @@ class McpLocalServerHandler(
         ),
         McpToolDescriptor(
             name = TOOL_HARMONY_GENERATE_IMAGE,
-            description = "Generate an image locally on-device using Harmony Image Studio (Ming-Image-0.2-Design FP8).",
+            description = "Generate an image locally on-device using Harmony Image Studio (FLUX.2-klein-4B, Apache-2.0).",
             inputSchemaJson = JSONObject()
                 .put("type", "object")
                 .put(

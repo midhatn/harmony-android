@@ -822,7 +822,7 @@ class HarmonyEngineService : Service() {
         val ditPath = intent.getStringExtra(EXTRA_IMAGE_DIT_PATH).orEmpty()
         val tePath = intent.getStringExtra(EXTRA_IMAGE_TE_PATH).orEmpty()
         val vaePath = intent.getStringExtra(EXTRA_IMAGE_VAE_PATH).orEmpty()
-        val modelLabel = intent.getStringExtra(EXTRA_IMAGE_MODEL_LABEL).orEmpty().ifBlank { "Ming-Image-0.2-Design" }
+        val modelLabel = intent.getStringExtra(EXTRA_IMAGE_MODEL_LABEL).orEmpty().ifBlank { "FLUX.2-klein-4B" }
         val width = intent.getIntExtra(EXTRA_IMAGE_WIDTH, 1024)
         val height = intent.getIntExtra(EXTRA_IMAGE_HEIGHT, 1024)
         val steps = intent.getIntExtra(EXTRA_IMAGE_STEPS, 4)
@@ -1454,18 +1454,23 @@ class HarmonyEngineService : Service() {
         val v8AutoEffortEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
         val v8NoiseGateEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
         val notesDbPath: String = "",
+        val quranDbPath: String = "",
+        val engramWarmseedPath: String = "",
+        val frspecVocabPath: String = "",
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
                 val baseDir = File(context.noBackupFilesDir, "models")
-                val defaultModel = File(baseDir, "Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
+                val defaultModel = File(baseDir, ModelCatalog.V8_TRUNK_FILENAME).takeIf { it.isFile }?.absolutePath
+                    ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "V4_fitq_10g_base.q4rm").absolutePath
+                    ?: File(baseDir, ModelCatalog.V8_TRUNK_FILENAME).absolutePath
                 val defaultTok = File(baseDir, "tokenizer.q4t").absolutePath
                 val defaultEngram = File(baseDir, "engram_page4k_q4.q4e2").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "engram_page4k_i8.q4e2").absolutePath
-                val defaultDflash = File(baseDir, ModelCatalog.V6B_DFLASH2_FILENAME).takeIf { it.isFile }?.absolutePath
+                val defaultDflash = File(baseDir, ModelCatalog.V8_DFLASH2_FILENAME).takeIf { it.isFile }?.absolutePath
+                    ?: File(baseDir, ModelCatalog.V6B_DFLASH2_FILENAME).takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME).takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "dflash2_harmony_v5_ac_swift_w4q8.q4d").takeIf { it.isFile }?.absolutePath
                     ?: File(baseDir, "dflash2_oceanz_hvx_w4q8.q4d").takeIf { it.isFile }?.absolutePath
@@ -1479,6 +1484,18 @@ class HarmonyEngineService : Service() {
                     context.filesDir,
                     com.harmony.qwen4.data.UserNotesClient.NOTES_DB_FILENAME,
                 ).absolutePath
+                val defaultQuranDbPath = File(baseDir, ModelCatalog.V8_QURAN_DB_FILENAME)
+                    .takeIf { it.isFile && it.length() > 0L }
+                    ?.absolutePath
+                    ?: ""
+                val defaultWarmseedPath = File(baseDir, ModelCatalog.V8_PLE_WARMSEED_FILENAME)
+                    .takeIf { it.isFile && it.length() > 0L }
+                    ?.absolutePath
+                    ?: ""
+                val defaultFrspecVocabPath = File(baseDir, ModelCatalog.V8_FRSPEC_VOCAB_FILENAME)
+                    .takeIf { it.isFile && it.length() > 0L }
+                    ?.absolutePath
+                    ?: ""
 
                 return StartConfig(
                     modelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel,
@@ -1547,6 +1564,21 @@ class HarmonyEngineService : Service() {
                         intent.getStringExtra(EXTRA_V8_NOTES_DB_PATH).orEmpty().trim()
                     } else {
                         defaultNotesDbPath
+                    },
+                    quranDbPath = if (intent != null && intent.hasExtra(EXTRA_V8_QURAN_DB_PATH)) {
+                        intent.getStringExtra(EXTRA_V8_QURAN_DB_PATH).orEmpty().trim()
+                    } else {
+                        defaultQuranDbPath
+                    },
+                    engramWarmseedPath = if (intent != null && intent.hasExtra(EXTRA_V8_ENGRAM_WARMSEED_PATH)) {
+                        intent.getStringExtra(EXTRA_V8_ENGRAM_WARMSEED_PATH).orEmpty().trim()
+                    } else {
+                        defaultWarmseedPath
+                    },
+                    frspecVocabPath = if (intent != null && intent.hasExtra(EXTRA_V8_FRSPEC_VOCAB_PATH)) {
+                        intent.getStringExtra(EXTRA_V8_FRSPEC_VOCAB_PATH).orEmpty().trim()
+                    } else {
+                        defaultFrspecVocabPath
                     },
                 )
             }
@@ -1685,6 +1717,9 @@ class HarmonyEngineService : Service() {
         const val EXTRA_V8_AUTO_EFFORT = "extra_v8_auto_effort"
         const val EXTRA_V8_NOISE_GATE = "extra_v8_noise_gate"
         const val EXTRA_V8_NOTES_DB_PATH = "extra_v8_notes_db_path"
+        const val EXTRA_V8_QURAN_DB_PATH = "extra_v8_quran_db_path"
+        const val EXTRA_V8_ENGRAM_WARMSEED_PATH = "extra_v8_engram_warmseed_path"
+        const val EXTRA_V8_FRSPEC_VOCAB_PATH = "extra_v8_frspec_vocab_path"
         const val EXTRA_STATE_JSON = "extra_state_json"
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
@@ -1703,6 +1738,9 @@ class HarmonyEngineService : Service() {
         const val ENV_V8_AUTO_EFFORT = "HARMONY_V8_AUTO_EFFORT"
         const val ENV_V8_NOISE_GATE = "HARMONY_V8_NOISE_GATE"
         const val ENV_NOTES_DB = "HARMONY_NOTES_DB"
+        const val ENV_QURAN_DB = "HARMONY_QURAN_DB"
+        const val ENV_ENGRAM_WARMSEED = "HARMONY_ENGRAM_WARMSEED"
+        const val ENV_FRSPEC_VOCAB = "HARMONY_FRSPEC_VOCAB"
 
         /**
          * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
@@ -1750,6 +1788,15 @@ class HarmonyEngineService : Service() {
             }
 
             val cleanNotesDbPath = cfg.notesDbPath.trim().takeIf { it.isNotEmpty() }
+            val validQuranDbPath = cfg.quranDbPath.trim().takeIf {
+                it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
+            }
+            val validWarmseedPath = cfg.engramWarmseedPath.trim().takeIf {
+                it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
+            }
+            val validFrspecVocabPath = cfg.frspecVocabPath.trim().takeIf {
+                it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
+            }
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
@@ -1767,6 +1814,9 @@ class HarmonyEngineService : Service() {
                 ENV_V8_AUTO_EFFORT to if (cfg.v8AutoEffortEnabled) "1" else "0",
                 ENV_V8_NOISE_GATE to if (cfg.v8NoiseGateEnabled) "1" else "0",
                 ENV_NOTES_DB to cleanNotesDbPath,
+                ENV_QURAN_DB to validQuranDbPath,
+                ENV_ENGRAM_WARMSEED to validWarmseedPath,
+                ENV_FRSPEC_VOCAB to validFrspecVocabPath,
             )
         }
 
@@ -1950,6 +2000,9 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_V8_AUTO_EFFORT, cfg.v8AutoEffortEnabled)
                 putExtra(EXTRA_V8_NOISE_GATE, cfg.v8NoiseGateEnabled)
                 putExtra(EXTRA_V8_NOTES_DB_PATH, cfg.notesDbPath)
+                putExtra(EXTRA_V8_QURAN_DB_PATH, cfg.quranDbPath)
+                putExtra(EXTRA_V8_ENGRAM_WARMSEED_PATH, cfg.engramWarmseedPath)
+                putExtra(EXTRA_V8_FRSPEC_VOCAB_PATH, cfg.frspecVocabPath)
             }
         }
 

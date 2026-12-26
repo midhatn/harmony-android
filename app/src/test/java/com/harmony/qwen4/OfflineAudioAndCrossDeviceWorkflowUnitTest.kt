@@ -113,35 +113,40 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue("Pack ${pack.id} must be Play commercial-allowed", AudioModelCatalog.isPlayCommercialAllowed(pack))
             assertTrue(pack.supportsArabic && pack.supportsEnglish && pack.supportsTashkeel)
         }
-        // Exact pinned verified Cohere Transcribe 2.0 Nano size & SHA-256
-        assertEquals(AudioModelKind.COHERE_ASR2, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.kind)
+        // Exact pinned verified Cohere Transcribe 2.0 2B (v4.0.0 default ASR) & Supertonic-3 Q8 (v4.0.0 default TTS)
+        assertEquals(AudioModelKind.COHERE_ASR2, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.kind)
         assertEquals(3, AudioModelKind.COHERE_ASR2.headerCode)
+        assertEquals("cohere_2b_uniform_q4_decq8.q4aud", AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.filename)
+        assertEquals(1_279_792_000L, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.sizeBytes)
+        assertEquals(
+            "e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f",
+            AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.expectedSha256,
+        )
+        assertEquals(
+            "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/voice/cohere_2b_uniform_q4_decq8.q4aud",
+            AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.downloadUrl,
+        )
+        assertEquals(16_000, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.sampleRateHz)
+
+        assertEquals(AudioModelKind.SUPERTONIC3_TTS, AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.kind)
+        assertEquals(5, AudioModelKind.SUPERTONIC3_TTS.headerCode)
+        assertEquals("supertonic3_q8.q4aud", AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.filename)
+        assertEquals(107_584_448L, AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.sizeBytes)
+        assertEquals(
+            "9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3",
+            AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.expectedSha256,
+        )
+        assertEquals(
+            "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/voice/supertonic3_q8.q4aud",
+            AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.downloadUrl,
+        )
+        assertEquals(44_100, AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.sampleRateHz)
+
+        // Legacy Nano & Audar-TTS-V1-Flash remain in ALL_KNOWN_PACKS for local BYOM verification
         assertEquals("cohere_transcribe_2_nano_q4q8.q4aud", AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.filename)
         assertEquals(294_189_952L, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes)
-        assertEquals(
-            "9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392",
-            AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.expectedSha256,
-        )
-        assertEquals(
-            "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/cohere_transcribe_2_nano_q4q8.q4aud",
-            AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.downloadUrl,
-        )
-        assertEquals(16_000, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.sampleRateHz)
-
-        // Flagship Near-Lossless Studio Q8_0 Audar-TTS-V1-Flash + NeuCodec (model_kind = 4, verified size & SHA-256)
-        assertEquals(AudioModelKind.AUDAR_TTS_NEUCODEC, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.kind)
-        assertEquals(4, AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode)
         assertEquals("audar_tts_v1_flash_neucodec_q8.q4aud", AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename)
         assertEquals(788_900_352L, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sizeBytes)
-        assertEquals(
-            "32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b",
-            AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.expectedSha256,
-        )
-        assertEquals(
-            "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/audar_tts_v1_flash_neucodec_q8.q4aud",
-            AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.downloadUrl,
-        )
-        assertEquals(24_000, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sampleRateHz)
         assertEquals(2, AudioModelKind.SILMA_TTS_V1_VOCOS.headerCode)
         assertEquals("silma_tts_v1_vocos_q8.q4aud", AudioModelCatalog.LEGACY_SILMA_TTS_Q8_FILENAME)
 
@@ -188,17 +193,24 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue("Explicit matching SHA-256 override passes official SILMA TTS gate", silmaOverrideOk.valid)
             assertEquals(AudioModelKind.SILMA_TTS_V1_VOCOS, silmaOverrideOk.header?.modelKind)
 
-            // Official Cohere 2B Pro pack filename now enforces pinned SHA-256 (matching Nano/Audar/SILMA)
-            val pro2bOfficialFile = File(dir, AudioModelCatalog.BYOM_COHERE_2B_FILENAME).apply {
+            // Official v4 Cohere 2B & Supertonic-3 Q8 filenames enforce pinned SHA-256 fail-closed!
+            val pro2bOfficialFile = File(dir, AudioModelCatalog.V4_COHERE_2B_FILENAME).apply {
                 writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000, nFft = 512))
             }
             val pro2bShaFail = AudioModelCatalog.validateAsrPackFile(pro2bOfficialFile)
-            assertFalse("Pinned official Cohere 2B Pro pack MUST fail on wrong SHA-256", pro2bShaFail.valid)
+            assertFalse("Pinned official Cohere 2B pack MUST fail on wrong SHA-256", pro2bShaFail.valid)
             assertTrue(pro2bShaFail.error.contains("SHA-256 mismatch"))
             val pro2bSha = AudioModelCatalog.computeFileSha256(pro2bOfficialFile)
             val pro2bOverrideOk = AudioModelCatalog.validateAsrPackFile(pro2bOfficialFile, expectedSha256Override = pro2bSha)
-            assertTrue("Explicit matching SHA-256 override passes official Cohere 2B Pro gate", pro2bOverrideOk.valid)
+            assertTrue("Explicit matching SHA-256 override passes official Cohere 2B gate", pro2bOverrideOk.valid)
             assertEquals(AudioModelKind.COHERE_ASR2, pro2bOverrideOk.header?.modelKind)
+
+            val st3OfficialFile = File(dir, AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME).apply {
+                writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.SUPERTONIC3_TTS.headerCode, sampleRate = 44_100, nFft = 1024))
+            }
+            val st3ShaFail = AudioModelCatalog.validateTtsPackFile(st3OfficialFile)
+            assertFalse("Pinned official Supertonic-3 Q8 pack MUST fail on wrong SHA-256", st3ShaFail.valid)
+            assertTrue(st3ShaFail.error.contains("SHA-256 mismatch"))
 
             // Validator seamlessly accepts BOTH custom BYOM model_kind=3 AND model_kind=1 (legacy Qwen3-ASR)
             val byomCohereFile = File(dir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).apply {
@@ -491,7 +503,7 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         assertTrue(modelsSrc.contains("HarmonyPackId.VOICE"))
         assertTrue(modelsSrc.contains("strings.packVoiceTitle"))
 
-        assertTrue(CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN.stepLabels.first().contains("Cohere Transcribe 2.0 Nano"))
+        assertTrue(CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN.stepLabels.first().contains("Cohere Transcribe 2.0 2B"))
 
         // 6 built-in synthetic voice presets + Audar voice-mode system prompt + ClauseStreamSplitter sanitizer + AudarAI License v1.0 attributions
         assertEquals(6, NeuralVoicePreset.entries.size)
@@ -516,13 +528,17 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         assertTrue("Long unpunctuated text must split into multiple chunks", chunks.size >= 2)
         assertTrue("Every emitted clause must respect <= 220 char Audar cap", chunks.all { it.length <= ClauseStreamSplitter.DEFAULT_MAX_CLAUSE_CHARS })
 
-        // Mandatory AudarAI Open License v1.0 Sec. 5.1/5.2 attribution compliance across NOTICE, Settings UI, and Play docs
+        // Mandatory v4.0.0 Voice Pack + Legacy BYOM AudarAI Open License v1.0 compliance across NOTICE & Settings UI
         val noticeText = locateRepoFile("NOTICE").readText()
+        assertTrue(noticeText.contains("Supertone/supertonic-3"))
+        assertTrue(noticeText.contains("BIGSCIENCE_OPEN_RAIL_M.txt"))
+        assertTrue(noticeText.contains("pipecat-ai/smart-turn-v3"))
+        assertTrue(noticeText.contains(AudioModelCatalog.V4_COHERE_2B_SHA256))
+        assertTrue(noticeText.contains(AudioModelCatalog.V4_SUPERTONIC3_Q8_SHA256))
+        assertTrue(noticeText.contains(AudioModelCatalog.V4_SMART_TURN_SHA256))
         assertTrue(noticeText.contains("Audar-TTS-V1-Flash"))
         assertTrue(noticeText.contains(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL))
         assertTrue(noticeText.contains("neuphonic/neucodec"))
-        assertTrue(noticeText.contains(AudioModelCatalog.COHERE_NANO_VERIFIED_SHA256))
-        assertTrue(noticeText.contains(AudioModelCatalog.AUDAR_Q8_VERIFIED_SHA256))
 
         val settingsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
         assertTrue(settingsSrc.contains("AUDARAI_OPEN_LICENSE_V1_URL"))

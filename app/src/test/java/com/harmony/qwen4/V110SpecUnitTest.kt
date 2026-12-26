@@ -102,55 +102,56 @@ class V110SpecUnitTest {
 
     @Test
     fun mingFp8SingleFlagshipDefaultAndLegacyFlux2CompatExactLiveMetadataAndShas() {
-        val fast = ImageModelCatalog.FLUX2_KLEIN_4B_PACK
-        val studio = ImageModelCatalog.MING_IMAGE_02_PACK
+        val flagship = ImageModelCatalog.FLUX2_KLEIN_4B_PACK
+        val legacyMing = ImageModelCatalog.MING_IMAGE_02_PACK
 
-        assertEquals(studio, ImageModelCatalog.defaultOfficialPack())
-        assertTrue(studio.isDefault)
-        assertEquals("MIT", studio.licenseSpdx)
-        assertEquals(12, studio.defaultSteps)
-        assertEquals(17_234_043_413L, studio.totalDiskBytes)
-        assertEquals("16.1 GB", ImageModelCatalog.formatPackSizeGb(studio.totalDiskBytes))
-        assertEquals("ming_image_02_dit_fp8.q4img", studio.ditFilename)
-        assertEquals("ming_bailing_te_w4g64.q4img", studio.teFilename)
-        assertEquals("qwen_wan_vae_bf16.q4img", studio.vaeFilename)
-        assertEquals("mllm_tokenizer.json", studio.tokenizerFilename)
+        assertEquals(flagship, ImageModelCatalog.defaultOfficialPack())
+        assertTrue(flagship.isDefault)
+        assertEquals("Apache-2.0", flagship.licenseSpdx)
+        assertEquals(4, flagship.defaultSteps)
+        assertEquals(6_662_429_648L, flagship.totalDiskBytes)
+        assertEquals("6.2 GB", ImageModelCatalog.formatPackSizeGb(flagship.totalDiskBytes))
+        assertEquals("flux2_klein_4b_dit_photo_mixed_svd.q4img", flagship.ditFilename)
+        assertEquals("qwen3_4b_te27_q_max_w8.q4img", flagship.teFilename)
+        assertEquals("vae_flux2_bf16.q4img", flagship.vaeFilename)
+        assertEquals("flux2_qwen3_tokenizer.json", flagship.tokenizerFilename)
 
-        // FLUX.2-klein-4B hidden from default consumer catalog picker while preserving legacy compat metadata
-        assertFalse(fast.isDefault)
-        assertEquals("Apache-2.0", fast.licenseSpdx)
-        assertEquals(4, fast.defaultSteps)
-        assertEquals(7_718_656_958L, fast.totalDiskBytes)
-        assertEquals("7.2 GB", ImageModelCatalog.formatPackSizeGb(fast.totalDiskBytes))
-        assertEquals("flux2_klein_4b_dit_q8row_fwht64.q4img", fast.ditFilename)
-        assertEquals("qwen3_4b_te27_q8row_fwht64.q4img", fast.teFilename)
-        assertEquals("vae_flux2_small_bf16.q4img", fast.vaeFilename)
-        assertEquals("flux2_qwen3_tokenizer.json", fast.tokenizerFilename)
+        // Legacy Ming-Image-0.2-Design hidden from default consumer catalog picker while preserving legacy compat metadata
+        assertFalse(legacyMing.isDefault)
+        assertFalse(legacyMing.availableForDownload)
+        assertEquals("MIT", legacyMing.licenseSpdx)
+        assertEquals(12, legacyMing.defaultSteps)
+        assertEquals(17_234_043_413L, legacyMing.totalDiskBytes)
+        assertEquals("16.1 GB", ImageModelCatalog.formatPackSizeGb(legacyMing.totalDiskBytes))
+        assertEquals("ming_image_02_dit_fp8.q4img", legacyMing.ditFilename)
+        assertEquals("ming_bailing_te_w4g64.q4img", legacyMing.teFilename)
+        assertEquals("qwen_wan_vae_bf16.q4img", legacyMing.vaeFilename)
+        assertEquals("mllm_tokenizer.json", legacyMing.tokenizerFilename)
 
-        assertEquals(listOf(studio), ImageModelCatalog.consumerCatalogPacks)
-        assertEquals(listOf(studio), ImageModelCatalog.primaryDualModePacks)
-        assertEquals(listOf(fast), ImageModelCatalog.legacyCompatPacks)
+        assertEquals(listOf(flagship), ImageModelCatalog.consumerCatalogPacks)
+        assertEquals(listOf(flagship), ImageModelCatalog.primaryDualModePacks)
+        assertEquals(listOf(legacyMing), ImageModelCatalog.legacyCompatPacks)
         assertEquals(listOf(ImageModelCatalog.FIRERED_EDIT_11_PACK), ImageModelCatalog.extraPacks)
 
-        // FLUX.2-klein-4B retired from HF downloads (local BYOM discovery preserved)
-        assertFalse(fast.availableForDownload)
-        val fastArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(fast)
-        assertTrue(fastArts.isEmpty())
-
-        val studioArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(studio)
-        assertEquals(4, studioArts.size)
-        assertEquals(studio.totalDiskBytes, studioArts.sumOf { it.sizeBytes })
-        assertTrue(studioArts.all { it.sha256.length == 64 })
-        assertEquals(ImageModelCatalog.MING_DIT_SHA256, studioArts.first { it.filename == studio.ditFilename }.sha256)
+        // Flagship FLUX.2-klein-4B builds 4 verified artifacts + 3 .q4img.json companions totaling 6,662,429,648 B
+        assertTrue(flagship.availableForDownload)
+        val fluxArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(flagship)
+        assertEquals(4, fluxArts.size)
+        assertEquals(
+            flagship.totalDiskBytes,
+            fluxArts.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },
+        )
+        assertTrue(fluxArts.all { it.sha256.length == 64 && it.downloadUrl.startsWith(com.harmony.qwen4.models.ModelCatalog.HF_BASE_URL) })
+        assertEquals(ImageModelCatalog.FLUX2_DIT_SHA256, fluxArts.first { it.filename == flagship.ditFilename }.sha256)
     }
 
     @Test
     fun flagshipAndLegacyPackDiscoverySelectionFallbackAndLegacyCompat() {
         val imgDir = tempFolder.newFolder("models_image")
         assertTrue(ImageModelCatalog.findAllInstalledOfficialPacks(imgDir).isEmpty())
-        assertNull(ImageModelCatalog.resolveActiveImagePack(imgDir, ImageModelCatalog.MING_IMAGE_02_PACK.id))
+        assertNull(ImageModelCatalog.resolveActiveImagePack(imgDir, ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id))
 
-        // Already-downloaded legacy FLUX.2-klein-4B files continue to discover & run cleanly
+        // Flagship FLUX.2-klein-4B files discover & run cleanly
         val fast = ImageModelCatalog.FLUX2_KLEIN_4B_PACK
         writeValidQ4ImgStub(File(imgDir, fast.ditFilename), HarmonyBinaryValidator.Q4IMG_ARCH_FLUX2_KLEIN_4B, "Apache-2.0", HarmonyBinaryValidator.Q4IMG_COMP_DIT)
         writeValidQ4ImgStub(File(imgDir, fast.teFilename), HarmonyBinaryValidator.Q4IMG_ARCH_QWEN3_4B_TE, "Apache-2.0", HarmonyBinaryValidator.Q4IMG_COMP_TE)
@@ -161,25 +162,25 @@ class V110SpecUnitTest {
         assertEquals(fast.id, onlyFast.first().packId)
         assertEquals("Apache-2.0", onlyFast.first().licenseSpdx)
         assertFalse(ImageModelCatalog.hasDualImagePacksInstalled(onlyFast.map { it.packId }.toSet()))
-        // Requesting Ming flagship when only legacy FLUX.2 is installed falls back cleanly to already-downloaded FLUX.2
+        // Requesting legacy Ming when only FLUX.2 is installed falls back cleanly to FLUX.2
         assertEquals(
             fast.id,
             ImageModelCatalog.resolveActiveImagePack(imgDir, ImageModelCatalog.MING_IMAGE_02_PACK.id)?.packId,
         )
 
-        // Install Flagship Ming-Image-0.2-Design using legacy q8row filename to verify seamless backward compatibility
+        // Install Legacy Ming-Image-0.2-Design using legacy q8row filename to verify seamless backward compatibility
         val studio = ImageModelCatalog.MING_IMAGE_02_PACK
         writeValidQ4ImgStub(File(imgDir, "ming_image_02_dit_q8row_fwht64.q4img"), HarmonyBinaryValidator.Q4IMG_ARCH_MING_IMAGE_02, "MIT", HarmonyBinaryValidator.Q4IMG_COMP_DIT)
         writeValidQ4ImgStub(File(imgDir, studio.teFilename), HarmonyBinaryValidator.Q4IMG_ARCH_MING_BAILING_TE, "MIT", HarmonyBinaryValidator.Q4IMG_COMP_TE)
         writeValidQ4ImgStub(File(imgDir, studio.vaeFilename), HarmonyBinaryValidator.Q4IMG_ARCH_VAE_QWEN_WAN, "Apache-2.0", HarmonyBinaryValidator.Q4IMG_COMP_VAE)
 
         val both = ImageModelCatalog.findAllInstalledOfficialPacks(imgDir)
-        // Ming flagship is prioritized first ahead of legacy FLUX.2
-        assertEquals(listOf(studio.id, fast.id), both.map { it.packId })
+        // FLUX.2-klein-4B flagship is prioritized first ahead of legacy Ming
+        assertEquals(listOf(fast.id, studio.id), both.map { it.packId })
         assertTrue(ImageModelCatalog.hasDualImagePacksInstalled(both.map { it.packId }.toSet()))
-        assertEquals(studio.id, ImageModelCatalog.resolveActiveImagePack(imgDir, studio.id)?.packId)
-        assertEquals("MIT", ImageModelCatalog.resolveActiveImagePack(imgDir, studio.id)?.licenseSpdx)
         assertEquals(fast.id, ImageModelCatalog.resolveActiveImagePack(imgDir, fast.id)?.packId)
+        assertEquals("Apache-2.0", ImageModelCatalog.resolveActiveImagePack(imgDir, fast.id)?.licenseSpdx)
+        assertEquals(studio.id, ImageModelCatalog.resolveActiveImagePack(imgDir, studio.id)?.packId)
     }
 
     @Test
@@ -555,7 +556,7 @@ class V110SpecUnitTest {
         assertTrue(revertCalled)
         assertEquals(true, bb.extras["arabicBlendRevertedToPath1"])
         assertArrayEquals(path1Sentinel, currentFileBytes)
-        assertEquals(ImageModelCatalog.MING_IMAGE_02_PACK.id, bb.extras["preferredImagePackId"])
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, bb.extras["preferredImagePackId"])
     }
 
     // ---- Pillar 3: Android 16 Q4pcCacheManager & Lifecycle Hooks ----

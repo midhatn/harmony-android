@@ -198,112 +198,151 @@ object HarmonyPackCatalog {
     )
 
     // ============================================================================================
-    // SINGLE CENTRALIZED CORE_PACK DEFINITION (1-BLOCK V7 FITQ 2.0 SWAP POINT)
+    // SINGLE CENTRALIZED CORE_PACK DEFINITION (Harmony v4.0.0 — MidhatN/Harmony-v4/core/)
     //
-    // Currently points 100% to verified, live, non-404 HuggingFace artifacts (Harmony V6-B AC).
-    // Once Harmony V7 (FITQ 2.0) weights and `harmony_v7_core_pack.json` are uploaded to
-    // `MidhatN/Qwen4-35B-A3B-HexagonV81`, swap ONLY this single block (or supply the parsed
-    // `harmony_v7_core_pack.json` spec to `resolvePackArtifacts`) — zero UI changes required!
+    // Wires all 6 already-live MidhatN/Harmony-v4 core/ artifacts with exact verified sizes &
+    // SHA-256s, plus the 3 WS1 core artifacts (V2-clustered .q4rm, bilingual .q4d, and 424/424
+    // Uthmani frspec_vocab_perm_65536.q4vp) as soon as their final verified HF hashes land.
     // ============================================================================================
-    val CORE_PACK: HarmonyCorePackSpec = HarmonyCorePackSpec(
-        schema = CORE_PACK_MANIFEST_SCHEMA,
-        packId = "core_ai_v6b_active",
-        packTier = MANDATORY_CORE_TIER,
-        displayName = "Core AI (Harmony V6-B · V7-Ready)",
-        version = "v6b-active",
-        fitqVersion = "1.0.0",
-        hfRepo = ModelCatalog.HF_REPO_ID,
-        hfRevision = "main",
-        maxTrunkQ4rmBytes = ModelCatalog.V5A_TRUNK_SIZE_BYTES,
-        totalBytes =
-            ModelCatalog.V6B_TRUNK_SIZE_BYTES +
-                6_074_368L +
-                ModelCatalog.V6B_LM_HEAD_OVERLAY_SIZE_BYTES +
-                ModelCatalog.V6B_DFLASH2_SIZE_BYTES +
-                10_570_530_816L +
-                480_382_976L +
-                ModelCatalog.REFLEX_QWEN35_SIZE_BYTES +
-                ModelCatalog.OCR_WARAQA_TURATH_H96_SIZE_BYTES,
-        fitq2WeightsSha256 = "",
-        missingRequiredRoles = emptyList(),
-        readyFor1ClickDownload = true,
-        artifacts = listOf(
-            HarmonyCorePackArtifactEntry(
-                id = "trunk_v6b_fitq_10g",
-                role = "llm_trunk",
-                required = true,
-                filename = ModelCatalog.V6B_TRUNK_FILENAME,
-                bytes = ModelCatalog.V6B_TRUNK_SIZE_BYTES,
-                sha256 = ModelCatalog.V6B_TRUNK_SHA256,
-                description = "Harmony V6-B AlphaCentauri + FITQ Core LLM Trunk",
-            ),
+    private val v8CoreArtifactsList: List<HarmonyCorePackArtifactEntry> = buildList {
+        if (ModelCatalog.V8_TRUNK_SHA256.length == 64 && ModelCatalog.V8_TRUNK_SIZE_BYTES > 0L) {
+            add(
+                HarmonyCorePackArtifactEntry(
+                    id = "trunk_v8_fitq2",
+                    role = "llm_trunk",
+                    required = true,
+                    filename = ModelCatalog.V8_TRUNK_FILENAME,
+                    bytes = ModelCatalog.V8_TRUNK_SIZE_BYTES,
+                    sha256 = ModelCatalog.V8_TRUNK_SHA256,
+                    relativePath = ModelCatalog.V8_TRUNK_RELPATH,
+                    description = "Harmony V8 FITQ 2.0 V2-Clustered Core LLM Trunk",
+                ),
+            )
+        }
+        add(
             HarmonyCorePackArtifactEntry(
                 id = "tokenizer",
                 role = "tokenizer",
                 required = true,
                 filename = ModelCatalog.TOKENIZER_FILENAME,
-                bytes = 6_074_368L,
-                sha256 = "759339ff07fa61016bd108b19fdc45b8e95975a2d625316ec6a0655c33e92a1e",
+                bytes = ModelCatalog.TOKENIZER_SIZE_BYTES,
+                sha256 = ModelCatalog.TOKENIZER_SHA256,
+                relativePath = ModelCatalog.TOKENIZER_RELPATH,
                 description = "Qwen4 Binary Tokenizer (.q4t)",
             ),
-            HarmonyCorePackArtifactEntry(
-                id = "lm_head_2bit_fwht128_v6b",
-                role = "lm_head_overlay",
-                required = true,
-                filename = ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
-                bytes = ModelCatalog.V6B_LM_HEAD_OVERLAY_SIZE_BYTES,
-                sha256 = ModelCatalog.V6B_LM_HEAD_OVERLAY_SHA256,
-                companionFilename = "${ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME}.json",
-                companionSizeBytes = ModelCatalog.V6B_LM_HEAD_COMPANION_SIZE_BYTES,
-                companionSha256 = ModelCatalog.V6B_LM_HEAD_COMPANION_SHA256,
-                description = "2-Bit FWHT-128 LM-Head Runtime Companion",
-            ),
-            HarmonyCorePackArtifactEntry(
-                id = "dflash2_v6b_unified",
-                role = "speculative_drafter",
-                required = true,
-                filename = ModelCatalog.V6B_DFLASH2_FILENAME,
-                bytes = ModelCatalog.V6B_DFLASH2_SIZE_BYTES,
-                sha256 = ModelCatalog.V6B_DFLASH2_SHA256,
-                description = "DFlash2 Speculative Drafter",
-            ),
+        )
+        add(
             HarmonyCorePackArtifactEntry(
                 id = "engram_q4",
                 role = "engram_table",
                 required = true,
                 filename = ModelCatalog.ENGRAM_Q4_FILENAME,
-                bytes = 10_570_530_816L,
-                sha256 = "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38",
+                bytes = ModelCatalog.ENGRAM_Q4_SIZE_BYTES,
+                sha256 = ModelCatalog.ENGRAM_Q4_SHA256,
+                relativePath = ModelCatalog.ENGRAM_Q4_RELPATH,
                 description = "Engram Q4 Memory Table (.q4e2)",
             ),
+        )
+        if (ModelCatalog.V8_DFLASH2_SHA256.length == 64 && ModelCatalog.V8_DFLASH2_SIZE_BYTES > 0L) {
+            add(
+                HarmonyCorePackArtifactEntry(
+                    id = "dflash2_v8_bilingual",
+                    role = "speculative_drafter",
+                    required = true,
+                    filename = ModelCatalog.V8_DFLASH2_FILENAME,
+                    bytes = ModelCatalog.V8_DFLASH2_SIZE_BYTES,
+                    sha256 = ModelCatalog.V8_DFLASH2_SHA256,
+                    relativePath = ModelCatalog.V8_DFLASH2_RELPATH,
+                    description = "DFlash2 V8 Bilingual EN+AR Speculative Drafter (.q4d)",
+                ),
+            )
+        }
+        add(
             HarmonyCorePackArtifactEntry(
                 id = "vision_27l",
                 role = "vision_vit",
                 required = true,
                 filename = ModelCatalog.VISION_FILENAME,
-                bytes = 480_382_976L,
-                sha256 = "018412fec7a094156af7507db57ea5a3e34d231e9a69d4a64482078f20445e4a",
+                bytes = ModelCatalog.VISION_SIZE_BYTES,
+                sha256 = ModelCatalog.VISION_SHA256,
+                relativePath = ModelCatalog.VISION_RELPATH,
                 description = "Vision 27L ViT Encoder (.q4v)",
             ),
+        )
+        add(
             HarmonyCorePackArtifactEntry(
-                id = "reflex_qwen35_0_8b",
-                role = "reflex",
-                required = true,
-                filename = ModelCatalog.REFLEX_QWEN35_FILENAME,
-                bytes = ModelCatalog.REFLEX_QWEN35_SIZE_BYTES,
-                sha256 = ModelCatalog.REFLEX_QWEN35_SHA256,
-                description = "Tier-0 Reflex 0.8B Runtime Companion (.q4rf)",
-            ),
-            HarmonyCorePackArtifactEntry(
-                id = "ocr_waraqa_turath_h96",
+                id = "nuqta_08b_v8_uthmani_q8",
                 role = "arabic_ocr",
                 required = true,
-                filename = ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME,
-                bytes = ModelCatalog.OCR_WARAQA_TURATH_H96_SIZE_BYTES,
-                sha256 = ModelCatalog.OCR_WARAQA_TURATH_H96_SHA256,
-                description = "Waraqa Arabic OCR Pack (.q4ocr)",
+                filename = ModelCatalog.V8_NUQTA_OCR_FILENAME,
+                bytes = ModelCatalog.V8_NUQTA_OCR_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_NUQTA_OCR_SHA256,
+                relativePath = ModelCatalog.V8_NUQTA_OCR_RELPATH,
+                description = "Nuqta-Arabic-OCR-0.8B Harmony V8 Uthmani Q8 (.q4vo)",
             ),
-        ),
+        )
+        add(
+            HarmonyCorePackArtifactEntry(
+                id = "ple_warmseed_226k",
+                role = "warmseed",
+                required = true,
+                filename = ModelCatalog.V8_PLE_WARMSEED_FILENAME,
+                bytes = ModelCatalog.V8_PLE_WARMSEED_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_PLE_WARMSEED_SHA256,
+                relativePath = ModelCatalog.V8_PLE_WARMSEED_RELPATH,
+                description = "Engram PLE Hot-Pin Warm-Seed (226K rows · Q4WS)",
+            ),
+        )
+        add(
+            HarmonyCorePackArtifactEntry(
+                id = "hqur_v1_canonical_quran",
+                role = "quran_db",
+                required = true,
+                filename = ModelCatalog.V8_QURAN_DB_FILENAME,
+                bytes = ModelCatalog.V8_QURAN_DB_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_QURAN_DB_SHA256,
+                relativePath = ModelCatalog.V8_QURAN_DB_RELPATH,
+                description = "Canonical Hafs Uthmani Quran Verifier DB (HQUR v1)",
+            ),
+        )
+        if (ModelCatalog.V8_FRSPEC_VOCAB_SHA256.length == 64 && ModelCatalog.V8_FRSPEC_VOCAB_SIZE_BYTES > 0L) {
+            add(
+                HarmonyCorePackArtifactEntry(
+                    id = "frspec_vocab_perm_65536",
+                    role = "frspec_vocab",
+                    required = true,
+                    filename = ModelCatalog.V8_FRSPEC_VOCAB_FILENAME,
+                    bytes = ModelCatalog.V8_FRSPEC_VOCAB_SIZE_BYTES,
+                    sha256 = ModelCatalog.V8_FRSPEC_VOCAB_SHA256,
+                    relativePath = ModelCatalog.V8_FRSPEC_VOCAB_RELPATH,
+                    description = "FR-Spec Stratified Vocab Permutation (65,536 · 424/424 Uthmani)",
+                ),
+            )
+        }
+    }
+
+    private val v8MissingCoreRoles: List<String> = buildList {
+        val present = v8CoreArtifactsList.map { it.role.lowercase(Locale.ROOT) }.toSet()
+        for (req in REQUIRED_CORE_MANIFEST_ROLES.sorted()) {
+            if (req !in present) add(req)
+        }
+    }
+
+    val CORE_PACK: HarmonyCorePackSpec = HarmonyCorePackSpec(
+        schema = CORE_PACK_MANIFEST_SCHEMA,
+        packId = "core_ai_v8_harmony_v4",
+        packTier = MANDATORY_CORE_TIER,
+        displayName = "Harmony V8 Core",
+        version = "v4.0.0",
+        fitqVersion = "2.0.0",
+        hfRepo = ModelCatalog.HF_REPO_ID,
+        hfRevision = "main",
+        maxTrunkQ4rmBytes = ModelCatalog.V5A_TRUNK_SIZE_BYTES,
+        totalBytes = v8CoreArtifactsList.sumOf { it.bytes },
+        fitq2WeightsSha256 = ModelCatalog.V8_TRUNK_SHA256,
+        missingRequiredRoles = v8MissingCoreRoles,
+        readyFor1ClickDownload = v8MissingCoreRoles.isEmpty(),
+        artifacts = v8CoreArtifactsList,
     )
 
     /**
@@ -335,30 +374,30 @@ object HarmonyPackCatalog {
         artifactCount = CORE_PACK.artifacts.size,
     )
 
-    val IMAGE_GENERATION_DESCRIPTOR = HarmonyPackDescriptor(
-        id = HarmonyPackId.IMAGE_GENERATION,
-        required = false,
-        defaultSizeBytes = ImageModelCatalog.MING_IMAGE_02_PACK.totalDiskBytes,
-        artifactCount = 4,
-    )
-
     val VOICE_DESCRIPTOR = HarmonyPackDescriptor(
         id = HarmonyPackId.VOICE,
         required = false,
         defaultSizeBytes = AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES,
-        artifactCount = AudioModelCatalog.OFFICIAL_PACKS.size,
+        artifactCount = AudioModelCatalog.VOICE_PACK_ARTIFACTS.size,
+    )
+
+    val IMAGE_GENERATION_DESCRIPTOR = HarmonyPackDescriptor(
+        id = HarmonyPackId.IMAGE_GENERATION,
+        required = false,
+        defaultSizeBytes = ImageModelCatalog.FLUX2_KLEIN_4B_PACK.totalDiskBytes,
+        artifactCount = 4,
     )
 
     /**
-     * The exact 3 packs exposed in the APK UI (`size == 3`, strictly ordered):
-     * 1. Core AI (Required)
-     * 2. Image Generation (Optional)
-     * 3. Voice (Optional)
+     * The exact 3 options exposed in the Harmony v4.0.0 APK UI (`size == 3`, strictly ordered):
+     * 1. Harmony V8 Core (Required)
+     * 2. Voice Pack (Optional)
+     * 3. Image Generation Pack (Optional, >= 8 GB RAM)
      */
     val USER_VISIBLE_PACKS: List<HarmonyPackDescriptor> = listOf(
         CORE_AI_DESCRIPTOR,
-        IMAGE_GENERATION_DESCRIPTOR,
         VOICE_DESCRIPTOR,
+        IMAGE_GENERATION_DESCRIPTOR,
     )
 
     fun isValidSha256Hex(raw: String): Boolean = SHA256_HEX_64.matches(raw.trim().lowercase(Locale.ROOT))
@@ -391,12 +430,14 @@ object HarmonyPackCatalog {
         "llm_trunk", "trunk" -> ModelRole.TRUNK
         "engram_table", "engram" -> ModelRole.ENGRAM
         "vision_vit", "vision" -> ModelRole.VISION
-        "arabic_ocr", "ocr_pack", "ocr" -> ModelRole.OCR_PACK
+        "arabic_ocr", "ocr_pack", "ocr", "vlocr" -> ModelRole.OCR_PACK
         "speculative_drafter", "dflash2", "drafter" -> ModelRole.DFLASH2
         "tokenizer" -> ModelRole.TOKENIZER
         "lm_head_overlay", "overlay" -> ModelRole.OVERLAY
         "reflex" -> ModelRole.REFLEX
-        "frspec_vocab", "expert_perm", "profile" -> ModelRole.PROFILE
+        "quran_db", "quran", "hqur" -> ModelRole.QURAN_DB
+        "warmseed", "ple_warmseed", "engram_warmseed" -> ModelRole.WARMSEED
+        "frspec_vocab", "expert_perm", "vocab_perm", "profile" -> ModelRole.PROFILE
         else -> ModelRole.fromWire(roleWire, filename)
     }
 
@@ -554,28 +595,20 @@ object HarmonyPackCatalog {
 
         HarmonyPackId.VOICE -> {
             val byName = catalog.associateBy { it.filename.lowercase(Locale.ROOT) }
-            AudioModelCatalog.OFFICIAL_PACKS.map { pack ->
-                val remote = byName[pack.filename.lowercase(Locale.ROOT)]
+            AudioModelCatalog.VOICE_PACK_ARTIFACTS.map { builtIn ->
+                val remote = byName[builtIn.filename.lowercase(Locale.ROOT)]
                 if (remote != null &&
                     remote.sha256.length == 64 &&
                     ModelCatalog.isAllowedDownloadUrl(remote.downloadUrl)
                 ) {
-                    remote.copy(
-                        role = ModelRole.AUDIO_PACK,
-                        sizeBytes = if (remote.sizeBytes > 0L) remote.sizeBytes else pack.sizeBytes,
+                    builtIn.copy(
+                        sizeBytes = if (remote.sizeBytes > 0L) remote.sizeBytes else builtIn.sizeBytes,
+                        sha256 = remote.sha256,
+                        mirrors = remote.mirrors,
+                        remoteRelativePath = remote.remoteRelativePath.ifBlank { builtIn.remoteRelativePath },
                     )
                 } else {
-                    ModelArtifact(
-                        id = pack.id,
-                        name = pack.displayName,
-                        filename = pack.filename,
-                        role = ModelRole.AUDIO_PACK,
-                        sizeBytes = pack.sizeBytes,
-                        sha256 = pack.expectedSha256,
-                        description = pack.description,
-                        required = false,
-                        recommended = false,
-                    )
+                    builtIn
                 }
             }
         }

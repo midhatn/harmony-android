@@ -113,8 +113,8 @@
     <string name="saf_workspace_saved_toast">Workspace folder connected</string>
     <string name="saf_workspace_cleared_toast">Workspace folder disconnected</string>
     <string name="tile_harmony_pin_btn">Pin Harmony Tile</string>
-    <string name="image_studio_flagship_title">Ming-Image-0.2-Design (FP8 · MIT)</string>
-    <string name="image_studio_ram_transparency_note">12 GB vs 16 GB phones: Exact same full-quality FP8 model and identical output quality on both. 16 GB keeps blocks in RAM for peak speed; 12 GB streams the exact same blocks safely from UFS storage (slightly slower, zero quality downgrade).</string>
+    <string name="image_studio_flagship_title">FLUX.2-klein-4B (Mixed SVD · Apache-2.0)</string>
+    <string name="image_studio_ram_transparency_note">8 GB vs 12 GB+ phones: Exact same full-quality FLUX.2-klein-4B Mixed SVD model and identical output quality on both. 12 GB+ keeps blocks in RAM for peak speed; 8 GB streams the exact same blocks safely from UFS storage (Path-A-strict, zero quality downgrade).</string>
     <string name="arabic_typography_harmonizer_title">True Arabic Letters &amp; Numbers (HarfBuzz)</string>
     <string name="arabic_typography_adjust_chip">Arabic Text</string>
     <string name="ming_prompt_enhance_title">Prompt Enhance (Qwen4)</string>

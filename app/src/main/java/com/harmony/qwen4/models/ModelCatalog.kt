@@ -11,31 +11,53 @@ enum class ModelRole(val wire: String, val label: String) {
     VISION("vision", "Vision 27L ViT (.q4v)"),
     DFLASH2("dflash2", "DFlash2 Drafter (.q4d)"),
     TOKENIZER("tokenizer", "Tokenizer (.q4t)"),
-    PROFILE("profile", "Routing Profile (.q4p)"),
+    PROFILE("profile", "Vocab / Routing Profile (.q4vp/.q4p)"),
     OVERLAY("overlay", "Reasoning Overlay (.q4sc)"),
     IMAGE_PACK("image_pack", "Image Pack (.q4img)"),
-    AUDIO_PACK("audio_pack", "Voice Pack (.q4aud)"),
+    AUDIO_PACK("audio_pack", "Voice Pack (.q4aud/.q4st)"),
     REFLEX("reflex", "Tier-0 Reflex (.q4rf)"),
-    OCR_PACK("ocr_pack", "Waraqa OCR Pack (.q4ocr)"),
+    OCR_PACK("ocr_pack", "Arabic OCR Pack (.q4vo/.q4ocr)"),
+    QURAN_DB("quran_db", "Canonical Quran DB (.q4qr)"),
+    WARMSEED("warmseed", "Engram Warm-Seed (.bin)"),
     OTHER("other", "Model Artifact");
 
     companion object {
         fun fromWire(value: String, filename: String): ModelRole {
-            entries.firstOrNull { it.wire.equals(value, ignoreCase = true) }?.let { return it }
+            val w = value.trim().lowercase()
+            entries.firstOrNull { it.wire.equals(w, ignoreCase = true) }?.let { return it }
+            when (w) {
+                "llm_trunk" -> return TRUNK
+                "engram_table" -> return ENGRAM
+                "vision_vit" -> return VISION
+                "speculative_drafter", "drafter" -> return DFLASH2
+                "arabic_ocr", "ocr", "vlocr" -> return OCR_PACK
+                "quran", "hqur" -> return QURAN_DB
+                "ple_warmseed", "engram_warmseed" -> return WARMSEED
+                "frspec_vocab", "expert_perm", "vocab_perm" -> return PROFILE
+                "smart_turn", "voice" -> return AUDIO_PACK
+                "image" -> return IMAGE_PACK
+            }
+            val lower = filename.trim().lowercase()
             return when {
-                filename.endsWith(".q4rm", ignoreCase = true) -> TRUNK
-                filename.endsWith(".q4e2", ignoreCase = true) || filename.endsWith(".q4e", ignoreCase = true) -> ENGRAM
-                filename.endsWith(".q4v", ignoreCase = true) -> VISION
-                filename.endsWith(".q4d", ignoreCase = true) -> DFLASH2
-                filename.endsWith(".q4t", ignoreCase = true) -> TOKENIZER
-                filename.endsWith(".q4p", ignoreCase = true) -> PROFILE
-                filename.endsWith(".q4sc", ignoreCase = true) -> OVERLAY
-                filename.endsWith(".q4img", ignoreCase = true) ||
-                    filename.equals("mllm_tokenizer.json", ignoreCase = true) ||
-                    filename.equals("flux2_qwen3_tokenizer.json", ignoreCase = true) -> IMAGE_PACK
-                filename.endsWith(".q4aud", ignoreCase = true) -> AUDIO_PACK
-                filename.endsWith(".q4rf", ignoreCase = true) -> REFLEX
-                filename.endsWith(".q4ocr", ignoreCase = true) -> OCR_PACK
+                lower.endsWith(".q4rm") -> TRUNK
+                lower.endsWith(".q4e2") || lower.endsWith(".q4e") -> ENGRAM
+                lower.endsWith(".q4v") -> VISION
+                lower.endsWith(".q4d") -> DFLASH2
+                lower.endsWith(".q4t") -> TOKENIZER
+                lower.endsWith(".q4vp") || lower.endsWith(".q4p") -> PROFILE
+                lower.endsWith(".q4sc") || lower.endsWith(".q4sc.json") -> OVERLAY
+                lower.endsWith(".q4img") ||
+                    lower.endsWith(".q4img.json") ||
+                    lower == "mllm_tokenizer.json" ||
+                    lower == "flux2_qwen3_tokenizer.json" -> IMAGE_PACK
+                lower.endsWith(".q4aud") ||
+                    lower.endsWith(".q4aud.json") ||
+                    lower.endsWith(".q4aud.manifest.json") ||
+                    lower.endsWith(".q4st") -> AUDIO_PACK
+                lower.endsWith(".q4rf") -> REFLEX
+                lower.endsWith(".q4vo") || lower.endsWith(".q4vlocr") || lower.endsWith(".q4ocr") -> OCR_PACK
+                lower.endsWith(".q4qr") || lower.endsWith(".q4qr.manifest.json") -> QURAN_DB
+                lower.endsWith(".q4ws") || (lower.contains("warmseed") && lower.endsWith(".bin")) -> WARMSEED
                 else -> OTHER
             }
         }
@@ -43,6 +65,7 @@ enum class ModelRole(val wire: String, val label: String) {
 }
 
 enum class ModelGeneration(val label: String) {
+    V8("Harmony V8"),
     V7("Harmony V7"),
     V6B("Harmony V6-B"),
     V5A("Harmony V5-A"),
@@ -126,17 +149,70 @@ data class ModelArtifact(
 }
 
 /**
- * Single source of truth for Harmony model downloads:
- * exclusively `https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/`
- * (plus strictly allowlisted official HTTPS mirrors verifying the exact same SHA-256).
+ * Single source of truth for Harmony v4.0.0 model downloads:
+ * exclusively `https://huggingface.co/MidhatN/Harmony-v4/resolve/main/`
+ * (plus strictly allowlisted official GitHub Release HTTPS mirrors verifying the exact same SHA-256).
  */
 object ModelCatalog {
-    const val HF_REPO_ID = "MidhatN/Qwen4-35B-A3B-HexagonV81"
-    const val HF_BASE_URL = "https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/"
+    const val HF_REPO_ID = "MidhatN/Harmony-v4"
+    const val HF_BASE_URL = "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"
     const val MANIFEST_URL = "${HF_BASE_URL}manifest.json"
+    const val SHA256SUMS_URL = "${HF_BASE_URL}manifests/SHA256SUMS.json"
     const val GITHUB_REPO_URL = "https://github.com/midhatn/harmony-hexagon-v81"
     const val ANDROID_REPO_URL = "https://github.com/midhatn/harmony-android"
 
+    // =========================================================================
+    // Harmony v4.0.0 Official MidhatN/Harmony-v4 Core Artifacts (Option 1)
+    // =========================================================================
+    // 6 already-live core/ artifacts verified on MidhatN/Harmony-v4 (HEAD 28b918a4):
+    const val ENGRAM_Q4_FILENAME = "engram_page4k_q4.q4e2"
+    const val ENGRAM_Q4_RELPATH = "core/engram_page4k_q4.q4e2"
+    const val ENGRAM_Q4_SIZE_BYTES = 10_570_530_816L
+    const val ENGRAM_Q4_SHA256 = "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38"
+
+    const val VISION_FILENAME = "qwen4_vision_q8.q4v"
+    const val VISION_RELPATH = "core/qwen4_vision_q8.q4v"
+    const val VISION_SIZE_BYTES = 480_382_976L
+    const val VISION_SHA256 = "018412fec7a094156af7507db57ea5a3e34d231e9a69d4a64482078f20445e4a"
+
+    const val TOKENIZER_FILENAME = "tokenizer.q4t"
+    const val TOKENIZER_RELPATH = "core/tokenizer.q4t"
+    const val TOKENIZER_SIZE_BYTES = 6_074_368L
+    const val TOKENIZER_SHA256 = "759339ff07fa61016bd108b19fdc45b8e95975a2d625316ec6a0655c33e92a1e"
+
+    const val V8_NUQTA_OCR_FILENAME = "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo"
+    const val V8_NUQTA_OCR_RELPATH = "core/nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo"
+    const val V8_NUQTA_OCR_SIZE_BYTES = 952_755_712L
+    const val V8_NUQTA_OCR_SHA256 = "a0b2195a3eb35f5b50f52afdc470750443907d562249c9483b98bb88cd745cc1"
+
+    const val V8_PLE_WARMSEED_FILENAME = "ple_warmseed_226k.bin"
+    const val V8_PLE_WARMSEED_RELPATH = "core/ple_warmseed_226k.bin"
+    const val V8_PLE_WARMSEED_SIZE_BYTES = 906_816L
+    const val V8_PLE_WARMSEED_SHA256 = "17d64ae01cf2a011221f764f6c562e4f35f79ea0b823991db9201d50e3bbb331"
+
+    const val V8_QURAN_DB_FILENAME = "hqur_v1.q4qr"
+    const val V8_QURAN_DB_RELPATH = "core/hqur_v1.q4qr"
+    const val V8_QURAN_DB_SIZE_BYTES = 321_532L
+    const val V8_QURAN_DB_SHA256 = "035ffbbcb29868a53572f36710c57ae895e885fbbb21f9076b31ed3300260dfd"
+
+    // Live WS1 core/ artifacts verified on MidhatN/Harmony-v4 (HEAD 541da009):
+    const val V8_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
+    const val V8_TRUNK_RELPATH = "core/Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
+    const val V8_TRUNK_SIZE_BYTES = 12_034_375_680L
+    const val V8_TRUNK_SHA256 = "e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49"
+
+    const val V8_DFLASH2_FILENAME = "dflash2_harmony_v7_bilingual.q4d"
+    const val V8_DFLASH2_RELPATH = "core/dflash2_harmony_v7_bilingual.q4d"
+    const val V8_DFLASH2_SIZE_BYTES = 275_714_048L
+    const val V8_DFLASH2_SHA256 = "434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b"
+
+    const val V8_FRSPEC_VOCAB_FILENAME = "frspec_vocab_perm_65536.q4vp"
+    const val V8_FRSPEC_VOCAB_RELPATH = "core/frspec_vocab_perm_65536.q4vp"
+    const val V8_FRSPEC_VOCAB_SIZE_BYTES = 1_986_624L
+    const val V8_FRSPEC_VOCAB_SHA256 = "a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338"
+
+    // Legacy v3/v2 filename constants retained strictly for local file migration / BYOM compatibility
+    // (NEVER exposed as official v4.0.0 download options!)
     const val V6B_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm"
     const val V6B_TRUNK_SIZE_BYTES = 12_168_450_048L
     const val V6B_TRUNK_SHA256 = "10fb2aa6673b8573dd75ef70cc8af09a4a14fe495023ebdaf2bb87b592ddc4a5"
@@ -157,7 +233,6 @@ object ModelCatalog {
     const val V6B_DFLASH2_FITQ_T4_SIZE_BYTES = 270_651_392L
     const val V6B_DFLASH2_FITQ_T4_SHA256 = "727be93d81550aaf71cfe105a47d59406d9c56acc41b79c8ff3576a533fe3bd2"
 
-    // EG-B5 DFly2 Zero-KV Long-Context Q4DY Drafters (32K-128K optional companion drafters, Apache-2.0)
     const val DFLY2_SHISUIKI_V2_HC3_FILENAME = "dfly2_shisuiki_v2_hc3_w4.q4d"
     const val DFLY2_SHISUIKI_V2_HC3_SIZE_BYTES = 243_388_416L
     const val DFLY2_SHISUIKI_V2_HC3_SHA256 =
@@ -183,10 +258,7 @@ object ModelCatalog {
     const val V4_OVERLAY_FILENAME = "swift_attn_overlay_v4.q4sc"
     const val V4_DFLASH2_FILENAME = "dflash2_oceanz_hvx_w4q8.q4d"
 
-    const val ENGRAM_Q4_FILENAME = "engram_page4k_q4.q4e2"
     const val ENGRAM_I8_FILENAME = "engram_page4k_i8.q4e2"
-    const val VISION_FILENAME = "qwen4_vision_q8.q4v"
-    const val TOKENIZER_FILENAME = "tokenizer.q4t"
     const val REFLEX_QWEN35_FILENAME = "qwen35_0.8b_reflex_v1.q4rf"
     const val REFLEX_QWEN35_SIZE_BYTES = 334_288_384L
     const val REFLEX_QWEN35_SHA256 = "a44079dea297dbb9531ba4e367000d0fc99f7104ea592d5ba5551cb3d0976a54"
@@ -195,7 +267,6 @@ object ModelCatalog {
     const val OCR_WARAQA_TURATH_H96_SIZE_BYTES = 35_021_728L
     const val OCR_WARAQA_TURATH_H96_SHA256 = "6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8"
 
-    // Built-In Day-1 Full-Duplex Bilingual Voice & Ming Image Studio weights (#1707 All-In-One)
     const val AUDIO_COHERE_NANO_FILENAME = "cohere_transcribe_2_nano_q4q8.q4aud"
     const val AUDIO_AUDAR_TTS_Q8_FILENAME = "audar_tts_v1_flash_neucodec_q8.q4aud"
     const val IMG_MING_DIT_FILENAME = "ming_image_02_dit_fp8.q4img"
@@ -207,8 +278,8 @@ object ModelCatalog {
     const val IMG_MING_TOKENIZER_FILENAME = "mllm_tokenizer.json"
     const val IMG_MING_TOKENIZER_SIZE_BYTES = 12_210_709L
 
-    /** Single flagship default image generation model (`Ming-Image-0.2-Design`, `FP8_E4M3`, `MIT`). */
-    const val FLAGSHIP_IMAGE_MODEL_ID = "ming_image_02_design_fp8"
+    /** Single flagship default image generation model in v4.0.0 (`FLUX.2-klein-4B`, `Apache-2.0`). */
+    const val FLAGSHIP_IMAGE_MODEL_ID = "flux2_klein_4b_qmax"
 
     fun flagshipImagePack(): ImageModelPack = ImageModelCatalog.defaultOfficialPack()
 
@@ -226,6 +297,9 @@ object ModelCatalog {
     fun detectGeneration(filename: String): ModelGeneration {
         val f = filename.lowercase()
         return when {
+            f.contains("_v8") || f.contains("-v8") || f.startsWith("v8_") || f.startsWith("v8-") ||
+                f.contains(".v8") || f.contains("v8.") || f.contains("harmony_v8") || f.contains("harmony-v8") ->
+                ModelGeneration.V8
             f.contains("_v7") || f.contains("-v7") || f.startsWith("v7_") || f.startsWith("v7-") ||
                 f.contains(".v7") || f.contains("v7.") || f.contains("harmony_v7") || f.contains("harmony-v7") ->
                 ModelGeneration.V7
@@ -259,267 +333,158 @@ object ModelCatalog {
     }
 
     /**
-     * Built-in catalog pointing strictly to MidhatN/Qwen4-35B-A3B-HexagonV81,
-     * automatically refreshed when `manifest.json` is fetched over HTTPS.
+     * Built-in Harmony v4.0.0 catalog pointing strictly to `MidhatN/Harmony-v4` (`core/`,
+     * `voice/`, `image/`), automatically refreshed when `manifest.json` is fetched over HTTPS.
+     * ZERO legacy `MidhatN/Qwen4-35B-A3B-HexagonV81` / V6-B / Ming / Audar download entries.
      */
-    val defaultArtifacts: List<ModelArtifact> = listOf(
-        ModelArtifact(
-            id = "trunk_v6b_fitq_10g",
-            name = "Qwen4-35B-A3B Harmony V6-B AC (10.22 GiB 100%-RAM · Recommended)",
-            filename = V6B_TRUNK_FILENAME,
-            role = ModelRole.TRUNK,
-            sizeBytes = V6B_TRUNK_SIZE_BYTES,
-            sha256 = V6B_TRUNK_SHA256,
-            description = "Harmony V6-B AlphaCentauri + FITQ trunk (10.22 GiB active 100%-RAM footprint, EG-B3 Astra-Tree K=8 & EG-B4 Zero-Shot Prefetch ready) for Snapdragon SM8975/SM8950/SM8850/SM8845/SM8835 (v81+) & SM8750 (v79) flagships.",
-            required = true,
-            recommended = true,
-            generation = ModelGeneration.V6B,
-        ),
-        ModelArtifact(
-            id = "tokenizer",
-            name = "Qwen4 Binary Tokenizer",
-            filename = "tokenizer.q4t",
-            role = ModelRole.TOKENIZER,
-            sizeBytes = 6_074_368L,
-            sha256 = "759339ff07fa61016bd108b19fdc45b8e95975a2d625316ec6a0655c33e92a1e",
-            description = "Zero-dependency 248,320-token BPE binary tokenizer with chat & tool templates.",
-            required = true,
-            recommended = true,
-        ),
-        ModelArtifact(
-            id = "engram_q4",
-            name = "Engram Q4 Lloyd-4 — Default 10 GB Memory (10.57 GB)",
-            filename = ENGRAM_Q4_FILENAME,
-            role = ModelRole.ENGRAM,
-            sizeBytes = 10_570_530_816L,
-            sha256 = "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38",
-            description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~23.4 GiB / 25.1 GB Day-1 suite): 99.81% intelligence retention (95.49% exact match), single clean default.",
-            required = false,
-            recommended = true,
-        ),
-        ModelArtifact(
-            id = "dflash2_v6b_unified",
-            name = "DFlash2 V6-B Unified Base+Swift Drafter (W4Q8 · Recommended)",
-            filename = V6B_DFLASH2_FILENAME,
-            role = ModelRole.DFLASH2,
-            sizeBytes = V6B_DFLASH2_SIZE_BYTES,
-            sha256 = V6B_DFLASH2_SHA256,
-            description = "On-policy verifier-matched 5-layer DFlash2 QAT drafter (~263 MiB, HVX W4Q8) paired with Harmony V6-B AC Base + Swift overlay (SM8850 live-verified AL 5.82 on Swift).",
-            required = false,
-            recommended = true,
-            generation = ModelGeneration.V6B,
-        ),
-        ModelArtifact(
-            id = "dflash2_v6b_fitq_t4_hmx20",
-            name = "DFlash2 V6-B Fast Variant (FITQ-t4 HMX20 · Optional)",
-            filename = V6B_DFLASH2_FITQ_T4_FILENAME,
-            role = ModelRole.DFLASH2,
-            sizeBytes = V6B_DFLASH2_FITQ_T4_SIZE_BYTES,
-            sha256 = V6B_DFLASH2_FITQ_T4_SHA256,
-            description = "Optional compact FITQ-t4 HMX20 5-layer DFlash2 QAT drafter (~258 MiB) tuned for Harmony V6-B AC Base + Swift overlay.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.V6B,
-        ),
-        ModelArtifact(
-            id = "dfly2_shisuiki_v2_hc3_w4",
-            name = "DFly2 Shisuiki v2 HC3 4L Zero-KV Long-Context Drafter (32K–128K · Apache-2.0 · Optional)",
-            filename = DFLY2_SHISUIKI_V2_HC3_FILENAME,
-            role = ModelRole.DFLASH2,
-            sizeBytes = DFLY2_SHISUIKI_V2_HC3_SIZE_BYTES,
-            sha256 = DFLY2_SHISUIKI_V2_HC3_SHA256,
-            description = "Recommended optional EG-B5 Q4DY zero-KV long-context (>= 32K) drafter (Shisuiki v2 R2-Lean-445M HC3 4L, 232.11 MiB verified, Apache-2.0) alongside default DFlash2 V6-B.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "vision_27l",
-            name = "Qwen4 27L Vision Encoder (Q8)",
-            filename = VISION_FILENAME,
-            role = ModelRole.VISION,
-            sizeBytes = 480_382_976L,
-            sha256 = "018412fec7a094156af7507db57ea5a3e34d231e9a69d4a64482078f20445e4a",
-            description = "On-device Hexagon NPU Vision Transformer for image & 4-frame video understanding.",
-            required = false,
-            recommended = true,
-        ),
-        ModelArtifact(
-            id = "lm_head_2bit_fwht128_v6b",
-            name = "Harmony V6-B 2-Bit FWHT-128 LM-Head Overlay (127.6 MB · Recommended)",
-            filename = V6B_LM_HEAD_OVERLAY_FILENAME,
-            role = ModelRole.OVERLAY,
-            sizeBytes = V6B_LM_HEAD_OVERLAY_SIZE_BYTES,
-            sha256 = V6B_LM_HEAD_OVERLAY_SHA256,
-            description = "Ultra-compact 2-bit FWHT-128 LM-Head overlay (127.6 MB, +12.0% decode speedup, 10.22 GiB active 100%-RAM footprint) for Harmony V6-B AC, paired with lm_head_2bit_fwht128_v6b.q4sc.json.",
-            required = false,
-            recommended = true,
-            companionFilename = "${V6B_LM_HEAD_OVERLAY_FILENAME}.json",
-            companionSizeBytes = V6B_LM_HEAD_COMPANION_SIZE_BYTES,
-            companionSha256 = V6B_LM_HEAD_COMPANION_SHA256,
-            generation = ModelGeneration.V6B,
-        ),
-        ModelArtifact(
-            id = "swift_overlay_v6b",
-            name = "Swift-Qwen4 V6-B Reasoning Overlay (+0 B RAM)",
-            filename = V6B_SWIFT_OVERLAY_FILENAME,
-            role = ModelRole.OVERLAY,
-            sizeBytes = V6B_SWIFT_OVERLAY_SIZE_BYTES,
-            sha256 = V6B_SWIFT_OVERLAY_SHA256,
-            description = "+0 B RAM · Shorter <think> chains · Tuned for Harmony V6-B AC (695.4 MB, paired with swift_attn_overlay_v6b.q4sc.json).",
-            required = false,
-            recommended = false,
-            companionFilename = "${V6B_SWIFT_OVERLAY_FILENAME}.json",
-            companionSizeBytes = V6B_SWIFT_COMPANION_SIZE_BYTES,
-            companionSha256 = V6B_SWIFT_COMPANION_SHA256,
-            generation = ModelGeneration.V6B,
-        ),
-        ModelArtifact(
-            id = "reflex_qwen35_0_8b",
-            name = "Tier-0 Reflex 0.8B (Qwen3.5-0.8B · Built-In Day 1 · Apache-2.0)",
-            filename = REFLEX_QWEN35_FILENAME,
-            role = ModelRole.REFLEX,
-            sizeBytes = REFLEX_QWEN35_SIZE_BYTES,
-            sha256 = REFLEX_QWEN35_SHA256,
-            description = "Built-in Tier-0 CPU Reflex companion (Qwen3.5-0.8B, 334.3 MB, Apache-2.0) running on bare-metal EG-A6 libharmony_reflex_engine.so for instant UI triage & acknowledgements during NPU lease handoffs.",
-            required = false,
-            recommended = true,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "audio_cohere_nano",
-            name = "Full-Duplex Voice Ears: Cohere Transcribe 2.0 Nano (Optional Voice Pack · Apache-2.0)",
-            filename = AUDIO_COHERE_NANO_FILENAME,
-            role = ModelRole.AUDIO_PACK,
-            sizeBytes = AudioModelCatalog.COHERE_NANO_VERIFIED_SIZE_BYTES,
-            sha256 = AudioModelCatalog.COHERE_NANO_VERIFIED_SHA256,
-            description = "Optional 100% offline 14-language Arabic + English speech-to-text (280.6 MiB verified, Apache-2.0) bundled inside Harmony's 1-click Voice Pack.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "audio_audar_tts_q8",
-            name = "Full-Duplex Voice Mouth: Audar-TTS-V1-Flash + NeuCodec Q8 (Optional Voice Pack)",
-            filename = AUDIO_AUDAR_TTS_Q8_FILENAME,
-            role = ModelRole.AUDIO_PACK,
-            sizeBytes = AudioModelCatalog.AUDAR_Q8_VERIFIED_SIZE_BYTES,
-            sha256 = AudioModelCatalog.AUDAR_Q8_VERIFIED_SHA256,
-            description = "Optional 100% offline flagship Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects), English & code-switching neural speech synthesis with 6 synthetic voices (752.4 MiB verified, AudarAI Open License v1.0 / Apache-2.0) bundled inside Harmony's 1-click Voice Pack.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_ming_02_dit_fp8",
-            name = "Image Studio DiT: Ming-Image-0.2-Design FP8 (On-Demand · MIT)",
-            filename = IMG_MING_DIT_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = IMG_MING_DIT_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_DIT_SHA256,
-            description = "On-demand unified text-to-image + editing 6.28B S3-DiT (FP8_E4M3, MIT) downloaded automatically when you first use Harmony Image Studio.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_ming_bailing_te_w4g64",
-            name = "Image Studio Text Encoder: BailingMoeV2 W4 (On-Demand · MIT)",
-            filename = IMG_MING_TE_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = IMG_MING_TE_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_TE_SHA256,
-            description = "On-demand BailingMoeV2 text encoder + connector for Ming-Image-0.2-Design (MIT).",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_qwen_wan_vae_bf16",
-            name = "Image Studio VAE: Qwen WanVAE BF16 (On-Demand · Apache-2.0)",
-            filename = IMG_WAN_VAE_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = IMG_WAN_VAE_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_VAE_SHA256,
-            description = "On-demand lossless BF16 WanVAE for Ming-Image-0.2-Design (Apache-2.0).",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_ming_mllm_tokenizer",
-            name = "Image Studio BPE Tokenizer (On-Demand · MIT)",
-            filename = IMG_MING_TOKENIZER_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = IMG_MING_TOKENIZER_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_TOK_SHA256,
-            description = "On-demand ByteLevel BPE tokenizer paired with Ming-Image-0.2-Design (MIT).",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "ocr_waraqa_turath_h96",
-            name = "Waraqa Turath H=96 Classical/Tashkeel Pro (Built-In Day 1 · Apache-2.0)",
-            filename = OCR_WARAQA_TURATH_H96_FILENAME,
-            role = ModelRole.OCR_PACK,
-            sizeBytes = OCR_WARAQA_TURATH_H96_SIZE_BYTES,
-            sha256 = OCR_WARAQA_TURATH_H96_SHA256,
-            description = "Built-in Classical Arabic & full-tashkeel H=96 Pro OCR pack (35.0 MB, Apache-2.0) alongside the APK-bundled 13.5 MB Day-1 Waraqa v1 pack.",
-            required = false,
-            recommended = true,
-            generation = ModelGeneration.SHARED,
-        ),
-        // Optional v3.0.0 Pro Multimodal Upgrades (pinned verified SHA-256s; Day-1 All-In-One core bundle unchanged!)
-        ModelArtifact(
-            id = "audio_cohere_2b_pro",
-            name = "Voice Ears Pro: Cohere Transcribe 2.0 (2B · 16 GB RAM · Apache-2.0 · Optional)",
-            filename = AudioModelCatalog.BYOM_COHERE_2B_FILENAME,
-            role = ModelRole.AUDIO_PACK,
-            sizeBytes = AudioModelCatalog.COHERE_2B_PRO_VERIFIED_SIZE_BYTES,
-            sha256 = AudioModelCatalog.COHERE_2B_PRO_VERIFIED_SHA256,
-            description = "Optional 16 GB RAM Pro bilingual ASR upgrade (1,220.5 MiB verified, live SM8850 certified 3.15x RT EN / 5.47x RT AR, Apache-2.0).",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_ming_02_layer_dit_fp8",
-            name = "Image Studio Pro: Ming-Image-0.2-Design-Layer DiT (FP8 Multi-Layer RGBA · MIT · Optional)",
-            filename = ImageModelCatalog.MING_LAYER_DIT_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = ImageModelCatalog.MING_LAYER_DIT_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_LAYER_DIT_SHA256,
-            description = "Optional multi-layer RGBA decomposition S3-DiT (5,889.7 MiB verified, FP8_E4M3, MIT) sharing Ming TE & WanVAE.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_ming_bailing_vit_q8g64",
-            name = "Ming-Image-0.2-Design Stage-1 ViT + Linear Proj (Q8_G64 · MIT · Optional)",
-            filename = ImageModelCatalog.MING_VIT_STAGE1_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = ImageModelCatalog.MING_VIT_STAGE1_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_VIT_STAGE1_SHA256,
-            description = "Optional standalone Stage-1 ViT + linear_proj encoder (846.75 MiB verified, Q8_G64/BF16, MIT) for Ming-Image-0.2-Design visual editing.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-        ModelArtifact(
-            id = "img_ming_bailing_te_w4g64_vision",
-            name = "Ming-Image-0.2-Design Vision-Enabled TE + Stage-1 ViT (W4/Q8 · MIT · Optional)",
-            filename = ImageModelCatalog.MING_TE_VISION_FILENAME,
-            role = ModelRole.IMAGE_PACK,
-            sizeBytes = ImageModelCatalog.MING_TE_VISION_SIZE_BYTES,
-            sha256 = ImageModelCatalog.MING_TE_VISION_SHA256,
-            description = "Optional drop-in full BailingMoeV2 text encoder with embedded Stage-1 ViT (10.86 GiB verified, MIT) for direct visual reference editing.",
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.SHARED,
-        ),
-    )
+    val defaultArtifacts: List<ModelArtifact> = buildList {
+        // --- Option 1: Harmony V8 Core (Mandatory, 1-click all-in-one) ---
+        if (V8_TRUNK_SHA256.length == 64 && V8_TRUNK_SIZE_BYTES > 0L) {
+            add(
+                ModelArtifact(
+                    id = "trunk_v8_fitq2",
+                    name = "Qwen4-35B-A3B Harmony V8 Core Trunk (FITQ 2.0 · V2-Clustered)",
+                    filename = V8_TRUNK_FILENAME,
+                    role = ModelRole.TRUNK,
+                    sizeBytes = V8_TRUNK_SIZE_BYTES,
+                    sha256 = V8_TRUNK_SHA256,
+                    description = "Harmony V8 FITQ 2.0 V2-clustered MoE trunk for Snapdragon SM8975/SM8950/SM8850/SM8845/SM8835 (v81+) & SM8750 (v79) flagships.",
+                    required = true,
+                    recommended = true,
+                    generation = ModelGeneration.V7,
+                    remoteRelativePath = V8_TRUNK_RELPATH,
+                ),
+            )
+        }
+        add(
+            ModelArtifact(
+                id = "tokenizer",
+                name = "Qwen4 Binary Tokenizer",
+                filename = TOKENIZER_FILENAME,
+                role = ModelRole.TOKENIZER,
+                sizeBytes = TOKENIZER_SIZE_BYTES,
+                sha256 = TOKENIZER_SHA256,
+                description = "Zero-dependency 248,320-token BPE binary tokenizer with chat & tool templates.",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = TOKENIZER_RELPATH,
+            ),
+        )
+        add(
+            ModelArtifact(
+                id = "engram_q4",
+                name = "Engram Q4 Lloyd-4 Memory Table (10.57 GB)",
+                filename = ENGRAM_Q4_FILENAME,
+                role = ModelRole.ENGRAM,
+                sizeBytes = ENGRAM_Q4_SIZE_BYTES,
+                sha256 = ENGRAM_Q4_SHA256,
+                description = "Compact 0-RAM UFS 4.1 O_DIRECT Engram page-4K table (99.81% intelligence retention).",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = ENGRAM_Q4_RELPATH,
+            ),
+        )
+        if (V8_DFLASH2_SHA256.length == 64 && V8_DFLASH2_SIZE_BYTES > 0L) {
+            add(
+                ModelArtifact(
+                    id = "dflash2_v8_bilingual",
+                    name = "DFlash2 V7 Bilingual EN+AR Drafter (W4Q8)",
+                    filename = V8_DFLASH2_FILENAME,
+                    role = ModelRole.DFLASH2,
+                    sizeBytes = V8_DFLASH2_SIZE_BYTES,
+                    sha256 = V8_DFLASH2_SHA256,
+                    description = "On-policy bilingual EN+AR 5-layer DFlash2 W4Q8 speculative drafter matched to Harmony V7 FITQ 2.0.",
+                    required = true,
+                    recommended = true,
+                    generation = ModelGeneration.V7,
+                    remoteRelativePath = V8_DFLASH2_RELPATH,
+                ),
+            )
+        }
+        add(
+            ModelArtifact(
+                id = "vision_27l",
+                name = "Qwen4 27L Vision Encoder (Q8)",
+                filename = VISION_FILENAME,
+                role = ModelRole.VISION,
+                sizeBytes = VISION_SIZE_BYTES,
+                sha256 = VISION_SHA256,
+                description = "On-device Hexagon NPU Vision Transformer for image & 4-frame video understanding.",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = VISION_RELPATH,
+            ),
+        )
+        add(
+            ModelArtifact(
+                id = "nuqta_08b_v8_uthmani_q8",
+                name = "Nuqta-Arabic-OCR-0.8B Harmony V8 Uthmani Q8 (.q4vo · Apache-2.0)",
+                filename = V8_NUQTA_OCR_FILENAME,
+                role = ModelRole.OCR_PACK,
+                sizeBytes = V8_NUQTA_OCR_SIZE_BYTES,
+                sha256 = V8_NUQTA_OCR_SHA256,
+                description = "Harmony V8 Uthmani V6c fine-tuned Arabic & Quranic Mushaf Vision-Language OCR (952.8 MB, Q4VO v1, Apache-2.0).",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_NUQTA_OCR_RELPATH,
+            ),
+        )
+        add(
+            ModelArtifact(
+                id = "ple_warmseed_226k",
+                name = "Engram PLE Hot-Pin Warm-Seed (226K rows · Q4WS)",
+                filename = V8_PLE_WARMSEED_FILENAME,
+                role = ModelRole.WARMSEED,
+                sizeBytes = V8_PLE_WARMSEED_SIZE_BYTES,
+                sha256 = V8_PLE_WARMSEED_SHA256,
+                description = "Pre-populated Q4WS v1 Engram PLE LRU warm-seed (906.8 KB, Apache-2.0) eliminating cold-start UFS stalls.",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_PLE_WARMSEED_RELPATH,
+            ),
+        )
+        add(
+            ModelArtifact(
+                id = "hqur_v1_canonical_quran",
+                name = "Canonical Hafs Uthmani Quran Verifier DB (HQUR v1 · CC BY 3.0)",
+                filename = V8_QURAN_DB_FILENAME,
+                role = ModelRole.QURAN_DB,
+                sizeBytes = V8_QURAN_DB_SIZE_BYTES,
+                sha256 = V8_QURAN_DB_SHA256,
+                description = "Verbatim Tanzil Hafs 'an 'Asim Uthmani canonical Quran verification database (114 Surahs, 6,236 Ayahs, 321.5 KB, CC BY 3.0).",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_QURAN_DB_RELPATH,
+            ),
+        )
+        if (V8_FRSPEC_VOCAB_SHA256.length == 64 && V8_FRSPEC_VOCAB_SIZE_BYTES > 0L) {
+            add(
+                ModelArtifact(
+                    id = "frspec_vocab_perm_65536",
+                    name = "FR-Spec Stratified Vocab Permutation (65,536 · 424/424 Uthmani)",
+                    filename = V8_FRSPEC_VOCAB_FILENAME,
+                    role = ModelRole.PROFILE,
+                    sizeBytes = V8_FRSPEC_VOCAB_SIZE_BYTES,
+                    sha256 = V8_FRSPEC_VOCAB_SHA256,
+                    description = "Q4VP stratified draft vocabulary permutation with 424/424 Arabic & Uthmani hot-coverage guarantee.",
+                    required = true,
+                    recommended = true,
+                    generation = ModelGeneration.V8,
+                    remoteRelativePath = V8_FRSPEC_VOCAB_RELPATH,
+                ),
+            )
+        }
+        // --- Option 2: Voice Pack (Optional, 1-click) ---
+        addAll(AudioModelCatalog.VOICE_PACK_ARTIFACTS)
+        // --- Option 3: Image Generation Pack (Optional, >= 8 GB RAM, 1-click) ---
+        addAll(ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK))
+    }
 
     @Immutable
     data class V4MigrationState(
@@ -544,25 +509,34 @@ object ModelCatalog {
         if (installedTrunks.isEmpty()) return V4MigrationState(showBanner = false)
         val hasModernTrunk = installedTrunks.any {
             val g = detectGeneration(it.file.name)
-            g == ModelGeneration.V7 || g == ModelGeneration.V6B
+            g == ModelGeneration.V8 || g == ModelGeneration.V7 || g == ModelGeneration.V6B
         }
         if (hasModernTrunk) return V4MigrationState(showBanner = false)
         val legacyTrunk = installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V5A }
             ?: installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V4 }
             ?: return V4MigrationState(showBanner = false)
         val targetArt = catalog.firstOrNull {
+            it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V8
+        } ?: catalog.firstOrNull {
+            it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V7
+        } ?: catalog.firstOrNull {
             it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V6B
         } ?: catalog.firstOrNull {
             it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V5A
         } ?: return V4MigrationState(showBanner = false)
         val targetGen = detectGeneration(targetArt.filename)
         val legacyLabel = if (detectGeneration(legacyTrunk.file.name) == ModelGeneration.V5A) "V5-A" else "V4"
-        val targetLabel = if (targetGen == ModelGeneration.V6B) "V6-B" else "V5-A"
+        val targetLabel = when (targetGen) {
+            ModelGeneration.V8 -> "V8"
+            ModelGeneration.V7 -> "V7"
+            ModelGeneration.V6B -> "V6-B"
+            else -> "V5-A"
+        }
         val liveReady = targetArt.sha256.length == 64
         val msg = if (liveReady) {
-            "Harmony $targetLabel is live in v3.0.0! Your $legacyLabel tokenizer, Engram & Vision weights remain 100% compatible — upgrade to $targetLabel in 1 tap or keep using $legacyLabel."
+            "Harmony $targetLabel is live in v4.0.0! Your $legacyLabel tokenizer, Engram & Vision weights remain 100% compatible — upgrade to $targetLabel in 1 tap or keep using $legacyLabel."
         } else {
-            "Your $legacyLabel trunk (${legacyTrunk.file.name}) is fully supported in v3.0.0. Harmony $targetLabel will unlock automatically here as soon as manifest.json publishes."
+            "Your $legacyLabel trunk (${legacyTrunk.file.name}) is fully supported in v4.0.0. Harmony $targetLabel will unlock automatically here as soon as manifest.json publishes."
         }
         return V4MigrationState(
             showBanner = true,
@@ -579,11 +553,14 @@ object ModelCatalog {
      * separately via [resolveLmHeadW2OverlayForTrunk] and wired through `Q4_LM_HEAD_W2_PATH`).
      */
     fun resolveOverlayForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
-        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V6B
+        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V8
         val overlays = catalog.filter {
             it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true)
         }
         return when (gen) {
+            ModelGeneration.V8 -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 }
+                ?: overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
+                ?: overlays.firstOrNull()
             ModelGeneration.V7 -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
                 ?: overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B }
                 ?: overlays.firstOrNull()
@@ -597,12 +574,17 @@ object ModelCatalog {
     }
 
     /**
-     * Resolves the paired 2-bit FWHT-128 `W2_LMHEAD` overlay for Harmony V7 / V6-B trunks,
+     * Resolves the paired 2-bit FWHT-128 `W2_LMHEAD` overlay for Harmony V8 / V7 / V6-B trunks,
      * returning `null` for non-matching legacy trunks so mismatched generation overlays never load.
      */
     fun resolveLmHeadW2OverlayForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
-        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V6B
+        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V8
         return when (gen) {
+            ModelGeneration.V8 -> catalog.firstOrNull {
+                it.role == ModelRole.OVERLAY &&
+                    it.filename.contains("lm_head", ignoreCase = true) &&
+                    (detectGeneration(it.filename) == ModelGeneration.V8 || detectGeneration(it.filename) == ModelGeneration.SHARED)
+            }
             ModelGeneration.V7 -> catalog.firstOrNull {
                 it.role == ModelRole.OVERLAY &&
                     it.filename.contains("lm_head", ignoreCase = true) &&
@@ -618,16 +600,20 @@ object ModelCatalog {
     }
 
     /**
-     * Resolves the best DFlash2 drafter artifact for a given trunk generation (prefers V6-B
-     * when published, falling back cleanly to recommended/V5-A drafter for V6-B and unified
-     * Base+Swift `dflash2_harmony_v5_ac_swift_w4q8.q4d` for V5-A).
+     * Resolves the best DFlash2 drafter artifact for a given trunk generation.
      */
     fun resolveDrafterForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
-        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V6B
+        val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V8
         val drafters = catalog.filter { it.role == ModelRole.DFLASH2 }
         return when (gen) {
+            ModelGeneration.V8 -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 && it.recommended }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 }
+                ?: drafters.firstOrNull { it.recommended }
+                ?: drafters.firstOrNull()
             ModelGeneration.V7 -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 && it.recommended }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 && it.recommended }
                 ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 }
                 ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V6B && it.recommended }
                 ?: drafters.firstOrNull { it.recommended }
                 ?: drafters.firstOrNull()
@@ -806,13 +792,16 @@ object ModelCatalog {
             addUnique(catalog.firstOrNull { it.role == ModelRole.VISION })
         }
 
-        // Core AI runtime companions (Tier-0 Reflex 0.8B & Waraqa Arabic OCR).
-        // Optional Pack #2 (Image Generation) and Pack #3 (Voice) are strictly separate 1-click packs.
+        // Core AI runtime companions (Nuqta V8 OCR, PLE Warm-Seed, Canonical Quran DB, FR-Spec Vocab Perm).
+        // Optional Option 2 (Voice Pack) and Option 3 (Image Generation) are strictly separate 1-click packs.
         for (art in catalog) {
             if (!art.recommended) continue
             when (art.role) {
                 ModelRole.REFLEX,
                 ModelRole.OCR_PACK,
+                ModelRole.QURAN_DB,
+                ModelRole.WARMSEED,
+                ModelRole.PROFILE,
                 -> addUnique(art)
                 else -> Unit
             }
@@ -830,26 +819,26 @@ object ModelCatalog {
     }
 
     /**
-     * Parses `manifest.json` from MidhatN/Qwen4-35B-A3B-HexagonV81, enforcing that
-     * every primary URL and optional mirror remains strictly on our official allowlist.
+     * Parses `manifest.json` (array format) OR `manifests/SHA256SUMS.json` (`harmony_v4_sha256sums_v1`
+     * object-map format) from `MidhatN/Harmony-v4`, enforcing that every primary URL and optional
+     * mirror remains strictly on our official allowlist.
      */
     fun parseManifestJson(json: String): List<ModelArtifact> {
         val root = JSONObject(json)
-        val arr: JSONArray = root.optJSONArray("files")
-            ?: root.optJSONArray("artifacts")
-            ?: return defaultArtifacts
+        val arr: JSONArray? = root.optJSONArray("files") ?: root.optJSONArray("artifacts")
+        val filesObj: JSONObject? = if (arr == null) root.optJSONObject("files") else null
+        if (arr == null && filesObj == null) return defaultArtifacts
 
         val parsed = mutableListOf<ModelArtifact>()
         val companionsByParent = mutableMapOf<String, Triple<String, Long, String>>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val rawPath = item.optString("filename", item.optString("path", "")).trim()
-            if (rawPath.isBlank()) continue
-            val safeRel = rawPath.trimStart('/')
+
+        fun ingestEntry(rawPath: String, item: JSONObject) {
+            val safeRel = rawPath.trim().trimStart('/')
+            if (safeRel.isBlank()) return
             val url = "${HF_BASE_URL}$safeRel"
-            if (!isAllowedDownloadUrl(url)) continue
+            if (!isAllowedDownloadUrl(url)) return
             val filename = sanitizeFilename(safeRel)
-            val size = item.optLong("size_bytes", item.optLong("size", 0L)).coerceAtLeast(0L)
+            val size = item.optLong("size_bytes", item.optLong("bytes", item.optLong("size", 0L))).coerceAtLeast(0L)
             val sha = item.optString("sha256", "").trim().lowercase()
             if (filename.endsWith(".q4sc.json", ignoreCase = true) ||
                 filename.endsWith(".q4img.json", ignoreCase = true) ||
@@ -858,14 +847,31 @@ object ModelCatalog {
                 filename.endsWith(".q4d.json", ignoreCase = true)
             ) {
                 companionsByParent[filename.removeSuffix(".json").lowercase()] = Triple(filename, size, sha)
-                continue
+                return
             }
-            val role = ModelRole.fromWire(item.optString("role", ""), filename)
+            if (filename.endsWith(".manifest.json", ignoreCase = true) ||
+                filename.endsWith(".q4ep", ignoreCase = true)
+            ) {
+                return
+            }
+            val packHint = item.optString("pack", "").trim()
+            val roleWire = item.optString("role", "").trim().ifBlank {
+                when (packHint.lowercase()) {
+                    "voice" -> "audio_pack"
+                    "image" -> "image_pack"
+                    else -> ""
+                }
+            }
+            val role = ModelRole.fromWire(roleWire, filename)
             val id = item.optString("id", filename.substringBeforeLast('.'))
             val name = item.optString("name", filename)
             val desc = item.optString("description", role.label)
-            val required = item.optBoolean("required", role == ModelRole.TRUNK || role == ModelRole.TOKENIZER)
-            val recommended = item.optBoolean("recommended", required)
+            val isCorePack = packHint.equals("core", ignoreCase = true) || safeRel.startsWith("core/")
+            val required = item.optBoolean(
+                "required",
+                isCorePack || role == ModelRole.TRUNK || role == ModelRole.TOKENIZER,
+            )
+            val recommended = item.optBoolean("recommended", isCorePack || required)
             val explicitComp = item.optString("companion_filename", "").trim()
             val compName = when {
                 explicitComp.isNotBlank() -> sanitizeFilename(explicitComp)
@@ -901,6 +907,22 @@ object ModelCatalog {
                 remoteRelativePath = safeRel,
             )
         }
+
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val rawPath = item.optString("filename", item.optString("path", "")).trim()
+                ingestEntry(rawPath, item)
+            }
+        } else if (filesObj != null) {
+            val keys = filesObj.keys()
+            while (keys.hasNext()) {
+                val rawPath = keys.next()
+                val item = filesObj.optJSONObject(rawPath) ?: continue
+                ingestEntry(rawPath, item)
+            }
+        }
+
         val merged = parsed.map { art ->
             val c = companionsByParent[art.filename.lowercase()]
             if (c != null) {

@@ -41,9 +41,11 @@ class OnboardingImagePackV100UnitTest {
         assertTrue(initial.onboardingIncludeDflash2)
 
         val coreDayOneBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals(8, coreDayOneBundle.size)
+        val expectedCoreCount = com.harmony.qwen4.models.HarmonyPackCatalog
+            .resolvePackArtifacts(com.harmony.qwen4.models.HarmonyPackId.CORE_AI).size
+        assertEquals(expectedCoreCount, coreDayOneBundle.size)
         assertFalse(
-            "Default Core AI bundle MUST exclude 16.05 GiB Ming Image Studio artifacts until user taps Image Generation",
+            "Default Core AI bundle MUST exclude optional Image Generation artifacts until user taps Image Generation",
             coreDayOneBundle.any { it.role == ModelRole.IMAGE_PACK },
         )
         assertFalse(
@@ -52,10 +54,10 @@ class OnboardingImagePackV100UnitTest {
         )
 
         val fullWithImageBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST, includeImagePack = true)
-        assertEquals(12, fullWithImageBundle.size)
+        assertEquals(expectedCoreCount + 4, fullWithImageBundle.size)
         assertTrue(
-            "Opt-in Image Studio bundle MUST include Ming Image Studio artifacts",
-            fullWithImageBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME },
+            "Opt-in Image Studio bundle MUST include FLUX.2-klein-4B Image Generation artifacts",
+            fullWithImageBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ImageModelCatalog.FLUX2_DIT_FILENAME },
         )
 
         val coreOnlyBytes = coreDayOneBundle.sumOf { it.sizeBytes }

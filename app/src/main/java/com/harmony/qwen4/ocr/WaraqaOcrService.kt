@@ -796,6 +796,7 @@ object WaraqaOcrService {
     fun findInstalledVlocrModelInDir(modelsRootDir: File): File? {
         val searchDirs = listOf(File(modelsRootDir, "ocr"), modelsRootDir)
         val priorityNames = listOf(
+            com.harmony.qwen4.models.ModelCatalog.V8_NUQTA_OCR_FILENAME,
             "nuqta_arabic_ocr_08b_q4.q4vlocr",
             "nuqta_arabic_ocr_08b_q8.q4vlocr",
             "nuqta_08b.q4vlocr",

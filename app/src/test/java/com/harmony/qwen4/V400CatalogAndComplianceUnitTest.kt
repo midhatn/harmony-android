@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4
+
+import com.harmony.qwen4.engine.HarmonyEngineService
+import com.harmony.qwen4.models.AudioModelCatalog
+import com.harmony.qwen4.models.HarmonyBinaryValidator
+import com.harmony.qwen4.models.HarmonyPackCatalog
+import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.ImageModelCatalog
+import com.harmony.qwen4.models.LocalModelFile
+import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelGeneration
+import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.ui.HarmonyViewModel
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class V400CatalogAndComplianceUnitTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun resolveAppFile(relativePath: String): File {
+        val direct = File(relativePath)
+        if (direct.exists()) return direct
+        val fromRoot = File("app", relativePath)
+        if (fromRoot.exists()) return fromRoot
+        throw AssertionError("Could not locate $relativePath from cwd=${File(".").absolutePath}")
+    }
+
+    private fun resolveRepoFile(relativePath: String): File {
+        val direct = File(relativePath)
+        if (direct.exists()) return direct
+        val parent = File("..", relativePath)
+        if (parent.exists()) return parent
+        throw AssertionError("Could not locate $relativePath from cwd=${File(".").absolutePath}")
+    }
+
+    private fun le32Bytes(magic: Int, extraBytes: Int = 28): ByteArray {
+        val out = ByteArray(4 + extraBytes)
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(0, magic)
+        return out
+    }
+
+    @Test
+    fun allV400CatalogUrlsPointExclusivelyToHarmonyV4WithZeroLegacyRepoUrls() {
+        assertEquals("MidhatN/Harmony-v4", ModelCatalog.HF_REPO_ID)
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/", ModelCatalog.HF_BASE_URL)
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/manifest.json", ModelCatalog.MANIFEST_URL)
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/manifests/SHA256SUMS.json", ModelCatalog.SHA256SUMS_URL)
+
+        val allPackArtifacts = HarmonyPackCatalog.USER_VISIBLE_PACKS.flatMap { pack ->
+            HarmonyPackCatalog.resolvePackArtifacts(pack.id)
+        }
+        val combined = (ModelCatalog.defaultArtifacts + allPackArtifacts).distinctBy { it.filename }
+        assertEquals("Expected exact 16 primary MidhatN/Harmony-v4 artifacts (9 Core + 3 Voice + 4 Image, plus 3 .q4img.json companions = 19 files)", 16, combined.size)
+        assertTrue("HarmonyPackCatalog.CORE_PACK must be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
+
+        val trunk = combined.firstOrNull { it.filename == "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm" }
+        assertNotNull("Expected live V7-FITQ2 trunk in MidhatN/Harmony-v4 catalog", trunk)
+        assertEquals(12_034_375_680L, trunk!!.sizeBytes)
+        assertEquals("e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49", trunk.sha256)
+
+        val drafter = combined.firstOrNull { it.filename == "dflash2_harmony_v7_bilingual.q4d" }
+        assertNotNull("Expected live bilingual V7 DFlash2 drafter in MidhatN/Harmony-v4 catalog", drafter)
+        assertEquals(275_714_048L, drafter!!.sizeBytes)
+        assertEquals("434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b", drafter.sha256)
+
+        val frspec = combined.firstOrNull { it.filename == "frspec_vocab_perm_65536.q4vp" }
+        assertNotNull("Expected live 424/424 Uthmani FR-Spec .q4vp in MidhatN/Harmony-v4 catalog", frspec)
+        assertEquals(1_986_624L, frspec!!.sizeBytes)
+        assertEquals("a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338", frspec.sha256)
+
+        val warmseed = combined.firstOrNull { it.filename == "ple_warmseed_226k.bin" }
+        assertNotNull("Expected live CRC32-fixed Q4WS warmseed in MidhatN/Harmony-v4 catalog", warmseed)
+        assertEquals(906_816L, warmseed!!.sizeBytes)
+        assertEquals("17d64ae01cf2a011221f764f6c562e4f35f79ea0b823991db9201d50e3bbb331", warmseed.sha256)
+
+        val hex64 = Regex("^[0-9a-f]{64}$")
+        for (art in combined) {
+            assertTrue(
+                "v4.0.0 artifact MUST use MidhatN/Harmony-v4 URL: ${art.downloadUrl}",
+                art.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"),
+            )
+            assertFalse(
+                "v4.0.0 artifact MUST NEVER reference legacy Qwen4-35B-A3B-HexagonV81 repo: ${art.downloadUrl}",
+                art.downloadUrl.contains("Qwen4-35B-A3B-HexagonV81"),
+            )
+            assertTrue("Expected positive byte size for ${art.filename}", art.sizeBytes > 0L)
+            assertTrue("Expected 64-hex SHA-256 for ${art.filename}", hex64.matches(art.sha256))
+            art.companionArtifact?.let { comp ->
+                assertTrue(
+                    "Companion MUST use MidhatN/Harmony-v4 URL: ${comp.downloadUrl}",
+                    comp.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"),
+                )
+                assertTrue("Companion size must be positive: ${comp.filename}", comp.sizeBytes > 0L)
+                assertTrue("Companion SHA-256 must be 64-hex: ${comp.filename}", hex64.matches(comp.sha256))
+            }
+        }
+
+        // Verify BuildConfig HF_BASE_URL in app/build.gradle.kts
+        val gradle = resolveAppFile("build.gradle.kts").readText()
+        assertTrue(gradle.contains("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"))
+        assertFalse(gradle.contains("Qwen4-35B-A3B-HexagonV81"))
+    }
+
+    @Test
+    fun parseManifestJsonSupportsHarmonyV4Sha256SumsObjectFormat() {
+        val sha256SumsJson = """
+            {
+              "schema": "harmony_v4_sha256sums_v1",
+              "repo": "MidhatN/Harmony-v4",
+              "files": {
+                "core/engram_page4k_q4.q4e2": {
+                  "bytes": 10570530816,
+                  "sha256": "7926b93a8ccf9d64a3ef31b3ee267b645a1dd3e8d3d8a71597b378cc5dd9fd38"
+                },
+                "core/expert_perm_v7.q4ep": {
+                  "pack": "core",
+                  "bytes": 81984,
+                  "sha256": "92e401b72629d5b1ec48e77a168d41308919f34b97fdd59194785e03dc4b92d0"
+                },
+                "core/hqur_v1.q4qr": {
+                  "size": 321532,
+                  "sha256": "035ffbbcb29868a53572f36710c57ae895e885fbbb21f9076b31ed3300260dfd"
+                },
+                "voice/smart_turn_v32_i8.q4st": {
+                  "size": 8289280,
+                  "sha256": "2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d"
+                },
+                "image/flux2_klein_4b_dit_photo_mixed_svd.q4img": {
+                  "size": 2892984320,
+                  "sha256": "3f51b93c6dd4b7804f012456bd10e28bbda1b95e9c98732728630a49d11742c4"
+                },
+                "image/flux2_klein_4b_dit_photo_mixed_svd.q4img.json": {
+                  "size": 145917,
+                  "sha256": "c7bd64a9fbc43091f58e29729a661b8a9194f88d738b5dce511161039f7c9144"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = ModelCatalog.parseManifestJson(sha256SumsJson)
+        assertEquals(4, parsed.size)
+        assertFalse("Offline .q4ep sidecar must not be exposed as phone download", parsed.any { it.filename.endsWith(".q4ep") })
+        val hqur = parsed.firstOrNull { it.filename == "hqur_v1.q4qr" }
+        assertNotNull(hqur)
+        assertEquals(ModelRole.QURAN_DB, hqur!!.role)
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/core/hqur_v1.q4qr", hqur.downloadUrl)
+
+        val st = parsed.firstOrNull { it.filename == "smart_turn_v32_i8.q4st" }
+        assertNotNull(st)
+        assertEquals(ModelRole.AUDIO_PACK, st!!.role)
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/voice/smart_turn_v32_i8.q4st", st.downloadUrl)
+
+        val dit = parsed.firstOrNull { it.filename == "flux2_klein_4b_dit_photo_mixed_svd.q4img" }
+        assertNotNull(dit)
+        assertEquals(ModelRole.IMAGE_PACK, dit!!.role)
+        assertEquals("flux2_klein_4b_dit_photo_mixed_svd.q4img.json", dit.companionArtifact?.filename)
+        assertEquals(
+            "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/image/flux2_klein_4b_dit_photo_mixed_svd.q4img.json",
+            dit.companionArtifact?.downloadUrl,
+        )
+    }
+
+    @Test
+    fun failClosedMagicValidatorsEnforceAllV400ContainerFormatsAndRejectElf() {
+        val elf = le32Bytes(HarmonyBinaryValidator.MAGIC_ELF)
+        val badMagic = le32Bytes(0xDEADBEEF.toInt())
+
+        // Q4VO (.q4vo)
+        assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VO), "nuqta.q4vo", ModelRole.OCR_PACK).valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "nuqta.q4vo", ModelRole.OCR_PACK).valid)
+        assertTrue(HarmonyBinaryValidator.validateBytes(elf, "nuqta.q4vo", ModelRole.OCR_PACK).isBlockedEngineBinary)
+        assertTrue(ModelRepository.validateSafImportBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VO), "nuqta.q4vo").valid)
+
+        // HQUR (.q4qr)
+        assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_HQUR), "hqur_v1.q4qr", ModelRole.QURAN_DB).valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "hqur_v1.q4qr", ModelRole.QURAN_DB).valid)
+        assertTrue(HarmonyBinaryValidator.validateBytes(elf, "hqur_v1.q4qr", ModelRole.QURAN_DB).isBlockedEngineBinary)
+        assertTrue(ModelRepository.validateSafImportBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_HQUR), "hqur_v1.q4qr").valid)
+
+        // Q4WS (ple_warmseed_226k.bin)
+        assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4WS), "ple_warmseed_226k.bin", ModelRole.WARMSEED).valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "ple_warmseed_226k.bin", ModelRole.WARMSEED).valid)
+        assertTrue(HarmonyBinaryValidator.validateBytes(elf, "ple_warmseed_226k.bin", ModelRole.WARMSEED).isBlockedEngineBinary)
+        assertTrue(ModelRepository.validateSafImportBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4WS), "ple_warmseed_226k.bin").valid)
+
+        // Q4VP (.q4vp)
+        assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VP), "frspec_vocab_perm_65536.q4vp", ModelRole.PROFILE).valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "frspec_vocab_perm_65536.q4vp", ModelRole.PROFILE).valid)
+        assertTrue(ModelRepository.validateSafImportBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VP), "frspec_vocab_perm_65536.q4vp").valid)
+
+        // Q4ST (.q4st)
+        assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4ST), "smart_turn_v32_i8.q4st", ModelRole.AUDIO_PACK).valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "smart_turn_v32_i8.q4st", ModelRole.AUDIO_PACK).valid)
+        assertTrue(ModelRepository.validateSafImportBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4ST), "smart_turn_v32_i8.q4st").valid)
+        assertTrue(HarmonyViewModel.isAudioPackFilename("smart_turn_v32_i8.q4st"))
+        assertTrue(HarmonyViewModel.isAudioPackFilename("supertonic3_q8.q4aud"))
+        assertTrue(HarmonyViewModel.isAudioPackFilename("cohere_2b_uniform_q4_decq8.q4aud"))
+    }
+
+    @Test
+    fun harmonyV8CoreArtifactsResolveAndWireEnvVarsCleanly() {
+        val dir = tempFolder.newFolder("v8_core_env")
+        val trunk = File(dir, "Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm").apply { writeBytes(ByteArray(32)) }
+        val tok = File(dir, ModelCatalog.TOKENIZER_FILENAME).apply { writeBytes(ByteArray(16)) }
+        val engram = File(dir, ModelCatalog.ENGRAM_Q4_FILENAME).apply { writeBytes(ByteArray(32)) }
+        val quran = File(dir, ModelCatalog.V8_QURAN_DB_FILENAME).apply { writeBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_HQUR)) }
+        val warmseed = File(dir, ModelCatalog.V8_PLE_WARMSEED_FILENAME).apply { writeBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4WS)) }
+        val vocab = File(dir, ModelCatalog.V8_FRSPEC_VOCAB_FILENAME).apply { writeBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VP)) }
+
+        val scanned = ModelRepository.scanLocalModelFiles(dir)
+        assertTrue(scanned.any { it.role == ModelRole.QURAN_DB && it.file.name == quran.name })
+        assertTrue(scanned.any { it.role == ModelRole.WARMSEED && it.file.name == warmseed.name })
+        assertTrue(scanned.any { it.role == ModelRole.PROFILE && it.file.name == vocab.name })
+
+        val paired = ModelRepository.resolvePairedLocalArtifacts(scanned)
+        assertEquals(ModelGeneration.V8, paired.trunkGeneration)
+        assertEquals(quran.absolutePath, paired.quranDb?.file?.absolutePath)
+        assertEquals(warmseed.absolutePath, paired.warmseed?.file?.absolutePath)
+        assertEquals(vocab.absolutePath, paired.frspecVocab?.file?.absolutePath)
+
+        val cfg = HarmonyEngineService.StartConfig(
+            modelPath = trunk.absolutePath,
+            engramPath = engram.absolutePath,
+            tokenizerPath = tok.absolutePath,
+            dflash2Path = "",
+            visionPath = "",
+            bindHost = "127.0.0.1",
+            port = 8080,
+            apiKey = "",
+            maxContext = 32_768,
+            ramBudgetMb = 0,
+            enableShortlist = true,
+            moeTier2Mode = "dma40",
+            quranDbPath = quran.absolutePath,
+            engramWarmseedPath = warmseed.absolutePath,
+            frspecVocabPath = vocab.absolutePath,
+        )
+        val env = HarmonyEngineService.buildV11EnvPlan(cfg, memTotalMb = 16_384L)
+        assertEquals(quran.absolutePath, env[HarmonyEngineService.ENV_QURAN_DB])
+        assertEquals(warmseed.absolutePath, env[HarmonyEngineService.ENV_ENGRAM_WARMSEED])
+        assertEquals(vocab.absolutePath, env[HarmonyEngineService.ENV_FRSPEC_VOCAB])
+    }
+
+    @Test
+    fun noticeBundledBigScienceRailMLicenseAndEngineVersionV400AreComplete() {
+        val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
+        for (required in listOf(
+            "MidhatN/Harmony-v4",
+            "16bea7a6c68d46443c16146386796d4245b42746",
+            "Qwen4-35B-A3B",
+            "Qwen/Qwen3-4B",
+            "FLUX.2-klein-4B",
+            "CohereLabs/cohere-transcribe-2.0",
+            "Supertone/supertonic-3",
+            "BigScience Open RAIL-M 1.0",
+            "Attachment A",
+            "BIGSCIENCE_OPEN_RAIL_M.txt",
+            "pipecat-ai/smart-turn-v3",
+            "BSD 2-Clause",
+            "Nuqta-Arabic-OCR-0.8B",
+            "tanzil.net",
+            "CC BY 3.0",
+            "ieasybooks/poetry-kitab",
+            "MIT License",
+        )) {
+            assertTrue("NOTICE must cover '$required'", notice.contains(required))
+        }
+        assertFalse("NOTICE must not point official hub at legacy Qwen4-35B-A3B-HexagonV81", notice.contains("Qwen4-35B-A3B-HexagonV81"))
+
+        val railmFile = resolveAppFile("src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt")
+        assertTrue("Bundled BIGSCIENCE_OPEN_RAIL_M.txt must exist", railmFile.isFile)
+        val railmText = railmFile.readText(Charsets.UTF_8)
+        assertTrue(railmText.contains("BigScience Open RAIL-M"))
+        assertTrue(railmText.contains("Attachment A"))
+
+        val evRoot = resolveRepoFile("ENGINE_VERSION.json").readText(Charsets.UTF_8)
+        val evAsset = resolveAppFile("src/main/assets/ENGINE_VERSION.json").readText(Charsets.UTF_8)
+        assertEquals("ENGINE_VERSION.json and assets/ENGINE_VERSION.json must be byte-identical", evRoot, evAsset)
+        val ev = JSONObject(evRoot)
+        assertEquals("v4.0.0", ev.getString("engine_release_tag"))
+        assertEquals("16bea7a6c68d46443c16146386796d4245b42746", ev.getString("engine_commit"))
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v4", ev.getString("model_hub"))
+    }
+}

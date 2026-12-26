@@ -60,7 +60,8 @@ data class AudioModelPack(
     val supportsEnglish: Boolean,
     val supportsTashkeel: Boolean,
     val description: String,
-    val downloadUrl: String = "${BuildConfig.HF_BASE_URL}$filename",
+    val remoteRelativePath: String = "",
+    val downloadUrl: String = "${BuildConfig.HF_BASE_URL}${remoteRelativePath.trim().trimStart('/').ifBlank { filename }}",
     val recommended: Boolean = true,
     val minRamMib: Int = 0,
 )
@@ -104,17 +105,17 @@ data class InstalledAudioPacksStatus(
 }
 
 /**
- * Single clean, 12 GB-RAM-safe flagship bilingual EN/AR offline Voice Bundle:
- * - **Voice Ears:** `Cohere Transcribe 2.0 Nano` (`456M`, `Apache-2.0`, `model_kind = 3`,
- *   verified `294,189,952 B` / `280.6 MiB`, pinned SHA-256)
- * - **Voice Mouth:** `Audar-TTS-V1-Flash + NeuCodec` (`AudarAI Open License v1.0` + `Apache-2.0`,
- *   `model_kind = 4`, verified `788,900,352 B` / `752.4 MiB` near-lossless `Q8_0`, `45.26 dB` mean
- *   SQNR, pinned SHA-256, Arabic MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects + English +
- *   EN↔AR code-switching, 6 built-in synthetic voices)
+ * Harmony v4.0.0 Full-Duplex Offline Bilingual Voice Pack (`MidhatN/Harmony-v4/voice/`, `~1.30 GiB`):
+ * - **Voice Ears (ASR):** `CohereLabs/cohere-transcribe-2.0` (`2B`, `Apache-2.0`, `model_kind = 3`,
+ *   `voice/cohere_2b_uniform_q4_decq8.q4aud`, exact verified `1,279,792,000 B`, pinned SHA-256)
+ * - **Voice Mouth (TTS):** `Supertone/supertonic-3` (`BigScience Open RAIL-M`, `model_kind = 5`,
+ *   `44.1 kHz`, `voice/supertonic3_q8.q4aud`, exact verified `107,584,448 B`, pinned SHA-256)
+ * - **Semantic Turn Detector (VAD/EOT):** `pipecat-ai/smart-turn-v3` (`BSD-2-Clause`, `Q4ST` v1,
+ *   `voice/smart_turn_v32_i8.q4st`, exact verified `8,289,280 B`, pinned SHA-256)
  *
- * The `Q4AU` v1 validator also seamlessly accepts:
- * - ASR: BYOM `Cohere Transcribe 2.0 2B` (`model_kind = 3`) & legacy `Qwen3-ASR` (`model_kind = 1`).
- * - TTS: ultra-compact `SILMA TTS v1 + Vocos 24 kHz` (`model_kind = 2`, `~165 MB`) fallback.
+ * The `Q4AU` v1 validator also preserves backward compatibility for already-installed local or BYOM
+ * `.q4aud` packs (`Cohere Transcribe 2.0 Nano`, `Audar-TTS-V1-Flash + NeuCodec`, `SILMA TTS`,
+ * and `Qwen3-ASR`).
  */
 object AudioModelCatalog {
     const val AUDIO_MODELS_SUBDIR: String = "models/audio"
@@ -123,11 +124,34 @@ object AudioModelCatalog {
     const val Q4AU_VERSION_1: Int = 1
     const val MIN_Q4AU_HEADER_BYTES: Int = 40
     const val SUPERTONIC3_SAMPLE_RATE_HZ: Int = 44_100
-    const val BYOM_SUPERTONIC3_FILENAME: String = "supertonic3_q8.q4aud"
-    const val BYOM_SUPERTONIC3_Q4_FILENAME: String = "supertonic3_q4.q4aud"
-    const val SMART_TURN_V3_FILENAME: String = "smart_turn_v3.q4st"
 
+    // Harmony v4.0.0 official MidhatN/Harmony-v4 voice/ artifacts (verified HEAD 28b918a4)
+    const val V4_COHERE_2B_FILENAME: String = "cohere_2b_uniform_q4_decq8.q4aud"
+    const val V4_COHERE_2B_RELPATH: String = "voice/cohere_2b_uniform_q4_decq8.q4aud"
+    const val V4_COHERE_2B_SIZE_BYTES: Long = 1_279_792_000L
+    const val V4_COHERE_2B_SHA256: String =
+        "e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f"
+
+    const val V4_SUPERTONIC3_Q8_FILENAME: String = "supertonic3_q8.q4aud"
+    const val V4_SUPERTONIC3_Q8_RELPATH: String = "voice/supertonic3_q8.q4aud"
+    const val V4_SUPERTONIC3_Q8_SIZE_BYTES: Long = 107_584_448L
+    const val V4_SUPERTONIC3_Q8_SHA256: String =
+        "9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3"
+
+    const val SMART_TURN_V3_FILENAME: String = "smart_turn_v32_i8.q4st"
+    const val V4_SMART_TURN_RELPATH: String = "voice/smart_turn_v32_i8.q4st"
+    const val V4_SMART_TURN_SIZE_BYTES: Long = 8_289_280L
+    const val V4_SMART_TURN_SHA256: String =
+        "2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d"
+    const val LEGACY_SMART_TURN_V3_FILENAME: String = "smart_turn_v3.q4st"
+
+    const val BYOM_SUPERTONIC3_FILENAME: String = V4_SUPERTONIC3_Q8_FILENAME
+    const val BYOM_SUPERTONIC3_Q4_FILENAME: String = "supertonic3_q4.q4aud"
+
+    const val BIGSCIENCE_OPEN_RAIL_M_URL: String = "https://huggingface.co/MidhatN/Harmony-v4/blob/main/LICENSES/BIGSCIENCE_OPEN_RAIL_M.txt"
     const val AUDARAI_OPEN_LICENSE_V1_URL: String = "https://www.audarai.com/license/audarai-open-license-v1.0/"
+
+    // Legacy v3 local/BYOM verification digests (never downloaded from MidhatN/Harmony-v4)
     const val COHERE_NANO_VERIFIED_SIZE_BYTES: Long = 294_189_952L
     const val COHERE_NANO_VERIFIED_SHA256: String =
         "9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392"
@@ -137,9 +161,8 @@ object AudioModelCatalog {
     const val SILMA_TTS_VERIFIED_SIZE_BYTES: Long = 186_738_368L
     const val SILMA_TTS_VERIFIED_SHA256: String =
         "ab2b7ca20c1c9f87be7bc93207c020681da60b7f9ab040974967cfbd1430879a"
-    const val COHERE_2B_PRO_VERIFIED_SIZE_BYTES: Long = 1_279_792_000L
-    const val COHERE_2B_PRO_VERIFIED_SHA256: String =
-        "11f683dd2189843aeeb5f0c9e5782bc9e47e8a2143d1e4c503a085cbefd1f48f"
+    const val COHERE_2B_PRO_VERIFIED_SIZE_BYTES: Long = V4_COHERE_2B_SIZE_BYTES
+    const val COHERE_2B_PRO_VERIFIED_SHA256: String = V4_COHERE_2B_SHA256
 
     const val BYOM_COHERE_2B_FILENAME: String = "cohere_transcribe_2_2b_q4q8.q4aud"
     const val BYOM_COHERE_CUSTOM_FILENAME: String = "cohere_transcribe_2_byom.q4aud"
@@ -160,15 +183,73 @@ object AudioModelCatalog {
     )
 
     /**
-     * Default 12 GB-RAM-safe Voice Ears: `CohereLabs/cohere-transcribe-2.0-nano` (`456M`,
-     * `Apache-2.0`, `model_kind = 3`, exact verified `294,189,952 B` = `280.6 MiB` `.q4aud`):
-     * 14 languages including Arabic + English (`4.35%` FLEURS Arabic WER — `4.1x` better than
-     * `Qwen3-ASR-0.6B`'s `17.99%` — and `0.61%` silence hallucination; `16 kHz`, `128` Mel bins).
+     * Harmony v4.0.0 Flagship Voice Ears: `CohereLabs/cohere-transcribe-2.0` (`2B`, `Apache-2.0`,
+     * `model_kind = 3`, `voice/cohere_2b_uniform_q4_decq8.q4aud`, `1,279,792,000 B` / `1,220.5 MiB`).
      */
+    val COHERE_TRANSCRIBE_2_2B_V4_PACK = AudioModelPack(
+        id = "cohere_2b_uniform_q4_decq8",
+        kind = AudioModelKind.COHERE_ASR2,
+        displayName = "Voice Ears: Cohere Transcribe 2.0 (2B · 1.19 GiB)",
+        licenseSpdx = "Apache-2.0",
+        commercialAllowed = true,
+        filename = V4_COHERE_2B_FILENAME,
+        sizeBytes = V4_COHERE_2B_SIZE_BYTES,
+        expectedSha256 = V4_COHERE_2B_SHA256,
+        sampleRateHz = 16_000,
+        supportsArabic = true,
+        supportsEnglish = true,
+        supportsTashkeel = true,
+        description = "100% offline 14-language bilingual ASR (Arabic, English & code-switching; Cohere Transcribe 2.0 2B Q4/Q8, Apache-2.0, 1,220.5 MiB verified).",
+        remoteRelativePath = V4_COHERE_2B_RELPATH,
+        recommended = true,
+    )
+
+    /**
+     * Harmony v4.0.0 Flagship 44.1 kHz Voice Mouth: `Supertone/supertonic-3`
+     * (`BigScience Open RAIL-M`, `model_kind = 5`, `voice/supertonic3_q8.q4aud`,
+     * `107,584,448 B` / `102.6 MiB`, 5-step Fast / 8-step HQ flow-matching synthesis).
+     */
+    val SUPERTONIC3_Q8_V4_PACK = AudioModelPack(
+        id = "supertonic3_q8",
+        kind = AudioModelKind.SUPERTONIC3_TTS,
+        displayName = "Voice Mouth: Supertonic-3 Q8 (44.1 kHz · 103 MiB)",
+        licenseSpdx = "BigScience-Open-RAIL-M",
+        commercialAllowed = true,
+        filename = V4_SUPERTONIC3_Q8_FILENAME,
+        sizeBytes = V4_SUPERTONIC3_Q8_SIZE_BYTES,
+        expectedSha256 = V4_SUPERTONIC3_Q8_SHA256,
+        sampleRateHz = SUPERTONIC3_SAMPLE_RATE_HZ,
+        supportsArabic = true,
+        supportsEnglish = true,
+        supportsTashkeel = true,
+        description = "100% offline 44.1 kHz flow-matching bilingual neural TTS (Supertone/supertonic-3 Q8, BigScience Open RAIL-M License + Attachment A, 102.6 MiB verified).",
+        remoteRelativePath = V4_SUPERTONIC3_Q8_RELPATH,
+        recommended = true,
+    )
+
+    /**
+     * Harmony v4.0.0 Semantic End-of-Turn Detector (`pipecat-ai/smart-turn-v3`, `BSD-2-Clause`,
+     * `Q4ST` v1, `voice/smart_turn_v32_i8.q4st`, `8,289,280 B` / `7.9 MiB`).
+     */
+    val SMART_TURN_V32_ARTIFACT = ModelArtifact(
+        id = "smart_turn_v32_i8",
+        name = "Smart Turn v3.2 Semantic Turn Detector (7.9 MiB · BSD-2-Clause)",
+        filename = SMART_TURN_V3_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V4_SMART_TURN_SIZE_BYTES,
+        sha256 = V4_SMART_TURN_SHA256,
+        description = "100% offline pure-C11 semantic end-of-turn detector (pipecat-ai/smart-turn-v3, BSD-2-Clause, 7.9 MiB verified) preventing mid-thought cut-offs during Full-Duplex Voice.",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V8,
+        remoteRelativePath = V4_SMART_TURN_RELPATH,
+    )
+
+    /** Legacy v3 compatibility descriptor (kept strictly for already-installed local/BYOM files). */
     val COHERE_TRANSCRIBE_2_NANO_PACK = AudioModelPack(
         id = "cohere_transcribe_2_nano_q4aud",
         kind = AudioModelKind.COHERE_ASR2,
-        displayName = "Voice Ears: Cohere Transcribe 2.0 Nano (281 MiB)",
+        displayName = "Voice Ears: Cohere Transcribe 2.0 Nano (Legacy Local Compat)",
         licenseSpdx = "Apache-2.0",
         commercialAllowed = true,
         filename = "cohere_transcribe_2_nano_q4q8.q4aud",
@@ -178,23 +259,15 @@ object AudioModelCatalog {
         supportsArabic = true,
         supportsEnglish = true,
         supportsTashkeel = true,
-        description = "100% offline 14-language speech-to-text (Arabic, English & code-switching; 4.35% FLEURS Arabic WER, 0.61% silence hallucination, Apache-2.0, 280.6 MiB verified). 16 GB users can also drop in Cohere Transcribe 2.0 2B (.q4aud) via BYOM on the same engine.",
+        description = "Legacy v3 local compatibility pack (Cohere Transcribe 2.0 Nano, Apache-2.0).",
+        recommended = false,
     )
 
-    /**
-     * Flagship Near-Lossless Studio `Q8_0` Voice Mouth: `audarai/Audar-TTS-V1-Flash`
-     * (`AudarAI Open License v1.0`) + `neuphonic/neucodec` (`Apache-2.0`, `model_kind = 4`,
-     * exact verified `788,900,352 B` = `752.4 MiB` `.q4aud`, `45.26 dB` mean SQNR, `1.70x` smaller
-     * than upstream `Audar-Q8_0.gguf + NeuCodec = 1.34 GB`, faster than real-time `RTF 0.85-0.93`
-     * warm on SM8850):
-     * 100% offline Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects) + English +
-     * EN↔AR code-switching neural speech synthesis with 6 built-in synthetic voices at `24 kHz`
-     * (automatically resampled to `16 kHz` during hardware-AEC speakerphone Full-Duplex calls).
-     */
+    /** Legacy v3 compatibility descriptor (kept strictly for already-installed local/BYOM files). */
     val AUDAR_TTS_V1_FLASH_NEUCODEC_PACK = AudioModelPack(
         id = "audar_tts_v1_flash_neucodec_q4aud",
         kind = AudioModelKind.AUDAR_TTS_NEUCODEC,
-        displayName = "Voice Mouth: Audar-TTS-V1-Flash + NeuCodec Q8 (752 MiB)",
+        displayName = "Voice Mouth: Audar-TTS-V1-Flash + NeuCodec Q8 (Legacy Local Compat)",
         licenseSpdx = "AudarAI Open v1.0 / Apache-2.0",
         commercialAllowed = true,
         filename = "audar_tts_v1_flash_neucodec_q8.q4aud",
@@ -204,59 +277,71 @@ object AudioModelCatalog {
         supportsArabic = true,
         supportsEnglish = true,
         supportsTashkeel = true,
-        description = "100% offline flagship studio Q8_0 Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects), English & EN↔AR code-switching neural TTS with 6 built-in synthetic voices via NeuCodec 24 kHz (AudarAI Open License v1.0 + Apache-2.0, 752.4 MiB verified, 45.26 dB SQNR). Hardware-quantized independent build.",
-    )
-
-    /**
-     * Optional `16 GB` Pro Pack (`AUD-03`): `Cohere Transcribe 2.0 (2B)` (`Apache-2.0`,
-     * `model_kind = 3`, exact verified `1,279,792,000 B` = `1,220.50 MiB`, pinned SHA-256,
-     * live SM8850 certified `3.15x` RT EN / `5.47x` RT AR, `recommended = false`,
-     * `minRamMib = 16384`). Keeps `Cohere Transcribe 2.0 Nano` as the 12 GB default while
-     * exposing the verified 2B Pro Pack cleanly in the catalog.
-     */
-    val COHERE_TRANSCRIBE_2_2B_PRO_PACK = AudioModelPack(
-        id = "cohere_transcribe_2_2b_pro_q4aud",
-        kind = AudioModelKind.COHERE_ASR2,
-        displayName = "Voice Ears Pro: Cohere Transcribe 2.0 (2B · 16 GB RAM)",
-        licenseSpdx = "Apache-2.0",
-        commercialAllowed = true,
-        filename = BYOM_COHERE_2B_FILENAME,
-        sizeBytes = COHERE_2B_PRO_VERIFIED_SIZE_BYTES,
-        expectedSha256 = COHERE_2B_PRO_VERIFIED_SHA256,
-        sampleRateHz = 16_000,
-        supportsArabic = true,
-        supportsEnglish = true,
-        supportsTashkeel = true,
-        description = "Optional 16 GB RAM Pro Pack: Cohere Transcribe 2.0 (2B, Apache-2.0, model_kind=3, 1,220.5 MiB verified, live SM8850 certified 3.15x RT EN / 5.47x RT AR) for maximum bilingual EN/AR accuracy. Keeps Cohere Transcribe 2.0 Nano as the 12 GB default.",
+        description = "Legacy v3 local compatibility pack (Audar-TTS-V1-Flash + NeuCodec Q8, AudarAI Open License v1.0 / Apache-2.0).",
         recommended = false,
-        minRamMib = 16_384,
     )
 
-    val DEFAULT_ASR_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_NANO_PACK
-    val DEFAULT_TTS_PACK: AudioModelPack = AUDAR_TTS_V1_FLASH_NEUCODEC_PACK
+    /** Compatibility alias pointing to Harmony v4's official Cohere Transcribe 2.0 2B pack. */
+    val COHERE_TRANSCRIBE_2_2B_PRO_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_2B_V4_PACK
 
-    /** Combined size of Harmony's flagship 2-file Voice Bundle (`280.6 MiB + 752.4 MiB = ~1.01 GiB`). */
+    val DEFAULT_ASR_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_2B_V4_PACK
+    val DEFAULT_TTS_PACK: AudioModelPack = SUPERTONIC3_Q8_V4_PACK
+
+    /** Combined size of Harmony v4.0.0's 3-file Voice Pack (`1,279,792,000 + 107,584,448 + 8,289,280 = 1,395,665,728 B`, `~1.30 GiB`). */
     val DEFAULT_VOICE_BUNDLE_TOTAL_BYTES: Long =
-        COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes + AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sizeBytes
+        COHERE_TRANSCRIBE_2_2B_V4_PACK.sizeBytes +
+            SUPERTONIC3_Q8_V4_PACK.sizeBytes +
+            SMART_TURN_V32_ARTIFACT.sizeBytes
 
     /**
-     * Single clean 2-file flagship Voice Bundle presented in the UI — zero confusing multi-model menu.
+     * Official v4.0.0 `.q4aud` Voice Packs (`Cohere Transcribe 2.0 2B` ASR + `Supertonic-3 Q8` TTS).
+     * Paired with [SMART_TURN_V32_ARTIFACT] (`voice/smart_turn_v32_i8.q4st`) in [VOICE_PACK_ARTIFACTS].
      */
     val OFFICIAL_PACKS: List<AudioModelPack> = listOf(
-        COHERE_TRANSCRIBE_2_NANO_PACK,
-        AUDAR_TTS_V1_FLASH_NEUCODEC_PACK,
+        COHERE_TRANSCRIBE_2_2B_V4_PACK,
+        SUPERTONIC3_Q8_V4_PACK,
     )
 
-    /** Optional 16 GB Pro Packs (`recommended = false`, opt-in alongside flagship Nano bundle). */
-    val PRO_OPTIONAL_PACKS: List<AudioModelPack> = listOf(
-        COHERE_TRANSCRIBE_2_2B_PRO_PACK,
+    /** Complete 3-file Harmony v4.0.0 Voice Pack downloaded atomically under Option 2 (Voice Pack). */
+    val VOICE_PACK_ARTIFACTS: List<ModelArtifact> = listOf(
+        ModelArtifact(
+            id = COHERE_TRANSCRIBE_2_2B_V4_PACK.id,
+            name = COHERE_TRANSCRIBE_2_2B_V4_PACK.displayName,
+            filename = COHERE_TRANSCRIBE_2_2B_V4_PACK.filename,
+            role = ModelRole.AUDIO_PACK,
+            sizeBytes = COHERE_TRANSCRIBE_2_2B_V4_PACK.sizeBytes,
+            sha256 = COHERE_TRANSCRIBE_2_2B_V4_PACK.expectedSha256,
+            description = COHERE_TRANSCRIBE_2_2B_V4_PACK.description,
+            required = false,
+            recommended = false,
+            generation = ModelGeneration.V8,
+            remoteRelativePath = COHERE_TRANSCRIBE_2_2B_V4_PACK.remoteRelativePath,
+        ),
+        ModelArtifact(
+            id = SUPERTONIC3_Q8_V4_PACK.id,
+            name = SUPERTONIC3_Q8_V4_PACK.displayName,
+            filename = SUPERTONIC3_Q8_V4_PACK.filename,
+            role = ModelRole.AUDIO_PACK,
+            sizeBytes = SUPERTONIC3_Q8_V4_PACK.sizeBytes,
+            sha256 = SUPERTONIC3_Q8_V4_PACK.expectedSha256,
+            description = SUPERTONIC3_Q8_V4_PACK.description,
+            required = false,
+            recommended = false,
+            generation = ModelGeneration.V8,
+            remoteRelativePath = SUPERTONIC3_Q8_V4_PACK.remoteRelativePath,
+        ),
+        SMART_TURN_V32_ARTIFACT,
     )
 
-    /** All official HF audio packs (flagship Nano + Audar Q8 + optional 16 GB Pro 2B; legacy SILMA retired to local BYOM). */
+    /** No separate sub-pack picker in v4.0.0 — Cohere 2B is already the single unified Voice Pack ASR! */
+    val PRO_OPTIONAL_PACKS: List<AudioModelPack> = emptyList()
+
+    /** All known audio packs (v4 official first, followed by legacy local/BYOM compat packs). */
     val ALL_KNOWN_PACKS: List<AudioModelPack> = listOf(
+        COHERE_TRANSCRIBE_2_2B_V4_PACK,
+        SUPERTONIC3_Q8_V4_PACK,
         COHERE_TRANSCRIBE_2_NANO_PACK,
         AUDAR_TTS_V1_FLASH_NEUCODEC_PACK,
-        COHERE_TRANSCRIBE_2_2B_PRO_PACK,
     )
 
     fun audioModelsDir(context: Context): File = File(context.noBackupFilesDir, AUDIO_MODELS_SUBDIR)
@@ -270,12 +355,15 @@ object AudioModelCatalog {
         ALL_KNOWN_PACKS.firstOrNull { it.kind == kind }
 
     fun findByKind(kind: AudioModelKind): AudioModelPack =
-        findByKindOrNull(kind) ?: if (kind.isAsr) COHERE_TRANSCRIBE_2_NANO_PACK else AUDAR_TTS_V1_FLASH_NEUCODEC_PACK
+        findByKindOrNull(kind) ?: if (kind.isAsr) DEFAULT_ASR_PACK else DEFAULT_TTS_PACK
 
     fun isPlayCommercialAllowed(pack: AudioModelPack): Boolean =
         pack.commercialAllowed &&
             (pack.licenseSpdx.contains("Apache-2.0", ignoreCase = true) ||
                 pack.licenseSpdx.contains("MIT", ignoreCase = true) ||
+                pack.licenseSpdx.contains("BigScience", ignoreCase = true) ||
+                pack.licenseSpdx.contains("RAIL-M", ignoreCase = true) ||
+                pack.licenseSpdx.contains("BSD-2-Clause", ignoreCase = true) ||
                 pack.licenseSpdx.contains("AudarAI Open", ignoreCase = true))
 
     /**
@@ -459,6 +547,7 @@ object AudioModelCatalog {
 
         val asrCandidates = if (preferPro2BAsr) {
             linkedSetOf(
+                File(audioDir, V4_COHERE_2B_FILENAME),
                 File(audioDir, BYOM_COHERE_2B_FILENAME),
                 File(audioDir, COHERE_TRANSCRIBE_2_NANO_PACK.filename),
                 File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
@@ -467,6 +556,7 @@ object AudioModelCatalog {
         } else {
             linkedSetOf(
                 File(audioDir, COHERE_TRANSCRIBE_2_NANO_PACK.filename),
+                File(audioDir, V4_COHERE_2B_FILENAME),
                 File(audioDir, BYOM_COHERE_2B_FILENAME),
                 File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
                 File(audioDir, LEGACY_QWEN3_ASR_06B_FILENAME),
@@ -474,7 +564,7 @@ object AudioModelCatalog {
         }.apply { addAll(extraQ4audFiles) }
 
         val ttsCandidates = linkedSetOf(
-            File(audioDir, BYOM_SUPERTONIC3_FILENAME),
+            File(audioDir, V4_SUPERTONIC3_Q8_FILENAME),
             File(audioDir, BYOM_SUPERTONIC3_Q4_FILENAME),
             File(audioDir, AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename),
             File(audioDir, BYOM_AUDAR_CUSTOM_FILENAME),
@@ -530,7 +620,10 @@ object AudioModelCatalog {
      */
     fun findValidSmartTurnModel(audioDir: File): File? {
         if (!audioDir.isDirectory) return null
-        val candidates = linkedSetOf(File(audioDir, SMART_TURN_V3_FILENAME)).apply {
+        val candidates = linkedSetOf(
+            File(audioDir, SMART_TURN_V3_FILENAME),
+            File(audioDir, LEGACY_SMART_TURN_V3_FILENAME),
+        ).apply {
             audioDir.listFiles { f ->
                 f.isFile && f.name.endsWith(".q4st", ignoreCase = true)
             }?.sortedBy { it.name.lowercase(Locale.ROOT) }?.let { addAll(it) }

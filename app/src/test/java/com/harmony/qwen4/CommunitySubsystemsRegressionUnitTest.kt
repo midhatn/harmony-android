@@ -378,25 +378,25 @@ class CommunitySubsystemsRegressionUnitTest {
 
     @Test
     fun issue155_threePackCompanionProgressV7W2PairingAndSubdirManifestPaths() {
-        // 1. Missing .q4sc.json companion keeps Core AI PAUSED_PARTIAL instead of falsely INSTALLED
-        val coreArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI)
-        val primaryOnlyInstalled = coreArts.associate { it.filename to it.sizeBytes }
+        // 1. Missing .q4img.json companions keep Image Generation PAUSED_PARTIAL instead of falsely INSTALLED
+        val imgArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION)
+        val primaryOnlyInstalled = imgArts.associate { it.filename to it.sizeBytes }
         val pMissingComp = HarmonyPackCatalog.computePackProgress(
-            packId = HarmonyPackId.CORE_AI,
-            artifacts = coreArts,
+            packId = HarmonyPackId.IMAGE_GENERATION,
+            artifacts = imgArts,
             installedSizesByFilename = primaryOnlyInstalled,
         )
+        val expectedCompanions = imgArts.mapNotNull { it.companionArtifact }
+        assertEquals(3, expectedCompanions.size)
         assertEquals(HarmonyPackStatus.PAUSED_PARTIAL, pMissingComp.status)
         assertTrue("Missing companion must leave remainingBytes > 0", pMissingComp.remainingBytes > 0L)
-        assertEquals(coreArts.size + 1, pMissingComp.totalCount)
-        assertEquals(coreArts.size, pMissingComp.installedCount)
+        assertEquals(imgArts.size + expectedCompanions.size, pMissingComp.totalCount)
+        assertEquals(imgArts.size, pMissingComp.installedCount)
 
-        val withComp = primaryOnlyInstalled + (
-            "${ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME}.json" to ModelCatalog.V6B_LM_HEAD_COMPANION_SIZE_BYTES
-            )
+        val withComp = primaryOnlyInstalled + expectedCompanions.associate { it.filename to it.sizeBytes }
         val pComplete = HarmonyPackCatalog.computePackProgress(
-            packId = HarmonyPackId.CORE_AI,
-            artifacts = coreArts,
+            packId = HarmonyPackId.IMAGE_GENERATION,
+            artifacts = imgArts,
             installedSizesByFilename = withComp,
         )
         assertEquals(HarmonyPackStatus.INSTALLED, pComplete.status)
@@ -728,9 +728,9 @@ class CommunitySubsystemsRegressionUnitTest {
         assertTrue("Arabic badge must use Arabic 'نص' and 'كلمة'", arBadge.contains("نص") && arBadge.contains("كلمة"))
         assertTrue("Arabic badge must isolate numbers with LRI/PDI", arBadge.contains("\u206614\u2069"))
 
-        // [LIVE-AR-6] Arabic Audar-TTS Flash isolation & Clear Session Cache + ETA helpers
-        assertTrue(ArabicStrings.audioWorkflow.neuralVoiceTitle.contains("\u2066Audar-TTS Flash\u2069"))
-        assertTrue(ArabicStrings.imageGen.installPackWifiHint.contains("\u2066~16.1 GB\u2069"))
+        // [LIVE-AR-6] Arabic Supertonic-3 isolation & Clear Session Cache + ETA helpers
+        assertTrue(ArabicStrings.audioWorkflow.neuralVoiceTitle.contains("\u2066Supertonic-3\u2069"))
+        assertTrue(ArabicStrings.imageGen.installPackWifiHint.contains("\u2066~6.2 GiB\u2069"))
         assertTrue(ArabicStrings.clearSessionCacheMbBtn(410.0).contains("مسح ذاكرة الجلسة المؤقتة"))
         assertTrue(ArabicStrings.clearSessionCacheMbBtn(410.0).contains("\u2066410 MB\u2069"))
         assertTrue(ArabicStrings.clearSessionCacheFilesBtn(3, "410 MB").contains("مسح ذاكرة الجلسة المؤقتة"))

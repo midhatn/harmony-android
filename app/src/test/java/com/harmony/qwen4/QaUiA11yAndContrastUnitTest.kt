@@ -171,20 +171,12 @@ class QaUiA11yAndContrastUnitTest {
             titles.toSet().size,
         )
 
-        val dflash2Titles = ModelCatalog.defaultArtifacts
-            .filter { it.role == ModelRole.DFLASH2 }
-            .map { friendlyArtifactTitle(it) }
-        assertTrue("Expected at least 3 DFLASH2 Speed Booster artifacts", dflash2Titles.size >= 3)
-        assertEquals(
-            "All Speed Booster cards must have unique role titles: $dflash2Titles",
-            dflash2Titles.size,
-            dflash2Titles.toSet().size,
-        )
-
-        val v6bTrunk = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V6B_TRUNK_FILENAME }
-        val trunkTitle = friendlyArtifactTitle(v6bTrunk)
-        assertTrue("V6-B trunk title must accurately state 11.33 GiB (was '$trunkTitle')", trunkTitle.contains("11.33 GiB"))
-        assertFalse("V6-B trunk title must not show stale 10.22 GiB", trunkTitle.contains("10.22 GiB"))
+        val engram = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME }
+        assertTrue(friendlyArtifactTitle(engram).contains("Knowledge Memory"))
+        val nuqta = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME }
+        assertTrue(friendlyArtifactTitle(nuqta).contains("Nuqta"))
+        val quran = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V8_QURAN_DB_FILENAME }
+        assertTrue(friendlyArtifactTitle(quran).contains("Quran"))
     }
 
     @Test

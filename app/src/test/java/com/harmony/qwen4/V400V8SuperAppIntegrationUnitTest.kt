@@ -353,8 +353,9 @@ class V400V8SuperAppIntegrationUnitTest {
         assertTrue("Harakat must remain intact", sanitized.contains('\u0651'))
 
         // Supertonic-3 model_kind=5 (44.1 kHz) & Smart Turn v3 Q4ST auto-detection in AudioModelCatalog
+        // (Use unpinned BYOM Supertonic-3 filename for synthetic test bytes; official supertonic3_q8.q4aud is SHA-256 pinned fail-closed.)
         val audioDir = tempFolder.newFolder("audio_v8")
-        val st3File = File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_FILENAME).apply {
+        val st3File = File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_Q4_FILENAME).apply {
             writeBytes(buildSyntheticQ4auBytes(modelKind = 5, sampleRate = 44_100))
         }
         val smartTurnFile = File(audioDir, AudioModelCatalog.SMART_TURN_V3_FILENAME).apply {
@@ -1091,7 +1092,7 @@ class V400V8SuperAppIntegrationUnitTest {
     fun round2Fix5_supertonic3EightStepHqAppliesInNonFullDuplexSpeakOrFallback() {
         val audioDir = tempFolder.newFolder("audio_st3_8step")
         val scratchDir = tempFolder.newFolder("audio_st3_scratch")
-        File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_FILENAME).apply {
+        File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_Q4_FILENAME).apply {
             writeBytes(buildSyntheticQ4auBytes(modelKind = 5, sampleRate = 44_100))
         }
 

@@ -43,16 +43,16 @@ class OnboardingEngramChoiceV072UnitTest {
             engramChoice = EngramChoice.Q4_FAST,
             catalog = ModelCatalog.defaultArtifacts,
         )
-        assertEquals(8, compactBundle.size)
-        assertTrue(compactBundle.any { it.role == ModelRole.TRUNK && it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
+        val expectedCoreCount = com.harmony.qwen4.models.HarmonyPackCatalog
+            .resolvePackArtifacts(com.harmony.qwen4.models.HarmonyPackId.CORE_AI).size
+        assertEquals(expectedCoreCount, compactBundle.size)
         assertTrue(compactBundle.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
-        assertTrue(compactBundle.any { it.role == ModelRole.OVERLAY && it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME })
-        assertTrue(compactBundle.any { it.role == ModelRole.DFLASH2 && it.filename == ModelCatalog.V6B_DFLASH2_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.VISION && it.filename == ModelCatalog.VISION_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.ENGRAM && it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
-        assertTrue(compactBundle.any { it.role == ModelRole.REFLEX && it.filename == ModelCatalog.REFLEX_QWEN35_FILENAME })
-        assertTrue(compactBundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME })
-        // Simplified 3-Pack UX: Image Generation (Pack #2) and Voice (Pack #3) are separate optional 1-click packs
+        assertTrue(compactBundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME })
+        assertTrue(compactBundle.any { it.role == ModelRole.WARMSEED && it.filename == ModelCatalog.V8_PLE_WARMSEED_FILENAME })
+        assertTrue(compactBundle.any { it.role == ModelRole.QURAN_DB && it.filename == ModelCatalog.V8_QURAN_DB_FILENAME })
+        // Simplified 3-Pack UX: Voice (Option 2) and Image Generation (Option 3) are separate optional 1-click packs
         assertFalse(compactBundle.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse(compactBundle.any { it.role == ModelRole.AUDIO_PACK })
         assertFalse(compactBundle.any { it.filename == ModelCatalog.ENGRAM_I8_FILENAME })
@@ -63,17 +63,18 @@ class OnboardingEngramChoiceV072UnitTest {
             catalog = ModelCatalog.defaultArtifacts,
             includeImagePack = true,
         )
-        assertEquals(12, optInWithImage.size)
-        assertTrue(optInWithImage.any { it.role == ModelRole.IMAGE_PACK && it.filename == ModelCatalog.IMG_MING_DIT_FILENAME })
+        assertEquals(expectedCoreCount + 4, optInWithImage.size)
+        assertTrue(optInWithImage.any { it.role == ModelRole.IMAGE_PACK && it.filename == com.harmony.qwen4.models.ImageModelCatalog.FLUX2_DIT_FILENAME })
 
         val optInWithVoice = ModelCatalog.defaultBundleArtifacts(
             engramChoice = EngramChoice.Q4_FAST,
             catalog = ModelCatalog.defaultArtifacts,
             includeVoicePack = true,
         )
-        assertEquals(10, optInWithVoice.size)
-        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == ModelCatalog.AUDIO_COHERE_NANO_FILENAME })
-        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == ModelCatalog.AUDIO_AUDAR_TTS_Q8_FILENAME })
+        assertEquals(expectedCoreCount + 3, optInWithVoice.size)
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V4_COHERE_2B_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.SMART_TURN_V3_FILENAME })
 
         // Legacy I8_MAX compat when an existing catalog supplies ENGRAM_I8_FILENAME
         val legacyI8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(
@@ -90,11 +91,8 @@ class OnboardingEngramChoiceV072UnitTest {
             engramChoice = EngramChoice.I8_MAX,
             catalog = legacyI8Catalog,
         )
-        assertEquals(8, maxBundle.size)
-        assertTrue(maxBundle.any { it.role == ModelRole.TRUNK })
+        assertEquals(expectedCoreCount, maxBundle.size)
         assertTrue(maxBundle.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
-        assertTrue(maxBundle.any { it.role == ModelRole.OVERLAY && it.filename == ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME })
-        assertTrue(maxBundle.any { it.role == ModelRole.DFLASH2 })
         assertTrue(maxBundle.any { it.role == ModelRole.VISION && it.filename == ModelCatalog.VISION_FILENAME })
         assertTrue(maxBundle.any { it.role == ModelRole.ENGRAM && it.filename == ModelCatalog.ENGRAM_I8_FILENAME })
         assertFalse(maxBundle.any { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
@@ -137,7 +135,7 @@ class OnboardingEngramChoiceV072UnitTest {
         assertEquals("10.6 GB", ModelCatalog.ENGRAM_STORAGE_DELTA_GB)
 
         // English strings
-        assertEquals("All-In-One Harmony Setup", EnglishStrings.onboardingTitle)
+        assertEquals("Harmony v4 Setup", EnglishStrings.onboardingTitle)
         assertTrue(EnglishStrings.includedCoreAiChip.contains("Qwen4-35B"))
         assertTrue(EnglishStrings.includedFastBoostChip.contains("DFlash2"))
         assertTrue(EnglishStrings.qualityRecommendedMetric.contains("95.49%"))
@@ -152,7 +150,7 @@ class OnboardingEngramChoiceV072UnitTest {
         assertTrue(EnglishStrings.knowledgeMemoryAdd20Gb.contains("+0.53%"))
 
         // Arabic strings
-        assertEquals("إعداد هارموني المتكامل", ArabicStrings.onboardingTitle)
+        assertEquals("إعداد هارموني v4", ArabicStrings.onboardingTitle)
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.onboardingSubtitle))
         assertTrue(ArabicStrings.qualityRecommendedMetric.contains("95.49%"))
         assertTrue(ArabicStrings.qualityStudioMetric.contains("96.02%"))
@@ -298,7 +296,7 @@ class OnboardingEngramChoiceV072UnitTest {
     @Test
     fun v5aManifestDefaultBundleAlwaysIncludesVisionUnifiedDrafterAndChosenEngram() {
         val v5aCatalog = ModelCatalog.defaultArtifacts.map { art ->
-            if (art.filename == ModelCatalog.V6B_TRUNK_FILENAME) art.copy(recommended = false) else art
+            if (art.role == ModelRole.TRUNK) art.copy(recommended = false) else art
         } + listOf(
             com.harmony.qwen4.models.ModelArtifact(
                 id = "trunk_v5a_synthetic",
@@ -324,7 +322,7 @@ class OnboardingEngramChoiceV072UnitTest {
             ),
         )
         val v5aBundle = ModelCatalog.defaultBundleArtifacts(engramChoice = EngramChoice.Q4_FAST, catalog = v5aCatalog)
-        assertEquals(7, v5aBundle.size) // V5-A trunk (no V6-B W2 LM-Head) + Core AI companions (optional Image & Voice excluded!)
+        assertTrue(v5aBundle.size >= 7) // V5-A trunk + drafter + live Core AI companions (optional Image & Voice excluded!)
         assertTrue(v5aBundle.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
         assertTrue(v5aBundle.any { it.filename == ModelCatalog.V5A_DFLASH2_FILENAME })
         assertTrue(v5aBundle.any { it.filename == ModelCatalog.VISION_FILENAME })

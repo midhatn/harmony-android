@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS
+CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.0.0)
 ================================================================================
 
 This Android application repository is clean-room Apache-2.0 software with ZERO
@@ -22,33 +22,34 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
+   - Release:  v4.0.0 (`16bea7a6c68d46443c16146386796d4245b42746`)
    - License:  Apache License, Version 2.0
    - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
                `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
                `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`),
                Hexagon DSP skeletons (`libq4_dsp_skel.so` v81,
                `libq4_dsp_skel_v79.so` v79, `libq4_dsp_skel_v85.so` v85,
-               `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79), and
+               `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79,
+               `libq4_img_skel_v85.so` v85), Play native debug symbols, and
                bundled Day-One `waraqa_v1_q8.q4ocr`.
 
-2. Harmony Official Model Weights Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
-   - Source:   https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81
+2. Harmony Official Model Weights Hub (MidhatN/Harmony-v4)
+   - Source:   https://huggingface.co/MidhatN/Harmony-v4
    - License:  Apache License, Version 2.0 (repo & tooling; individual upstream
-               checkpoints retain their respective Apache-2.0, MIT, and
-               AudarAI Open License v1.0 terms listed below)
-   - Role:     Single official Hugging Face catalog (`manifest.json` &
-               `SHA256SUMS`) for Qwen4-35B-A3B FitQ trunks, Engram tables,
-               DFlash2/DFly2 drafters, 27L Vision encoder, Tier-0 Reflex 0.8B,
-               Image Studio packs, Waraqa Turath H=96 OCR, and Voice Bundle
-               artifacts.
+               checkpoints retain their respective Apache-2.0, MIT, BSD-2-Clause,
+               CC BY 3.0, and BigScience Open RAIL-M 1.0 terms listed below)
+   - Role:     Single official v4.0.0 Hugging Face catalog (`manifest.json` &
+               `manifests/SHA256SUMS.json`) for the 3-Option download packs:
+               (1) Harmony V8 Core (`core/`), (2) Voice Pack (`voice/`), and
+               (3) Image Generation Pack (`image/`).
 
 3. Harmony Desktop / Server MCP Companion (midhatn/harmony_mcp)
    - Source:   https://github.com/midhatn/harmony_mcp
    - License:  MIT License (derived from Waddah0-0/gemini-pc-mcp)
-   - Role:     Zero-CGo Go desktop/server MCP companion (`v1.1.0`) pairing over
-               LAN/Tailscale (128-bit Bearer + TLS TOFU `cert_sha256`) with
-               Harmony Android's local `@me` MCP server for resumable
-               cross-device workflows.
+   - Role:     Standalone zero-CGo Go desktop/server MCP companion (not bundled
+               in Android `jniLibs`) pairing over LAN/Tailscale (128-bit Bearer +
+               TLS TOFU `cert_sha256`) with Harmony Android's local `@me` MCP
+               server for resumable cross-device workflows.
 
 3b. Pure-Kotlin OOXML Office Document Engine (`com.harmony.qwen4.office`)
    - Design inspiration: iOfficeAI/OfficeCLI (Apache License, Version 2.0,
@@ -56,23 +57,37 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
    - License:  Apache License, Version 2.0 (clean-room pure-Kotlin OOXML
                ZIP/XML implementation with zero third-party Office binaries)
 
-4. Upstream Open-Weight LLM, Drafter & Reflex Checkpoints
+4. Upstream Open-Weight LLM, Drafter & Vision Checkpoints (Option 1 — Harmony V8 Core)
    - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
-   - Qwen/Qwen3.5-0.8B (Tier-0 Reflex router — Apache License, Version 2.0)
+     * Role: Core V7-FITQ2 V2-clustered MoE LLM trunk (`core/Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm`,
+       `12,034,375,680 B`, SHA-256 `e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49`),
+       Engram (`core/engram_page4k_q4.q4e2`, `10,570,530,816 B`), 27L Vision encoder
+       (`core/qwen4_vision_q8.q4v`, `480,382,976 B`), tokenizer (`core/tokenizer.q4t`,
+       `6,074,368 B`), warmseed (`core/ple_warmseed_226k.bin`, `906,816 B`), and Uthmani-safe
+       FR-Spec vocabulary permutation (`core/frspec_vocab_perm_65536.q4vp`, `1,986,624 B`,
+       SHA-256 `a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338`).
    - RadixArk/Qwen4-35B-A3B-Dflash2 (RadixArk — Apache License, Version 2.0)
-   - Shisuiki v2 (`R2-Lean-445M`) (`DFly2` `Q4DY` zero-KV speculative
-     drafter checkpoint — Apache License, Version 2.0)
+     * Role: Bilingual EN+AR DFlash2 speculative drafter
+       (`core/dflash2_harmony_v7_bilingual.q4d`, `275,714,048 B`,
+       SHA-256 `434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b`).
+   - Qwen/Qwen3.5-0.8B (optional BYOM Tier-0 Reflex router — Apache License, Version 2.0)
+   - Shisuiki v2 (`R2-Lean-445M`) (optional BYOM `DFly2` `Q4DY` drafter — Apache License, Version 2.0)
    - FITQ (Morrowmake/fitq — Apache-2.0 / CC-BY-4.0)
 
-5. Upstream Open-Weight Image Studio Checkpoints
-   - Ming-Image-0.2-Design, Ming-Image-0.2-Design-Layer & Stage-1 ViT
-     (inclusionAI — MIT License)
-     * Role: Default Day-1 FP8_E4M3 Image Studio pack (`Ming-Image-0.2-Design`)
-       plus optional Pro multi-layer RGBA (`Design-Layer`) & Stage-1 ViT packs.
+5. Upstream Open-Weight Image Generation Checkpoints (Option 3 — Image Generation Pack)
    - FLUX.2-klein-4B (Black Forest Labs — Apache License, Version 2.0)
-     * Role: Optional BYOM image container format compatibility (not hosted on Hugging Face).
-   - FireRed-Image-Edit-1.1 (FireRedTeam — Apache License, Version 2.0)
-     * Role: Optional BYOM photo-editing container format compatibility (not hosted on Hugging Face).
+     * Source: https://huggingface.co/black-forest-labs/FLUX.2-klein-4B
+     * Role: Official 1-click Image Generation Pack (`image/flux2_klein_4b_dit_photo_mixed_svd.q4img`,
+       `2,892,984,320 B`, + `image/vae_flux2_bf16.q4img`, `168,734,720 B`, + `.q4img.json`
+       companion manifests) running locally on >= 8 GB RAM Android devices (Path-A-strict).
+   - Qwen/Qwen3-4B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
+     * Source: https://huggingface.co/Qwen/Qwen3-4B
+     * Role: Paired 27-layer text encoder (`image/qwen3_4b_te27_q_max_w8.q4img`,
+       `3,588,771,840 B`, + `.q4img.json` + `image/flux2_qwen3_tokenizer.json`,
+       `11,422,654 B`) for FLUX.2-klein-4B.
+   - Legacy / Optional BYOM Image Container Compatibility (not downloaded from MidhatN/Harmony-v4):
+     * Ming-Image-0.2-Design & Ming-Image-0.2-Design-Layer (inclusionAI — MIT License)
+     * FireRed-Image-Edit-1.1 (FireRedTeam — Apache License, Version 2.0)
 
 6. Android Open-Source Libraries & System Services
    - AndroidX Core / Lifecycle / Activity / WorkManager / Jetpack Compose M3 /
@@ -80,9 +95,10 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
    - Kotlin Standard Library & Coroutines (Apache License, Version 2.0)
    - Square OkHttp 4 (Apache License, Version 2.0)
    - Google Play Services Code Scanner
-     (`com.google.android.gms:play-services-code-scanner:16.1.0`)
+     (`com.google.android.gms:play-services-code-scanner:16.1.0`, Play flavor only)
      * Role: IPC-only, zero-`CAMERA`-permission system QR code scanner for LAN
-       API Hub & MCP pairing (zero telemetry or analytics collection).
+       API Hub & MCP pairing (zero telemetry or analytics collection; omitted
+       entirely from the Sideload APK).
 
 7. Typography
    - Fasila Sans (variable Arabic + Latin font with native Saudi Riyal U+20C1)
@@ -96,51 +112,98 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
      * Copyright 2022 The Noto Project Authors
      * Copyright 2025 Emran Alhaddad / Saudi-Riyal-Font
 
-8. Offline Arabic OCR (Waraqa v1 Day-One + Waraqa Turath H=96 Pro)
-   - Waraqa & Waraqa Turath H=96
-   - Copyright 2026 iEasyBooks / Waraqa Contributors
-   - License:  Apache License, Version 2.0
-   - Source:   https://huggingface.co/ieasybooks-org/waraqa
-   - Upstream notices:
-     * Derived from and adapted for Arabic from Ketab OCR
-       (https://github.com/iw4p/ketab-ocr), Apache License, Version 2.0
-     * Text line detector: PaddleOCR PP-OCRv5 mobile detector (DBNet),
-       Apache License, Version 2.0
-     * Repacked into Day-One bundled `assets/waraqa/waraqa_v1_q8.q4ocr` and
-       downloadable `waraqa_turath_h96_q8.q4ocr`, executed locally on ARM64 CPU
-       via bare-metal `libharmony_ocr_engine.so`.
+8. Offline Arabic OCR (Waraqa v1 Day-One + Nuqta-Arabic-OCR-0.8B V8 Core)
+   - Nuqta-Arabic-OCR-0.8B (`SalahALHaismawi/Nuqta-Arabic-OCR-0.8B`)
+     * License:  Apache License, Version 2.0
+     * Source:   https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-0.8B
+     * Role:     Official Option 1 Harmony V8 Core `Q4VO` vision-language Arabic &
+                 Uthmani Mushaf OCR pack (`core/nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo`,
+                 `952,755,712 B`, SHA-256 `a0b2195a3eb35f5b50f52afdc470750443907d562249c9483b98bb88cd745cc1`)
+                 supporting 15-line vertical strip-tiling (`height > 1.35 * width`),
+                 preserving full Uthmani Harakat, Dagger Alif (`U+0670`), Alif Wasla
+                 (`U+0671`), and Hafs Waqf marks (`U+06D6..U+06DC`) via `libharmony_ocr_engine.so`.
+   - Waraqa v1 & Waraqa Turath H=96 (Day-One bundled + optional BYOM)
+     * Copyright 2026 iEasyBooks / Waraqa Contributors
+     * License:  Apache License, Version 2.0
+     * Source:   https://huggingface.co/ieasybooks-org/waraqa
+     * Upstream notices:
+       - Derived from and adapted for Arabic from Ketab OCR
+         (https://github.com/iw4p/ketab-ocr), Apache License, Version 2.0
+       - Text line detector: PaddleOCR PP-OCRv5 mobile detector (DBNet),
+         Apache License, Version 2.0
+       - Bundled Day-One `assets/waraqa/waraqa_v1_q8.q4ocr` (`13,498,272 B`)
+         executed locally on ARM64 CPU via bare-metal `libharmony_ocr_engine.so`.
+   - OvisOCR3 (AIDC-AI — Apache License, Version 2.0)
+     * Role: Optional BYOM `Q4VO` document OCR compatibility via `libharmony_ocr_engine.so`.
 
-9. Offline Bilingual Voice Bundle (Cohere Transcribe 2.0 Nano & 2B Pro, Audar-TTS-V1-Flash & NeuCodec)
-   - Cohere Transcribe 2.0 Nano (`CohereLabs/cohere-transcribe-2.0-nano`) &
-     Cohere Transcribe 2.0 2B Pro (`CohereLabs/cohere-transcribe-2.0`)
+9. Offline Full-Duplex Bilingual Voice Pack (Option 2 — `MidhatN/Harmony-v4`)
+   - Cohere Transcribe 2.0 (`CohereLabs/cohere-transcribe-2.0`)
      * License:  Apache License, Version 2.0
-     * Source:   https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
-                 https://huggingface.co/CohereLabs/cohere-transcribe-2.0
-     * Role:     Default 12 GB-RAM-safe offline Voice Ears (`model_kind = 3`,
-                 `cohere_transcribe_2_nano_q4q8.q4aud`, `294,189,952 B`,
-                 SHA-256 `9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392`)
-                 plus optional 2B Pro ASR (`cohere_transcribe_2_2b_q4q8.q4aud`).
-   - Audar-TTS-V1-Flash (`audarai/Audar-TTS-V1-Flash`)
-     * License:  AudarAI Open License v1.0
-     * Full Text: app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt (bundled verbatim in APK/AAB)
-     * URL:      https://www.audarai.com/license/audarai-open-license-v1.0/
-     * Source:   https://huggingface.co/audarai/Audar-TTS-V1-Flash
-     * Attribution Notice (AudarAI Open License v1.0 Sections 5.1 / 5.2 / 5.3):
-       This application supports hardware-quantized `.q4aud` builds derived from
-       `audarai/Audar-TTS-V1-Flash` (`model_kind = 4`, paired with NeuCodec 24 kHz in
-       `audar_tts_v1_flash_neucodec_q8.q4aud`, `788,900,352 B`,
-       SHA-256 `32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b`) for
-       100% on-device Arabic (MSA + Gulf/Saudi/Emirati/Egyptian/Levantine dialects), English,
-       and EN<->AR code-switching speech synthesis with 6 built-in synthetic non-real voices.
-       Harmony is an independent open-source project and is NOT affiliated with, sponsored by,
-       or endorsed by AudarAI; quantized `.q4aud` conversions are independent builds and are
-       NOT official AudarAI releases. Any use or redistribution of Audar-TTS-V1-Flash weights
-       or quantized derivatives remains subject to the AudarAI Open License v1.0.
-   - NeuCodec (`neuphonic/neucodec`)
-     * License:  Apache License, Version 2.0
-     * Source:   https://huggingface.co/neuphonic/neucodec
-     * Role:     24 kHz RoFormer + Vocos + ISTFT neural audio decoder paired with
-                 Audar-TTS-V1-Flash (`model_kind = 4`).
+     * Source:   https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+     * Role:     Official Option 2 Voice Pack 2B bilingual EN/AR ASR
+                 (`voice/cohere_2b_uniform_q4_decq8.q4aud`, `1,279,792,000 B`,
+                 SHA-256 `e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f`,
+                 `model_kind = 3`, `16 kHz`). Legacy BYOM compatibility retained for
+                 `CohereLabs/cohere-transcribe-2.0-nano` (Apache-2.0).
+   - Supertonic-3 (`Supertone/supertonic-3`)
+     * Copyright (c) Supertone Inc.
+     * License:  BigScience Open RAIL-M 1.0 License (including Attachment A Use-Based Restrictions)
+     * Full Text: app/src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt (bundled verbatim in APK/AAB)
+     * Source:   https://huggingface.co/Supertone/supertonic-3
+     * Role:     Official Option 2 Voice Pack 44.1 kHz flow-matching TTS
+                 (`voice/supertonic3_q8.q4aud`, `107,584,448 B`,
+                 SHA-256 `9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3`,
+                 `model_kind = 5`, `44.1 kHz`, 5-step Fast / 8-step HQ) via `libharmony_audio_engine.so`.
+     * BigScience Open RAIL-M 1.0 Attachment A Notice:
+       Harmony is an independent open-source project and is NOT affiliated with, sponsored by, or
+       endorsed by Supertone Inc. Quantized `.q4aud` builds are independent conversions and are NOT
+       official Supertone releases. Any use, execution, or redistribution of `Supertone/supertonic-3`
+       weights or quantized `.q4aud` derivatives remains subject to the BigScience Open RAIL-M 1.0
+       License and its Attachment A Use-Based Restrictions, which strictly prohibit using the model
+       or its outputs: (a) in violation of applicable national, federal, state, local, or international
+       laws or regulations; (b) for the purpose of exploiting, harming, or attempting to exploit or
+       harm minors; (c) to generate or disseminate verifiably false information or content with the
+       purpose of harming others; (d) to generate or disseminate personally identifiable information
+       that can be used to harm an individual; (e) to defame, disparage, or otherwise harass others;
+       (f) for fully automated decision making that adversely impacts an individual's legal rights or
+       creates or modifies a binding enforceable obligation; (g) for any use intended to or having
+       the effect of discriminating against or harming individuals or groups based on protected
+       characteristics; (h) to exploit vulnerabilities of specific groups based on age, social,
+       physical, or mental characteristics; (i) for any use intended to discriminate based on legally
+       protected categories; or (j) to provide medical advice or interpret medical results. Downstream
+       redistribution of Supertonic-3 weights or derivatives MUST retain these Attachment A restrictions.
+   - Smart Turn v3 (`pipecat-ai/smart-turn-v3`)
+     * Copyright (c) Daily / Pipecat Contributors
+     * License:  BSD 2-Clause License
+     * Source:   https://github.com/pipecat-ai/smart-turn
+     * Role:     Official Option 2 Voice Pack semantic end-of-turn detector
+                 (`voice/smart_turn_v32_i8.q4st`, `8,289,280 B`,
+                 SHA-256 `2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d`,
+                 `Q4ST` pure-C11 container exposed via `nativeSmartTurnLoad` /
+                 `nativeSmartTurnPredict` / `nativeSmartTurnUnload` in `libharmony_audio_engine.so`)
+                 preventing premature mid-thought cut-offs during Full-Duplex Voice conversations.
+     * BSD 2-Clause Notice: Redistribution and use in source and binary forms, with or without
+       modification, are permitted provided that the copyright notice, list of conditions, and
+       disclaimer of the BSD 2-Clause License are retained. THIS SOFTWARE IS PROVIDED BY THE
+       COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
+       BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+       PURPOSE ARE DISCLAIMED.
+   - Legacy Local/BYOM Audio Compatibility (not downloaded from MidhatN/Harmony-v4):
+     * Audar-TTS-V1-Flash (`audarai/Audar-TTS-V1-Flash`)
+       - License:  AudarAI Open License v1.0
+       - Full Text: app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt (bundled verbatim in APK/AAB)
+       - URL:      https://www.audarai.com/license/audarai-open-license-v1.0/
+       - Source:   https://huggingface.co/audarai/Audar-TTS-V1-Flash
+       - Attribution Notice (AudarAI Open License v1.0 Sections 5.1 / 5.2 / 5.3):
+         Harmony retains local BYOM compatibility for previously installed hardware-quantized
+         `.q4aud` builds derived from `audarai/Audar-TTS-V1-Flash` (`model_kind = 4`, paired
+         with NeuCodec 24 kHz). Harmony is an independent open-source project and is NOT
+         affiliated with, sponsored by, or endorsed by AudarAI; quantized `.q4aud` conversions
+         are independent builds and are NOT official AudarAI releases. Any use or redistribution
+         of Audar-TTS-V1-Flash weights or quantized derivatives remains subject to the AudarAI
+         Open License v1.0.
+     * NeuCodec (`neuphonic/neucodec`) — Apache License, Version 2.0
+       (https://huggingface.co/neuphonic/neucodec)
 
 10. Classical Arabic Prosody Engine (`علم العروض`, `com.harmony.qwen4.arabic`)
    - Ported from `ieasybooks/poetry-kitab` (`scripts/arud_engine.py`, commit `6327c2c`)
@@ -154,62 +217,14 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
                `verify_arabic_meter` tool. Zero external poem corpus or noncommercial
                dataset content is bundled or referenced.
 
-11. V8 Vision-Language Arabic & Mushaf OCR (`Q4VLOCR` / `Q4VO` Container Support)
-   - Nuqta-Arabic-OCR-0.8B (`ieasybooks-org` / Nuqta Contributors)
-     * License:  Apache License, Version 2.0
-     * Role:     Optional on-device `Q4VO` vision-language Arabic & Uthmani Mushaf
-                 OCR pack supporting 15-line vertical strip-tiling (`height > 1.35 * width`),
-                 preserving full Uthmani Harakat, Dagger Alif (`U+0670`), Alif Wasla
-                 (`U+0671`), and Hafs Waqf marks (`U+06D6..U+06DC`) via `libharmony_ocr_engine.so`.
-   - OvisOCR3 (AIDC-AI — Apache License, Version 2.0)
-     * Role:     Optional on-device `Q4VO` document OCR compatibility via `libharmony_ocr_engine.so`.
-
-12. V8 Full-Duplex Semantic Turn Detection (`pipecat-ai/smart-turn-v3`)
-   - Smart Turn v3 (`pipecat-ai/smart-turn-v3`)
-   - Copyright (c) Daily / Pipecat Contributors
-   - License:  BSD 2-Clause License
-   - Source:   https://github.com/pipecat-ai/smart-turn
-   - Role:     Optional on-device semantic end-of-turn detector (`Q4ST` pure-C11 container
-               exposed via `nativeSmartTurnLoad` / `nativeSmartTurnPredict` / `nativeSmartTurnUnload`
-               in `libharmony_audio_engine.so`) preventing premature mid-thought cut-offs during
-               Full-Duplex Voice conversations.
-   - BSD 2-Clause Notice: Redistribution and use in source and binary forms, with or without
-     modification, are permitted provided that the copyright notice, list of conditions, and
-     disclaimer of the BSD 2-Clause License are retained.
-
-13. V8 Optional 44.1 kHz Flow-Matching TTS (`Supertone/supertonic-3`)
-   - Supertonic-3 (`Supertone/supertonic-3`)
-   - Copyright (c) Supertone Inc.
-   - License:  BigScience Open RAIL-M 1.0 License (including Attachment A Use-Based Restrictions)
-   - Source:   https://huggingface.co/Supertone/supertonic-3
-   - Role:     Optional on-device `Q4AU` (`model_kind = 5`, `44.1 kHz`, 5-step Fast / 8-step HQ)
-               flow-matching speech synthesis supported via `libharmony_audio_engine.so`.
-   - BigScience Open RAIL-M 1.0 Attachment A Notice:
-     Harmony is an independent open-source project and is NOT affiliated with, sponsored by, or
-     endorsed by Supertone Inc. Any optional use, execution, or redistribution of `Supertone/supertonic-3`
-     weights or quantized `.q4aud` derivatives remains subject to the BigScience Open RAIL-M 1.0
-     License and its Attachment A Use-Based Restrictions, which strictly prohibit using the model
-     or its outputs: (a) in violation of applicable national, federal, state, local, or international
-     laws or regulations; (b) for the purpose of exploiting, harming, or attempting to exploit or
-     harm minors; (c) to generate or disseminate verifiably false information or content with the
-     purpose of harming others; (d) to generate or disseminate personally identifiable information
-     that can be used to harm an individual; (e) to defame, disparage, or otherwise harass others;
-     (f) for fully automated decision making that adversely impacts an individual's legal rights or
-     creates or modifies a binding enforceable obligation; (g) for any use intended to or having
-     the effect of discriminating against or harming individuals or groups based on protected
-     characteristics; (h) to exploit vulnerabilities of specific groups based on age, social,
-     physical, or mental characteristics; (i) for any use intended to discriminate based on legally
-     protected categories; or (j) to provide medical advice or interpret medical results. Downstream
-     redistribution of Supertonic-3 weights or derivatives MUST retain these Attachment A restrictions.
-
-14. Offline Canonical Hafs Uthmani Quran Text Attribution (Tanzil Project)
+11. Offline Canonical Hafs Uthmani Quran Text Attribution (Tanzil Project)
    - Source:   Tanzil Project (https://tanzil.net — https://tanzil.net/download/)
    - License:  Creative Commons Attribution 3.0 Unported (CC BY 3.0,
                https://creativecommons.org/licenses/by/3.0/)
-   - Role:     Canonical verbatim Hafs 'an 'Asim Uthmani Quran text referenced by
-               Harmony V8's 100%-offline zero-corruption Quran verification pack
-               (`HQUR` / `.q4qr`) and local loopback `/v1/harmony/quran/{verify,lookup}`
-               verification pipeline.
+   - Role:     Official Option 1 Harmony V8 Core canonical verbatim Hafs 'an 'Asim
+               Uthmani Quran verification pack (`core/hqur_v1.q4qr`, `321,532 B`,
+               SHA-256 `035ffbbcb29868a53572f36710c57ae895e885fbbb21f9076b31ed3300260dfd`)
+               and local loopback `/v1/harmony/quran/{verify,lookup}` verification pipeline.
    - Attribution & Verbatim Preservation Notice:
      All canonical Quranic text is preserved 100% verbatim without modification.
      Harmony's Kotlin/C11 verification, metadata, Tajweed rendering, and MCP

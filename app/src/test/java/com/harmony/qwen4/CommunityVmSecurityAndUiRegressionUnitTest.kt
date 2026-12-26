@@ -628,18 +628,9 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
 
     @Test
     fun imageRequiredMbGuardAndEngineFailureDiagnosticsMatchExpectedContracts() {
-        assertFalse(
-            "Fail-closed until v3.0.2/v4.0.0 native .so enforces HARMONY_IMG_DIT_CACHE_MB",
+        assertTrue(
+            "Enabled for v4.0.0 (16bea7a) native .so enforcing HARMONY_IMG_DIT_CACHE_MB",
             HarmonyImageService.NATIVE_SUPPORTS_PATH_A_STRICT_ENV,
-        )
-        assertEquals(
-            4_200L,
-            HarmonyImageService.resolveEffectiveImageRequiredMb(
-                requestedRequiredMb = 4_200L,
-                isImageWorker = true,
-                ditCacheMb = -1,
-                profileRequiredMemMb = 1_536L,
-            ),
         )
         assertEquals(
             1_536L,
@@ -648,7 +639,16 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
                 isImageWorker = true,
                 ditCacheMb = -1,
                 profileRequiredMemMb = 1_536L,
-                nativeSupportsPathAStrictEnv = true,
+            ),
+        )
+        assertEquals(
+            4_200L,
+            HarmonyImageService.resolveEffectiveImageRequiredMb(
+                requestedRequiredMb = 4_200L,
+                isImageWorker = true,
+                ditCacheMb = -1,
+                profileRequiredMemMb = 1_536L,
+                nativeSupportsPathAStrictEnv = false,
             ),
         )
         assertEquals(
