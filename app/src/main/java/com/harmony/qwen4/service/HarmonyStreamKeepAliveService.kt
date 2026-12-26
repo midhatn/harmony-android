@@ -14,8 +14,173 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
+
+/**
+ * Pure JVM-testable lifecycle coordinator for [HarmonyStreamKeepAliveService] (`[P1-5]` / Round-2 `[P1-1]`).
+ *
+ * Guarantees the Android 12–16 `ActiveServices` `fgRequired` contract under every race:
+ * 1. Never invokes `stopService()` while `startForegroundService()` is queued (`startDispatched && !foregroundPromoted`)
+ *    — preventing fatal `RemoteServiceException$ForegroundServiceDidNotStartInTimeException` on fast-fail / fast-abort / `onCleared()`.
+ * 2. Rolls back `startDispatched` when `startForegroundService()` throws (e.g. `ForegroundServiceStartNotAllowedException`
+ *    while backgrounded), allowing an overlapping stream after returning to foreground to start keep-alive cleanly.
+ * 3. Inside `onStartCommand()`, always promotes foreground FIRST, then immediately tears down if `activeRefCount == 0`.
+ * 4. Inside `onDestroy()`, resets state and re-dispatches start if a new stream acquired keep-alive mid-teardown.
+ */
+class KeepAliveLifecycleCoordinator {
+    private val lock = Any()
+    private var activeRefCount: Int = 0
+    private var startDispatched: Boolean = false
+    private var foregroundPromoted: Boolean = false
+
+    val currentRefCount: Int
+        get() = synchronized(lock) { activeRefCount }
+
+    val isStartDispatched: Boolean
+        get() = synchronized(lock) { startDispatched }
+
+    val isForegroundPromoted: Boolean
+        get() = synchronized(lock) { foregroundPromoted }
+
+    /**
+     * Increments the active-stream reference count and dispatches `startForegroundService()`
+     * when neither already dispatched nor already promoted. Rolls back `startDispatched` if
+     * [dispatchStart] throws or returns `false`.
+     */
+    fun acquire(dispatchStart: () -> Boolean): Boolean {
+        val shouldDispatch = synchronized(lock) {
+            activeRefCount++
+            if (!startDispatched && !foregroundPromoted) {
+                startDispatched = true
+                true
+            } else {
+                false
+            }
+        }
+        if (!shouldDispatch) return true
+        val ok = runCatching { dispatchStart() }.getOrDefault(false)
+        if (!ok) {
+            synchronized(lock) {
+                if (!foregroundPromoted) {
+                    startDispatched = false
+                }
+            }
+        }
+        return ok
+    }
+
+    /**
+     * Decrements the active-stream reference count. Invokes [dispatchStop] ONLY when refcount
+     * reaches `0`, the service has ALREADY called `startForeground()` (`foregroundPromoted == true`),
+     * and no newer `startForegroundService()` is unpromoted (`!startDispatched`).
+     * Otherwise teardown is safely deferred to [onServiceStartCommand].
+     */
+    fun release(dispatchStop: () -> Unit) {
+        val shouldStopNow = synchronized(lock) {
+            if (activeRefCount > 0) activeRefCount--
+            if (activeRefCount == 0 && foregroundPromoted && !startDispatched) {
+                foregroundPromoted = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStopNow) {
+            runCatching { dispatchStop() }
+        }
+    }
+
+    /**
+     * Clears all outstanding stream references (e.g. from `ViewModel.onCleared()`). Still obeys
+     * Android 12–16's `fgRequired` invariant: never invokes [dispatchStop] before `startForeground()` runs.
+     */
+    fun releaseAll(dispatchStop: () -> Unit) {
+        val shouldStopNow = synchronized(lock) {
+            activeRefCount = 0
+            if (foregroundPromoted && !startDispatched) {
+                foregroundPromoted = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStopNow) {
+            runCatching { dispatchStop() }
+        }
+    }
+
+    /**
+     * Handles `Service.onStartCommand()`: promotes foreground FIRST when needed to satisfy AMS
+     * `fgRequired`, then immediately invokes [stopAndRemoveSelf] if [forceStopAction] is true or
+     * no active stream remains (`activeRefCount == 0`). Returns `true` iff the service stays active.
+     */
+    fun onServiceStartCommand(
+        forceStopAction: Boolean,
+        promoteForeground: () -> Boolean,
+        stopAndRemoveSelf: () -> Unit,
+    ): Boolean {
+        val needsPromote = synchronized(lock) {
+            startDispatched || !foregroundPromoted
+        }
+        val promotedOk = if (needsPromote) {
+            runCatching { promoteForeground() }.getOrDefault(false)
+        } else {
+            true
+        }
+        val shouldTearDown = synchronized(lock) {
+            if (promotedOk && !forceStopAction && activeRefCount > 0) {
+                foregroundPromoted = true
+                startDispatched = false
+                false
+            } else {
+                startDispatched = false
+                foregroundPromoted = false
+                true
+            }
+        }
+        if (shouldTearDown) {
+            runCatching { stopAndRemoveSelf() }
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Handles `Service.onDestroy()`: resets promoted state and re-dispatches start if an active
+     * stream still requires keep-alive and no newer `startForegroundService()` is already queued.
+     */
+    fun onServiceDestroyed(dispatchStartIfDesired: () -> Boolean) {
+        val shouldRestart = synchronized(lock) {
+            foregroundPromoted = false
+            if (activeRefCount > 0 && !startDispatched) {
+                startDispatched = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldRestart) {
+            val ok = runCatching { dispatchStartIfDesired() }.getOrDefault(false)
+            if (!ok) {
+                synchronized(lock) {
+                    if (!foregroundPromoted) {
+                        startDispatched = false
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            activeRefCount = 0
+            startDispatched = false
+            foregroundPromoted = false
+        }
+    }
+}
 
 /**
  * Lightweight `:app`-process `specialUse` Foreground Service active ONLY during an in-flight
@@ -40,39 +205,43 @@ class HarmonyStreamKeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                releaseWakeLock()
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_START, null -> {
-                val title = intent?.getStringExtra(EXTRA_CONVERSATION_TITLE).orEmpty()
-                val isArabic = intent?.getBooleanExtra(EXTRA_IS_ARABIC, false) ?: false
+        val isStopAction = intent?.action == ACTION_STOP
+        val title = intent?.getStringExtra(EXTRA_CONVERSATION_TITLE) ?: lastConversationTitle
+        val isArabic = intent?.getBooleanExtra(EXTRA_IS_ARABIC, lastIsArabic) ?: lastIsArabic
+        val stayedActive = lifecycleCoordinator.onServiceStartCommand(
+            forceStopAction = isStopAction,
+            promoteForeground = {
                 val notif = buildStreamingNotification(this, title, isArabic)
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 } else {
                     0
                 }
-                val promoted = runCatching {
-                    ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
-                    true
-                }.getOrDefault(false)
-                if (!promoted) {
-                    releaseWakeLock()
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                acquireBoundedWakeLock()
-            }
+                ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
+                true
+            },
+            stopAndRemoveSelf = {
+                releaseWakeLock()
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf(startId)
+            },
+        )
+        if (stayedActive) {
+            acquireBoundedWakeLock()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         releaseWakeLock()
+        val appCtx = applicationContext
+        lifecycleCoordinator.onServiceDestroyed {
+            ContextCompat.startForegroundService(
+                appCtx,
+                buildStartIntent(appCtx, lastConversationTitle, lastIsArabic),
+            )
+            true
+        }
         super.onDestroy()
     }
 
@@ -118,6 +287,41 @@ class HarmonyStreamKeepAliveService : Service() {
         const val ACTION_STOP = "com.harmony.qwen4.action.STOP_STREAM_KEEPALIVE"
         const val EXTRA_CONVERSATION_TITLE = "extra_conv_title"
         const val EXTRA_IS_ARABIC = "extra_is_arabic"
+
+        internal val lifecycleCoordinator = KeepAliveLifecycleCoordinator()
+
+        @Volatile
+        private var lastConversationTitle: String = ""
+
+        @Volatile
+        private var lastIsArabic: Boolean = false
+
+        fun acquire(context: Context, conversationTitle: String, isArabic: Boolean): Boolean {
+            lastConversationTitle = conversationTitle
+            lastIsArabic = isArabic
+            val appCtx = context.applicationContext
+            return lifecycleCoordinator.acquire {
+                ContextCompat.startForegroundService(
+                    appCtx,
+                    buildStartIntent(appCtx, conversationTitle, isArabic),
+                )
+                true
+            }
+        }
+
+        fun release(context: Context) {
+            val appCtx = context.applicationContext
+            lifecycleCoordinator.release {
+                appCtx.stopService(Intent(appCtx, HarmonyStreamKeepAliveService::class.java))
+            }
+        }
+
+        fun releaseAll(context: Context) {
+            val appCtx = context.applicationContext
+            lifecycleCoordinator.releaseAll {
+                appCtx.stopService(Intent(appCtx, HarmonyStreamKeepAliveService::class.java))
+            }
+        }
 
         fun buildStartIntent(
             context: Context,

@@ -2,12 +2,18 @@
 package com.harmony.qwen4.ui
 
 import com.harmony.qwen4.data.ContextMeter
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Frame-paced streaming UI coalescer engineered for 50–150+ tok/s DFlash2 bursts on 120 Hz
@@ -418,6 +424,92 @@ class StreamingContextTokenTracker(
                 basePriorTokens = priorSum.coerceAtLeast(0),
                 includePerMessageOverhead = true,
             )
+        }
+    }
+}
+
+/**
+ * Serializes periodic mid-stream SQLite checkpoints against the authoritative final turn write
+ * (`[P1-3]` / Round-2 `[P1-A]`).
+ *
+ * Guarantees that an asynchronous mid-stream checkpoint (`interrupted = true`, partial content)
+ * can NEVER overwrite a finalized assistant turn (`interrupted = false`, complete content):
+ * 1. [markFinalized] atomically blocks any new checkpoints and cancels any pending checkpoint job.
+ * 2. Both checkpoint writes and final persistence writes execute strictly serialized under [writeMutex],
+ *    with checkpoints re-checking `turnFinalized` AFTER acquiring the lock.
+ * 3. [runFinalWrite] cancels and joins any already-executing checkpoint BEFORE acquiring [writeMutex],
+ *    ensuring the final row ALWAYS commits strictly last.
+ */
+class StreamTurnCheckpointCoordinator {
+    private val turnFinalized = AtomicBoolean(false)
+    private val checkpointInFlight = AtomicBoolean(false)
+    private val activeCheckpointJob = AtomicReference<Job?>(null)
+    private val writeMutex = Mutex()
+
+    val isFinalized: Boolean
+        get() = turnFinalized.get()
+
+    /**
+     * Atomically prevents any subsequent checkpoints from launching and cancels any pending
+     * checkpoint coroutine. Safe to invoke synchronously from `finally`.
+     */
+    fun markFinalized() {
+        turnFinalized.set(true)
+        activeCheckpointJob.get()?.cancel()
+    }
+
+    /**
+     * Launches at most one concurrent mid-stream checkpoint on [dispatcher]. Returns `false` if
+     * the turn is already finalized or a checkpoint is already in flight.
+     */
+    fun launchCheckpoint(
+        scope: CoroutineScope,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        writeBlock: suspend () -> Unit,
+    ): Boolean {
+        if (turnFinalized.get()) return false
+        if (!checkpointInFlight.compareAndSet(false, true)) return false
+        if (turnFinalized.get()) {
+            checkpointInFlight.set(false)
+            return false
+        }
+        lateinit var currentJob: Job
+        val job = scope.launch(context = dispatcher, start = CoroutineStart.LAZY) {
+            try {
+                if (turnFinalized.get()) return@launch
+                writeMutex.withLock {
+                    if (turnFinalized.get()) return@withLock
+                    writeBlock()
+                }
+            } finally {
+                activeCheckpointJob.compareAndSet(currentJob, null)
+                checkpointInFlight.set(false)
+            }
+        }
+        currentJob = job
+        activeCheckpointJob.set(job)
+        if (turnFinalized.get()) {
+            activeCheckpointJob.compareAndSet(job, null)
+            job.cancel()
+            checkpointInFlight.set(false)
+            return false
+        }
+        job.start()
+        return true
+    }
+
+    /**
+     * Marks the turn finalized, awaits completion of any in-flight checkpoint, and executes
+     * [finalWriteBlock] strictly AFTER any prior checkpoint under [writeMutex].
+     */
+    suspend fun runFinalWrite(finalWriteBlock: suspend () -> Unit) {
+        turnFinalized.set(true)
+        activeCheckpointJob.getAndSet(null)?.let { ckJob ->
+            ckJob.cancel()
+            ckJob.join()
+        }
+        writeMutex.withLock {
+            finalWriteBlock()
         }
     }
 }

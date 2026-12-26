@@ -460,15 +460,16 @@ object ResumableHttpDownloader {
         val chunks = computeChunkRanges(totalBytes, chunkSizeBytes)
 
         // Load or initialize persistent 32 MiB chunk completion bitmap
-        val existingMeta = ChunkMeta.load(metaFile)
+        val existingMeta = ChunkMeta.load(metaFile)?.takeIf {
+            it.totalBytes == totalBytes &&
+                it.chunkSize == chunkSizeBytes &&
+                partFile.isFile &&
+                partFile.length() == totalBytes
+        }
         val completedSet = mutableSetOf<Int>()
-        val resumingExisting = existingMeta != null &&
-            existingMeta.totalBytes == totalBytes &&
-            existingMeta.chunkSize == chunkSizeBytes &&
-            partFile.isFile &&
-            partFile.length() == totalBytes
-        if (resumingExisting) {
-            completedSet.addAll(existingMeta!!.completedChunks.filter { it in chunks.indices })
+        val resumingExisting = existingMeta != null
+        if (existingMeta != null) {
+            completedSet.addAll(existingMeta.completedChunks.filter { it in chunks.indices })
         }
 
         // Sparse .part files created via RandomAccessFile.setLength() report logical length == totalBytes

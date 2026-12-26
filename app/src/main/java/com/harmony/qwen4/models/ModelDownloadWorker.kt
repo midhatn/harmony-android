@@ -880,6 +880,7 @@ class ModelTransferJobService : JobService() {
         lateinit var currentJob: Job
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            var wantsReschedule = false
             fun removeUidtNotificationOnError() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val clearNotif = ModelDownloadWorker.buildDownloadNotification(
@@ -968,7 +969,6 @@ class ModelTransferJobService : JobService() {
                         ModelDownloadWorker.releaseWifiLock(wifiLock)
                     }
 
-                    var wantsReschedule = false
                     ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
                     if (res.success) {
                         var validationFailedMsg: String? = null
@@ -1071,9 +1071,6 @@ class ModelTransferJobService : JobService() {
                             )
                         }
                     }
-                    if (!stoppedFlag.get()) {
-                        pendingRescheduleFlags[params.jobId] = wantsReschedule
-                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1083,7 +1080,7 @@ class ModelTransferJobService : JobService() {
                     ModelDownloadWorker.isRetryableDownloadError(errMsg) &&
                     consumeUidtTransientRetrySlot(params.jobId)
                 if (retryable) {
-                    pendingRescheduleFlags[params.jobId] = true
+                    wantsReschedule = true
                     removeUidtNotificationOnError()
                     DownloadProgressBus.update(
                         DownloadTransferStatus(
@@ -1109,12 +1106,13 @@ class ModelTransferJobService : JobService() {
                 }
             } finally {
                 ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
-                jobs.remove(params.jobId, currentJob)
+                val removedOwnJob = jobs.remove(params.jobId, currentJob)
                 stoppedByOsFlags.remove(params.jobId, stoppedFlag)
-                activeJobNetworks.remove(params.jobId)
-                val reschedule = pendingRescheduleFlags.remove(params.jobId) ?: false
+                if (removedOwnJob) {
+                    activeJobNetworks.remove(params.jobId)
+                }
                 if (!stoppedFlag.get()) {
-                    runCatching { jobFinished(params, reschedule) }
+                    runCatching { jobFinished(params, wantsReschedule) }
                 }
             }
         }
@@ -1151,7 +1149,6 @@ class ModelTransferJobService : JobService() {
         stoppedByOsFlags.remove(params.jobId)?.set(true)
         jobs.remove(params.jobId)?.cancel()
         activeJobNetworks.remove(params.jobId)
-        pendingRescheduleFlags.remove(params.jobId)
         val cancelledByApp = userCancelledJobIds.remove(params.jobId) ||
             (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 params.stopReason == JobParameters.STOP_REASON_CANCELLED_BY_APP)
@@ -1189,7 +1186,6 @@ class ModelTransferJobService : JobService() {
         internal val userCancelledJobIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         internal val activeByomProfilesByFilename = ConcurrentHashMap<String, MutableSet<String>>()
         internal val transientRetryCounts = ConcurrentHashMap<Int, Int>()
-        internal val pendingRescheduleFlags = ConcurrentHashMap<Int, Boolean>()
         internal val activeJobNetworks = ConcurrentHashMap<Int, android.net.Network>()
 
         internal fun consumeUidtTransientRetrySlot(jobId: Int): Boolean {

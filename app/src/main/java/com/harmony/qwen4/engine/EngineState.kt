@@ -344,14 +344,38 @@ data class LmkdExitEvent(
 class EngineRebindPolicy(
     private val maxAttemptsInWindow: Int = MAX_AUTO_REBIND_ATTEMPTS,
     private val windowMs: Long = REBIND_WINDOW_MS,
+    private val coalesceWindowMs: Long = DEATH_COALESCE_WINDOW_MS,
 ) {
     private val attemptTimestamps = ArrayDeque<Long>()
+    private var rebindInFlight: Boolean = false
+    private var lastRebindDeathMs: Long = Long.MIN_VALUE
 
     data class Decision(
         val shouldRebind: Boolean,
         val attemptNumber: Int,
         val backoffMs: Long,
     )
+
+    enum class RecoveryOutcome {
+        /** Caller won the single-flight slot and must schedule bounded auto-rebind after [RecoveryAction.backoffMs]. */
+        START_REBIND,
+        /** Concurrent callback (`binder_death` / `service_disconnected` / `binding_died` / `telemetry_drop`) for the same crash. */
+        COALESCED_IN_FLIGHT,
+        /** Rebind is disallowed (backgrounded / no trunk) or rolling retry budget is genuinely exhausted. */
+        EXHAUSTED_OR_DISALLOWED,
+    }
+
+    data class RecoveryAction(
+        val outcome: RecoveryOutcome,
+        val attemptNumber: Int,
+        val backoffMs: Long,
+    )
+
+    val isRebindInFlight: Boolean
+        @Synchronized get() = rebindInFlight
+
+    val recordedAttemptsCount: Int
+        @Synchronized get() = attemptTimestamps.size
 
     @Synchronized
     fun evaluateUnexpectedDeath(nowMs: Long): Decision {
@@ -367,14 +391,72 @@ class EngineRebindPolicy(
         return Decision(shouldRebind = true, attemptNumber = attempt, backoffMs = backoff)
     }
 
+    /**
+     * Atomically deduplicates multi-callback death storms (`IBinder.DeathRecipient`,
+     * `onServiceDisconnected`, `onBindingDied`, `telemetry_drop`) BEFORE consuming rolling budget
+     * or updating the status banner (`[P1-4]` / Round-2 `[P1-B]`).
+     */
+    @Synchronized
+    fun tryBeginCrashRecovery(nowMs: Long, canRebind: Boolean): RecoveryAction {
+        val withinCoalesceBurst = lastRebindDeathMs != Long.MIN_VALUE &&
+            (nowMs - lastRebindDeathMs) in 0L..coalesceWindowMs
+        if (rebindInFlight || withinCoalesceBurst) {
+            return RecoveryAction(
+                outcome = RecoveryOutcome.COALESCED_IN_FLIGHT,
+                attemptNumber = attemptTimestamps.size,
+                backoffMs = 0L,
+            )
+        }
+        if (!canRebind) {
+            return RecoveryAction(
+                outcome = RecoveryOutcome.EXHAUSTED_OR_DISALLOWED,
+                attemptNumber = attemptTimestamps.size,
+                backoffMs = 0L,
+            )
+        }
+        val decision = evaluateUnexpectedDeath(nowMs)
+        if (!decision.shouldRebind) {
+            return RecoveryAction(
+                outcome = RecoveryOutcome.EXHAUSTED_OR_DISALLOWED,
+                attemptNumber = decision.attemptNumber,
+                backoffMs = 0L,
+            )
+        }
+        rebindInFlight = true
+        lastRebindDeathMs = nowMs
+        return RecoveryAction(
+            outcome = RecoveryOutcome.START_REBIND,
+            attemptNumber = decision.attemptNumber,
+            backoffMs = decision.backoffMs,
+        )
+    }
+
+    @Synchronized
+    fun onRebindLaunchFinished() {
+        rebindInFlight = false
+    }
+
+    /**
+     * Clears the single-crash burst coalesce marker once a new `:engine` binder connects, while
+     * keeping the rolling attempt window intact until `health.modelLoaded` confirms healthy recovery.
+     */
+    @Synchronized
+    fun onEngineReconnected() {
+        rebindInFlight = false
+        lastRebindDeathMs = Long.MIN_VALUE
+    }
+
     @Synchronized
     fun reset() {
         attemptTimestamps.clear()
+        rebindInFlight = false
+        lastRebindDeathMs = Long.MIN_VALUE
     }
 
     companion object {
         const val MAX_AUTO_REBIND_ATTEMPTS = 2
         const val REBIND_WINDOW_MS = 60_000L
+        const val DEATH_COALESCE_WINDOW_MS = 3_000L
     }
 }
 

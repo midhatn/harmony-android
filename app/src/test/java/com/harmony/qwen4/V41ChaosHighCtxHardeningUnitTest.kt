@@ -19,6 +19,7 @@ import com.harmony.qwen4.models.ModelDownloadWorker
 import com.harmony.qwen4.models.ModelTransferJobService
 import com.harmony.qwen4.models.ResumableHttpDownloader
 import com.harmony.qwen4.service.HarmonyStreamKeepAliveService
+import com.harmony.qwen4.service.KeepAliveLifecycleCoordinator
 import com.harmony.qwen4.ui.ArabicStrings
 import com.harmony.qwen4.ui.ChatFeedItem
 import com.harmony.qwen4.ui.ChatMessage
@@ -26,6 +27,7 @@ import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.HarmonyViewModel
 import com.harmony.qwen4.ui.MarkdownBlockWindowing
 import com.harmony.qwen4.ui.MarkdownParser
+import com.harmony.qwen4.ui.StreamTurnCheckpointCoordinator
 import com.harmony.qwen4.ui.StreamingContextTokenTracker
 import com.harmony.qwen4.ui.buildChatFeedItems
 import com.harmony.qwen4.ui.contextWindowTrimmedBanner
@@ -34,8 +36,13 @@ import com.harmony.qwen4.ui.engineDisconnectedRetryBanner
 import com.harmony.qwen4.ui.engineReconnectingBanner
 import com.harmony.qwen4.ui.interruptedEmptyLabel
 import com.harmony.qwen4.ui.interruptedResponseLabel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -53,6 +60,7 @@ import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class V41ChaosHighCtxHardeningUnitTest {
 
@@ -506,6 +514,165 @@ class V41ChaosHighCtxHardeningUnitTest {
         assertTrue(vmSrc.contains("onServiceDisconnected"))
         assertTrue(vmSrc.contains("onBindingDied"))
         assertTrue(vmSrc.contains("handleUnexpectedEngineDeath("))
+        assertTrue(vmSrc.contains("engineRebindPolicy.tryBeginCrashRecovery("))
+        assertTrue(vmSrc.contains("RecoveryOutcome.COALESCED_IN_FLIGHT"))
+        assertTrue(vmSrc.contains("hydratedWindow.droppedTurns + boundedFinal.droppedTurns"))
+    }
+
+    @Test
+    fun p1_3b_checkpointCoordinatorPreventsLateCheckpointOverwritingFinalizedRow(): Unit = runBlocking {
+        // (a) Slow in-flight checkpoint already inside DB critical section when final write arrives:
+        //     runFinalWrite MUST wait for checkpoint to finish and commit finalized row strictly last!
+        val coord = StreamTurnCheckpointCoordinator()
+        val writeOrder = CopyOnWriteArrayList<String>()
+        val persistedContent = AtomicReference("")
+        val persistedInterrupted = AtomicBoolean(true)
+        val checkpointEntered = CountDownLatch(1)
+
+        assertTrue(
+            coord.launchCheckpoint(scope = this, dispatcher = Dispatchers.IO) {
+                checkpointEntered.countDown()
+                Thread.sleep(100L)
+                writeOrder += "checkpoint_partial"
+                persistedContent.set("Partial streaming text")
+                persistedInterrupted.set(true)
+            },
+        )
+        assertTrue("Checkpoint must enter DB critical section", checkpointEntered.await(3, TimeUnit.SECONDS))
+
+        // Finalization fires while checkpoint is still executing its slow SQLite write
+        coord.markFinalized()
+        assertFalse(
+            "No new checkpoint may launch after markFinalized()",
+            coord.launchCheckpoint(scope = this, dispatcher = Dispatchers.IO) {
+                writeOrder += "illegal_late_checkpoint"
+                persistedContent.set("STALE")
+                persistedInterrupted.set(true)
+            },
+        )
+        coord.runFinalWrite {
+            writeOrder += "final_complete"
+            persistedContent.set("Complete final assistant response")
+            persistedInterrupted.set(false)
+        }
+
+        assertEquals(listOf("checkpoint_partial", "final_complete"), writeOrder)
+        assertEquals("Complete final assistant response", persistedContent.get())
+        assertFalse("Finalized SQLite row must NEVER be overwritten with interrupted=true!", persistedInterrupted.get())
+
+        // (b) 25-iteration concurrent race stress: late checkpoint racing with runFinalWrite
+        for (iter in 0 until 25) {
+            val raceCoord = StreamTurnCheckpointCoordinator()
+            val rowContent = AtomicReference("")
+            val rowInterrupted = AtomicBoolean(true)
+            val ckLaunched = raceCoord.launchCheckpoint(scope = this, dispatcher = Dispatchers.IO) {
+                if (iter % 2 == 0) delay(5L)
+                rowContent.set("partial_$iter")
+                rowInterrupted.set(true)
+            }
+            assertTrue(ckLaunched)
+            if (iter % 3 == 0) delay(2L)
+            val finalJob = async(Dispatchers.IO) {
+                raceCoord.runFinalWrite {
+                    rowContent.set("final_$iter")
+                    rowInterrupted.set(false)
+                }
+            }
+            // Attempt another late checkpoint concurrently while finalJob runs
+            raceCoord.launchCheckpoint(scope = this, dispatcher = Dispatchers.IO) {
+                rowContent.set("stale_overwrite_$iter")
+                rowInterrupted.set(true)
+            }
+            finalJob.await()
+            assertEquals("final_$iter", rowContent.get())
+            assertFalse("Iteration $iter must end with interrupted=false", rowInterrupted.get())
+        }
+
+        // Verify HarmonyViewModel wires StreamTurnCheckpointCoordinator on both checkpoint & final paths
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("val checkpointCoordinator = StreamTurnCheckpointCoordinator()"))
+        assertTrue(vmSrc.contains("checkpointCoordinator.launchCheckpoint("))
+        assertTrue(vmSrc.contains("checkpointCoordinator.markFinalized()"))
+        assertTrue(vmSrc.contains("checkpointCoordinator.runFinalWrite("))
+    }
+
+    @Test
+    fun p1_4b_singleEngineCrashMultiCallbackBurstConsumesSingleAttemptAndPreservesBanner() {
+        val policy = EngineRebindPolicy(maxAttemptsInWindow = 2, windowMs = 60_000L, coalesceWindowMs = 3_000L)
+        val banner = AtomicReference("")
+
+        // Simulate simultaneous Binder thread + Main thread + telemetry_drop for ONE :engine crash
+        val sources = listOf("binder_death", "service_disconnected", "binding_died", "telemetry_drop")
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(sources.size)
+        val outcomes = CopyOnWriteArrayList<EngineRebindPolicy.RecoveryAction>()
+
+        for (src in sources) {
+            Thread(
+                {
+                    try {
+                        startGate.await(3, TimeUnit.SECONDS)
+                        val act = policy.tryBeginCrashRecovery(nowMs = 10_000L, canRebind = true)
+                        outcomes += act
+                        if (act.outcome == EngineRebindPolicy.RecoveryOutcome.START_REBIND) {
+                            banner.set(EnglishStrings.engineReconnectingBanner)
+                        } else if (act.outcome == EngineRebindPolicy.RecoveryOutcome.EXHAUSTED_OR_DISALLOWED) {
+                            banner.set(EnglishStrings.engineDisconnectedRetryBanner)
+                        }
+                    } finally {
+                        doneGate.countDown()
+                    }
+                },
+                "engine-crash-$src",
+            ).start()
+        }
+        startGate.countDown()
+        assertTrue(doneGate.await(5, TimeUnit.SECONDS))
+
+        val started = outcomes.filter { it.outcome == EngineRebindPolicy.RecoveryOutcome.START_REBIND }
+        val coalesced = outcomes.filter { it.outcome == EngineRebindPolicy.RecoveryOutcome.COALESCED_IN_FLIGHT }
+        val exhausted = outcomes.filter { it.outcome == EngineRebindPolicy.RecoveryOutcome.EXHAUSTED_OR_DISALLOWED }
+
+        assertEquals("Exactly ONE callback for a single crash may consume a rebind attempt", 1, started.size)
+        assertEquals(1, started.first().attemptNumber)
+        assertEquals(1_000L, started.first().backoffMs)
+        assertEquals("Remaining 3 callbacks from the same crash must coalesce cleanly", 3, coalesced.size)
+        assertEquals("Zero callbacks may erroneously exhaust budget on crash #1", 0, exhausted.size)
+        assertEquals("Rolling budget must consume strictly 1/2 attempts for crash #1", 1, policy.recordedAttemptsCount)
+        assertEquals(
+            "engineReconnectingBanner must NOT be clobbered by concurrent callbacks",
+            EnglishStrings.engineReconnectingBanner,
+            banner.get(),
+        )
+
+        // Even after auto-rebind launch completes, a stale telemetry_drop within 3s burst coalesces
+        policy.onRebindLaunchFinished()
+        val lateTelemetryDrop = policy.tryBeginCrashRecovery(nowMs = 11_500L, canRebind = true)
+        assertEquals(EngineRebindPolicy.RecoveryOutcome.COALESCED_IN_FLIGHT, lateTelemetryDrop.outcome)
+        assertEquals(1, policy.recordedAttemptsCount)
+
+        // New :engine binder connects -> clears burst coalesce marker while keeping rolling attempt window
+        policy.onEngineReconnected()
+
+        // Genuinely second crash consumes attempt #2 (2s backoff); simultaneous duplicate coalesces
+        val crash2a = policy.tryBeginCrashRecovery(nowMs = 13_000L, canRebind = true)
+        val crash2b = policy.tryBeginCrashRecovery(nowMs = 13_005L, canRebind = true)
+        assertEquals(EngineRebindPolicy.RecoveryOutcome.START_REBIND, crash2a.outcome)
+        assertEquals(2, crash2a.attemptNumber)
+        assertEquals(2_000L, crash2a.backoffMs)
+        assertEquals(EngineRebindPolicy.RecoveryOutcome.COALESCED_IN_FLIGHT, crash2b.outcome)
+        assertEquals(2, policy.recordedAttemptsCount)
+
+        // Third distinct crash within 60s window exhausts rolling budget cleanly -> shows manual retry banner
+        policy.onEngineReconnected()
+        val crash3 = policy.tryBeginCrashRecovery(nowMs = 18_000L, canRebind = true)
+        assertEquals(EngineRebindPolicy.RecoveryOutcome.EXHAUSTED_OR_DISALLOWED, crash3.outcome)
+
+        // Healthy recovery resets rolling window cleanly
+        policy.reset()
+        val afterHealthy = policy.tryBeginCrashRecovery(nowMs = 25_000L, canRebind = true)
+        assertEquals(EngineRebindPolicy.RecoveryOutcome.START_REBIND, afterHealthy.outcome)
+        assertEquals(1, afterHealthy.attemptNumber)
     }
 
     // ---- 8. [P1-5] Background/Doze Streaming Keep-Alive (Play-Safe, 0 New Perms) ----
@@ -529,6 +696,127 @@ class V41ChaosHighCtxHardeningUnitTest {
         val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
         assertTrue(vmSrc.contains("acquireStreamKeepAlive("))
         assertTrue(vmSrc.contains("releaseStreamKeepAlive()"))
+        assertTrue(vmSrc.contains("HarmonyStreamKeepAliveService.releaseAll("))
+    }
+
+    @Test
+    fun p1_5b_keepAliveCoordinatorPreventsPrematureStopAndRecoversFromStartFailure() {
+        // (a) Rapid acquire -> release BEFORE onStartCommand promotes must NEVER call stopService()
+        //     prematurely (prevents Android 12-16 ForegroundServiceDidNotStartInTimeException!),
+        //     then onStartCommand MUST promote foreground FIRST and immediately stopSelf().
+        val coord = KeepAliveLifecycleCoordinator()
+        var startCalls = 0
+        var stopCalls = 0
+        var promoteCalls = 0
+        var selfStopCalls = 0
+
+        assertTrue(coord.acquire { startCalls++; true })
+        assertEquals(1, startCalls)
+        assertTrue(coord.isStartDispatched)
+        assertFalse(coord.isForegroundPromoted)
+
+        coord.release { stopCalls++ }
+        assertEquals("Must NOT call stopService before startForeground() runs!", 0, stopCalls)
+        assertEquals(0, coord.currentRefCount)
+        assertTrue(coord.isStartDispatched)
+
+        val stayedActive = coord.onServiceStartCommand(
+            forceStopAction = false,
+            promoteForeground = { promoteCalls++; true },
+            stopAndRemoveSelf = { selfStopCalls++ },
+        )
+        assertFalse("Service must immediately stop after satisfying fgRequired", stayedActive)
+        assertEquals("onStartCommand MUST call startForeground() first to satisfy fgRequired", 1, promoteCalls)
+        assertEquals("onStartCommand MUST call stopForeground+stopSelf immediately after promoting", 1, selfStopCalls)
+
+        coord.onServiceDestroyed { startCalls++; true }
+        assertEquals("No restart on destroy when refcount == 0", 1, startCalls)
+        assertFalse(coord.isStartDispatched)
+        assertFalse(coord.isForegroundPromoted)
+
+        // (b) startForegroundService() failure rollback (e.g. ForegroundServiceStartNotAllowedException
+        //     while backgrounded): overlapping acquire() after returning to foreground retries cleanly!
+        var failFirst = true
+        var retryStarts = 0
+        assertFalse(
+            coord.acquire {
+                retryStarts++
+                if (failFirst) {
+                    failFirst = false
+                    throw IllegalStateException("ForegroundServiceStartNotAllowedException")
+                }
+                true
+            },
+        )
+        assertEquals(1, retryStarts)
+        assertEquals(1, coord.currentRefCount)
+        assertFalse("startDispatched must roll back on startForegroundService failure", coord.isStartDispatched)
+
+        // Overlapping stream starts after returning to foreground -> retries startForegroundService!
+        assertTrue(coord.acquire { retryStarts++; true })
+        assertEquals("Overlapping acquire must retry startForegroundService after rollback", 2, retryStarts)
+        assertEquals(2, coord.currentRefCount)
+        assertTrue(coord.isStartDispatched)
+
+        assertTrue(
+            coord.onServiceStartCommand(
+                forceStopAction = false,
+                promoteForeground = { promoteCalls++; true },
+                stopAndRemoveSelf = { selfStopCalls++ },
+            ),
+        )
+        assertTrue(coord.isForegroundPromoted)
+        // First release leaves refcount=1 -> stays alive
+        coord.release { stopCalls++ }
+        assertEquals(0, stopCalls)
+        assertEquals(1, coord.currentRefCount)
+        // Second release drops refcount=0 while foregroundPromoted=true -> stops cleanly (once!)
+        coord.release { stopCalls++ }
+        assertEquals(1, stopCalls)
+        assertFalse(coord.isForegroundPromoted)
+        // Duplicate release/releaseAll is an idempotent no-op
+        coord.releaseAll { stopCalls++ }
+        assertEquals("Idempotent releaseAll must not double-stop", 1, stopCalls)
+
+        // (c) Immediate re-acquire after release() (before old onDestroy() runs) starts immediately
+        //     without waiting for onDestroy, and stale onDestroy() does NOT double-dispatch!
+        assertTrue(coord.acquire { retryStarts++; true })
+        assertEquals("Immediate re-acquire after release must dispatch start immediately", 3, retryStarts)
+        assertTrue(coord.isStartDispatched)
+        coord.onServiceDestroyed { retryStarts++; true }
+        assertEquals("Stale onDestroy while startDispatched=true must not double-dispatch", 3, retryStarts)
+        assertTrue(coord.isStartDispatched)
+
+        // (d) releaseAll() (ViewModel.onCleared) before re-dispatched onStartCommand also defers stop safely
+        coord.releaseAll { stopCalls++ }
+        assertEquals("releaseAll before promotion must NOT call premature stopService", 1, stopCalls)
+        assertFalse(
+            coord.onServiceStartCommand(
+                forceStopAction = false,
+                promoteForeground = { promoteCalls++; true },
+                stopAndRemoveSelf = { selfStopCalls++ },
+            ),
+        )
+        assertEquals(3, promoteCalls)
+        assertEquals(2, selfStopCalls)
+        assertFalse(coord.isForegroundPromoted)
+        assertFalse(coord.isStartDispatched)
+
+        // (e) Unexpected OS onDestroy while stream is actively promoted re-dispatches startForegroundService
+        assertTrue(coord.acquire { retryStarts++; true })
+        assertEquals(4, retryStarts)
+        assertTrue(
+            coord.onServiceStartCommand(
+                forceStopAction = false,
+                promoteForeground = { promoteCalls++; true },
+                stopAndRemoveSelf = { selfStopCalls++ },
+            ),
+        )
+        assertTrue(coord.isForegroundPromoted)
+        coord.onServiceDestroyed { retryStarts++; true }
+        assertEquals("Unexpected onDestroy with activeRefCount>0 must re-dispatch start", 5, retryStarts)
+        assertTrue(coord.isStartDispatched)
+        assertFalse(coord.isForegroundPromoted)
     }
 
     // ---- 9. [P1-6] + [P2-1] + [P2-2] Single-Stream Retries, Error Labels & onNetworkChanged ----
@@ -699,7 +987,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         // [P2-2] Verify onNetworkChanged() override & wantsReschedule wiring in ModelDownloadWorker.kt
         val workerSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt").readText()
         assertTrue(workerSrc.contains("override fun onNetworkChanged(params: JobParameters)"))
-        assertTrue(workerSrc.contains("jobFinished(params, reschedule)"))
+        assertTrue(workerSrc.contains("jobFinished(params, wantsReschedule)"))
         assertTrue(workerSrc.contains("isRetryableDownloadError(result.error)"))
     }
 }

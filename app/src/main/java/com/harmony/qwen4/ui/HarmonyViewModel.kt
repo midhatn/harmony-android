@@ -313,7 +313,6 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -776,12 +775,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val engineStartOrRunning = AtomicBoolean(false)
     private val userRequestedEngineStop = AtomicBoolean(false)
     private val engineBound = AtomicBoolean(false)
-    private val engineAutoRebindInFlight = AtomicBoolean(false)
     private val engineRebindPolicy = EngineRebindPolicy()
     private var engineAutoRebindJob: Job? = null
     @Volatile
     private var boundEngineBinder: IBinder? = null
-    private val activeStreamKeepAliveCount = AtomicInteger(0)
     private val chatSessionEpoch = AtomicLong(0L)
     private var pendingSendPrepJob: Job? = null
     private val userMutatedApiKey = AtomicBoolean(false)
@@ -2222,6 +2219,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 runCatching { service.linkToDeath(engineDeathRecipient, 0) }
             }
             engineBound.set(true)
+            engineAutoRebindJob?.cancel()
+            engineAutoRebindJob = null
+            engineRebindPolicy.onEngineReconnected()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -2285,21 +2285,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         engineStartOrRunning.set(false)
         unbindEngineServiceSafely()
+
+        val canRebind = (uiForeground.value || cur.isGenerating) && hasInstalledCoreTrunk(cur)
+        val action = engineRebindPolicy.tryBeginCrashRecovery(
+            nowMs = SystemClock.elapsedRealtime(),
+            canRebind = canRebind,
+        )
+        if (action.outcome == EngineRebindPolicy.RecoveryOutcome.COALESCED_IN_FLIGHT) {
+            // Concurrent callback (binder_death / service_disconnected / binding_died / telemetry_drop)
+            // for the same single :engine crash — preserve active engineReconnectingBanner and rolling budget!
+            _ui.update { s ->
+                s.copy(telemetry = s.telemetry.copy(running = false, busy = false))
+            }
+            return
+        }
+
         // Inspect ApplicationExitInfo live (not only at cold init) so genuine REASON_LOW_MEMORY kills self-heal immediately!
         checkLmkdSelfHeal()
         val isAr = resolveIsArabic(cur.appLanguage)
         val strings = stringsForLanguage(isAr)
-        val canRebind = (uiForeground.value || cur.isGenerating) && hasInstalledCoreTrunk(cur)
-        val decision = if (canRebind) {
-            engineRebindPolicy.evaluateUnexpectedDeath(SystemClock.elapsedRealtime())
-        } else {
-            EngineRebindPolicy.Decision(shouldRebind = false, attemptNumber = 0, backoffMs = 0L)
-        }
+        val isStartingRebind = action.outcome == EngineRebindPolicy.RecoveryOutcome.START_REBIND
 
         _ui.update { s ->
             s.copy(
                 telemetry = s.telemetry.copy(running = false, busy = false),
-                engineStatusBanner = if (decision.shouldRebind) {
+                engineStatusBanner = if (isStartingRebind) {
                     strings.engineReconnectingBanner
                 } else {
                     strings.engineDisconnectedRetryBanner
@@ -2307,19 +2317,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        if (decision.shouldRebind && engineAutoRebindInFlight.compareAndSet(false, true)) {
+        if (isStartingRebind) {
             engineAutoRebindJob?.cancel()
-            engineAutoRebindJob = viewModelScope.launch {
-                try {
-                    delay(decision.backoffMs)
-                    if (userRequestedEngineStop.get() || _ui.value.telemetry.running || _ui.value.isImageHandoffActive) {
-                        return@launch
+            try {
+                engineAutoRebindJob = viewModelScope.launch {
+                    try {
+                        delay(action.backoffMs)
+                        if (userRequestedEngineStop.get() || _ui.value.telemetry.running || _ui.value.isImageHandoffActive) {
+                            return@launch
+                        }
+                        if (!uiForeground.value && !_ui.value.isGenerating) return@launch
+                        startEngine(isAutoRebind = true)
+                    } finally {
+                        engineRebindPolicy.onRebindLaunchFinished()
                     }
-                    if (!uiForeground.value && !_ui.value.isGenerating) return@launch
-                    startEngine(isAutoRebind = true)
-                } finally {
-                    engineAutoRebindInFlight.set(false)
                 }
+            } catch (t: Throwable) {
+                engineRebindPolicy.onRebindLaunchFinished()
+                throw t
             }
         }
     }
@@ -2328,30 +2343,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
      * Starts lightweight `:app`-process foreground keep-alive (`[P1-5]`) while an active SSE
      * stream is running so Android 12–16 keeps `:app` at `oom_score_adj = 200` instead of `700`
      * when the user switches apps or turns off the screen mid-generation.
+     * Lifecycle coordination is handled by [HarmonyStreamKeepAliveService.lifecycleCoordinator]
+     * to prevent `ForegroundServiceDidNotStartInTimeException` on fast-fail / fast-abort / `onCleared()`.
      */
     private fun acquireStreamKeepAlive(convTitle: String) {
-        if (activeStreamKeepAliveCount.incrementAndGet() == 1) {
-            val isAr = resolveIsArabic(_ui.value.appLanguage)
-            runCatching {
-                ContextCompat.startForegroundService(
-                    appContext,
-                    HarmonyStreamKeepAliveService.buildStartIntent(
-                        context = appContext,
-                        conversationTitle = convTitle,
-                        isArabic = isAr,
-                    ),
-                )
-            }
-        }
+        HarmonyStreamKeepAliveService.acquire(
+            context = appContext,
+            conversationTitle = convTitle,
+            isArabic = resolveIsArabic(_ui.value.appLanguage),
+        )
     }
 
     private fun releaseStreamKeepAlive() {
-        val remaining = activeStreamKeepAliveCount.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
-        if (remaining == 0) {
-            runCatching {
-                appContext.stopService(Intent(appContext, HarmonyStreamKeepAliveService::class.java))
-            }
-        }
+        HarmonyStreamKeepAliveService.release(appContext)
     }
 
     private fun startTelemetryPolling() {
@@ -6061,6 +6065,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         clearDraft: Boolean = false,
         memorySnapshotToSave: String? = null,
         isIncognitoOverride: Boolean = false,
+        checkpointCoordinator: StreamTurnCheckpointCoordinator? = null,
     ) {
         if (isIncognitoOverride) return
         if (_ui.value.isIncognito || convId.isBlank()) return
@@ -6072,42 +6077,49 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             if (isIncognitoOverride) return@launch
             runCatching {
-                // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
-                val storedBatch = touchedMessages.map { m ->
-                    val resolvedRefs = if (m.mediaRefs.isNotEmpty() || m.attachments.isEmpty()) {
-                        m.mediaRefs
-                    } else {
-                        m.attachments.flatMap { att -> att.dataUris }.mapNotNull { uri ->
-                            MediaCache.saveDataUriToDisk(appContext, uri)
+                val writeTurnToDb: suspend () -> Unit = {
+                    // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
+                    val storedBatch = touchedMessages.map { m ->
+                        val resolvedRefs = if (m.mediaRefs.isNotEmpty() || m.attachments.isEmpty()) {
+                            m.mediaRefs
+                        } else {
+                            m.attachments.flatMap { att -> att.dataUris }.mapNotNull { uri ->
+                                MediaCache.saveDataUriToDisk(appContext, uri)
+                            }
                         }
-                    }
-                    if (resolvedRefs.isNotEmpty() && m.mediaRefs.isEmpty()) {
-                        _ui.update { cur ->
-                            cur.copy(
-                                messages = cur.messages.map { item ->
-                                    if (item.id == m.id) item.copy(mediaRefs = resolvedRefs) else item
-                                },
-                            )
+                        if (resolvedRefs.isNotEmpty() && m.mediaRefs.isEmpty()) {
+                            _ui.update { cur ->
+                                cur.copy(
+                                    messages = cur.messages.map { item ->
+                                        if (item.id == m.id) item.copy(mediaRefs = resolvedRefs) else item
+                                    },
+                                )
+                            }
                         }
+                        m.copy(mediaRefs = resolvedRefs).toStoredMessage(convId, m.seq)
                     }
-                    m.copy(mediaRefs = resolvedRefs).toStoredMessage(convId, m.seq)
+                    historyStore.upsertConversationActivity(
+                        id = convId,
+                        title = title,
+                        createdAtMs = existingCreated,
+                        updatedAtMs = now,
+                        modelProfile = modelProfile,
+                        promptTokens = lastPromptTok,
+                        completionTokens = lastCompTok,
+                    )
+                    if (memorySnapshotToSave != null) {
+                        historyStore.saveMemorySnapshot(convId, memorySnapshotToSave)
+                    }
+                    if (clearDraft) {
+                        historyStore.saveDraft(convId, "")
+                    }
+                    historyStore.upsertMessages(storedBatch)
                 }
-                historyStore.upsertConversationActivity(
-                    id = convId,
-                    title = title,
-                    createdAtMs = existingCreated,
-                    updatedAtMs = now,
-                    modelProfile = modelProfile,
-                    promptTokens = lastPromptTok,
-                    completionTokens = lastCompTok,
-                )
-                if (memorySnapshotToSave != null) {
-                    historyStore.saveMemorySnapshot(convId, memorySnapshotToSave)
+                if (checkpointCoordinator != null) {
+                    checkpointCoordinator.runFinalWrite(writeTurnToDb)
+                } else {
+                    writeTurnToDb()
                 }
-                if (clearDraft) {
-                    historyStore.saveDraft(convId, "")
-                }
-                historyStore.upsertMessages(storedBatch)
                 val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                 _ui.update { it.copy(conversations = refreshed) }
             }
@@ -6119,6 +6131,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         title: String,
         messages: List<ChatMessage>,
         isIncognitoOverride: Boolean = false,
+        checkpointCoordinator: StreamTurnCheckpointCoordinator? = null,
     ) {
         if (isIncognitoOverride) return
         if (_ui.value.isIncognito || convId.isBlank()) return
@@ -6130,19 +6143,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             if (isIncognitoOverride) return@launch
             runCatching {
-                historyStore.upsertConversationActivity(
-                    id = convId,
-                    title = title,
-                    createdAtMs = existingCreated,
-                    updatedAtMs = now,
-                    modelProfile = modelProfile,
-                    promptTokens = lastPromptTok,
-                    completionTokens = lastCompTok,
-                )
-                historyStore.replaceConversationMessages(
-                    convId = convId,
-                    messages = messages.map { m -> m.toStoredMessage(convId, m.seq) },
-                )
+                val writeConvToDb: suspend () -> Unit = {
+                    historyStore.upsertConversationActivity(
+                        id = convId,
+                        title = title,
+                        createdAtMs = existingCreated,
+                        updatedAtMs = now,
+                        modelProfile = modelProfile,
+                        promptTokens = lastPromptTok,
+                        completionTokens = lastCompTok,
+                    )
+                    historyStore.replaceConversationMessages(
+                        convId = convId,
+                        messages = messages.map { m -> m.toStoredMessage(convId, m.seq) },
+                    )
+                }
+                if (checkpointCoordinator != null) {
+                    checkpointCoordinator.runFinalWrite(writeConvToDb)
+                } else {
+                    writeConvToDb()
+                }
                 val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                 _ui.update { it.copy(conversations = refreshed) }
             }
@@ -6922,7 +6942,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             rsiDirective = composedDirective,
             maxContextTokens = state.contextMaxTokens,
         )
-        val wireMsgs = initialWindow.messages
 
         val startedMs = SystemClock.elapsedRealtime()
         var firstTokMs: Long? = null
@@ -6955,7 +6974,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         var lastVoiceCaptionPushMs = 0L
         var lastCheckpointMs = startedMs
         var lastCheckpointChars = 0
-        val checkpointInFlight = AtomicBoolean(false)
+        val checkpointCoordinator = StreamTurnCheckpointCoordinator()
 
         _activeStreamingMessage.value = ActiveStreamingMessageState(messageId = assistantMsgId)
         _activeStreamingContent.value = ""
@@ -7007,30 +7026,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             (totalChars - lastCheckpointChars) >= STREAM_CHECKPOINT_CHAR_DELTA ||
                             (snap.timestampMs - lastCheckpointMs) >= STREAM_CHECKPOINT_INTERVAL_MS
                         )
-                if (shouldCheckpoint && checkpointInFlight.compareAndSet(false, true)) {
-                    lastCheckpointMs = snap.timestampMs
-                    lastCheckpointChars = totalChars
+                if (shouldCheckpoint && !checkpointCoordinator.isFinalized) {
                     val ckContent = snap.content
                     val ckReasoning = snap.reasoning
                     val ckThinkingMs = tMs
                     val ckToolCalls = tcSnap
                     val ckTtft = fTok
-                    viewModelScope.launch(Dispatchers.IO) {
-                        try {
-                            val baseMsg = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
-                                ?: ChatMessage(id = assistantMsgId, seq = assistantSeq, role = "assistant")
-                            val ckStored = baseMsg.copy(
-                                content = ckContent,
-                                reasoning = ckReasoning,
-                                thinkingMs = ckThinkingMs,
-                                toolCalls = ckToolCalls,
-                                ttftMs = baseMsg.ttftMs ?: ckTtft,
-                                interrupted = true,
-                            ).toStoredMessage(convId, baseMsg.seq)
-                            runCatching { historyStore.upsertMessage(ckStored) }
-                        } finally {
-                            checkpointInFlight.set(false)
-                        }
+                    val launched = checkpointCoordinator.launchCheckpoint(
+                        scope = viewModelScope,
+                        dispatcher = Dispatchers.IO,
+                    ) {
+                        val baseMsg = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
+                            ?: ChatMessage(id = assistantMsgId, seq = assistantSeq, role = "assistant")
+                        val ckStored = baseMsg.copy(
+                            content = ckContent,
+                            reasoning = ckReasoning,
+                            thinkingMs = ckThinkingMs,
+                            toolCalls = ckToolCalls,
+                            ttftMs = baseMsg.ttftMs ?: ckTtft,
+                            interrupted = true,
+                        ).toStoredMessage(convId, baseMsg.seq)
+                        runCatching { historyStore.upsertMessage(ckStored) }
+                    }
+                    if (launched) {
+                        lastCheckpointMs = snap.timestampMs
+                        lastCheckpointChars = totalChars
                     }
                 }
 
@@ -7201,7 +7221,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     compactable
                 }
 
-                val hydratedWireMsgs = if (hadMedia && effectivePromptHistory.lastOrNull()?.let { it.attachments.isEmpty() && it.mediaRefs.isNotEmpty() } == true) {
+                val hydratedWindow = if (hadMedia && effectivePromptHistory.lastOrNull()?.let { it.attachments.isEmpty() && it.mediaRefs.isNotEmpty() } == true) {
                     val lastUser = effectivePromptHistory.last()
                     val hydratedUris = lastUser.mediaRefs.mapNotNull { ref -> MediaCache.loadDataUriFromRef(appContext, ref) }
                     if (hydratedUris.isNotEmpty()) {
@@ -7213,7 +7233,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             ),
                         )
                         val updatedHistory = effectivePromptHistory.dropLast(1) + lastUser.copy(attachments = hydratedAtt)
-                        ConversationCompactor.buildCompactedWireMessages(
+                        ConversationCompactor.buildBoundedWireMessages(
                             allMessages = updatedHistory.map {
                                 ConversationCompactor.CompactableMessage(
                                     seq = it.seq,
@@ -7234,7 +7254,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             maxContextTokens = state.contextMaxTokens,
                         )
                     } else {
-                        ConversationCompactor.buildCompactedWireMessages(
+                        ConversationCompactor.buildBoundedWireMessages(
                             allMessages = baseCompactable,
                             compactedSummary = state.compactedSummary,
                             compactedUpToSeq = state.compactedUpToSeq,
@@ -7243,7 +7263,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                 } else if (effectivePromptHistory !== promptHistory) {
-                    ConversationCompactor.buildCompactedWireMessages(
+                    ConversationCompactor.buildBoundedWireMessages(
                         allMessages = baseCompactable,
                         compactedSummary = state.compactedSummary,
                         compactedUpToSeq = state.compactedUpToSeq,
@@ -7251,10 +7271,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         maxContextTokens = state.contextMaxTokens,
                     )
                 } else {
-                    wireMsgs
+                    initialWindow
                 }
 
-                var finalWireMsgs = hydratedWireMsgs
+                var finalWireMsgs = hydratedWindow.messages
                 // Hybrid Vision + Waraqa Arabic OCR Auto-Grounding (CPU-only, never unloads Qwen4;
                 // silently skips non-Arabic photos / low-conf / disabled toggle; keeps user bubble clean!)
                 if (hadMedia && state.hybridArabicVisionGrounding && endpoint.mode != EndpointMode.DEMO_REPLAY) {
@@ -7602,7 +7622,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     maxContextTokens = state.contextMaxTokens,
                 )
                 finalWireMsgs = boundedFinal.messages
-                val totalDroppedTurns = maxOf(initialWindow.droppedTurns, boundedFinal.droppedTurns)
+                val totalDroppedTurns = hydratedWindow.droppedTurns + boundedFinal.droppedTurns
                 if (activeTurnId.get() == turnId) {
                     _ui.update { cur ->
                         cur.copy(trimmedOlderTurnsCount = totalDroppedTurns)
@@ -8097,6 +8117,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             } finally {
+                // [P1-A] Atomically stop any new periodic SQLite checkpoints before final persistence runs.
+                checkpointCoordinator.markFinalized()
                 if (keepAliveAcquired) {
                     releaseStreamKeepAlive()
                 }
@@ -8239,6 +8261,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             touchedMessages = listOf(finalAssistant),
                             allLoadedMessages = curSnap.messages,
                             isIncognitoOverride = isIncognitoTurn,
+                            checkpointCoordinator = checkpointCoordinator,
                         )
                         if (!isIncognitoTurn && !curSnap.isIncognito && finalAssistant.content.isNotBlank()) {
                             viewModelScope.launch(Dispatchers.IO) {
@@ -8256,6 +8279,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             title = convTitle,
                             messages = curSnap.messages,
                             isIncognitoOverride = isIncognitoTurn,
+                            checkpointCoordinator = checkpointCoordinator,
                         )
                     }
                 }
@@ -9196,7 +9220,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         userRequestedEngineStop.set(false)
         if (!isAutoRebind) {
             engineAutoRebindJob?.cancel()
-            engineAutoRebindInFlight.set(false)
             engineRebindPolicy.reset()
         }
         var key = prefs.apiKey
@@ -9260,7 +9283,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         userRequestedEngineStop.set(true)
         engineStartOrRunning.set(false)
         engineAutoRebindJob?.cancel()
-        engineAutoRebindInFlight.set(false)
         engineRebindPolicy.reset()
         unbindEngineServiceSafely()
         cancelTypingPrewarm(resetFingerprint = true)
@@ -12195,9 +12217,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         engineAutoRebindJob?.cancel()
         engineAutoRebindJob = null
         unbindEngineServiceSafely()
-        if (activeStreamKeepAliveCount.getAndSet(0) > 0) {
-            runCatching { appContext.stopService(Intent(appContext, HarmonyStreamKeepAliveService::class.java)) }
-        }
+        HarmonyStreamKeepAliveService.releaseAll(appContext)
         cancelTypingPrewarm(resetFingerprint = true)
         attachmentPrewarmer.cancelAll(clearCache = true)
         clearPendingAttachmentSourceTracking()
