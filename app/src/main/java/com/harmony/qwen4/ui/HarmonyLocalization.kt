@@ -1301,7 +1301,7 @@ val EnglishStrings = AppStrings(
         voicePresetLabel = "Voice Persona (6 Built-In Synthetic Voices)",
         voicePresetSyntheticCaption = "Built-in interpolated synthetic non-real voices only (zero real-person cloning or impersonation).",
         aboutModelLicensesTitle = "Open-Source & Open-Weight Model Attributions",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 28 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 & harmony-android (see CONTRIBUTORS.md).",
         openAudarLicenseBtn = "AudarAI Open License v1.0",
     ),
     webResearchSectionTitle = "Web Research",
@@ -1823,7 +1823,7 @@ val ArabicStrings = AppStrings(
         voicePresetLabel = "شخصية الصوت (6 أصوات اصطناعية مدمجة)",
         voicePresetSyntheticCaption = "أصوات اصطناعية غير حقيقية مدمجة فقط (بدون تقليد أو استنساخ لأي شخص حقيقي).",
         aboutModelLicensesTitle = "تراخيص وإسنادات النماذج مفتوحة الأوزان",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B و Qwen3-4B (Qwen Team): رخصة Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): رخصة Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): رخصة Apache-2.0.\n• Supertonic-3 (Supertone Inc.): رخصة BigScience Open RAIL-M 1.0 (مع قيود الملحق A المرفقة في assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): رخصة BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B و Waraqa OCR: رخصة Apache-2.0.\n• نص القرآن العثماني (Tanzil — tanzil.net): رخصة CC BY 3.0 (حرفي 100%).\n• محرك العروض العربي (ieasybooks/poetry-kitab): رخصة MIT.\n• التشكيل التلقائي الحي (iEasyBooks / Tashkeel Kitab المشتق من Kitab / Scheherazade New): رخصة MIT + SIL OFL 1.1 (مرفقة في assets/licenses/SIL_OFL_1_1.txt).\n• التوافق المحلي السابق Audar-TTS-V1-Flash: رخصة AudarAI Open License v1.0.",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B و Qwen3-4B (Qwen Team): رخصة Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): رخصة Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): رخصة Apache-2.0.\n• Supertonic-3 (Supertone Inc.): رخصة BigScience Open RAIL-M 1.0 (مع قيود الملحق A المرفقة في assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): رخصة BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B و Waraqa OCR: رخصة Apache-2.0.\n• نص القرآن العثماني (Tanzil — tanzil.net): رخصة CC BY 3.0 (حرفي 100%).\n• محرك العروض العربي (ieasybooks/poetry-kitab): رخصة MIT.\n• التشكيل التلقائي الحي (iEasyBooks / Tashkeel Kitab المشتق من Kitab / Scheherazade New): رخصة MIT + SIL OFL 1.1 (مرفقة في assets/licenses/SIL_OFL_1_1.txt).\n• التوافق المحلي السابق Audar-TTS-V1-Flash: رخصة AudarAI Open License v1.0.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (@abualhesh): 28 تقرير تدقيق في الأمان والتزامن وDSP وJNI عبر harmony-hexagon-v81 و harmony-android (انظر CONTRIBUTORS.md).",
         openAudarLicenseBtn = "رخصة AudarAI Open v1.0",
     ),
     webResearchSectionTitle = "بحث الويب",
@@ -2334,9 +2334,9 @@ val AppStrings.devAutoTashkeelTitle: String get() = if (isArabic) {
 }
 
 val AppStrings.devAutoTashkeelSubtitle: String get() = if (isArabic) {
-    "تشكيل OpenType حي دون تعديل النص للرسائل العربية والملاحظات والمعاينة التفاعلية — يستثني الآيات القرآنية الموثّقة وألوان التجويد تلقائياً."
+    "تشكيل OpenType حي دون تعديل النص للرسائل العربية والملاحظات والمعاينة التفاعلية وتشكيل النطق العربي السريع (< 2 ms) والخطوط العربية بالصور — يستثني الآيات القرآنية الموثّقة وألوان التجويد تلقائياً."
 } else {
-    "Zero-mutation OpenType live diacritization for non-Quran Arabic chat, Personal Notes & Live Canvas — never overrides verified Quran quotes or Tajweed."
+    "Zero-mutation OpenType live diacritization for non-Quran Arabic chat, Personal Notes, Live Canvas, < 2 ms Arabic TTS pre-diacritization & Arabic calligraphy cards — never overrides verified Quran quotes or Tajweed."
 }
 
 fun AppStrings.autoTashkeelModeLabel(mode: com.harmony.qwen4.arabic.AutoTashkeelMode): String = when (mode) {

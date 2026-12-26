@@ -15,6 +15,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
 import androidx.compose.runtime.Immutable
+import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.service.HarmonyAudioBackend
 import com.harmony.qwen4.service.HarmonyAudioNative
@@ -176,6 +177,7 @@ class FullDuplexVoiceSession(
     private val smartTurnHandleProvider: () -> Long = { 0L },
     private val smartTurnThreshold: Float = HarmonyAudioNative.SMART_TURN_DEFAULT_THRESHOLD,
     private val asrExecutor: ((() -> Unit) -> Unit)? = null,
+    private val arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
 ) {
     private sealed interface TtsQueueItem {
         val epoch: Long
@@ -892,10 +894,11 @@ class FullDuplexVoiceSession(
         if (epoch != turnEpoch.get() || clause.isBlank()) return
         val mode = _snapshot.value.qualityMode
         val isSupertonic3 = activeTtsModelKind == AudioModelKind.SUPERTONIC3_TTS
+        val preDiacritizedClause = runCatching { arabicPreDiacritizer(clause) }.getOrDefault(clause)
         val effectiveClause = if (isSupertonic3) {
-            HarmonyAudioNative.sanitizeTextForSupertonic3(clause)
+            HarmonyAudioNative.sanitizeTextForSupertonic3(preDiacritizedClause)
         } else {
-            clause
+            preDiacritizedClause
         }
         val effectiveSteps = OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
             ttsKind = activeTtsModelKind,
