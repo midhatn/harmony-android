@@ -9,7 +9,13 @@ import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Base64
+import com.harmony.qwen4.video.AdaptiveVideoKeyframeSelector
+import com.harmony.qwen4.video.CandidateVideoFrame
+import com.harmony.qwen4.video.VideoAudioTrackTranscriber
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -277,6 +283,8 @@ object MediaEncoder {
         val label: String,
         val dataUris: List<String>,
         val fps: Double,
+        val frameTimestampsMs: List<Long> = emptyList(),
+        val durationMs: Long = 0L,
     )
 
     /**
@@ -285,15 +293,18 @@ object MediaEncoder {
      *   frames collapse to a single unique frame, deduplicates cleanly into a 1-frame still
      *   [MediaAttachment.Kind.IMAGE] snapshot instead of duplicating identical copies into a bogus
      *   2-frame video.
-     * - On healthy multi-frame clips, enforces `Q4V1` even-frame parity (`TEMPORAL_PATCH_SIZE = 2`).
+     * - On healthy multi-frame clips, enforces `Q4V1` even-frame parity (`TEMPORAL_PATCH_SIZE = 2`)
+     *   while keeping [frameTimestampsMs] 1:1 aligned with [dataUris].
      */
     internal fun finalizeExtractedVideoFrames(
         frames: List<String>,
         fingerprints: List<Long>,
         plannedFrameCount: Int,
         durationMs: Long,
+        timestampsMs: List<Long> = emptyList(),
     ): FinalizedVideoOutput? {
         if (frames.isEmpty()) return null
+        val safeDurMs = durationMs.coerceAtLeast(0L)
         val uniqueCount = if (fingerprints.size == frames.size) {
             fingerprints.toSet().size
         } else {
@@ -306,17 +317,93 @@ object MediaEncoder {
                 label = "Video snapshot (1f)",
                 dataUris = listOf(frames.first()),
                 fps = 1.0,
+                frameTimestampsMs = timestampsMs.take(1),
+                durationMs = safeDurMs,
             )
         }
         val evenUris = normalizeEvenVideoFrames(frames)
         if (evenUris.isEmpty()) return null
+        val alignedTimestampsMs = when {
+            timestampsMs.isEmpty() -> emptyList()
+            timestampsMs.size == frames.size && frames.size % 2 == 1 -> timestampsMs.dropLast(1)
+            timestampsMs.size >= evenUris.size -> timestampsMs.take(evenUris.size)
+            else -> timestampsMs
+        }
         val fps = computeEffectiveVideoFps(evenUris.size, durationMs)
         return FinalizedVideoOutput(
             kind = MediaAttachment.Kind.VIDEO,
             label = "Video (${evenUris.size}f)",
             dataUris = evenUris,
             fps = fps,
+            frameTimestampsMs = alignedTimestampsMs,
+            durationMs = safeDurMs,
         )
+    }
+
+    /**
+     * Resolves Stage-2 extraction timestamps cleanly:
+     * - When Stage-1 `OPTION_CLOSEST_SYNC` thumbnails collapse onto a single unique IDR frame
+     *   (`uniqueSyncCount < 2`, common on single-IDR / long-GOP screen recordings & Reels), falls
+     *   back to uniform [plan.timestampsUs] so Stage-2 `OPTION_CLOSEST` fallback extracts all
+     *   planned `8/12/16` distinct frames instead of slashing to 4 frames.
+     * - Otherwise runs [AdaptiveVideoKeyframeSelector.selectKeyframes] over the oversampled sync
+     *   candidates to capture brief scene cuts and drop static near-duplicates.
+     */
+    internal fun resolveAdaptiveTargetTimestampsUs(
+        candidates: List<CandidateVideoFrame>,
+        plan: VideoSamplingPlan,
+    ): List<Long> {
+        val uniqueSyncCount = candidates
+            .asSequence()
+            .map { it.signature.fingerprint64 }
+            .distinct()
+            .take(2)
+            .count()
+        if (candidates.size < 2 || uniqueSyncCount < 2) {
+            return plan.timestampsUs
+        }
+        return AdaptiveVideoKeyframeSelector.selectKeyframes(
+            candidates = candidates,
+            targetCount = plan.frameCount,
+            durationMs = plan.durationMs,
+        ).selected.map { it.timestampUs }
+    }
+
+    /**
+     * Pure JVM-testable multi-slot sequence extractor tracking EVERY previously seen frame
+     * fingerprint (`seenFingerprints` set, NOT just the immediately preceding frame!) so 3+
+     * timestamps inside the same GOP never ping-pong back to a stale IDR keyframe on slots 2, 4...
+     */
+    internal fun <T> extractFrameSequenceWithSeenDedup(
+        timestampsUs: List<Long>,
+        fingerprintOf: (T) -> Long,
+        releaseDiscarded: (T) -> Unit = {},
+        decodeAt: (timeUs: Long, option: Int?) -> T?,
+    ): List<Pair<Long, T>> {
+        val seenFingerprints = HashSet<Long>(timestampsUs.size * 2)
+        val out = ArrayList<Pair<Long, T>>(timestampsUs.size)
+        var consecutiveMisses = 0
+        for (timeUs in timestampsUs) {
+            val frame = extractFrameWithClosestFallback(
+                timeUs = timeUs,
+                isDuplicateOfPrevious = { candidate ->
+                    fingerprintOf(candidate) in seenFingerprints
+                },
+                releaseDiscarded = releaseDiscarded,
+                decodeAt = decodeAt,
+            )
+            if (frame != null) {
+                consecutiveMisses = 0
+                seenFingerprints += fingerprintOf(frame)
+                out += (timeUs to frame)
+            } else {
+                consecutiveMisses++
+                if ((out.isEmpty() && consecutiveMisses >= 3) || consecutiveMisses >= 4) {
+                    break
+                }
+            }
+        }
+        return out
     }
 
     suspend fun encodeVideoFrames(
@@ -324,6 +411,7 @@ object MediaEncoder {
         uri: Uri,
         preset: VisionPreset = VisionPreset.BALANCED,
         maxDim: Int = preset.maxDim,
+        audioTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
     ): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
@@ -340,15 +428,57 @@ object MediaEncoder {
                 val safeMaxDim = maxDim.coerceIn(64, 2048)
                 val plan = computeAdaptiveVideoSamplingPlan(durMs, preset)
                 val jpegQuality = if (plan.frameCount >= 12) 78 else 80
-                val uris = ArrayList<String>(plan.frameCount)
-                val fingerprints = ArrayList<Long>(plan.frameCount)
-                var previousFingerprint: Long? = null
+
+                // Stage 1: Cheap 2.5x oversampled sync-thumbnail scan (96px, capped at 48 candidates)
+                // to compute < 2 ms scene-change + coverage scores before full-res frame encoding.
+                val candidateTimestampsUs = AdaptiveVideoKeyframeSelector.planCandidateTimestampsUs(
+                    durationMs = plan.durationMs,
+                    targetFrameCount = plan.frameCount,
+                )
+                val candidates = ArrayList<CandidateVideoFrame>(candidateTimestampsUs.size)
+                var scanMisses = 0
+                for ((idx, candTsUs) in candidateTimestampsUs.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    val thumb = runCatching {
+                        retriever.getScaledFrameAtTime(
+                            candTsUs,
+                            FRAME_EXTRACT_PRIMARY_OPTION,
+                            AdaptiveVideoKeyframeSelector.THUMBNAIL_SCAN_MAX_DIM,
+                            AdaptiveVideoKeyframeSelector.THUMBNAIL_SCAN_MAX_DIM,
+                        )
+                    }.getOrNull()
+                    if (thumb != null) {
+                        scanMisses = 0
+                        val sig = AdaptiveVideoKeyframeSelector.computeSignatureFromBitmap(thumb)
+                        thumb.recycle()
+                        candidates += CandidateVideoFrame(
+                            index = idx,
+                            timestampUs = candTsUs,
+                            signature = sig,
+                        )
+                    } else {
+                        scanMisses++
+                        if ((candidates.isEmpty() && scanMisses >= 4) || scanMisses >= 6) {
+                            break
+                        }
+                    }
+                }
+
+                val selectedTimestampsUs = resolveAdaptiveTargetTimestampsUs(candidates, plan)
+
+                // Stage 2: Extract ONLY the selected adaptive keyframes at full target resolution,
+                // tracking ALL seen fingerprints to prevent intra-GOP IDR ping-pong duplicates.
+                val uris = ArrayList<String>(selectedTimestampsUs.size)
+                val fingerprints = ArrayList<Long>(selectedTimestampsUs.size)
+                val extractedTimestampsMs = ArrayList<Long>(selectedTimestampsUs.size)
+                val seenFingerprints = HashSet<Long>(selectedTimestampsUs.size * 2)
                 var consecutiveMisses = 0
-                for (timeUs in plan.timestampsUs) {
+                for (timeUs in selectedTimestampsUs) {
+                    currentCoroutineContext().ensureActive()
                     val bmp = extractFrameWithClosestFallback(
                         timeUs = timeUs,
                         isDuplicateOfPrevious = { candidate ->
-                            previousFingerprint != null && computeBitmapFingerprint(candidate) == previousFingerprint
+                            computeBitmapFingerprint(candidate) in seenFingerprints
                         },
                         releaseDiscarded = { discarded ->
                             runCatching { if (!discarded.isRecycled) discarded.recycle() }
@@ -366,10 +496,11 @@ object MediaEncoder {
                     if (bmp != null) {
                         consecutiveMisses = 0
                         val fp = computeBitmapFingerprint(bmp)
-                        previousFingerprint = fp
+                        seenFingerprints += fp
                         val scaled = scaleBitmap(bmp, safeMaxDim)
                         uris += bitmapToJpegDataUri(scaled, quality = jpegQuality)
                         fingerprints += fp
+                        extractedTimestampsMs += ((timeUs.coerceAtLeast(0L) + 500L) / 1_000L)
                         if (scaled !== bmp) scaled.recycle()
                         bmp.recycle()
                     } else {
@@ -382,17 +513,40 @@ object MediaEncoder {
                 val finalized = finalizeExtractedVideoFrames(
                     frames = uris,
                     fingerprints = fingerprints,
-                    plannedFrameCount = plan.frameCount,
+                    plannedFrameCount = selectedTimestampsUs.size,
                     durationMs = plan.durationMs,
+                    timestampsMs = extractedTimestampsMs,
                 ) ?: return@withContext Result.failure(IllegalStateException("Could not extract video frames"))
+
+                val audioTranscript = if (finalized.kind == MediaAttachment.Kind.VIDEO && audioTranscriber != null) {
+                    try {
+                        VideoAudioTrackTranscriber.transcribeVideoUri(
+                            context = context,
+                            uri = uri,
+                            transcriber = audioTranscriber,
+                        )?.formattedBlock?.takeIf { it.isNotBlank() }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+
                 Result.success(
                     MediaAttachment(
                         kind = finalized.kind,
                         label = finalized.label,
                         dataUris = finalized.dataUris,
                         fps = finalized.fps,
+                        frameTimestampsMs = finalized.frameTimestampsMs,
+                        durationMs = finalized.durationMs,
+                        audioTranscript = audioTranscript,
                     ),
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 Result.failure(t)
             } finally {
