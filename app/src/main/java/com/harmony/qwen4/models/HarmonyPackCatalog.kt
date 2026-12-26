@@ -155,14 +155,14 @@ data class HarmonyPackProgress(
  *
  * - **Pack 1 — `CORE_AI` (Mandatory / Required, 1 click):**
  *   Single centralized [CORE_PACK] definition covering LLM trunk + Engram + Vision/ViT +
- *   Arabic OCR + DFlash2 drafter + tokenizer & runtime companions (`22.35 GiB` / `24.0 GB` live).
- *   Ready for 1-block swap to Harmony V7 (`FITQ 2.0`) via `harmony_v7_core_pack.json` once V7
- *   weights are uploaded to HuggingFace (`zero` 404 URLs on `main`).
+ *   Arabic OCR + DFlash2 drafter + tokenizer & runtime companions (size computed dynamically from
+ *   [CORE_PACK.totalBytes]).
  * - **Pack 2 — `IMAGE_GENERATION` (Optional, 1 click):**
- *   Complete flagship `Ming-Image-0.2-Design` (`FP8_E4M3`, `MIT`, `16.05 GiB` / `17.2 GB`).
+ *   Complete flagship `FLUX.2-klein-4B` pack (`Apache-2.0`, size computed dynamically from
+ *   [ImageModelCatalog.FLUX2_KLEIN_4B_PACK.totalDiskBytes]).
  * - **Pack 3 — `VOICE` (Optional, 1 click):**
- *   Complete Full-Duplex offline bilingual Voice pack (`Cohere Transcribe 2.0 Nano` ASR +
- *   `Audar-TTS-V1-Flash + NeuCodec Q8` TTS + APK-bundled native VAD, `1.01 GiB` / `1.1 GB`).
+ *   Complete Full-Duplex offline bilingual Voice pack (size computed dynamically from
+ *   [AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES]).
  */
 object HarmonyPackCatalog {
     const val CORE_PACK_MANIFEST_SCHEMA: String = "harmony_core_pack_manifest_v1"
@@ -337,34 +337,12 @@ object HarmonyPackCatalog {
         fitqVersion = "2.0.0",
         hfRepo = ModelCatalog.HF_REPO_ID,
         hfRevision = "main",
-        maxTrunkQ4rmBytes = ModelCatalog.V5A_TRUNK_SIZE_BYTES,
+        maxTrunkQ4rmBytes = ModelCatalog.V8_TRUNK_SIZE_BYTES,
         totalBytes = v8CoreArtifactsList.sumOf { it.bytes },
         fitq2WeightsSha256 = ModelCatalog.V8_TRUNK_SHA256,
         missingRequiredRoles = v8MissingCoreRoles,
         readyFor1ClickDownload = v8MissingCoreRoles.isEmpty(),
         artifacts = v8CoreArtifactsList,
-    )
-
-    /**
-     * Structured Harmony V7 (`FITQ 2.0`) target placeholder awaiting publication of
-     * `harmony_v7_core_pack.json` on HuggingFace (`readyFor1ClickDownload = false` so no 404
-     * URL can ever be scheduled until live V7 hashes are published).
-     */
-    val V7_TARGET_PLACEHOLDER: HarmonyCorePackSpec = HarmonyCorePackSpec(
-        schema = CORE_PACK_MANIFEST_SCHEMA,
-        packId = "core_ai_v7",
-        packTier = MANDATORY_CORE_TIER,
-        displayName = "Core AI (Harmony V7)",
-        version = "v7.0-fitq2",
-        fitqVersion = "2.0.0",
-        hfRepo = ModelCatalog.HF_REPO_ID,
-        hfRevision = "main",
-        maxTrunkQ4rmBytes = ModelCatalog.V5A_TRUNK_SIZE_BYTES,
-        totalBytes = 0L,
-        fitq2WeightsSha256 = "",
-        missingRequiredRoles = REQUIRED_CORE_MANIFEST_ROLES.sorted(),
-        readyFor1ClickDownload = false,
-        artifacts = emptyList(),
     )
 
     val CORE_AI_DESCRIPTOR = HarmonyPackDescriptor(

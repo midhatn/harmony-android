@@ -411,6 +411,7 @@ fun ApiHubScreen(
 internal fun isApiHubPreviewDemo(endpointMode: EndpointMode, telemetry: EngineTelemetry): Boolean =
     endpointMode == EndpointMode.DEMO_REPLAY ||
         telemetry.backend.contains("demo", ignoreCase = true) ||
+        telemetry.backend.contains("preview", ignoreCase = true) ||
         telemetry.modelProfile.contains("preview-demo", ignoreCase = true)
 
 internal fun resolveEffectiveApiHubStatus(

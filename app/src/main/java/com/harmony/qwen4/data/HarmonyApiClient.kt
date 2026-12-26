@@ -3,6 +3,7 @@ package com.harmony.qwen4.data
 
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.video.VideoTimelineFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -542,9 +543,9 @@ class HarmonyApiClient {
     }
 
     /**
-     * Zero-download interactive preview stream exercising collapsible `<think>`, structured
-     * `tool_calls`, Vision attachment confirmation, fenced Markdown code copy, telemetry, and
-     * Play-compliant Flag Output UI on non-Snapdragon / Play review devices.
+     * Honest zero-download guided setup stream shown when no local AI model is loaded
+     * (`EndpointMode.DEMO_REPLAY`). Never fabricates AI answers, canned tool calls, or fake
+     * `tok/s` speed telemetry.
      */
     fun streamDemoPreview(
         messages: List<WireChatMessage>,
@@ -552,66 +553,24 @@ class HarmonyApiClient {
         delayMs: Long = 18L,
     ): Flow<ChatStreamEvent> = flow {
         val last = messages.lastOrNull()
-        val prompt = last?.content.orEmpty()
-        val hasMedia = last?.attachments?.isNotEmpty() == true
-
-        if (!reasoningEffort.equals("off", ignoreCase = true)) {
-            val thinkChunks = listOf(
-                "Running in offline Preview Demo mode (no 21 GB weights downloaded yet). ",
-                "Inspecting prompt intent and verifying streaming SSE, collapsible thinking, ",
-                "tool-call formatting, and in-app safety flagging.",
-            )
-            for (c in thinkChunks) {
-                emit(ChatStreamEvent.ReasoningDelta(c))
-                if (delayMs > 0L) delay(delayMs)
-            }
-        }
-
-        emit(
-            ChatStreamEvent.ToolCallDelta(
-                index = 0,
-                id = "call_demo_0",
-                name = "harmony_preview_check",
-                argumentsDelta = """{"mode":"demo_replay","media_attached":$hasMedia}""",
-            ),
-        )
-        if (delayMs > 0L) delay(delayMs)
+        val prompt = last?.content.orEmpty().trim()
+        val attachments = last?.attachments.orEmpty()
+        val coreSizeLabel = HarmonyPackCatalog.formatPackGib(HarmonyPackCatalog.CORE_PACK.totalBytes)
 
         val reply = buildString {
-            append("**Harmony Interactive Preview** (offline demo — zero network or model weights required)\n\n")
-            if (hasMedia) {
-                val labels = last!!.attachments.joinToString(", ") { it.label }
-                append("Attached media received ($labels): On Snapdragon 8 Elite / Gen 5 devices with the 27L Vision encoder installed, Harmony encodes images and 4-frame video directly on the Hexagon NPU.\n\n")
+            append("**No local AI model is loaded** (Guided Preview Mode — offline UI preview only)\n\n")
+            if (attachments.isNotEmpty()) {
+                val labels = attachments.joinToString(", ") { it.label }
+                append("Attached media received ($labels), but no local Vision model is running yet to inspect it.\n\n")
             }
-            if (prompt.contains("17") && prompt.contains("23")) {
-                append("`17 × 23 = 391`\n\n")
-            } else if (prompt.isNotBlank()) {
-                append("Received prompt: *\"${prompt.take(120)}\"*\n\n")
-            }
-            val wantsWebDemo = prompt.contains("html", ignoreCase = true) ||
-                prompt.contains("website", ignoreCase = true) ||
-                prompt.contains("webpage", ignoreCase = true) ||
-                prompt.contains("preview", ignoreCase = true)
-            if (wantsWebDemo) {
-                append(
-                    "Here is an interactive offline preview card — tap **Live Web Preview** below to run it inside Harmony's zero-network sandbox:\n\n" +
-                        "```html\n" +
-                        "<!DOCTYPE html><html><head><title>Harmony Offline Demo</title>" +
-                        "<style>body{font-family:system-ui;background:#0e1015;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:90vh;margin:0}" +
-                        ".card{background:#171a22;border:1px solid #242834;border-radius:18px;padding:22px;text-align:center;max-width:320px}" +
-                        "button{background:#38bdf8;color:#020617;border:0;border-radius:999px;padding:10px 18px;font-weight:700;cursor:pointer;margin-top:12px}</style></head>" +
-                        "<body><div class='card'><h2>Harmony Offline Sandbox</h2><p>Zero network access · Strict CSP</p>" +
-                        "<p id='c'>Taps: 0</p><button onclick=\"var e=document.getElementById('c');var n=(+e.dataset.n||0)+1;e.dataset.n=n;e.textContent='Taps: '+n;\">Tap Me</button></div></body></html>\n" +
-                        "```\n\n",
-                )
+            if (prompt.isNotBlank()) {
+                append("Your message was not sent to an AI model because Harmony Core AI (~$coreSizeLabel) is not downloaded or started yet.\n\n")
             }
             append(
-                "To run live on-device AI locally, switch Endpoint Mode to **Local NPU** (on 12–16 GB Snapdragon flagships) or connect any **Custom HTTPS** OpenAI-compatible endpoint in **Settings → Developer & Engine Tools**.\n\n" +
-                    "```python\n" +
-                    "# Local OpenAI API exposed by Harmony :engine\n" +
-                    "base_url = \"http://127.0.0.1:8080/v1\"\n" +
-                    "```\n\n" +
-                    "Tap the **Flag** icon on this message to test Harmony's local privacy-preserving AI output reporting.",
+                "Next steps to run real AI inference:\n" +
+                    "1. **Run 100% offline on-device:** Open **Models & Storage** to download **Harmony Core AI (~$coreSizeLabel)** and switch Endpoint Mode to **Local NPU**.\n" +
+                    "2. **Or connect your own server:** Configure any **Custom HTTPS** OpenAI-compatible endpoint in **Settings → Developer & Engine Tools**.\n\n" +
+                    "You can also tap the **Flag** icon on any message to verify Harmony's local privacy-preserving output reporting.",
             )
         }
 
@@ -625,16 +584,16 @@ class HarmonyApiClient {
         emit(
             ChatStreamEvent.TelemetryUpdate(
                 EngineTelemetry(
-                    running = true,
-                    backend = "preview-demo",
-                    modelLoaded = true,
-                    modelProfile = "harmony-preview-demo",
-                    lastWriteTps = 42.0,
-                    lastReadTps = 250.0,
+                    running = false,
+                    backend = "preview-setup",
+                    modelLoaded = false,
+                    modelProfile = "",
+                    lastWriteTps = 0.0,
+                    lastReadTps = 0.0,
                 ),
             ),
         )
-        emit(ChatStreamEvent.UsageUpdate(promptTokens = 24, completionTokens = words.size, totalTokens = 24 + words.size))
+        emit(ChatStreamEvent.UsageUpdate(promptTokens = 0, completionTokens = 0, totalTokens = 0))
         emit(ChatStreamEvent.Done)
     }.flowOn(Dispatchers.Default)
 

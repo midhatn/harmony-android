@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import com.harmony.qwen4.models.ImageModelCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -117,7 +118,7 @@ object FlagReportStore {
         category = category,
         note = note,
         assistantOutput = "image:${imageRefOrPromptFingerprint}",
-        modelProfile = modelProfile.ifBlank { "ming-image-0.2-design" },
+        modelProfile = modelProfile.ifBlank { ImageModelCatalog.defaultOfficialPack().id },
         redactLocally = redactLocally,
         nowMs = nowMs,
     )

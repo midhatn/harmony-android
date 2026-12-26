@@ -381,21 +381,6 @@ object DeviceMemoryTierPolicy {
         return constrainedFreeMb > 0L && swapFreeMb in 0L..constrainedFreeMb
     }
 
-    /**
-     * Detects aggressive OEM LMKD / NPU mmap churn platforms (Xiaomi / Redmi / POCO / BlackShark
-     * HyperOS / MIUI), matching MobiInfer-Android's verified `ModelPrefsStore.kt` guard.
-     */
-    fun isXiaomiHyperOsFamily(
-        manufacturer: String = defaultOemManufacturer(),
-        brand: String = defaultOemBrand(),
-    ): Boolean {
-        val combined = "${manufacturer.trim()} ${brand.trim()}".lowercase()
-        return combined.contains("xiaomi") ||
-            combined.contains("redmi") ||
-            combined.contains("poco") ||
-            combined.contains("blackshark")
-    }
-
     fun defaultOemManufacturer(): String = runCatching { Build.MANUFACTURER.orEmpty() }.getOrDefault("")
     fun defaultOemBrand(): String = runCatching { Build.BRAND.orEmpty() }.getOrDefault("")
 
@@ -692,17 +677,16 @@ object DeviceMemoryTierPolicy {
 }
 
 /**
- * No-Regrow-Churn Guard preventing `LMKD shrink -> regrow -> LMKD SIGKILL` oscillation.
+ * Telemetry-driven No-Regrow-Churn Guard preventing `LMKD shrink -> regrow -> LMKD SIGKILL`
+ * oscillation across all Android devices without OEM brand-name lockouts.
  *
- * Inspired by MobiInfer-Android's verified Xiaomi HyperOS finding (`ModelPrefsStore.kt`):
- * - On **Xiaomi / Redmi / POCO / BlackShark HyperOS** (`aggressiveOem = true`), once ANY elastic
- *   shrink occurs in a session (LMKD pressure OR proactive lease shrink), the shrunken ceiling is
- *   held for the rest of the session (`sessionCeilingLocked = true` / `hyperOsProactiveShrinkLocked = true`)
- *   to avoid repeated NPU/DMA-BUF `unmap/remap` churn and aggressive HyperOS kills.
- * - On **all other Android OEMs**, an LMKD/pressure-forced shrink enforces a monotonic cooldown
- *   (`60 s` on `>= 12 GB`, `120 s` on `8 GB`) plus rebound headroom hysteresis (`MemAvailable` rebound
- *   and healthy `SwapFree`), and automatically latches the shrunken ceiling for the session if
- *   `>= 2` pressure shrinks occur in the same engine epoch.
+ * - An observed LMKD/pressure-forced shrink enforces a monotonic cooldown (`60 s` on `>= 12 GB`,
+ *   `120 s` on `8 GB`) plus live rebound headroom hysteresis (`MemAvailable` rebound and healthy
+ *   `SwapFree`), and automatically latches the shrunken ceiling for the session if `>= 2`
+ *   pressure shrinks occur in the same engine epoch.
+ * - Proactive handoff shrinks (Vision/Voice/OCR) allow safe regrow once the handoff completes and
+ *   live memory headroom is healthy, applying bounded cooldown only when active `SwapFree` or
+ *   `lowMemory` pressure was observed.
  */
 class ElasticRegrowChurnGuard(
     private val clockMs: () -> Long = ::defaultMonotonicClockMs,
@@ -712,23 +696,21 @@ class ElasticRegrowChurnGuard(
     val oemManufacturer: String = DeviceMemoryTierPolicy.defaultOemManufacturer(),
     val oemBrand: String = DeviceMemoryTierPolicy.defaultOemBrand(),
 ) {
-    val isAggressiveOem: Boolean =
-        DeviceMemoryTierPolicy.isXiaomiHyperOsFamily(oemManufacturer, oemBrand)
-
     private var lastPressureShrinkAtMs: Long = Long.MIN_VALUE
+    private var lastProactivePressureAtMs: Long = Long.MIN_VALUE
     private var pressureShrinkCount: Int = 0
     private var sessionCeilingLocked: Boolean = false
     private var sessionLockReason: String = ""
-    private var hyperOsProactiveShrinkLocked: Boolean = false
 
     @Synchronized
-    fun isSessionCeilingLocked(): Boolean = sessionCeilingLocked || hyperOsProactiveShrinkLocked
+    fun isSessionCeilingLocked(): Boolean = sessionCeilingLocked
 
     @Synchronized
     fun observedPressureShrinkCount(): Int = pressureShrinkCount
 
     /**
-     * Records an LMKD / `onTrimMemory` / `MemAvailable` / `SwapFree` pressure-forced elastic shrink.
+     * Records an observed LMKD / `onTrimMemory` / `MemAvailable` / `SwapFree` pressure-forced
+     * elastic shrink. Strictly telemetry-driven across all devices (zero OEM brand lockouts).
      */
     @Synchronized
     fun recordPressureShrink(
@@ -737,10 +719,7 @@ class ElasticRegrowChurnGuard(
     ) {
         lastPressureShrinkAtMs = nowMs
         pressureShrinkCount++
-        if (isAggressiveOem) {
-            sessionCeilingLocked = true
-            sessionLockReason = "session_ceiling_locked_hyperos"
-        } else if (pressureShrinkCount >= sessionLockPressureThreshold.coerceAtLeast(1)) {
+        if (pressureShrinkCount >= sessionLockPressureThreshold.coerceAtLeast(1)) {
             sessionCeilingLocked = true
             sessionLockReason = "session_ceiling_locked_repeated_pressure"
         }
@@ -748,21 +727,31 @@ class ElasticRegrowChurnGuard(
 
     /**
      * Records a proactive lease shrink (e.g. temporary Vision/Voice handoff).
-     * On Xiaomi/HyperOS, avoids repeated `munmap/remap` churn by holding the shrunken ceiling for the
-     * session; on standard OEMs, permits regrow once the handoff completes if no LMKD pressure occurred.
+     * Never permanently locks out regrow by OEM brand name; applies bounded telemetry cooldown
+     * only when live memory signals show active pressure (`lowMemory` or exhausted `SwapFree`),
+     * permitting safe regrow on every device once headroom genuinely recovers.
      */
     @Synchronized
     fun recordProactiveLeaseShrink(
         reason: String,
         nowMs: Long = clockMs(),
+        memAvailMb: Long = 0L,
+        swapTotalMb: Long = 0L,
+        swapFreeMb: Long = -1L,
+        lowMemory: Boolean = false,
     ) {
-        if (isAggressiveOem) {
-            hyperOsProactiveShrinkLocked = true
+        val observedSwapPressure = DeviceMemoryTierPolicy.isSwapExhausted(
+            swapTotalMb = swapTotalMb,
+            swapFreeMb = swapFreeMb,
+        )
+        if (lowMemory || observedSwapPressure) {
+            lastProactivePressureAtMs = nowMs
         }
     }
 
     /**
-     * Evaluates whether elastic expert-cache regrow (`POST /v1/harmony/reclaim`) is currently safe.
+     * Evaluates whether elastic expert-cache regrow (`POST /v1/harmony/reclaim`) is currently safe
+     * based strictly on observed memory pressure, cooldown elapsed, `SwapFree`, and `MemAvailable`.
      */
     @Synchronized
     fun canRegrow(
@@ -780,20 +769,13 @@ class ElasticRegrowChurnGuard(
                 sessionCeilingLocked = true,
             )
         }
-        if (hyperOsProactiveShrinkLocked) {
-            return RegrowDecision(
-                allowed = false,
-                reason = "hyperos_no_regrow_churn",
-                remainingCooldownMs = Long.MAX_VALUE,
-                sessionCeilingLocked = true,
-            )
-        }
-        if (lastPressureShrinkAtMs != Long.MIN_VALUE) {
+        val latestPressureAtMs = maxOf(lastPressureShrinkAtMs, lastProactivePressureAtMs)
+        if (latestPressureAtMs != Long.MIN_VALUE) {
             val requiredCooldown = when (ramTier) {
                 DeviceRamTier.TIER_8GB, DeviceRamTier.SUB_8GB -> eightGbCooldownMs.coerceAtLeast(0L)
                 else -> standardCooldownMs.coerceAtLeast(0L)
             }
-            val elapsed = (nowMs - lastPressureShrinkAtMs).coerceAtLeast(0L)
+            val elapsed = (nowMs - latestPressureAtMs).coerceAtLeast(0L)
             if (elapsed < requiredCooldown) {
                 return RegrowDecision(
                     allowed = false,
@@ -834,10 +816,10 @@ class ElasticRegrowChurnGuard(
     @Synchronized
     fun resetSession() {
         lastPressureShrinkAtMs = Long.MIN_VALUE
+        lastProactivePressureAtMs = Long.MIN_VALUE
         pressureShrinkCount = 0
         sessionCeilingLocked = false
         sessionLockReason = ""
-        hyperOsProactiveShrinkLocked = false
     }
 
     companion object {

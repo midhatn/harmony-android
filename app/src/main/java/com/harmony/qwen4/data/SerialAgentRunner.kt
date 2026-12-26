@@ -578,22 +578,40 @@ object SerialAgentRunner {
             )
         }
 
+        if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
+            val setupMsg = "No local model loaded — Guided Preview mode"
+            steps[0] = steps[0].copy(
+                title = setupMsg,
+                detail = "Download Core AI or connect a Custom HTTPS endpoint to run Deep Research",
+                status = AgentStepStatus.FAILED,
+            )
+            steps[1] = steps[1].copy(title = "Skipped web search (no model loaded)", status = AgentStepStatus.FAILED)
+            steps[2] = steps[2].copy(title = "Skipped page fetch (no model loaded)", status = AgentStepStatus.FAILED)
+            steps[3] = steps[3].copy(title = "Guided setup ready", status = AgentStepStatus.DONE)
+            onStepsUpdate(steps.toList(), emptyList())
+            val wire = listOf(WireChatMessage(role = "user", content = userPrompt.trim()))
+            return PreparedAgentTurn(
+                wireMessages = wire,
+                sources = emptyList(),
+                finalSteps = steps.toList(),
+                summaryLabel = setupMsg,
+                activeProvider = WebResearchEngine.PROVIDER_DUCKDUCKGO,
+                providerNotice = setupMsg,
+            )
+        }
+
         // Step 1: Isolated Planner sub-step (1 active NPU worker)
         // Explicitly tell the model Harmony executes the queries externally so it never outputs a web-access refusal (#50).
-        val rawPlan = if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
-            userPrompt
-        } else {
-            runCatching {
-                val planMsgs = listOf(
-                    WireChatMessage(
-                        role = "system",
-                        content = "$SHARED_AGENT_PREFIX\nToday's date is $dateIso. You are a search-query planner: Harmony's external search tool will execute the queries you write, so NEVER refuse or say you cannot browse the web. Output ONLY 2 to 3 concise keyword search queries, one per line, with no numbering or commentary.",
-                    ),
-                    WireChatMessage(role = "user", content = userPrompt.trim()),
-                )
-                collectCompletionText(api, endpoint, model, planMsgs, maxTokens = 160)
-            }.getOrDefault("")
-        }
+        val rawPlan = runCatching {
+            val planMsgs = listOf(
+                WireChatMessage(
+                    role = "system",
+                    content = "$SHARED_AGENT_PREFIX\nToday's date is $dateIso. You are a search-query planner: Harmony's external search tool will execute the queries you write, so NEVER refuse or say you cannot browse the web. Output ONLY 2 to 3 concise keyword search queries, one per line, with no numbering or commentary.",
+                ),
+                WireChatMessage(role = "user", content = userPrompt.trim()),
+            )
+            collectCompletionText(api, endpoint, model, planMsgs, maxTokens = 160)
+        }.getOrDefault("")
         val subQueries = parseSubQueriesFromPlan(rawPlan, fallbackPrompt = userPrompt, maxQueries = 3)
         steps[0] = steps[0].copy(
             title = formatPlannedQueriesTitle(subQueries.size),
