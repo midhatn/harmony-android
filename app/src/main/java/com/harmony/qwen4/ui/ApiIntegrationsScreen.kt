@@ -1856,11 +1856,12 @@ fun DeveloperOptionsScreen(
                                     OutlinedButton(
                                         onClick = {
                                             val clean = searxngUrlInput.trim()
-                                            if (clean.isEmpty() || WebResearchEngine.isValidSearxngBaseUrl(clean)) {
+                                            val err = if (clean.isEmpty()) null else WebResearchEngine.validateSearxngBaseUrlError(clean)
+                                            if (err == null) {
                                                 vm.setSearxngUrl(clean)
                                                 onToast(if (clean.isEmpty()) "SearXNG URL cleared" else "SearXNG URL saved")
                                             } else {
-                                                onToast("Enter a valid http:// or https:// SearXNG URL")
+                                                onToast(err)
                                             }
                                         },
                                     ) {

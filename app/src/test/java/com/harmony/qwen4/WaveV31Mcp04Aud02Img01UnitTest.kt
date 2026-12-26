@@ -241,7 +241,7 @@ class WaveV31Mcp04Aud02Img01UnitTest {
                     "properties",
                     JSONObject().put(
                         "path",
-                        JSONObject().put("type", "string").put("description", "File path\u200C\u001B"),
+                        JSONObject().put("type", "string").put("description", "File path\u200B\u001B"),
                     ),
                 )
                 .toString(),
@@ -252,7 +252,7 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals("read_doc", cleanTool.name)
         assertEquals("Safe doc reader hidden prompt", cleanTool.description)
         assertEquals("Reader", cleanTool.annotations.title)
-        assertFalse(cleanTool.inputSchemaJson.contains('\u200C'))
+        assertFalse(cleanTool.inputSchemaJson.contains('\u200B'))
         assertFalse(cleanTool.inputSchemaJson.contains('\u001B'))
     }
 

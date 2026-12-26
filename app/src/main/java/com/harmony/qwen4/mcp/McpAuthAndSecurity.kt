@@ -209,9 +209,87 @@ enum class McpNetworkTier(val wire: String) {
 
 /**
  * Mandatory 3-tier DNS + OkHttp Interceptor guard enforcing safe cleartext boundaries and
- * anti-SSRF / anti-redirect protections alongside `<base-config cleartextTrafficPermitted="true">`.
+ * anti-SSRF / anti-redirect protections alongside `<base-config cleartextTrafficPermitted="false" />`
+ * (loopback-only cleartext in `network_security_config.xml`).
  */
 object McpNetworkSecurityGuard {
+
+    /**
+     * Unconditionally blocked addresses across ALL schemes (`http`, `https`, `ws`, `wss`) and
+     * ALL [McpNetworkTier]s: link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`,
+     * `::ffff:169.254.0.0/112`), unspecified (`0.0.0.0/8`, `::`, `::ffff:0.0.0.0/104`), and
+     * multicast (`224.0.0.0/4`, `ff00::/8`).
+     */
+    fun isAlwaysBlockedMetadataOrInvalidAddress(addr: InetAddress): Boolean {
+        if (addr.isLinkLocalAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) return true
+        if (addr is Inet4Address) {
+            val b = addr.address
+            val o0 = b[0].toInt() and 0xFF
+            val o1 = b[1].toInt() and 0xFF
+            return o0 == 0 || (o0 == 169 && o1 == 254) || o0 >= 224
+        }
+        if (addr is Inet6Address) {
+            val b = addr.address
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10 link-local
+            if (b0 == 0xFF) return true // ff00::/8 multicast
+            if (b.size == 16 &&
+                (0 until 10).all { b[it] == 0.toByte() } &&
+                b[10] == 0xFF.toByte() &&
+                b[11] == 0xFF.toByte()
+            ) {
+                val o0 = b[12].toInt() and 0xFF
+                val o1 = b[13].toInt() and 0xFF
+                return o0 == 0 || (o0 == 169 && o1 == 254) || o0 >= 224
+            }
+        }
+        return false
+    }
+
+    /**
+     * Synchronous pre-DNS check for literal link-local/cloud-metadata/unspecified/multicast IPs,
+     * obfuscated octal/hex/decimal numeric IP literals, and well-known cloud metadata hostnames.
+     */
+    fun isAlwaysBlockedMetadataOrInvalidHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.ROOT).trimEnd('.').removeSurrounding("[", "]")
+        if (h.isEmpty()) return true
+        if (
+            h == "metadata.google.internal" ||
+            h == "metadata.goog" ||
+            h.endsWith(".metadata.google.internal") ||
+            h == "0.0.0.0" ||
+            h == "::" ||
+            h.startsWith("169.254.") ||
+            h.startsWith("0.") ||
+            h.startsWith("fe80:")
+        ) {
+            return true
+        }
+        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
+        val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
+        if (isLiteralIpv4 || isLiteralIpv6) {
+            val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return true
+            return isAlwaysBlockedMetadataOrInvalidAddress(addr)
+        }
+        val parts = h.split('.')
+        val isAllNumericLabels = parts.isNotEmpty() && parts.all { lbl ->
+            lbl.isNotEmpty() && (
+                lbl.all { it in '0'..'9' } ||
+                    (lbl.startsWith("0x") && lbl.length > 2 && lbl.substring(2).all { it in '0'..'9' || it in 'a'..'f' })
+                )
+        }
+        if (isAllNumericLabels) {
+            if (parts.size != 4) return true
+            if (parts.any { it.startsWith("0x") || (it.length > 1 && it.startsWith("0")) }) return true
+            val octets = parts.map { it.toIntOrNull() ?: return true }
+            if (octets.any { it !in 0..255 }) return true
+            val a = octets[0]
+            val b = octets[1]
+            if (a == 0 || (a == 169 && b == 254) || a >= 224) return true
+        }
+        return false
+    }
 
     fun isLoopbackAddress(addr: InetAddress): Boolean = addr.isLoopbackAddress
 
@@ -325,11 +403,16 @@ object McpNetworkSecurityGuard {
      * Infers the required [McpNetworkTier] from an MCP server URL so public internet servers
      * are strictly isolated in [McpNetworkTier.PUBLIC_HTTPS] and can never pivot into loopback
      * or private LAN targets via OAuth metadata or redirects.
+     * Cloud-metadata / link-local / unspecified / multicast hosts are NEVER promoted into
+     * [McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE].
      */
     fun inferNetworkTierForEndpoint(rawUrl: String): McpNetworkTier {
         val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return McpNetworkTier.PUBLIC_HTTPS
         val host = parsed.host
-        return if (isPrivateOrTailscaleHostname(host) || isLiteralNonPublicIp(host)) {
+        if (isAlwaysBlockedMetadataOrInvalidHost(host)) {
+            return McpNetworkTier.PUBLIC_HTTPS
+        }
+        return if (isPrivateOrTailscaleHostname(host)) {
             McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE
         } else {
             McpNetworkTier.PUBLIC_HTTPS
@@ -338,8 +421,9 @@ object McpNetworkSecurityGuard {
 
     /**
      * Synchronous pre-flight URL validator enforcing [tier] isolation before any HTTP request
-     * is issued (rejects userinfo, cleartext HTTP on `PUBLIC_HTTPS`, and loopback/private/LAN/
-     * link-local/`.local`/`.ts.net` targets when operating in [McpNetworkTier.PUBLIC_HTTPS]).
+     * is issued (unconditionally rejects link-local/cloud-metadata/unspecified/multicast across
+     * ALL tiers & schemes, userinfo, cleartext HTTP on `PUBLIC_HTTPS`, and loopback/private/LAN/
+     * `.local`/`.ts.net` targets when operating in [McpNetworkTier.PUBLIC_HTTPS]).
      */
     fun validateUrlForNetworkTier(rawUrl: String, tier: McpNetworkTier) {
         val parsed = rawUrl.trim().toHttpUrlOrNull()
@@ -349,6 +433,9 @@ object McpNetworkSecurityGuard {
         }
         val scheme = parsed.scheme.lowercase(Locale.ROOT)
         val host = parsed.host
+        if (isAlwaysBlockedMetadataOrInvalidHost(host)) {
+            throw IOException("Blocked cloud metadata, link-local, unspecified, or multicast host '$host'")
+        }
         when (tier) {
             McpNetworkTier.PUBLIC_HTTPS -> {
                 if (scheme != "https") {
@@ -359,7 +446,7 @@ object McpNetworkSecurityGuard {
                 }
             }
             McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE -> {
-                if (scheme == "http" && !isPrivateOrTailscaleHostname(host) && !isLiteralNonPublicIp(host)) {
+                if (scheme == "http" && !isPrivateOrTailscaleHostname(host)) {
                     throw IOException("Cleartext HTTP blocked to public host '$host'; use HTTPS for remote endpoints.")
                 }
             }
@@ -379,6 +466,13 @@ object McpNetworkSecurityGuard {
     ) {
         if (addresses.isEmpty()) {
             throw IOException("DNS returned no addresses for '$hostname'")
+        }
+        for (a in addresses) {
+            if (isAlwaysBlockedMetadataOrInvalidAddress(a)) {
+                throw IOException(
+                    "Blocked resolution of '$hostname' to cloud-metadata/link-local/unspecified/multicast IP ${a.hostAddress}",
+                )
+            }
         }
         val isCleartext = scheme.equals("http", ignoreCase = true)
         when (tier) {
@@ -418,6 +512,7 @@ object McpNetworkSecurityGuard {
         connectTimeoutSec: Long = 8L,
         readTimeoutSec: Long = 45L,
         writeTimeoutSec: Long = 15L,
+        callTimeoutSec: Long = 60L,
         delegateDns: Dns = Dns.SYSTEM,
     ): OkHttpClient {
         val tieredDns = McpTieredDns(tier = tier, delegate = delegateDns)
@@ -425,6 +520,7 @@ object McpNetworkSecurityGuard {
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(writeTimeoutSec, TimeUnit.SECONDS)
+            .callTimeout(callTimeoutSec.coerceAtLeast(0L), TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(tieredDns)
@@ -466,6 +562,11 @@ class McpTieredDns(
             if (pinned.isNotEmpty()) return pinned
         }
         val addrs = delegate.lookup(hostname)
+        for (a in addrs) {
+            if (McpNetworkSecurityGuard.isAlwaysBlockedMetadataOrInvalidAddress(a)) {
+                throw IOException("Blocked cloud-metadata/link-local/unspecified/multicast IP ${a.hostAddress} for '$hostname'")
+            }
+        }
         when (tier) {
             McpNetworkTier.PUBLIC_HTTPS -> {
                 for (a in addrs) {
@@ -505,6 +606,9 @@ class McpTransportSecurityInterceptor(
         if (scheme != "http" && scheme != "https") {
             throw IOException("Unsupported MCP URI scheme '$scheme'")
         }
+        if (McpNetworkSecurityGuard.isAlwaysBlockedMetadataOrInvalidHost(host)) {
+            throw IOException("Blocked cloud metadata, link-local, unspecified, or multicast host '$host'")
+        }
         if (tier == McpNetworkTier.PUBLIC_HTTPS && scheme == "http") {
             throw IOException("Cleartext HTTP blocked in PUBLIC_HTTPS tier for '$host'")
         }
@@ -543,6 +647,7 @@ class McpOAuthPkceClient(
             connectTimeoutSec = 8L,
             readTimeoutSec = 20L,
             writeTimeoutSec = 15L,
+            callTimeoutSec = 25L,
         )
     }
 
@@ -567,10 +672,22 @@ class McpOAuthPkceClient(
                 connectTimeoutSec = 8L,
                 readTimeoutSec = 20L,
                 writeTimeoutSec = 15L,
+                callTimeoutSec = 25L,
             )
         } else {
             baseHttpClient
         }
+    }
+
+    private fun findTofuMismatchThrowable(t: Throwable?): McpTofuTlsMismatchException? {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 10) {
+            if (cur is McpTofuTlsMismatchException) return cur
+            cur = cur.cause
+            depth++
+        }
+        return null
     }
 
     private fun formatOrigin(parsed: okhttp3.HttpUrl): String {
@@ -614,6 +731,7 @@ class McpOAuthPkceClient(
 
         val activeClient = clientFor(mcpEndpointUrl, networkTier)
         var lastError = "Protected resource metadata not found"
+        var lastThrowable: Throwable? = null
         for (url in candidates) {
             McpNetworkSecurityGuard.validateUrlForNetworkTier(url, networkTier)
             val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
@@ -625,6 +743,8 @@ class McpOAuthPkceClient(
                     }
                 }
             }.getOrElse {
+                findTofuMismatchThrowable(it)?.let { tofuErr -> throw tofuErr }
+                lastThrowable = it
                 lastError = it.message ?: it.javaClass.simpleName
                 null
             }
@@ -656,7 +776,7 @@ class McpOAuthPkceClient(
                 )
             }
         }
-        throw IOException("OAuth protected-resource discovery failed: $lastError")
+        throw IOException("OAuth protected-resource discovery failed: $lastError", lastThrowable)
     }
 
     suspend fun discoverAuthorizationServer(
@@ -678,6 +798,7 @@ class McpOAuthPkceClient(
 
         val activeClient = clientFor(authServerBaseUrl, networkTier)
         var lastError = "Authorization server metadata not found"
+        var lastThrowable: Throwable? = null
         for (url in candidates) {
             McpNetworkSecurityGuard.validateUrlForNetworkTier(url, networkTier)
             val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
@@ -689,6 +810,8 @@ class McpOAuthPkceClient(
                     }
                 }
             }.getOrElse {
+                findTofuMismatchThrowable(it)?.let { tofuErr -> throw tofuErr }
+                lastThrowable = it
                 lastError = it.message ?: it.javaClass.simpleName
                 null
             }
@@ -728,7 +851,7 @@ class McpOAuthPkceClient(
                 )
             }
         }
-        throw IOException("OAuth authorization-server discovery failed: $lastError")
+        throw IOException("OAuth authorization-server discovery failed: $lastError", lastThrowable)
     }
 
     suspend fun registerDynamicClient(
@@ -782,7 +905,7 @@ class McpOAuthPkceClient(
         deviceId: String = "",
         networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(mcpEndpointUrl),
     ): McpOAuthTokenBundle = withContext(Dispatchers.IO) {
-        val cleanPin = pairingPin.trim()
+        val cleanPin = normalizePairingPin(pairingPin)
         require(isValidPairingPin(cleanPin)) { "Pairing PIN must be exactly 6 digits." }
 
         val prm = discoverProtectedResource(mcpEndpointUrl, networkTier = networkTier)
@@ -1049,7 +1172,10 @@ class McpOAuthPkceClient(
         private const val MAX_OAUTH_RESPONSE_BYTES = 1_048_576 // 1 MiB cap
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        fun isValidPairingPin(pin: String): Boolean = Regex("^\\d{6}$").matches(pin.trim())
+        fun normalizePairingPin(pin: String): String =
+            pin.trim().replace("-", "").replace(" ", "")
+
+        fun isValidPairingPin(pin: String): Boolean = Regex("^\\d{6}$").matches(normalizePairingPin(pin))
 
         fun generatePkcePair(random: SecureRandom = SecureRandom()): McpPkcePair {
             val verifier = generateUrlSafeRandom(32, random) // 43 Base64URL chars (>= 43 RFC 7636)
@@ -1343,12 +1469,14 @@ class McpTofuTlsPinStore(
         connectTimeoutSec: Long = 8L,
         readTimeoutSec: Long = 45L,
         writeTimeoutSec: Long = 15L,
+        callTimeoutSec: Long = 60L,
     ): OkHttpClient {
         val base = McpNetworkSecurityGuard.buildSecureOkHttpClient(
             tier = tier,
             connectTimeoutSec = connectTimeoutSec,
             readTimeoutSec = readTimeoutSec,
             writeTimeoutSec = writeTimeoutSec,
+            callTimeoutSec = callTimeoutSec,
         )
         val parsed = endpointUrl.trim()
             .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
@@ -1492,9 +1620,10 @@ data class McpSanitizationReport(
     val strippedFormatCount: Int,
     val strippedControlCount: Int,
     val strippedCodePoints: List<Int> = emptyList(),
+    val strippedPromptInjectionCount: Int = 0,
 ) {
     val totalStripped: Int
-        get() = strippedFormatCount + strippedControlCount
+        get() = strippedFormatCount + strippedControlCount + strippedPromptInjectionCount
 
     val hadSuspiciousChars: Boolean
         get() = totalStripped > 0
@@ -1502,10 +1631,13 @@ data class McpSanitizationReport(
 
 /**
  * Tool-poisoning & invisible prompt-injection sanitizer for MCP tool descriptions, schemas, and
- * tool outputs. Strips & flags invisible Unicode `Cf` (`Character.FORMAT` — e.g. U+200B..U+200F,
- * U+202A..U+202E bidi overrides, U+2060..U+206F, U+FEFF, U+E0000..U+E007F Unicode tags) and
- * non-whitespace `Cc` (`Character.CONTROL` excluding `\n`, `\r`, `\t`) while keeping standard
- * Arabic, English, emoji, formatting whitespace, and Quranic End-of-Ayah `۝` (`U+06DD`) 100% intact.
+ * tool outputs. Strips & flags invisible Unicode `Cf` (`Character.FORMAT` — e.g. U+200B, U+200E,
+ * U+200F, U+202A..U+202E bidi overrides, U+2060..U+2069, U+FEFF, U+E0000..U+E007F Unicode tags,
+ * U+E0100..U+E01EF variation selector supplement), ANSI CSI escape sequences, and non-whitespace
+ * `Cc` (`Character.CONTROL` excluding `\n`, `\r`, `\t`) while preserving standard Arabic, English,
+ * Quranic End-of-Ayah `۝` (`U+06DD`), and isolated single ZWNJ (`U+200C`) / ZWJ (`U+200D`) joiners
+ * for Persian/Urdu/Indic morphology and compound ZWJ emoji (matching `harmony_mcp/internal/sanitize/sanitize.go`).
+ * Consecutive joiner runs (`>= 2`) are collapsed and flagged as suspicious.
  */
 object McpContentSanitizer {
 
@@ -1515,14 +1647,56 @@ object McpContentSanitizer {
      * Whitelisting it prevents prompt-injection `Cf` stripping from deleting Quranic ayah markers.
      */
     const val QURAN_END_OF_AYAH_CODE_POINT: Int = 0x06DD
+    const val ZWNJ_CODE_POINT: Int = 0x200C
+    const val ZWJ_CODE_POINT: Int = 0x200D
+    const val MAX_TOOL_SCHEMA_CHARS: Int = 2_048
+    const val MAX_TOOL_SCHEMA_PROPERTIES: Int = 32
+    private const val MAX_TOOL_SCHEMA_DEPTH: Int = 4
+    private const val MAX_SCHEMA_PROP_DESC_CHARS: Int = 240
+    private const val MAX_SCHEMA_ENUM_ITEMS: Int = 16
+    private const val MAX_SCHEMA_ENUM_STR_CHARS: Int = 64
+
+    val VALID_TOOL_NAME_RE = Regex("^[A-Za-z0-9_.-]{1,64}$")
+
+    private val DESCRIPTOR_PROMPT_BREAKOUT_RE = Regex(
+        "</?(?:tools|untrusted_mcp_output|tool_response|tool_call|invoke|function_results|function_calls|function|system|assistant|user)[^>]*>",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DESCRIPTOR_CHATML_TOKEN_RE = Regex(
+        "<\\|(?:im_start|im_end|endoftext|tool_call|tool_response|object_ref_start|object_ref_end|vision_start|vision_end)\\|>",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isValidToolName(rawName: String): Boolean = VALID_TOOL_NAME_RE.matches(rawName.trim())
+
+    fun isJoinerCodePoint(codePoint: Int): Boolean =
+        codePoint == ZWNJ_CODE_POINT || codePoint == ZWJ_CODE_POINT
 
     fun isDisallowedCodePoint(codePoint: Int): Boolean {
         if (codePoint == '\n'.code || codePoint == '\r'.code || codePoint == '\t'.code) return false
         if (codePoint == QURAN_END_OF_AYAH_CODE_POINT) return false
+        // Preserve isolated single ZWNJ (U+200C) and ZWJ (U+200D) (consecutive runs collapsed in sanitize())
+        if (isJoinerCodePoint(codePoint)) return false
+        // Explicit supplementary Unicode Tags (U+E0000..U+E007F) & Variation Selector Supplement (U+E0100..U+E01EF)
+        if (codePoint in 0xE0000..0xE007F || codePoint in 0xE0100..0xE01EF) return true
+        // Explicit bidi overrides/isolates & zero-width spoofing formatters (matching harmony_mcp/internal/sanitize/sanitize.go)
+        if (
+            codePoint in 0x202A..0x202E ||
+            codePoint in 0x2066..0x2069 ||
+            codePoint == 0x200B ||
+            codePoint == 0x200E ||
+            codePoint == 0x200F ||
+            codePoint in 0x2060..0x2064 ||
+            codePoint == 0x034F ||
+            codePoint == 0x061C ||
+            codePoint == 0x180E ||
+            codePoint == 0xFEFF ||
+            codePoint == 0x00AD
+        ) {
+            return true
+        }
         val type = Character.getType(codePoint).toByte()
         if (type == Character.FORMAT || type == Character.CONTROL) return true
-        // Explicit supplementary Unicode Tags block (U+E0000..U+E007F) defense in depth
-        if (codePoint in 0xE0000..0xE007F) return true
         return false
     }
 
@@ -1534,15 +1708,50 @@ object McpContentSanitizer {
         var cfCount = 0
         var ccCount = 0
         val stripped = mutableListOf<Int>()
+        var prevJoiner = false
         var idx = 0
         while (idx < raw.length) {
             val cp = raw.codePointAt(idx)
             val charCount = Character.charCount(cp)
+            // Strip full ANSI CSI escape sequences (\u001B\[[0-9;?]*[@-~]) cleanly so no "[31m" remnant survives
+            if (cp == 0x1B && idx + 1 < raw.length && raw[idx + 1] == '[') {
+                var end = idx + 2
+                val maxEnd = minOf(raw.length, idx + 34)
+                while (end < maxEnd) {
+                    val ch = raw[end]
+                    if (ch in '@'..'~') {
+                        end++
+                        break
+                    }
+                    if (ch !in '0'..'?' && ch !in ' '..'/') {
+                        end = idx + 1
+                        break
+                    }
+                    end++
+                }
+                ccCount++
+                if (stripped.size < 64) stripped += cp
+                idx = if (end > idx + 1 && raw[end - 1] in '@'..'~') end else idx + charCount
+                prevJoiner = false
+                continue
+            }
+            if (isJoinerCodePoint(cp)) {
+                if (prevJoiner) {
+                    cfCount++
+                    if (stripped.size < 64) stripped += cp
+                } else {
+                    prevJoiner = true
+                    sb.appendCodePoint(cp)
+                }
+                idx += charCount
+                continue
+            }
             if (isDisallowedCodePoint(cp)) {
                 val type = Character.getType(cp).toByte()
                 if (type == Character.CONTROL) ccCount++ else cfCount++
                 if (stripped.size < 64) stripped += cp
             } else {
+                prevJoiner = false
                 sb.appendCodePoint(cp)
             }
             idx += charCount
@@ -1555,30 +1764,53 @@ object McpContentSanitizer {
         )
     }
 
-    fun sanitizeJsonObject(src: JSONObject): Pair<JSONObject, McpSanitizationReport> {
+    internal fun defusePromptBreakoutTags(raw: String): Pair<String, Int> {
+        if (raw.isEmpty()) return raw to 0
+        var hits = 0
+        val step1 = DESCRIPTOR_PROMPT_BREAKOUT_RE.replace(raw) {
+            hits++
+            "[filtered_tag]"
+        }
+        val step2 = DESCRIPTOR_CHATML_TOKEN_RE.replace(step1) {
+            hits++
+            "[filtered_token]"
+        }
+        return step2 to hits
+    }
+
+    fun sanitizeJsonObject(
+        src: JSONObject,
+        defusePromptTags: Boolean = false,
+    ): Pair<JSONObject, McpSanitizationReport> {
         var cf = 0
         var cc = 0
+        var promptHits = 0
         val cps = mutableListOf<Int>()
+
+        fun cleanString(s: String): String {
+            val rep = sanitize(s)
+            cf += rep.strippedFormatCount
+            cc += rep.strippedControlCount
+            if (cps.size < 64) cps += rep.strippedCodePoints.take(64 - cps.size)
+            return if (defusePromptTags) {
+                val (safe, pHits) = defusePromptBreakoutTags(rep.sanitizedText)
+                promptHits += pHits
+                safe
+            } else {
+                rep.sanitizedText
+            }
+        }
 
         fun cleanAny(value: Any?): Any? = when (value) {
             null, JSONObject.NULL -> JSONObject.NULL
-            is String -> {
-                val rep = sanitize(value)
-                cf += rep.strippedFormatCount
-                cc += rep.strippedControlCount
-                if (cps.size < 64) cps += rep.strippedCodePoints.take(64 - cps.size)
-                rep.sanitizedText
-            }
+            is String -> cleanString(value)
             is JSONObject -> {
                 val out = JSONObject()
                 val it = value.keys()
                 while (it.hasNext()) {
                     val rawK = it.next()
-                    val repK = sanitize(rawK)
-                    cf += repK.strippedFormatCount
-                    cc += repK.strippedControlCount
-                    if (cps.size < 64) cps += repK.strippedCodePoints.take(64 - cps.size)
-                    out.put(repK.sanitizedText, cleanAny(value.opt(rawK)))
+                    val cleanK = cleanString(rawK)
+                    out.put(cleanK, cleanAny(value.opt(rawK)))
                 }
                 out
             }
@@ -1596,28 +1828,183 @@ object McpContentSanitizer {
             strippedFormatCount = cf,
             strippedControlCount = cc,
             strippedCodePoints = cps,
+            strippedPromptInjectionCount = promptHits,
         )
+    }
+
+    /**
+     * Normalizes & bounds an MCP tool `inputSchema` JSON object:
+     * - Forces `"type": "object"`, ensures `"properties"` is a `JSONObject`, ensures `"required"`
+     *   is a `JSONArray` of valid property-name strings.
+     * - Caps property count (`<= maxProperties`), enum count, description length, nesting depth,
+     *   and final serialized schema length (`<= maxSchemaChars`) so a single oversized or malformed
+     *   schema can never blow the prompt context window or break OpenAI `tools` serialization.
+     */
+    fun normalizeAndBoundInputSchema(
+        rawSchema: JSONObject,
+        maxProperties: Int = MAX_TOOL_SCHEMA_PROPERTIES,
+        maxSchemaChars: Int = MAX_TOOL_SCHEMA_CHARS,
+    ): JSONObject {
+        fun cleanNestedSchema(node: JSONObject, depth: Int): JSONObject {
+            val out = JSONObject()
+            val rawType = node.optString("type", "").trim().lowercase(Locale.ROOT)
+            val validType = when (rawType) {
+                "string", "number", "integer", "boolean", "array", "object", "null" -> rawType
+                else -> if (node.optJSONObject("properties") != null) "object" else "string"
+            }
+            out.put("type", validType)
+            val desc = node.optString("description", "").trim()
+            if (desc.isNotEmpty()) {
+                out.put("description", if (desc.length <= MAX_SCHEMA_PROP_DESC_CHARS) desc else desc.take(MAX_SCHEMA_PROP_DESC_CHARS - 1) + "…")
+            }
+            val enumArr = node.optJSONArray("enum")
+            if (enumArr != null && enumArr.length() > 0) {
+                val cleanEnum = JSONArray()
+                val lim = minOf(enumArr.length(), MAX_SCHEMA_ENUM_ITEMS)
+                for (i in 0 until lim) {
+                    val v = enumArr.opt(i)
+                    when (v) {
+                        is String -> cleanEnum.put(v.take(MAX_SCHEMA_ENUM_STR_CHARS))
+                        is Number, is Boolean -> cleanEnum.put(v)
+                    }
+                }
+                if (cleanEnum.length() > 0) out.put("enum", cleanEnum)
+            }
+            if (depth < MAX_TOOL_SCHEMA_DEPTH) {
+                if (validType == "array") {
+                    val itemsObj = node.optJSONObject("items")
+                    if (itemsObj != null) {
+                        out.put("items", cleanNestedSchema(itemsObj, depth + 1))
+                    }
+                } else if (validType == "object") {
+                    val subProps = node.optJSONObject("properties")
+                    if (subProps != null) {
+                        val cleanedSub = JSONObject()
+                        val keys = subProps.keys().asSequence().sorted().take(16).toList()
+                        for (k in keys) {
+                            val subNode = subProps.optJSONObject(k)
+                            cleanedSub.put(k.take(64), if (subNode != null) cleanNestedSchema(subNode, depth + 1) else JSONObject().put("type", "string"))
+                        }
+                        out.put("properties", cleanedSub)
+                    }
+                }
+            }
+            return out
+        }
+
+        val rawProps = rawSchema.optJSONObject("properties")
+        val keptProps = LinkedHashMap<String, JSONObject>()
+        if (rawProps != null) {
+            val sortedKeys = rawProps.keys().asSequence()
+                .filter { it.isNotBlank() }
+                .sorted()
+                .take(maxProperties.coerceAtLeast(1))
+                .toList()
+            for (k in sortedKeys) {
+                val safeKey = k.trim().take(64)
+                if (safeKey.isEmpty()) continue
+                val propNode = rawProps.optJSONObject(k)
+                keptProps[safeKey] = if (propNode != null) {
+                    cleanNestedSchema(propNode, depth = 1)
+                } else {
+                    JSONObject().put("type", "string")
+                }
+            }
+        }
+
+        val keptRequired = LinkedHashSet<String>()
+        val rawReq = rawSchema.optJSONArray("required")
+        if (rawReq != null) {
+            for (i in 0 until rawReq.length()) {
+                val reqName = rawReq.optString(i, "").trim()
+                if (reqName.isNotEmpty() && reqName in keptProps) {
+                    keptRequired += reqName
+                }
+            }
+        }
+
+        val additionalProps: Boolean? = if (rawSchema.has("additionalProperties") && rawSchema.opt("additionalProperties") is Boolean) {
+            rawSchema.optBoolean("additionalProperties")
+        } else {
+            null
+        }
+
+        fun assemble(stripDescriptions: Boolean, propLimit: Int): JSONObject {
+            val propsObj = JSONObject()
+            val includedKeys = LinkedHashSet<String>()
+            for ((k, v) in keptProps.entries.take(propLimit)) {
+                val copy = JSONObject(v.toString())
+                if (stripDescriptions) copy.remove("description")
+                propsObj.put(k, copy)
+                includedKeys += k
+            }
+            return JSONObject().apply {
+                put("type", "object")
+                put("properties", propsObj)
+                val reqArr = JSONArray()
+                for (r in keptRequired) {
+                    if (r in includedKeys) reqArr.put(r)
+                }
+                if (reqArr.length() > 0) put("required", reqArr)
+                if (additionalProps != null) put("additionalProperties", additionalProps)
+            }
+        }
+
+        var candidate = assemble(stripDescriptions = false, propLimit = keptProps.size)
+        if (candidate.toString().length <= maxSchemaChars) return candidate
+
+        candidate = assemble(stripDescriptions = true, propLimit = keptProps.size)
+        if (candidate.toString().length <= maxSchemaChars) return candidate
+
+        var lim = keptProps.size - 1
+        while (lim > 0) {
+            candidate = assemble(stripDescriptions = true, propLimit = lim)
+            if (candidate.toString().length <= maxSchemaChars) return candidate
+            lim--
+        }
+
+        // Even a single deeply nested property exceeded maxSchemaChars -> simplify property definitions
+        val minimalProps = JSONObject()
+        for (k in keptProps.keys.take(8)) {
+            minimalProps.put(k, JSONObject().put("type", "string"))
+        }
+        val minimal = JSONObject()
+            .put("type", "object")
+            .put("properties", minimalProps)
+        return if (minimal.toString().length <= maxSchemaChars) {
+            minimal
+        } else {
+            JSONObject().put("type", "object").put("properties", JSONObject())
+        }
     }
 
     fun sanitizeToolDescriptor(tool: McpToolDescriptor): Pair<McpToolDescriptor, McpSanitizationReport> {
         val nameRep = sanitize(tool.name)
         val descRep = sanitize(tool.description)
         val titleRep = sanitize(tool.annotations.title)
-        val (schemaObj, schemaRep) = sanitizeJsonObject(tool.inputSchemaObject())
+        val (safeDesc, descPromptHits) = defusePromptBreakoutTags(descRep.sanitizedText)
+        val (safeTitle, titlePromptHits) = defusePromptBreakoutTags(titleRep.sanitizedText)
+        val (sanitizedSchemaObj, schemaRep) = sanitizeJsonObject(tool.inputSchemaObject(), defusePromptTags = true)
+        val normalizedSchemaObj = normalizeAndBoundInputSchema(sanitizedSchemaObj)
+
+        val cleanedName = nameRep.sanitizedText.trim()
+        val invalidNameHit = if (cleanedName.isNotEmpty() && !isValidToolName(cleanedName)) 1 else 0
         val totalCf = nameRep.strippedFormatCount + descRep.strippedFormatCount + titleRep.strippedFormatCount + schemaRep.strippedFormatCount
         val totalCc = nameRep.strippedControlCount + descRep.strippedControlCount + titleRep.strippedControlCount + schemaRep.strippedControlCount
+        val totalPromptHits = descPromptHits + titlePromptHits + schemaRep.strippedPromptInjectionCount + invalidNameHit
         val combinedCps = (nameRep.strippedCodePoints + descRep.strippedCodePoints + titleRep.strippedCodePoints + schemaRep.strippedCodePoints).take(64)
         val cleanedTool = tool.copy(
-            name = nameRep.sanitizedText.trim(),
-            description = descRep.sanitizedText.trim(),
-            inputSchemaJson = schemaObj.toString(),
-            annotations = tool.annotations.copy(title = titleRep.sanitizedText.trim()),
+            name = cleanedName,
+            description = safeDesc.trim(),
+            inputSchemaJson = normalizedSchemaObj.toString(),
+            annotations = tool.annotations.copy(title = safeTitle.trim()),
         )
         return cleanedTool to McpSanitizationReport(
             sanitizedText = cleanedTool.description,
             strippedFormatCount = totalCf,
             strippedControlCount = totalCc,
             strippedCodePoints = combinedCps,
+            strippedPromptInjectionCount = totalPromptHits,
         )
     }
 }
@@ -1892,8 +2279,10 @@ object McpPolicyFirewall {
     }
 
     /**
-     * Validates an MCP endpoint URL for safe connection (HTTPS, loopback HTTP, or private LAN/Tailscale HTTP).
-     * Rejects cleartext public internet HTTP endpoints to protect credentials and tool arguments.
+     * Validates an MCP endpoint URL for safe connection (HTTPS/WSS, or loopback HTTP/WS).
+     * Unconditionally blocks cloud metadata, link-local, unspecified, multicast, and embedded
+     * userinfo credentials across ALL schemes, and rejects cleartext LAN/Tailscale HTTP/WS because
+     * Android's `network_security_config.xml` enforces `<base-config cleartextTrafficPermitted="false" />`.
      */
     fun validateEndpointUrl(rawUrl: String): String? {
         val u = rawUrl.trim()
@@ -1907,16 +2296,29 @@ object McpPolicyFirewall {
             else -> u
         }
         val parsed = httpEquivalent.toHttpUrlOrNull() ?: return "Invalid URL format."
-        if (isWss || (!isWs && parsed.scheme == "https")) return null
-        if (!isWs && parsed.scheme != "http") {
-            return "Only http:// / ws:// (loopback/LAN) and https:// / wss:// MCP endpoints are supported."
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            return "Rejected MCP URL containing embedded credentials (userinfo)."
         }
         val host = parsed.host.lowercase(Locale.ROOT)
-        if (isLoopbackOrPrivateHost(host)) return null
+        if (McpNetworkSecurityGuard.isAlwaysBlockedMetadataOrInvalidHost(host)) {
+            return "Blocked cloud metadata, link-local, unspecified, or multicast host '$host'."
+        }
+        if (isWss || (!isWs && parsed.scheme == "https")) return null
+        if (!isWs && parsed.scheme != "http") {
+            return "Only http:// / ws:// (loopback) and https:// / wss:// MCP endpoints are supported."
+        }
+        if (McpNetworkSecurityGuard.isLoopbackHostname(host)) return null
+        if (isLoopbackOrPrivateHost(host)) {
+            return if (isWs) {
+                "Android blocks cleartext WebSocket on LAN — enable WSS (--tls) or Tailscale Serve."
+            } else {
+                "Android blocks cleartext HTTP on LAN — enable HTTPS (--tls) or Tailscale Serve."
+            }
+        }
         return if (isWs) {
-            "Remote MCP WebSocket endpoints must use WSS (cleartext ws:// is restricted to loopback / LAN / Tailscale hosts)."
+            "Remote MCP WebSocket endpoints must use WSS (cleartext ws:// is restricted to loopback hosts)."
         } else {
-            "Remote MCP endpoints must use HTTPS (cleartext HTTP is restricted to loopback / LAN / Tailscale hosts)."
+            "Remote MCP endpoints must use HTTPS (cleartext HTTP is restricted to loopback hosts)."
         }
     }
 

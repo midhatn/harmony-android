@@ -418,6 +418,7 @@ object SerialAgentRunner {
         tavilyApiKey: String = "",
         tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
         jsMarkdownReaderEnabled: Boolean = false,
+        isOffline: Boolean = false,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -428,6 +429,30 @@ object SerialAgentRunner {
             AgentStep("synth", "Writing cited answer", "", AgentStepStatus.PENDING),
         )
         onStepsUpdate(steps.toList(), emptyList())
+
+        if (isOffline) {
+            val offlineMsg = "Offline — no internet connection"
+            steps[0] = steps[0].copy(title = offlineMsg, detail = "Answering locally on-device", status = AgentStepStatus.FAILED)
+            steps[1] = steps[1].copy(title = "Skipped page fetch (offline)", detail = "", status = AgentStepStatus.FAILED)
+            steps[2] = steps[2].copy(status = AgentStepStatus.RUNNING)
+            onStepsUpdate(steps.toList(), emptyList())
+            val wire = buildGroundedResearchMessages(
+                userPrompt = userPrompt,
+                sources = emptyList(),
+                dateIso = dateIso,
+                baseDirective = baseDirective,
+                isDeepResearch = false,
+                providerError = offlineMsg,
+            )
+            return PreparedAgentTurn(
+                wireMessages = wire,
+                sources = emptyList(),
+                finalSteps = steps.map { if (it.id == "synth") it.copy(status = AgentStepStatus.DONE) else it },
+                summaryLabel = offlineMsg,
+                activeProvider = WebResearchEngine.PROVIDER_DUCKDUCKGO,
+                providerNotice = offlineMsg,
+            )
+        }
 
         val query = userPrompt.replace(Regex("\\s+"), " ").trim().take(160)
         val outcome = WebResearchEngine.searchHybrid(
@@ -515,6 +540,7 @@ object SerialAgentRunner {
         tavilyApiKey: String = "",
         tavilySearchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
         jsMarkdownReaderEnabled: Boolean = false,
+        isOffline: Boolean = false,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -526,6 +552,31 @@ object SerialAgentRunner {
             AgentStep("synth", "Synthesizing executive brief", "", AgentStepStatus.PENDING),
         )
         onStepsUpdate(steps.toList(), emptyList())
+
+        if (isOffline) {
+            val offlineMsg = "Offline — no internet connection"
+            steps[0] = steps[0].copy(title = offlineMsg, detail = "Answering locally on-device", status = AgentStepStatus.FAILED)
+            steps[1] = steps[1].copy(title = "Skipped web search (offline)", status = AgentStepStatus.FAILED)
+            steps[2] = steps[2].copy(title = "Skipped page fetch (offline)", status = AgentStepStatus.FAILED)
+            steps[3] = steps[3].copy(status = AgentStepStatus.RUNNING)
+            onStepsUpdate(steps.toList(), emptyList())
+            val wire = buildGroundedResearchMessages(
+                userPrompt = userPrompt,
+                sources = emptyList(),
+                dateIso = dateIso,
+                baseDirective = baseDirective,
+                isDeepResearch = true,
+                providerError = offlineMsg,
+            )
+            return PreparedAgentTurn(
+                wireMessages = wire,
+                sources = emptyList(),
+                finalSteps = steps.map { if (it.id == "synth") it.copy(status = AgentStepStatus.DONE) else it },
+                summaryLabel = offlineMsg,
+                activeProvider = WebResearchEngine.PROVIDER_DUCKDUCKGO,
+                providerNotice = offlineMsg,
+            )
+        }
 
         // Step 1: Isolated Planner sub-step (1 active NPU worker)
         // Explicitly tell the model Harmony executes the queries externally so it never outputs a web-access refusal (#50).
@@ -839,6 +890,7 @@ object SerialAgentRunner {
         searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
         tavilyApiKey: String = "",
         jsMarkdownReaderEnabled: Boolean = false,
+        isOffline: Boolean = false,
         onStepsUpdate: (List<AgentStep>, List<WebSource>) -> Unit,
     ): PreparedAgentTurn {
         val startedMs = System.currentTimeMillis()
@@ -848,6 +900,29 @@ object SerialAgentRunner {
             AgentStep("synth", "Answering from link", "", AgentStepStatus.PENDING),
         )
         onStepsUpdate(steps.toList(), emptyList())
+
+        if (isOffline) {
+            val offlineMsg = "Offline — no internet connection"
+            steps[0] = steps[0].copy(title = offlineMsg, detail = "Cannot fetch $domain while offline", status = AgentStepStatus.FAILED)
+            steps[1] = steps[1].copy(status = AgentStepStatus.RUNNING)
+            onStepsUpdate(steps.toList(), emptyList())
+            val wire = buildGroundedResearchMessages(
+                userPrompt = userPrompt,
+                sources = emptyList(),
+                dateIso = formatDateIso(startedMs),
+                baseDirective = baseDirective,
+                isDeepResearch = false,
+                providerError = offlineMsg,
+            )
+            return PreparedAgentTurn(
+                wireMessages = wire,
+                sources = emptyList(),
+                finalSteps = steps.map { if (it.id == "synth") it.copy(status = AgentStepStatus.DONE) else it },
+                summaryLabel = offlineMsg,
+                activeProvider = "",
+                providerNotice = offlineMsg,
+            )
+        }
 
         val allowExtract = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank()
         val source = WebResearchEngine.fetchSingleUrlSource(

@@ -248,13 +248,24 @@ fun McpServersSettingsSection(
                         )
                         Button(
                             onClick = {
-                                val added = vm.addMcpDevicePreset(
+                                val candidate = McpServerStore.createDevicePreset(
                                     kind = selectedPresetKind,
                                     host = pcHostInput,
                                     port = selectedPresetKind.defaultPort,
                                     useHttps = pcUseHttps,
                                 )
-                                onToast("${isolateLtr(added.handle)} (${added.name}) -> ${added.endpointUrl}")
+                                val urlErr = McpPolicyFirewall.validateEndpointUrl(candidate.endpointUrl)
+                                if (urlErr != null) {
+                                    onToast(urlErr)
+                                } else {
+                                    val added = vm.addMcpDevicePreset(
+                                        kind = selectedPresetKind,
+                                        host = pcHostInput,
+                                        port = selectedPresetKind.defaultPort,
+                                        useHttps = pcUseHttps,
+                                    )
+                                    onToast("${isolateLtr(added.handle)} (${added.name}) -> ${added.endpointUrl}")
+                                }
                             },
                             shape = RoundedCornerShape(14.dp),
                         ) {
