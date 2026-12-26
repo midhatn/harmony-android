@@ -460,15 +460,16 @@ object ResumableHttpDownloader {
         val chunks = computeChunkRanges(totalBytes, chunkSizeBytes)
 
         // Load or initialize persistent 32 MiB chunk completion bitmap
-        val existingMeta = ChunkMeta.load(metaFile)
+        val existingMeta = ChunkMeta.load(metaFile)?.takeIf {
+            it.totalBytes == totalBytes &&
+                it.chunkSize == chunkSizeBytes &&
+                partFile.isFile &&
+                partFile.length() == totalBytes
+        }
         val completedSet = mutableSetOf<Int>()
-        val resumingExisting = existingMeta != null &&
-            existingMeta.totalBytes == totalBytes &&
-            existingMeta.chunkSize == chunkSizeBytes &&
-            partFile.isFile &&
-            partFile.length() == totalBytes
-        if (resumingExisting) {
-            completedSet.addAll(existingMeta!!.completedChunks.filter { it in chunks.indices })
+        val resumingExisting = existingMeta != null
+        if (existingMeta != null) {
+            completedSet.addAll(existingMeta.completedChunks.filter { it in chunks.indices })
         }
 
         // Sparse .part files created via RandomAccessFile.setLength() report logical length == totalBytes
@@ -734,6 +735,30 @@ object ResumableHttpDownloader {
         )
     }
 
+    private class LocalStorageWriteException(
+        val isPermissionError: Boolean,
+        cause: Throwable,
+    ) : java.io.IOException(cause.message ?: cause::class.java.simpleName, cause)
+
+    internal const val SINGLE_STREAM_MAX_ATTEMPTS = 4
+
+    internal fun singleStreamRetryBackoffMs(attempt: Int): Long =
+        (250L shl (attempt - 1).coerceIn(0, 3)).coerceAtMost(2_000L)
+
+    private fun isRetryableHttpCode(code: Int): Boolean =
+        code == 408 || code == 429 || code in 500..599
+
+    private fun sleepWithCancelCheck(totalMs: Long, isCancelled: () -> Boolean): Boolean {
+        var remaining = totalMs.coerceAtLeast(0L)
+        while (remaining > 0L) {
+            if (isCancelled()) return false
+            val slice = minOf(remaining, 50L)
+            runCatching { Thread.sleep(slice) }
+            remaining -= slice
+        }
+        return !isCancelled()
+    }
+
     private fun downloadSingleStream(
         sourceUrl: String,
         destFile: File,
@@ -755,7 +780,16 @@ object ResumableHttpDownloader {
         }
 
         var allow416Reset = true
+        var networkAttempts = 0
         while (true) {
+            if (isCancelled()) {
+                return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+            }
+            existingBytes = if (partFile.isFile) partFile.length() else 0L
+            if (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) {
+                runCatching { partFile.delete() }
+                existingBytes = 0L
+            }
             val reqBuilder = Request.Builder()
                 .url(sourceUrl)
                 .header("User-Agent", "HarmonyQwen4-Android/1.0")
@@ -764,6 +798,7 @@ object ResumableHttpDownloader {
             }
 
             var retryFromScratch = false
+            var transientRetryError: String? = null
             try {
                 parallelClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.code == 416 && existingBytes > 0L) {
@@ -788,7 +823,12 @@ object ResumableHttpDownloader {
                             }
                         }
                     } else if (!resp.isSuccessful) {
-                        return Result(false, destFile, error = "HTTP ${resp.code} while downloading ${destFile.name}")
+                        val httpErr = "HTTP ${resp.code} while downloading ${destFile.name}"
+                        if (isRetryableHttpCode(resp.code)) {
+                            transientRetryError = httpErr
+                        } else {
+                            return Result(false, destFile, error = httpErr, usedUrl = sourceUrl)
+                        }
                     } else {
                         val appendMode = resp.code == 206 && existingBytes > 0L
                         if (appendMode) {
@@ -803,10 +843,13 @@ object ResumableHttpDownloader {
                                 )
                             }
                         } else if (existingBytes > 0L) {
-                            partFile.delete()
+                            runCatching { partFile.delete() }
                             existingBytes = 0L
                         }
-                        val body = resp.body ?: return Result(false, destFile, error = "Empty response body")
+                        val body = resp.body ?: run {
+                            transientRetryError = "Empty response body for ${destFile.name}"
+                            return@use
+                        }
                         val contentLen = body.contentLength()
                         val crTotal = if (resp.code == 206) parseContentRangeTotal(resp.header("Content-Range")) else -1L
                         val totalBytes = when {
@@ -826,55 +869,104 @@ object ResumableHttpDownloader {
                         var lastEmitMs = System.currentTimeMillis()
                         var lastEmitBytes = written
 
-                        FileOutputStream(partFile, appendMode).use { fos ->
-                            body.byteStream().use { ins ->
-                                while (true) {
-                                    if (isCancelled()) {
-                                        fos.flush()
-                                        return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
-                                    }
-                                    val read = ins.read(buf)
-                                    if (read <= 0) break
-                                    fos.write(buf, 0, read)
-                                    written += read
-                                    bytesReadThisReq += read
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastEmitMs >= 350L) {
-                                        val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
-                                        val bps = ((written - lastEmitBytes) * 1000L) / dtMs
-                                        val eta = if (bps > 0L && totalBytes > written) (totalBytes - written) / bps else -1L
-                                        onProgress(Progress(written, totalBytes, bps, activeStreams = 1, maxStreams = 1, etaSeconds = eta))
-                                        lastEmitMs = now
-                                        lastEmitBytes = written
+                        val fos = try {
+                            FileOutputStream(partFile, appendMode)
+                        } catch (se: SecurityException) {
+                            throw LocalStorageWriteException(isPermissionError = true, cause = se)
+                        } catch (ioe: java.io.IOException) {
+                            val msg = ioe.message.orEmpty()
+                            val isPerm = msg.contains("EACCES", ignoreCase = true) ||
+                                msg.contains("Permission denied", ignoreCase = true) ||
+                                msg.contains("EROFS", ignoreCase = true)
+                            throw LocalStorageWriteException(isPermissionError = isPerm, cause = ioe)
+                        }
+
+                        fos.use { outStream ->
+                            try {
+                                body.byteStream().use { ins ->
+                                    while (true) {
+                                        if (isCancelled()) {
+                                            runCatching { outStream.flush() }
+                                            return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                                        }
+                                        val read = ins.read(buf)
+                                        if (read <= 0) break
+                                        try {
+                                            outStream.write(buf, 0, read)
+                                        } catch (writeErr: java.io.IOException) {
+                                            throw LocalStorageWriteException(isPermissionError = false, cause = writeErr)
+                                        }
+                                        written += read
+                                        bytesReadThisReq += read
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastEmitMs >= 350L) {
+                                            val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
+                                            val bps = ((written - lastEmitBytes) * 1000L) / dtMs
+                                            val eta = if (bps > 0L && totalBytes > written) (totalBytes - written) / bps else -1L
+                                            onProgress(Progress(written, totalBytes, bps, activeStreams = 1, maxStreams = 1, etaSeconds = eta))
+                                            lastEmitMs = now
+                                            lastEmitBytes = written
+                                        }
                                     }
                                 }
+                            } finally {
+                                // Flush partial bytes cleanly on mid-stream TCP RST so HTTP Range resumes from disk!
+                                runCatching { outStream.flush() }
                             }
-                            fos.flush()
-                            fos.fd.sync()
+                            try {
+                                outStream.fd.sync()
+                            } catch (syncErr: java.io.IOException) {
+                                throw LocalStorageWriteException(isPermissionError = false, cause = syncErr)
+                            }
                         }
                         if (contentLen > 0L && bytesReadThisReq < contentLen) {
-                            return Result(
-                                false,
-                                destFile,
-                                error = "Truncated download stream for ${destFile.name}: received $bytesReadThisReq/$contentLen bytes",
-                                usedUrl = sourceUrl,
-                            )
+                            transientRetryError = "Truncated download stream for ${destFile.name}: received $bytesReadThisReq/$contentLen bytes"
+                        } else if (totalBytes > 0L && written < totalBytes) {
+                            transientRetryError = "Incomplete download for ${destFile.name}: received $written/$totalBytes bytes"
+                        } else {
+                            onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                         }
-                        if (totalBytes > 0L && written < totalBytes) {
-                            return Result(
-                                false,
-                                destFile,
-                                error = "Incomplete download for ${destFile.name}: received $written/$totalBytes bytes",
-                                usedUrl = sourceUrl,
-                            )
-                        }
-                        onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                     }
                 }
+            } catch (storageErr: LocalStorageWriteException) {
+                val label = if (storageErr.isPermissionError) {
+                    "Storage permission error writing ${destFile.name}"
+                } else {
+                    "Storage I/O error writing ${destFile.name}"
+                }
+                return Result(
+                    false,
+                    destFile,
+                    error = "$label: ${storageErr.message ?: storageErr::class.java.simpleName}",
+                    usedUrl = sourceUrl,
+                )
+            } catch (se: SecurityException) {
+                return Result(
+                    false,
+                    destFile,
+                    error = "Storage permission error writing ${destFile.name}: ${se.message ?: "Permission denied"}",
+                    usedUrl = sourceUrl,
+                )
             } catch (t: Throwable) {
-                return Result(false, destFile, error = "Network error: ${t.message ?: t::class.java.simpleName}", usedUrl = sourceUrl)
+                if (isCancelled()) {
+                    return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                }
+                transientRetryError = "Network error: ${t.message ?: t::class.java.simpleName}"
             }
-            if (!retryFromScratch) break
+
+            if (retryFromScratch) continue
+            val retryErr = transientRetryError
+            if (retryErr != null) {
+                networkAttempts++
+                if (networkAttempts >= SINGLE_STREAM_MAX_ATTEMPTS || isCancelled()) {
+                    return Result(false, destFile, error = retryErr, usedUrl = sourceUrl)
+                }
+                if (!sleepWithCancelCheck(singleStreamRetryBackoffMs(networkAttempts), isCancelled)) {
+                    return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                }
+                continue
+            }
+            break
         }
 
         return finalizeAndVerify(

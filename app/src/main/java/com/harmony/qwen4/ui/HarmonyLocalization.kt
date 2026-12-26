@@ -1949,6 +1949,17 @@ val AppStrings.thoughtForPrefix: String get() = if (isArabic) "فكّر لمدة
 val AppStrings.thinkingElapsedPrefix: String get() = if (isArabic) "جارٍ التفكير…" else "Thinking…"
 val AppStrings.toolCallsTitle: String get() = if (isArabic) "استدعاءات الأدوات" else "Tool Calls"
 val AppStrings.gotItLabel: String get() = if (isArabic) "تم" else "Got it"
+val AppStrings.interruptedResponseLabel: String get() = if (isArabic) "انقطع الرد — تم حفظ النص الجزئي" else "Response interrupted — partial answer saved"
+val AppStrings.interruptedEmptyLabel: String get() = if (isArabic) "توقّف التوليد — اضغط لإعادة المحاولة" else "Generation interrupted — tap Retry"
+val AppStrings.continueActionLabel: String get() = if (isArabic) "متابعة" else "Continue"
+val AppStrings.engineReconnectingBanner: String get() = if (isArabic) "توقف المحرك بشكل غير متوقع — جارٍ إعادة الاتصال…" else "Engine stopped unexpectedly — reconnecting…"
+val AppStrings.engineDisconnectedRetryBanner: String get() = if (isArabic) "توقف المحرك بشكل غير متوقع — اضغط تشغيل المحرك لإعادة المحاولة." else "Engine stopped unexpectedly — tap Start Engine to retry."
+fun AppStrings.contextWindowTrimmedBanner(maxCtxLabel: String, droppedTurns: Int): String =
+    if (isArabic) {
+        "تم اقتطاع ${isolateLtr(droppedTurns.toString())} رسالة أقدم لتناسب نافذة ${isolateLtr(maxCtxLabel)} — يمكنك ضغط الذاكرة."
+    } else {
+        "Older turns ($droppedTurns) trimmed to fit $maxCtxLabel window — Compact Memory"
+    }
 val AppStrings.fullPhotoDesc: String get() = if (isArabic) "صورة كاملة" else "Full photo"
 val AppStrings.sharePhotoDesc: String get() = if (isArabic) "مشاركة الصورة" else "Share photo"
 val AppStrings.expandedStateDesc: String get() = if (isArabic) "مفتوح" else "Expanded"
