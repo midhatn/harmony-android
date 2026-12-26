@@ -9996,6 +9996,46 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     // ---- Bidirectional Streamable-HTTP MCP (Client + Local /mcp Server) ----
 
+    private val mcpEndpointRoamer: com.harmony.qwen4.mcp.McpEndpointRoamer by lazy {
+        com.harmony.qwen4.mcp.McpEndpointRoamer(
+            routeConfigProvider = { primaryOrActiveUrl ->
+                val norm = primaryOrActiveUrl.trim().trimEnd('/')
+                mcpServerStore.loadServers().firstOrNull { srv ->
+                    srv.endpointUrl.trim().trimEnd('/').equals(norm, ignoreCase = true) ||
+                        srv.lastReachableEndpointUrl.trim().trimEnd('/').equals(norm, ignoreCase = true)
+                }?.toEndpointRouteConfig()
+            },
+            mdnsReResolver = com.harmony.qwen4.mcp.McpMdnsServiceReResolver { serviceName, timeoutMs ->
+                if (!ApiHubConfig.hasLocalNetworkPermission(appContext)) return@McpMdnsServiceReResolver null
+                mcpLanDiscovery.resolveServiceByName(serviceName, timeoutMs)
+            },
+            tofuPinStore = mcpTofuPinStore,
+            onRoutePromoted = { serverId, winnerUrl, _, refreshedViaMdns, discoveredServiceName ->
+                if (serverId.isBlank()) return@McpEndpointRoamer
+                val updated = if (refreshedViaMdns && discoveredServiceName.isNotBlank()) {
+                    mcpServerStore.updatePrimaryEndpointFromMdns(serverId, winnerUrl, discoveredServiceName)
+                } else {
+                    mcpServerStore.recordReachableEndpoint(serverId, winnerUrl)
+                }
+                _ui.update { it.copy(mcpServers = updated) }
+            },
+        )
+    }
+
+    private val pcControlSupervisor: com.harmony.qwen4.mcp.PcControlEventSupervisor by lazy {
+        com.harmony.qwen4.mcp.PcControlEventSupervisor(
+            client = mcpPcControlClient,
+            scope = viewModelScope,
+            isForegroundFlow = uiForeground,
+            networkStatusFlow = NetworkMonitor.observeNetworkStatus(appContext),
+            endpointRoamer = mcpEndpointRoamer,
+        )
+    }
+
+    init {
+        mcpHttpClient.attachEndpointRoamer(mcpEndpointRoamer)
+    }
+
     fun addMcpDevicePreset(
         kind: McpDevicePresetKind,
         host: String = "127.0.0.1",
@@ -10050,18 +10090,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun removeMcpServer(serverId: String) {
         userMutatedMcpServers.set(true)
+        stopPcControlEvents(serverId)
         val existing = mcpServerStore.getServer(serverId)
         val updated = mcpServerStore.removeServer(serverId)
         _ui.update { it.copy(mcpServers = updated) }
         if (existing != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 mcpHttpClient.closeSession(existing.endpointUrl)
+                for (fb in existing.fallbackEndpointUrls) {
+                    mcpHttpClient.closeSession(fb)
+                }
             }
         }
     }
 
     fun setMcpServerEnabled(serverId: String, enabled: Boolean) {
         userMutatedMcpServers.set(true)
+        if (!enabled) {
+            stopPcControlEvents(serverId)
+        }
         val updated = mcpServerStore.setServerEnabled(serverId, enabled)
         _ui.update { it.copy(mcpServers = updated) }
     }
@@ -10132,6 +10179,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(pendingMcpPairDeepLink = null) }
         val parsed = staged.parsed
         val id = McpServerStore.sanitizeServerId(parsed.handle)
+        val existing = mcpServerStore.getServer(id)
+        val fallbackUrls = McpServerConfig.sanitizeFallbackUrls(
+            primaryEndpointUrl = parsed.endpointUrl,
+            candidates = listOfNotNull(parsed.tailscaleUrl.takeIf { it.isNotBlank() }),
+        )
+        val serviceName = parsed.serviceName.ifBlank { existing?.discoveredServiceName.orEmpty() }
         val cfg = McpServerConfig(
             id = id,
             handle = parsed.handle,
@@ -10141,6 +10194,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             presetKind = McpServerConfig.PRESET_GEMINI_PC_MCP,
             authMode = McpAuthMode.OAUTH_PKCE_PIN,
             policyProfile = McpPolicyProfile.BALANCED,
+            fallbackEndpointUrls = fallbackUrls,
+            discoveredServiceName = serviceName,
         )
         if (parsed.tlsFingerprintSha256.isNotBlank()) {
             mcpTofuPinStore.prePinFromPairing(parsed.endpointUrl, parsed.tlsFingerprintSha256)
@@ -10199,6 +10254,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun addDiscoveredLanMcpService(svc: DiscoveredMcpLanService): McpServerConfig {
         val id = McpServerStore.sanitizeServerId(svc.handle)
+        val fallbackUrls = McpServerConfig.sanitizeFallbackUrls(
+            primaryEndpointUrl = svc.endpointUrl,
+            candidates = listOfNotNull(svc.tailscaleUrl.takeIf { it.isNotBlank() }),
+        )
         val cfg = McpServerConfig(
             id = id,
             handle = svc.handle,
@@ -10208,6 +10267,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             presetKind = McpServerConfig.PRESET_GEMINI_PC_MCP,
             authMode = McpAuthMode.OAUTH_PKCE_PIN,
             policyProfile = McpPolicyProfile.BALANCED,
+            fallbackEndpointUrls = fallbackUrls,
+            discoveredServiceName = svc.serviceName,
         )
         if (svc.tlsFingerprintSha256.isNotBlank()) {
             mcpTofuPinStore.prePinFromPairing(svc.endpointUrl, svc.tlsFingerprintSha256)
@@ -10218,22 +10279,38 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun startPcControlEvents(serverId: String) {
         val srv = mcpServerStore.getServer(serverId) ?: return
-        stopPcControlEvents(serverId)
-        viewModelScope.launch(Dispatchers.IO) {
-            val auth = mcpToolBridge.authorizationProviderFor(srv)
-            val authHeader = runCatching { auth.authorizationHeader(forceRefresh = false) }.getOrNull()
-            val customHeaders = mcpServerStore.getCustomHeaders(serverId)
-            val call = mcpPcControlClient.openEventsStream(
-                mcpEndpointUrl = srv.endpointUrl,
-                authHeader = authHeader,
-                customHeaders = customHeaders,
-                onConnected = {
+        if (!srv.enabled) return
+        pcControlCalls.remove(serverId)?.cancel()
+        val initialJobs = _ui.value.pcControlStates[serverId]?.activeJobs ?: 0
+        pcControlSupervisor.start(
+            serverId = serverId,
+            routeProvider = {
+                mcpServerStore.getServer(serverId)
+                    ?.takeIf { it.enabled }
+                    ?.toEndpointRouteConfig()
+            },
+            authProvider = { forceRefresh ->
+                val fresh = mcpServerStore.getServer(serverId) ?: return@start null
+                mcpToolBridge.authorizationProviderFor(fresh).authorizationHeader(forceRefresh = forceRefresh)
+            },
+            customHeadersProvider = { mcpServerStore.getCustomHeaders(serverId) },
+            initialActiveJobs = initialJobs,
+            callbacks = com.harmony.qwen4.mcp.PcControlSupervisorCallbacks(
+                onConnected = { activeUrl ->
                     _ui.update { st ->
                         val cur = st.pcControlStates[serverId] ?: PcControlLiveState(serverId)
-                        st.copy(pcControlStates = st.pcControlStates + (serverId to cur.copy(connected = true, lastError = "")))
+                        st.copy(
+                            pcControlStates = st.pcControlStates + (
+                                serverId to cur.copy(
+                                    connected = true,
+                                    lastError = "",
+                                    activeEndpointUrl = activeUrl,
+                                )
+                            ),
+                        )
                     }
                 },
-                onEvent = { ev ->
+                onEvent = { ev, activeUrl ->
                     _ui.update { st ->
                         val cur = st.pcControlStates[serverId] ?: PcControlLiveState(serverId, connected = true)
                         val next = cur.copy(
@@ -10246,28 +10323,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             },
                             serverVersion = ev.version.ifBlank { cur.serverVersion },
                             lastError = "",
+                            activeEndpointUrl = activeUrl,
                         )
                         st.copy(pcControlStates = st.pcControlStates + (serverId to next))
                     }
                 },
-                onClosed = { err ->
-                    pcControlCalls.remove(serverId)
+                onDisconnected = { err, _, pausedForBg ->
                     _ui.update { st ->
                         val cur = st.pcControlStates[serverId] ?: PcControlLiveState(serverId)
                         st.copy(
                             pcControlStates = st.pcControlStates + (
-                                serverId to cur.copy(connected = false, lastError = err.orEmpty())
+                                serverId to cur.copy(
+                                    connected = false,
+                                    lastError = if (pausedForBg) "" else err.orEmpty(),
+                                )
                             ),
                         )
                     }
                 },
-            )
-            pcControlCalls[serverId] = call
-        }
+            ),
+        )
     }
 
     fun stopPcControlEvents(serverId: String) {
         pcControlCalls.remove(serverId)?.cancel()
+        pcControlSupervisor.stop(serverId)
         _ui.update { st ->
             val cur = st.pcControlStates[serverId] ?: return@update st
             st.copy(pcControlStates = st.pcControlStates + (serverId to cur.copy(connected = false)))
@@ -10308,7 +10388,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     action = action,
                     auth = auth,
                     customHeaders = headers,
+                    fallbackEndpointUrls = srv.fallbackEndpointUrls,
+                    lastReachableEndpointUrl = srv.lastReachableEndpointUrl,
+                    onEndpointPromoted = { winnerUrl ->
+                        val updated = mcpServerStore.recordReachableEndpoint(serverId, winnerUrl)
+                        _ui.update { it.copy(mcpServers = updated) }
+                    },
                 )
+                if (action == McpPcControlClient.ACTION_CANCEL_ALL) {
+                    pcControlSupervisor.updateActiveJobs(serverId, 0)
+                }
                 _ui.update { st ->
                     val cur = st.pcControlStates[serverId] ?: PcControlLiveState(serverId)
                     val next = cur.copy(
@@ -10335,7 +10424,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(mcpBusyServerId = serverId) }
             try {
-                mcpToolBridge.pairServerWithPin(serverId, pin)
+                val srv = mcpServerStore.getServer(serverId)
+                    ?: throw IllegalArgumentException("Unknown MCP server: $serverId")
+                if (srv.fallbackEndpointUrls.isNotEmpty() || srv.discoveredServiceName.isNotBlank()) {
+                    // Strictly sequential single-use 6-digit PIN pairing: LAN first (fast 3 s
+                    // connect timeout) -> optional mDNS re-resolve -> Tailscale fallback ONLY on
+                    // unreachable error (never racing a single-use PIN in parallel!).
+                    val fastConnectOAuth = McpOAuthPkceClient(
+                        httpClient = com.harmony.qwen4.mcp.McpNetworkSecurityGuard.buildSecureOkHttpClient(
+                            tier = com.harmony.qwen4.mcp.McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+                            connectTimeoutSec = 3L,
+                            readTimeoutSec = 10L,
+                            writeTimeoutSec = 10L,
+                            callTimeoutSec = 15L,
+                        ),
+                        tofuPinStore = mcpTofuPinStore,
+                    )
+                    val paired = mcpEndpointRoamer.executePairingSequentially(
+                        route = srv.toEndpointRouteConfig(),
+                    ) { candidateUrl ->
+                        fastConnectOAuth.pairWithPinAndExchangeToken(
+                            mcpEndpointUrl = candidateUrl,
+                            pairingPin = pin,
+                        )
+                    }
+                    mcpServerStore.saveOAuthTokens(serverId, paired.value)
+                } else {
+                    mcpToolBridge.pairServerWithPin(serverId, pin)
+                }
                 val activeConvId = _ui.value.activeConversationId.ifBlank { McpToolBridge.DEFAULT_SPILL_CONV_ID }
                 val tools = mcpToolBridge.discoverToolsForServer(serverId, convId = activeConvId)
                 _ui.update { it.copy(mcpServers = mcpServerStore.loadServers(), mcpBusyServerId = null) }

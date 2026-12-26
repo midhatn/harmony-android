@@ -5,24 +5,51 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import androidx.compose.runtime.Immutable
+import com.harmony.qwen4.data.NetworkStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 /**
  * Parsed payload from a `harmony-mcp://pair?...` QR code or deep link.
@@ -36,6 +63,7 @@ data class McpPairUri(
     val displayName: String = "",
     val tlsFingerprintSha256: String = "",
     val tailscaleUrl: String = "",
+    val serviceName: String = "",
 )
 
 object McpPairUriParser {
@@ -92,6 +120,9 @@ object McpPairUriParser {
         } else {
             ""
         }
+        val serviceName = McpServerConfig.sanitizeDiscoveredServiceName(
+            (params["svc"] ?: params["service"]).orEmpty(),
+        )
 
         return McpPairUri(
             endpointUrl = baseEndpoint,
@@ -100,6 +131,7 @@ object McpPairUriParser {
             displayName = name,
             tlsFingerprintSha256 = fp,
             tailscaleUrl = tsEndpoint,
+            serviceName = serviceName,
         )
     }
 
@@ -352,6 +384,96 @@ class McpLanMdnsDiscovery(context: Context) {
         }
     }
 
+    /**
+     * One-shot bounded `_mcp._tcp` DNS-SD lookup by [serviceName] for stale-DHCP LAN IP recovery.
+     * Always stops its temporary `DiscoveryListener` on completion, timeout, or coroutine cancellation.
+     */
+    @Suppress("DEPRECATION")
+    suspend fun resolveServiceByName(
+        serviceName: String,
+        timeoutMs: Long = McpEndpointRoamer.DEFAULT_MDNS_RESOLVE_TIMEOUT_MS,
+    ): DiscoveredMcpLanService? {
+        val targetName = McpServerConfig.sanitizeDiscoveredServiceName(serviceName)
+        if (targetName.isEmpty()) return null
+        val mgr = nsdManager ?: return null
+        return withTimeoutOrNull(timeoutMs.coerceAtLeast(100L)) {
+            suspendCancellableCoroutine { cont ->
+                val done = AtomicBoolean(false)
+                val listenerRef = AtomicReference<NsdManager.DiscoveryListener?>(null)
+
+                fun finish(result: DiscoveredMcpLanService?) {
+                    if (done.compareAndSet(false, true)) {
+                        listenerRef.getAndSet(null)?.let { l ->
+                            runCatching { mgr.stopServiceDiscovery(l) }
+                        }
+                        if (cont.isActive) cont.resume(result)
+                    }
+                }
+
+                val discoveryListener = object : NsdManager.DiscoveryListener {
+                    override fun onDiscoveryStarted(regType: String?) = Unit
+
+                    override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
+                        if (done.get() || serviceInfo == null) return
+                        val type = serviceInfo.serviceType.orEmpty()
+                        if (!type.contains("_mcp._tcp", ignoreCase = true)) return
+                        val foundName = serviceInfo.serviceName.orEmpty().trim()
+                        if (!foundName.equals(targetName, ignoreCase = true)) return
+                        runCatching {
+                            mgr.resolveService(
+                                serviceInfo,
+                                object : NsdManager.ResolveListener {
+                                    override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) = Unit
+
+                                    override fun onServiceResolved(info: NsdServiceInfo?) {
+                                        if (done.get() || info == null) return
+                                        val hostAddr = info.host?.hostAddress.orEmpty()
+                                        val attrs = linkedMapOf<String, String>()
+                                        info.attributes?.forEach { (k, bytes) ->
+                                            if (!k.isNullOrBlank() && bytes != null) {
+                                                attrs[k.lowercase(Locale.ROOT)] = bytes.toString(Charsets.UTF_8).trim()
+                                            }
+                                        }
+                                        val parsed = parseMdnsRecord(
+                                            serviceName = info.serviceName.orEmpty(),
+                                            hostAddress = hostAddr,
+                                            port = info.port,
+                                            attributes = attrs,
+                                        )
+                                        if (parsed != null) finish(parsed)
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    override fun onServiceLost(serviceInfo: NsdServiceInfo?) = Unit
+                    override fun onDiscoveryStopped(serviceType: String?) = Unit
+
+                    override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                        finish(null)
+                    }
+
+                    override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) = Unit
+                }
+
+                listenerRef.set(discoveryListener)
+                cont.invokeOnCancellation {
+                    if (done.compareAndSet(false, true)) {
+                        listenerRef.getAndSet(null)?.let { l ->
+                            runCatching { mgr.stopServiceDiscovery(l) }
+                        }
+                    }
+                }
+                val started = runCatching {
+                    mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+                    true
+                }.getOrDefault(false)
+                if (!started) finish(null)
+            }
+        }
+    }
+
     internal fun isResolvingForTest(): Boolean = resolving.get()
 
     internal fun forceResolvingForTest(value: Boolean) {
@@ -455,7 +577,38 @@ data class PcControlLiveState(
     val lastLabel: String = "",
     val serverVersion: String = "",
     val lastError: String = "",
+    val activeEndpointUrl: String = "",
 )
+
+/**
+ * Capped exponential backoff (`0.5 s -> 10 s`) with `50%..100%` uniform jitter for
+ * [PcControlEventSupervisor] live SSE reconnects.
+ */
+object PcControlBackoffPolicy {
+    const val BASE_DELAY_MS: Long = 500L
+    const val MAX_DELAY_MS: Long = 10_000L
+
+    fun computeDelayMs(
+        attempt: Int,
+        baseDelayMs: Long = BASE_DELAY_MS,
+        maxDelayMs: Long = MAX_DELAY_MS,
+        jitterFraction: Double = ThreadLocalRandom.current().nextDouble(),
+    ): Long {
+        val safeAttempt = attempt.coerceIn(0, 16)
+        val safeBase = baseDelayMs.coerceAtLeast(1L)
+        val safeMax = maxDelayMs.coerceAtLeast(safeBase)
+        val multiplier = 1L shl safeAttempt.coerceAtMost(10)
+        val uncapped = if (safeBase > Long.MAX_VALUE / multiplier) safeMax else safeBase * multiplier
+        val capped = uncapped.coerceAtMost(safeMax)
+        val jitterFactor = 0.5 + 0.5 * jitterFraction.coerceIn(0.0, 1.0)
+        return (capped * jitterFactor).toLong().coerceAtLeast(1L)
+    }
+}
+
+class PcControlAuthRejectedException(
+    httpStatus: Int,
+    message: String = "Re-pair required (HTTP $httpStatus)",
+) : McpProtocolException(message = message, httpStatus = httpStatus)
 
 /**
  * Live Bearer-authenticated client for `harmony_mcp` `/api/v1/events` (SSE) and
@@ -464,7 +617,19 @@ data class PcControlLiveState(
 class McpPcControlClient(
     httpClient: OkHttpClient? = null,
     private val tofuPinStore: McpTofuTlsPinStore? = null,
+    private val sseCoroutineScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
+    internal data class OpenedSseStream(
+        val endpointUrl: String,
+        val call: Call,
+        val response: Response,
+    ) {
+        fun closeQuietly() {
+            runCatching { response.close() }
+            runCatching { call.cancel() }
+        }
+    }
+
     private val baseHttpClient: OkHttpClient by lazy {
         httpClient ?: McpNetworkSecurityGuard.buildSecureOkHttpClient(
             tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
@@ -519,9 +684,144 @@ class McpPcControlClient(
         )
     }
 
+    internal fun buildSseHttpClient(
+        eventsUrl: String,
+        tlsFingerprintSha256: String? = null,
+        readTimeoutMs: Long = DEFAULT_SSE_KEEPALIVE_WATCHDOG_MS,
+    ): OkHttpClient {
+        val safeWatchdogMs = readTimeoutMs.coerceAtLeast(100L)
+        return resolveClientForEndpoint(eventsUrl, tlsFingerprintSha256).newBuilder()
+            .readTimeout(safeWatchdogMs, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .build()
+    }
+
+    internal fun buildEventsRequest(
+        eventsUrl: String,
+        authHeader: String?,
+        customHeaders: Map<String, String>,
+    ): Request {
+        val reqBuilder = Request.Builder()
+            .url(eventsUrl)
+            .header("Accept", McpProtocolConstants.CONTENT_TYPE_SSE)
+            .get()
+        applySafeCustomHeaders(reqBuilder, customHeaders)
+        if (!authHeader.isNullOrBlank()) {
+            reqBuilder.header("Authorization", authHeader)
+        }
+        return reqBuilder.build()
+    }
+
+    internal suspend fun openEventsStreamWithAuthRetry(
+        mcpEndpointUrl: String,
+        authProvider: suspend (forceRefresh: Boolean) -> String?,
+        customHeaders: Map<String, String> = emptyMap(),
+        tlsFingerprintSha256: String? = null,
+        readTimeoutMs: Long = DEFAULT_SSE_KEEPALIVE_WATCHDOG_MS,
+    ): OpenedSseStream = withContext(Dispatchers.IO) {
+        val cleanEndpoint = mcpEndpointUrl.trim()
+        McpPolicyFirewall.validateEndpointUrl(cleanEndpoint)?.let { err ->
+            throw IllegalArgumentException(err)
+        }
+        val eventsUrl = "${deriveControlBaseUrl(cleanEndpoint)}/api/v1/events"
+        val sseClient = buildSseHttpClient(eventsUrl, tlsFingerprintSha256, readTimeoutMs)
+
+        var attempt = 0
+        var authHeader = runCatching { authProvider(false) }.getOrNull()
+        while (true) {
+            val call = sseClient.newCall(buildEventsRequest(eventsUrl, authHeader, customHeaders))
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) runCatching { call.cancel() }
+            }
+            val resp = try {
+                call.execute()
+            } catch (t: Throwable) {
+                cancelHandle?.dispose()
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("PC control SSE open cancelled", t)
+                }
+                throw t
+            }
+            cancelHandle?.dispose()
+
+            if (resp.code == 401 && attempt == 0) {
+                resp.close()
+                val refreshed = runCatching { authProvider(true) }.getOrNull()
+                if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
+                    authHeader = refreshed
+                    attempt++
+                    continue
+                }
+                throw PcControlAuthRejectedException(401, "Re-pair required (HTTP 401)")
+            }
+            if (resp.code == 401 || resp.code == 403) {
+                resp.close()
+                throw PcControlAuthRejectedException(resp.code, "Re-pair required (HTTP ${resp.code})")
+            }
+            if (!resp.isSuccessful || resp.body == null) {
+                val code = resp.code
+                resp.close()
+                throw McpProtocolException("HTTP $code from /api/v1/events", httpStatus = code)
+            }
+            return@withContext OpenedSseStream(
+                endpointUrl = cleanEndpoint,
+                call = call,
+                response = resp,
+            )
+        }
+        @Suppress("UNREACHABLE_CODE")
+        throw IOException("PC control SSE connect aborted")
+    }
+
+    internal fun readEventsFromSource(
+        call: Call,
+        source: okio.BufferedSource,
+        onLineActivity: () -> Unit = {},
+        onEvent: (PcControlEvent) -> Unit,
+        shouldStop: () -> Boolean = { false },
+    ) {
+        var currentEvent = ""
+        val dataLines = mutableListOf<String>()
+        var bufferedChars = 0
+
+        fun flush() {
+            if (dataLines.isEmpty()) {
+                currentEvent = ""
+                bufferedChars = 0
+                return
+            }
+            val payload = dataLines.joinToString("\n").trim()
+            val evType = currentEvent
+            dataLines.clear()
+            currentEvent = ""
+            bufferedChars = 0
+            parseControlEventJson(evType, payload)?.let(onEvent)
+        }
+
+        while (!call.isCanceled() && !shouldStop()) {
+            val line = source.readUtf8Line() ?: break
+            onLineActivity()
+            when {
+                line.isEmpty() -> flush()
+                line.startsWith(":") -> Unit // `: keepalive` comment resets watchdog via onLineActivity()
+                line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
+                line.startsWith("data:") -> {
+                    val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
+                    bufferedChars += v.length + 1
+                    if (bufferedChars > MAX_CONTROL_SSE_EVENT_BYTES) {
+                        throw IOException("PC control SSE event exceeded $MAX_CONTROL_SSE_EVENT_BYTES byte cap")
+                    }
+                    dataLines += v
+                }
+            }
+        }
+        flush()
+    }
+
     /**
-     * Opens a streaming OkHttp `BufferedSource` SSE subscription to `GET <base>/api/v1/events`.
-     * Returns the live [Call] handle so the caller can cancel cleanly on screen exit or toggle off.
+     * Opens a streaming OkHttp `BufferedSource` SSE subscription to `GET <base>/api/v1/events`
+     * on a structured IO coroutine (zero raw `Thread`s) with a `45 s` default read/keepalive watchdog.
+     * Returns the live [Call] handle so backward-compatible callers can cancel cleanly.
      */
     fun openEventsStream(
         mcpEndpointUrl: String,
@@ -531,80 +831,69 @@ class McpPcControlClient(
         onConnected: () -> Unit = {},
         onClosed: (String?) -> Unit = {},
         tlsFingerprintSha256: String? = null,
+        readTimeoutMs: Long = DEFAULT_SSE_KEEPALIVE_WATCHDOG_MS,
     ): Call {
         val eventsUrl = "${deriveControlBaseUrl(mcpEndpointUrl)}/api/v1/events"
-        val sseClient = resolveClientForEndpoint(eventsUrl, tlsFingerprintSha256).newBuilder()
-            .readTimeout(0, TimeUnit.SECONDS)
-            .callTimeout(0, TimeUnit.SECONDS)
-            .build()
-        val reqBuilder = Request.Builder()
-            .url(eventsUrl)
-            .header("Accept", McpProtocolConstants.CONTENT_TYPE_SSE)
-            .get()
-        applySafeCustomHeaders(reqBuilder, customHeaders)
-        if (!authHeader.isNullOrBlank()) {
-            reqBuilder.header("Authorization", authHeader)
-        }
-        val call = sseClient.newCall(reqBuilder.build())
-        val thread = Thread {
+        val safeWatchdogMs = readTimeoutMs.coerceAtLeast(100L)
+        val sseClient = buildSseHttpClient(eventsUrl, tlsFingerprintSha256, safeWatchdogMs)
+        val call = sseClient.newCall(buildEventsRequest(eventsUrl, authHeader, customHeaders))
+        sseCoroutineScope.launch(Dispatchers.IO) {
+            val lastActivityMs = AtomicLong(System.currentTimeMillis())
+            val watchdogTripped = AtomicBoolean(false)
+            val watchdogJob = launch {
+                val pollMs = (safeWatchdogMs / 4L).coerceIn(25L, 5_000L)
+                while (isActive && !call.isCanceled()) {
+                    val remaining = safeWatchdogMs - (System.currentTimeMillis() - lastActivityMs.get())
+                    if (remaining <= 0L) {
+                        watchdogTripped.set(true)
+                        runCatching { call.cancel() }
+                        break
+                    }
+                    delay(minOf(remaining, pollMs))
+                }
+            }
             try {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful || resp.body == null) {
                         onClosed("HTTP ${resp.code} from /api/v1/events")
                         return@use
                     }
+                    lastActivityMs.set(System.currentTimeMillis())
                     onConnected()
-                    val source = resp.body!!.source()
-                    var currentEvent = ""
-                    val dataLines = mutableListOf<String>()
-                    var bufferedChars = 0
-
-                    fun flush() {
-                        if (dataLines.isEmpty()) {
-                            currentEvent = ""
-                            bufferedChars = 0
-                            return
-                        }
-                        val payload = dataLines.joinToString("\n").trim()
-                        val evType = currentEvent
-                        dataLines.clear()
-                        currentEvent = ""
-                        bufferedChars = 0
-                        parseControlEventJson(evType, payload)?.let(onEvent)
+                    readEventsFromSource(
+                        call = call,
+                        source = resp.body!!.source(),
+                        onLineActivity = { lastActivityMs.set(System.currentTimeMillis()) },
+                        onEvent = onEvent,
+                    )
+                    val err = if (watchdogTripped.get()) {
+                        "Keepalive watchdog timed out after ${safeWatchdogMs}ms"
+                    } else {
+                        null
                     }
-
-                    while (!call.isCanceled()) {
-                        val line = source.readUtf8Line() ?: break
-                        when {
-                            line.isEmpty() -> flush()
-                            line.startsWith(":") -> Unit
-                            line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
-                            line.startsWith("data:") -> {
-                                val v = line.removePrefix("data:").let { if (it.startsWith(" ")) it.substring(1) else it }
-                                bufferedChars += v.length + 1
-                                if (bufferedChars > MAX_CONTROL_SSE_EVENT_BYTES) {
-                                    throw IOException("PC control SSE event exceeded $MAX_CONTROL_SSE_EVENT_BYTES byte cap")
-                                }
-                                dataLines += v
-                            }
-                        }
-                    }
-                    flush()
-                    onClosed(null)
+                    onClosed(err)
                 }
             } catch (t: Throwable) {
-                onClosed(if (call.isCanceled()) null else (t.message ?: t.javaClass.simpleName))
+                val isReadWatchdog = watchdogTripped.get() ||
+                    t is SocketTimeoutException ||
+                    t is InterruptedIOException
+                val err = when {
+                    isReadWatchdog -> "Keepalive watchdog timed out after ${safeWatchdogMs}ms"
+                    call.isCanceled() -> null
+                    else -> t.message ?: t.javaClass.simpleName
+                }
+                onClosed(err)
+            } finally {
+                watchdogJob.cancel()
             }
         }
-        thread.isDaemon = true
-        thread.name = "harmony-pc-ctrl-sse"
-        thread.start()
         return call
     }
 
     /**
      * Dispatches `POST <base>/api/v1/control` (`{"action": "cancel_all" | "pause" | "resume"}`)
-     * with single-shot reactive 401 OAuth token refresh and optional LAN TLS TOFU pinning.
+     * with single-shot reactive 401 OAuth token refresh, optional LAN TLS TOFU pinning, and
+     * automatic sequential failover across validated [fallbackEndpointUrls] when unreachable.
      */
     suspend fun sendControlAction(
         mcpEndpointUrl: String,
@@ -612,9 +901,55 @@ class McpPcControlClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
         tlsFingerprintSha256: String? = null,
+        fallbackEndpointUrls: List<String> = emptyList(),
+        lastReachableEndpointUrl: String = "",
+        onEndpointPromoted: (String) -> Unit = {},
     ): PcControlActionResult = withContext(Dispatchers.IO) {
         val cleanAction = action.trim().lowercase(Locale.ROOT)
         require(cleanAction in ALLOWED_ACTIONS) { "Unsupported control action: $action" }
+
+        val cleanPrimary = mcpEndpointUrl.trim()
+        val validFallbacks = McpServerConfig.sanitizeFallbackUrls(cleanPrimary, fallbackEndpointUrls)
+        val preferred = McpServerConfig.sanitizeReachableEndpointUrl(cleanPrimary, validFallbacks, lastReachableEndpointUrl)
+        val candidates = buildList {
+            if (preferred.isNotEmpty()) add(preferred)
+            if (cleanPrimary.isNotEmpty() && none { it.equals(cleanPrimary, ignoreCase = true) }) add(cleanPrimary)
+            for (fb in validFallbacks) {
+                if (none { it.equals(fb, ignoreCase = true) }) add(fb)
+            }
+        }
+
+        var lastError: Throwable? = null
+        for (candidateUrl in candidates) {
+            try {
+                val result = sendControlActionSingle(
+                    mcpEndpointUrl = candidateUrl,
+                    cleanAction = cleanAction,
+                    auth = auth,
+                    customHeaders = customHeaders,
+                    tlsFingerprintSha256 = if (candidateUrl.equals(cleanPrimary, ignoreCase = true)) tlsFingerprintSha256 else null,
+                )
+                onEndpointPromoted(candidateUrl)
+                return@withContext result
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (McpEndpointRoamer.isDefinitiveAbortError(t)) throw t
+                if (candidates.size == 1 || !McpEndpointRoamer.isTransientReachabilityFailure(t)) {
+                    throw t
+                }
+                lastError = t
+            }
+        }
+        throw lastError ?: IOException("PC control '$cleanAction' failed: all endpoints unreachable")
+    }
+
+    private suspend fun sendControlActionSingle(
+        mcpEndpointUrl: String,
+        cleanAction: String,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+        tlsFingerprintSha256: String?,
+    ): PcControlActionResult {
         val controlUrl = "${deriveControlBaseUrl(mcpEndpointUrl)}/api/v1/control"
         val payload = JSONObject().put("action", cleanAction).toString()
         val activeClient = resolveClientForEndpoint(controlUrl, tlsFingerprintSha256)
@@ -630,36 +965,47 @@ class McpPcControlClient(
             if (!authHeader.isNullOrBlank()) {
                 reqBuilder.header("Authorization", authHeader)
             }
-            activeClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val raw = readBoundedBody(resp.body)
-                if (resp.code == 401 && attempt == 0) {
-                    val refreshed = auth.authorizationHeader(forceRefresh = true)
-                    if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
-                        authHeader = refreshed
-                        attempt++
-                        return@use
+            val call = activeClient.newCall(reqBuilder.build())
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) runCatching { call.cancel() }
+            }
+            try {
+                call.execute().use { resp ->
+                    val raw = readBoundedBody(resp.body)
+                    if (resp.code == 401 && attempt == 0) {
+                        val refreshed = auth.authorizationHeader(forceRefresh = true)
+                        if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
+                            authHeader = refreshed
+                            attempt++
+                            return@use
+                        }
                     }
+                    if (!resp.isSuccessful) {
+                        throw McpProtocolException(
+                            message = "PC control '$cleanAction' failed (HTTP ${resp.code}): ${raw.take(200)}",
+                            httpStatus = resp.code,
+                        )
+                    }
+                    val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+                    return PcControlActionResult(
+                        ok = obj.optString("status", "ok").equals("ok", ignoreCase = true),
+                        action = obj.optString("action", cleanAction),
+                        cancelledJobs = obj.optInt("cancelled_jobs", 0),
+                        paused = if (obj.has("paused") && !obj.isNull("paused")) obj.optBoolean("paused") else null,
+                        message = when (cleanAction) {
+                            ACTION_CANCEL_ALL -> "Emergency stop sent (cancelled ${obj.optInt("cancelled_jobs", 0)} active jobs)"
+                            ACTION_PAUSE -> "PC paused"
+                            ACTION_RESUME -> "PC resumed"
+                            else -> "OK"
+                        },
+                    )
                 }
-                if (!resp.isSuccessful) {
-                    throw IOException("PC control '$cleanAction' failed (HTTP ${resp.code}): ${raw.take(200)}")
-                }
-                val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
-                return@withContext PcControlActionResult(
-                    ok = obj.optString("status", "ok").equals("ok", ignoreCase = true),
-                    action = obj.optString("action", cleanAction),
-                    cancelledJobs = obj.optInt("cancelled_jobs", 0),
-                    paused = if (obj.has("paused") && !obj.isNull("paused")) obj.optBoolean("paused") else null,
-                    message = when (cleanAction) {
-                        ACTION_CANCEL_ALL -> "Emergency stop sent (cancelled ${obj.optInt("cancelled_jobs", 0)} active jobs)"
-                        ACTION_PAUSE -> "PC paused"
-                        ACTION_RESUME -> "PC resumed"
-                        else -> "OK"
-                    },
-                )
+            } finally {
+                cancelHandle?.dispose()
             }
         }
         @Suppress("UNREACHABLE_CODE")
-        PcControlActionResult(ok = false, action = cleanAction, message = "Control action aborted")
+        return PcControlActionResult(ok = false, action = cleanAction, message = "Control action aborted")
     }
 
     private fun applySafeCustomHeaders(builder: Request.Builder, customHeaders: Map<String, String>) {
@@ -699,6 +1045,7 @@ class McpPcControlClient(
         const val ACTION_CANCEL_ALL = "cancel_all"
         const val ACTION_PAUSE = "pause"
         const val ACTION_RESUME = "resume"
+        const val DEFAULT_SSE_KEEPALIVE_WATCHDOG_MS: Long = 45_000L // > 2x harmony_mcp's 20 s `: keepalive`
         private const val MAX_CONTROL_RESPONSE_BYTES = 1_048_576 // 1 MiB
         private const val MAX_CONTROL_SSE_EVENT_BYTES = 262_144 // 256 KiB
         private val ALLOWED_ACTIONS = setOf(ACTION_CANCEL_ALL, ACTION_PAUSE, ACTION_RESUME)
@@ -738,5 +1085,479 @@ class McpPcControlClient(
                 timestamp = obj.optString("ts", "").trim(),
             )
         }
+    }
+}
+
+data class PcControlSupervisorCallbacks(
+    val onConnected: (endpointUrl: String) -> Unit = {},
+    val onEvent: (event: PcControlEvent, endpointUrl: String) -> Unit = { _, _ -> },
+    val onDisconnected: (error: String?, willReconnect: Boolean, pausedForBackground: Boolean) -> Unit = { _, _, _ -> },
+    val onEndpointPromoted: (winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) -> Unit = { _, _, _ -> },
+)
+
+/**
+ * Structured coroutine supervisor for `harmony_mcp` `/api/v1/events` live SSE streams:
+ * - Zero raw `Thread`s (runs strictly inside caller [scope]).
+ * - Monotonic generation IDs preventing stale reconnect loops or out-of-order state mutations.
+ * - `45 s` read + keepalive watchdog matching `harmony_mcp`'s `20 s` `: keepalive` heartbeat.
+ * - `0.5 s -> 10 s` capped exponential backoff with `50%..100%` jitter ([PcControlBackoffPolicy]).
+ * - Automatic LAN↔Tailscale failover via [McpEndpointRoamer] Happy-Eyeballs (`800 ms` LAN head start).
+ * - Immediate stop on `401` (after 1 reactive refresh) / `403` / TLS TOFU mismatch.
+ * - Instant wakeup & backoff reset on network transitions (proactively recycling RFC1918 LAN
+ *   sockets on `WIFI_UNMETERED -> CELLULAR_OR_METERED`).
+ * - Clean passive background pause when `!isForegroundFlow.value && activeJobs == 0` so there are
+ *   **0 idle battery wakeups** while Harmony is backgrounded!
+ */
+class PcControlEventSupervisor(
+    private val client: McpPcControlClient,
+    private val scope: CoroutineScope,
+    private val isForegroundFlow: StateFlow<Boolean> = MutableStateFlow(true),
+    private val networkStatusFlow: Flow<NetworkStatus> = emptyFlow(),
+    private val endpointRoamer: McpEndpointRoamer? = null,
+    private val keepaliveWatchdogMs: Long = McpPcControlClient.DEFAULT_SSE_KEEPALIVE_WATCHDOG_MS,
+    private val backoffBaseDelayMs: Long = PcControlBackoffPolicy.BASE_DELAY_MS,
+    private val backoffMaxDelayMs: Long = PcControlBackoffPolicy.MAX_DELAY_MS,
+    private val stableConnectionResetMs: Long = DEFAULT_STABLE_CONNECTION_RESET_MS,
+    private val jitterProvider: () -> Double = { ThreadLocalRandom.current().nextDouble() },
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private class ActiveSupervision(
+        val generation: Long,
+        val activeJobs: AtomicInteger,
+        val activeJobsFlow: MutableStateFlow<Int>,
+        val activeCall: AtomicReference<Call?> = AtomicReference(null),
+        val activeEndpoint: AtomicReference<String> = AtomicReference(""),
+        val wakeupChannel: Channel<Unit> = Channel(Channel.CONFLATED),
+        val networkRecycleFlag: AtomicBoolean = AtomicBoolean(false),
+        val backgroundPausedFlag: AtomicBoolean = AtomicBoolean(false),
+        val jobRef: AtomicReference<Job?> = AtomicReference(null),
+    ) {
+        fun cancelNow() {
+            activeCall.getAndSet(null)?.cancel()
+            jobRef.getAndSet(null)?.cancel()
+            wakeupChannel.close()
+        }
+    }
+
+    private val generationSeq = AtomicLong(0L)
+    private val activeByServer = ConcurrentHashMap<String, ActiveSupervision>()
+
+    fun currentGeneration(serverId: String): Long = activeByServer[serverId]?.generation ?: 0L
+
+    fun isSupervising(serverId: String): Boolean = activeByServer[serverId] != null
+
+    fun isPausedForBackground(serverId: String): Boolean =
+        activeByServer[serverId]?.backgroundPausedFlag?.get() == true
+
+    fun updateActiveJobs(serverId: String, activeJobs: Int) {
+        val safeJobs = activeJobs.coerceAtLeast(0)
+        val session = activeByServer[serverId] ?: return
+        session.activeJobs.set(safeJobs)
+        session.activeJobsFlow.value = safeJobs
+        if (!isForegroundFlow.value && safeJobs == 0) {
+            session.activeCall.getAndSet(null)?.cancel()
+        }
+    }
+
+    /**
+     * Immediately resets backoff and wakes the specified server (or all supervised servers when
+     * [serverId] is null) to reconnect without waiting for the current backoff timer.
+     */
+    fun triggerNetworkWakeup(serverId: String? = null) {
+        val targets = if (serverId != null) {
+            listOfNotNull(activeByServer[serverId])
+        } else {
+            activeByServer.values.toList()
+        }
+        for (session in targets) {
+            session.networkRecycleFlag.set(true)
+            session.wakeupChannel.trySend(Unit)
+        }
+    }
+
+    fun start(
+        serverId: String,
+        routeProvider: () -> McpEndpointRouteConfig?,
+        authProvider: suspend (forceRefresh: Boolean) -> String?,
+        customHeadersProvider: () -> Map<String, String> = { emptyMap() },
+        tlsFingerprintProvider: (endpointUrl: String) -> String? = { null },
+        initialActiveJobs: Int = 0,
+        callbacks: PcControlSupervisorCallbacks = PcControlSupervisorCallbacks(),
+    ): Long {
+        val gen = generationSeq.incrementAndGet()
+        val safeInitialJobs = initialActiveJobs.coerceAtLeast(0)
+        val session = ActiveSupervision(
+            generation = gen,
+            activeJobs = AtomicInteger(safeInitialJobs),
+            activeJobsFlow = MutableStateFlow(safeInitialJobs),
+        )
+        activeByServer.put(serverId, session)?.cancelNow()
+
+        val job = scope.launch(Dispatchers.IO) {
+            runSupervisionLoop(
+                serverId = serverId,
+                session = session,
+                routeProvider = routeProvider,
+                authProvider = authProvider,
+                customHeadersProvider = customHeadersProvider,
+                tlsFingerprintProvider = tlsFingerprintProvider,
+                callbacks = callbacks,
+            )
+        }
+        session.jobRef.set(job)
+        // Guard against a stop()/restart() racing between activeByServer.put and jobRef.set
+        if (activeByServer[serverId] !== session) {
+            session.cancelNow()
+        }
+        return gen
+    }
+
+    fun stop(serverId: String) {
+        activeByServer.remove(serverId)?.cancelNow()
+    }
+
+    fun stopAll() {
+        val keys = activeByServer.keys.toList()
+        for (k in keys) {
+            activeByServer.remove(k)?.cancelNow()
+        }
+    }
+
+    private fun isCurrentGeneration(serverId: String, session: ActiveSupervision): Boolean =
+        activeByServer[serverId] === session
+
+    private suspend fun runSupervisionLoop(
+        serverId: String,
+        session: ActiveSupervision,
+        routeProvider: () -> McpEndpointRouteConfig?,
+        authProvider: suspend (forceRefresh: Boolean) -> String?,
+        customHeadersProvider: () -> Map<String, String>,
+        tlsFingerprintProvider: (endpointUrl: String) -> String?,
+        callbacks: PcControlSupervisorCallbacks,
+    ) {
+        val backoffAttempt = AtomicInteger(0)
+        val isOffline = AtomicBoolean(false)
+        val offlineStateFlow = MutableStateFlow(false)
+        val lastNetStatus = AtomicReference<NetworkStatus?>(null)
+        var everNotifiedConnectedOrAttempt = false
+
+        supervisorScope {
+            val lifecycleWatcher = launch {
+                var prevFg: Boolean? = null
+                isForegroundFlow.collect { fg ->
+                    val wasFg = prevFg
+                    prevFg = fg
+                    if (!isCurrentGeneration(serverId, session)) return@collect
+                    if (!fg && session.activeJobs.get() <= 0) {
+                        session.activeCall.getAndSet(null)?.cancel()
+                    } else if (wasFg == false && fg) {
+                        backoffAttempt.set(0)
+                        session.wakeupChannel.trySend(Unit)
+                    }
+                }
+            }
+
+            val networkWatcher = launch {
+                networkStatusFlow.collect { status ->
+                    if (!isCurrentGeneration(serverId, session)) return@collect
+                    val prev = lastNetStatus.getAndSet(status)
+                    val nowOffline = status == NetworkStatus.OFFLINE
+                    isOffline.set(nowOffline)
+                    offlineStateFlow.value = nowOffline
+                    if (nowOffline) {
+                        session.activeCall.getAndSet(null)?.cancel()
+                        session.wakeupChannel.trySend(Unit)
+                    } else if (prev != null && prev != status) {
+                        backoffAttempt.set(0)
+                        session.networkRecycleFlag.set(true)
+                        if (prev == NetworkStatus.WIFI_UNMETERED && status == NetworkStatus.CELLULAR_OR_METERED) {
+                            val activeUrl = session.activeEndpoint.get()
+                            if (McpEndpointRoamer.isPrivateLanOnlyHost(activeUrl)) {
+                                session.activeCall.getAndSet(null)?.cancel()
+                            }
+                        }
+                        session.wakeupChannel.trySend(Unit)
+                    }
+                }
+            }
+
+            try {
+                while (currentCoroutineContext().isActive && isCurrentGeneration(serverId, session)) {
+                    // 1. Background pause gate: ZERO sockets, ZERO timers, ZERO idle battery wakeups!
+                    if (!isForegroundFlow.value && session.activeJobs.get() <= 0) {
+                        session.backgroundPausedFlag.set(true)
+                        if (everNotifiedConnectedOrAttempt && isCurrentGeneration(serverId, session)) {
+                            callbacks.onDisconnected(null, true, true)
+                        }
+                        combine(isForegroundFlow, session.activeJobsFlow) { fg, jobs -> fg || jobs > 0 }
+                            .first { it }
+                        session.backgroundPausedFlag.set(false)
+                        if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) break
+                        backoffAttempt.set(0)
+                        continue
+                    }
+                    session.backgroundPausedFlag.set(false)
+
+                    // 2. Offline pause gate: wait passively until connectivity returns
+                    if (isOffline.get()) {
+                        if (everNotifiedConnectedOrAttempt && isCurrentGeneration(serverId, session)) {
+                            callbacks.onDisconnected("Offline — waiting for network", true, false)
+                        }
+                        offlineStateFlow.first { !it }
+                        if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) break
+                        backoffAttempt.set(0)
+                        continue
+                    }
+
+                    // 3. Read fresh route config (stops cleanly if server was removed or disabled)
+                    val route = routeProvider()
+                    if (route == null || route.primaryEndpointUrl.isBlank()) {
+                        activeByServer.remove(serverId, session)
+                        break
+                    }
+
+                    // Drain any prior wakeup before starting a fresh connect attempt
+                    session.wakeupChannel.tryReceive()
+                    session.networkRecycleFlag.set(false)
+                    everNotifiedConnectedOrAttempt = true
+
+                    val customHeaders = runCatching { customHeadersProvider() }.getOrDefault(emptyMap())
+                    val opened = try {
+                        openSupervisedStream(
+                            serverId = serverId,
+                            session = session,
+                            route = route,
+                            authProvider = authProvider,
+                            customHeaders = customHeaders,
+                            tlsFingerprintProvider = tlsFingerprintProvider,
+                            callbacks = callbacks,
+                        )
+                    } catch (ce: CancellationException) {
+                        if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) throw ce
+                        continue
+                    } catch (authErr: PcControlAuthRejectedException) {
+                        if (isCurrentGeneration(serverId, session)) {
+                            callbacks.onDisconnected(authErr.message ?: "Re-pair required", false, false)
+                        }
+                        activeByServer.remove(serverId, session)
+                        break
+                    } catch (t: Throwable) {
+                        val tofu = McpEndpointRoamer.findCause<McpTofuTlsMismatchException>(t)
+                        if (tofu != null) {
+                            if (isCurrentGeneration(serverId, session)) {
+                                callbacks.onDisconnected(tofu.verification.messageEn, false, false)
+                            }
+                            activeByServer.remove(serverId, session)
+                            break
+                        }
+                        val authCause = McpEndpointRoamer.findCause<PcControlAuthRejectedException>(t)
+                        if (authCause != null) {
+                            if (isCurrentGeneration(serverId, session)) {
+                                callbacks.onDisconnected(authCause.message ?: "Re-pair required", false, false)
+                            }
+                            activeByServer.remove(serverId, session)
+                            break
+                        }
+                        if (!isCurrentGeneration(serverId, session)) break
+                        if (!isForegroundFlow.value && session.activeJobs.get() <= 0) continue
+                        val errMsg = t.message ?: t.javaClass.simpleName
+                        callbacks.onDisconnected(errMsg, true, false)
+                        sleepBackoffOrWake(session, backoffAttempt)
+                        continue
+                    }
+
+                    // 4. Stream is live: attach call, start keepalive watchdog, and pump events
+                    session.activeCall.set(opened.call)
+                    session.activeEndpoint.set(opened.endpointUrl)
+                    if (!isCurrentGeneration(serverId, session) ||
+                        (!isForegroundFlow.value && session.activeJobs.get() <= 0) ||
+                        isOffline.get()
+                    ) {
+                        session.activeCall.compareAndSet(opened.call, null)
+                        session.activeEndpoint.compareAndSet(opened.endpointUrl, "")
+                        opened.closeQuietly()
+                        continue
+                    }
+
+                    val connectedAtMs = clockMs()
+                    val lastActivityMs = AtomicLong(connectedAtMs)
+                    val receivedEvent = AtomicBoolean(false)
+                    val watchdogTripped = AtomicBoolean(false)
+                    val safeWatchdogMs = keepaliveWatchdogMs.coerceAtLeast(100L)
+
+                    callbacks.onConnected(opened.endpointUrl)
+
+                    val watchdogJob = launch {
+                        val pollMs = (safeWatchdogMs / 4L).coerceIn(25L, 5_000L)
+                        while (isActive && !opened.call.isCanceled()) {
+                            val elapsed = clockMs() - lastActivityMs.get()
+                            val remaining = safeWatchdogMs - elapsed
+                            if (remaining <= 0L) {
+                                watchdogTripped.set(true)
+                                runCatching { opened.call.cancel() }
+                                break
+                            }
+                            delay(minOf(remaining, pollMs))
+                        }
+                    }
+
+                    var streamError: String? = null
+                    try {
+                        val body = opened.response.body
+                        if (body != null) {
+                            client.readEventsFromSource(
+                                call = opened.call,
+                                source = body.source(),
+                                onLineActivity = { lastActivityMs.set(clockMs()) },
+                                onEvent = { ev ->
+                                    if (!isCurrentGeneration(serverId, session)) {
+                                        runCatching { opened.call.cancel() }
+                                        return@readEventsFromSource
+                                    }
+                                    receivedEvent.set(true)
+                                    val nextJobs = when {
+                                        ev.activeJobs != null -> ev.activeJobs.coerceAtLeast(0)
+                                        ev.type == "cancelled_all" -> 0
+                                        else -> null
+                                    }
+                                    if (nextJobs != null) {
+                                        session.activeJobs.set(nextJobs)
+                                        session.activeJobsFlow.value = nextJobs
+                                    }
+                                    callbacks.onEvent(ev, opened.endpointUrl)
+                                    if (!isForegroundFlow.value && session.activeJobs.get() <= 0) {
+                                        runCatching { opened.call.cancel() }
+                                    }
+                                },
+                                shouldStop = {
+                                    !isCurrentGeneration(serverId, session) ||
+                                        (!isForegroundFlow.value && session.activeJobs.get() <= 0) ||
+                                        isOffline.get()
+                                },
+                            )
+                        }
+                    } catch (ce: CancellationException) {
+                        if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) throw ce
+                    } catch (t: Throwable) {
+                        if (t is SocketTimeoutException || t is InterruptedIOException) {
+                            watchdogTripped.set(true)
+                        }
+                        if (!opened.call.isCanceled() || watchdogTripped.get()) {
+                            streamError = t.message ?: t.javaClass.simpleName
+                        }
+                    } finally {
+                        watchdogJob.cancel()
+                        session.activeCall.compareAndSet(opened.call, null)
+                        session.activeEndpoint.compareAndSet(opened.endpointUrl, "")
+                        opened.closeQuietly()
+                    }
+
+                    if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) break
+
+                    // If we stopped cleanly for background pause or offline, loop straight to the gate (0 backoff!)
+                    if (!isForegroundFlow.value && session.activeJobs.get() <= 0) continue
+                    if (isOffline.get()) continue
+
+                    val sessionDurationMs = (clockMs() - connectedAtMs).coerceAtLeast(0L)
+                    if (sessionDurationMs >= stableConnectionResetMs || (receivedEvent.get() && !watchdogTripped.get() && sessionDurationMs >= 500L)) {
+                        backoffAttempt.set(0)
+                    }
+
+                    val recycledForNetwork = session.networkRecycleFlag.getAndSet(false)
+                    val disconnectReason = when {
+                        watchdogTripped.get() -> "Keepalive watchdog timed out after ${safeWatchdogMs}ms"
+                        recycledForNetwork -> null
+                        else -> streamError
+                    }
+                    callbacks.onDisconnected(disconnectReason, true, false)
+
+                    if (recycledForNetwork) {
+                        backoffAttempt.set(0)
+                        continue
+                    }
+                    sleepBackoffOrWake(session, backoffAttempt)
+                }
+            } finally {
+                lifecycleWatcher.cancel()
+                networkWatcher.cancel()
+                session.activeCall.getAndSet(null)?.cancel()
+                session.backgroundPausedFlag.set(false)
+                activeByServer.remove(serverId, session)
+            }
+        }
+    }
+
+    private suspend fun openSupervisedStream(
+        serverId: String,
+        session: ActiveSupervision,
+        route: McpEndpointRouteConfig,
+        authProvider: suspend (forceRefresh: Boolean) -> String?,
+        customHeaders: Map<String, String>,
+        tlsFingerprintProvider: (endpointUrl: String) -> String?,
+        callbacks: PcControlSupervisorCallbacks,
+    ): McpPcControlClient.OpenedSseStream {
+        val roamer = endpointRoamer
+        val hasMultiPath = route.fallbackEndpointUrls.isNotEmpty() || route.discoveredServiceName.isNotBlank()
+        if (roamer != null && hasMultiPath) {
+            val result = roamer.executeWithHappyEyeballs(
+                route = route,
+                onEndpointPromoted = { winnerUrl, usedFallback, refreshedViaMdns ->
+                    if (isCurrentGeneration(serverId, session)) {
+                        callbacks.onEndpointPromoted(winnerUrl, usedFallback, refreshedViaMdns)
+                    }
+                },
+                onDiscardLoser = { loser -> loser.closeQuietly() },
+            ) { candidateUrl ->
+                client.openEventsStreamWithAuthRetry(
+                    mcpEndpointUrl = candidateUrl,
+                    authProvider = authProvider,
+                    customHeaders = customHeaders,
+                    tlsFingerprintSha256 = tlsFingerprintProvider(candidateUrl),
+                    readTimeoutMs = keepaliveWatchdogMs,
+                )
+            }
+            return result.value
+        }
+        return client.openEventsStreamWithAuthRetry(
+            mcpEndpointUrl = route.primaryEndpointUrl,
+            authProvider = authProvider,
+            customHeaders = customHeaders,
+            tlsFingerprintSha256 = tlsFingerprintProvider(route.primaryEndpointUrl),
+            readTimeoutMs = keepaliveWatchdogMs,
+        )
+    }
+
+    private suspend fun sleepBackoffOrWake(
+        session: ActiveSupervision,
+        backoffAttempt: AtomicInteger,
+    ) {
+        val attempt = backoffAttempt.getAndIncrement()
+        val delayMs = PcControlBackoffPolicy.computeDelayMs(
+            attempt = attempt,
+            baseDelayMs = backoffBaseDelayMs,
+            maxDelayMs = backoffMaxDelayMs,
+            jitterFraction = jitterProvider(),
+        )
+        supervisorScope {
+            val timerJob = launch { delay(delayMs) }
+            val bgWatcher = launch {
+                combine(isForegroundFlow, session.activeJobsFlow) { fg, jobs -> !fg && jobs <= 0 }
+                    .first { it }
+            }
+            val wokenByNetwork = select<Boolean> {
+                session.wakeupChannel.onReceiveCatching { it.isSuccess }
+                timerJob.onJoin { false }
+                bgWatcher.onJoin { false }
+            }
+            timerJob.cancel()
+            bgWatcher.cancel()
+            if (wokenByNetwork) {
+                backoffAttempt.set(0)
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_STABLE_CONNECTION_RESET_MS: Long = 10_000L
     }
 }

@@ -58,6 +58,9 @@ data class McpServerConfig(
     val lastError: String = "",
     val hasStoredCredentials: Boolean = false,
     val poisonedOnDiscovery: Boolean = false,
+    val fallbackEndpointUrls: List<String> = emptyList(),
+    val lastReachableEndpointUrl: String = "",
+    val discoveredServiceName: String = "",
 ) {
     val isGeminiPcPreset: Boolean
         get() = presetKind == PRESET_GEMINI_PC_MCP
@@ -65,11 +68,28 @@ data class McpServerConfig(
     val handleSlug: String
         get() = handle.removePrefix("@").ifBlank { id }
 
+    fun toEndpointRouteConfig(): McpEndpointRouteConfig {
+        val cleanPrimary = endpointUrl.trim()
+        val cleanFallbacks = sanitizeFallbackUrls(cleanPrimary, fallbackEndpointUrls)
+        val cleanReachable = sanitizeReachableEndpointUrl(cleanPrimary, cleanFallbacks, lastReachableEndpointUrl)
+        return McpEndpointRouteConfig(
+            serverId = id,
+            primaryEndpointUrl = cleanPrimary,
+            fallbackEndpointUrls = cleanFallbacks,
+            lastReachableEndpointUrl = cleanReachable,
+            discoveredServiceName = sanitizeDiscoveredServiceName(discoveredServiceName),
+        )
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
+        val cleanPrimary = endpointUrl.trim()
+        val cleanFallbacks = sanitizeFallbackUrls(cleanPrimary, fallbackEndpointUrls)
+        val cleanReachable = sanitizeReachableEndpointUrl(cleanPrimary, cleanFallbacks, lastReachableEndpointUrl)
+        val cleanService = sanitizeDiscoveredServiceName(discoveredServiceName)
         put("id", id)
         put("handle", McpServerStore.normalizeHandle(handle.ifBlank { id }))
         put("name", name)
-        put("endpoint_url", endpointUrl)
+        put("endpoint_url", cleanPrimary)
         put("enabled", enabled)
         put("preset_kind", presetKind)
         put("auth_mode", authMode.wire)
@@ -94,6 +114,13 @@ data class McpServerConfig(
         put("last_connected_at_ms", lastConnectedAtMs)
         put("last_error", lastError)
         put("poisoned_on_discovery", poisonedOnDiscovery)
+        put("fallback_endpoint_urls", JSONArray(cleanFallbacks))
+        if (cleanReachable.isNotEmpty()) {
+            put("last_reachable_endpoint_url", cleanReachable)
+        }
+        if (cleanService.isNotEmpty()) {
+            put("discovered_service_name", cleanService)
+        }
     }
 
     companion object {
@@ -101,6 +128,55 @@ data class McpServerConfig(
         const val PRESET_MAC = "mac"
         const val PRESET_SERVER = "server"
         const val PRESET_CUSTOM = "custom"
+        const val MAX_FALLBACK_ENDPOINT_URLS = 8
+
+        /**
+         * Enforces [McpPolicyFirewall.validateEndpointUrl] on EVERY fallback endpoint URL,
+         * removes blank entries and duplicates of [primaryEndpointUrl], preserves order, and
+         * bounds the list length to [MAX_FALLBACK_ENDPOINT_URLS].
+         */
+        fun sanitizeFallbackUrls(
+            primaryEndpointUrl: String,
+            candidates: List<String>,
+        ): List<String> {
+            val primaryKey = normalizeEndpointKey(primaryEndpointUrl)
+            val seen = LinkedHashSet<String>()
+            if (primaryKey.isNotEmpty()) seen += primaryKey
+            val out = mutableListOf<String>()
+            for (raw in candidates) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) continue
+                if (McpPolicyFirewall.validateEndpointUrl(trimmed) != null) continue
+                val key = normalizeEndpointKey(trimmed)
+                if (key.isEmpty() || !seen.add(key)) continue
+                out += trimmed
+                if (out.size >= MAX_FALLBACK_ENDPOINT_URLS) break
+            }
+            return out
+        }
+
+        fun sanitizeReachableEndpointUrl(
+            primaryEndpointUrl: String,
+            fallbackEndpointUrls: List<String>,
+            candidate: String,
+        ): String {
+            val trimmed = candidate.trim()
+            if (trimmed.isEmpty()) return ""
+            if (McpPolicyFirewall.validateEndpointUrl(trimmed) != null) return ""
+            val key = normalizeEndpointKey(trimmed)
+            if (key.isEmpty()) return ""
+            if (key == normalizeEndpointKey(primaryEndpointUrl)) return primaryEndpointUrl.trim()
+            val matchedFallback = fallbackEndpointUrls.firstOrNull { normalizeEndpointKey(it) == key }
+            return matchedFallback?.trim().orEmpty()
+        }
+
+        fun sanitizeDiscoveredServiceName(raw: String): String =
+            raw.trim()
+                .filter { ch -> ch >= ' ' && ch != '\u007F' }
+                .take(128)
+
+        private fun normalizeEndpointKey(url: String): String =
+            url.trim().trimEnd('/').lowercase(Locale.ROOT)
 
         fun fromJson(obj: JSONObject, hasStoredCredentials: Boolean = false): McpServerConfig? {
             val id = obj.optString("id", "").trim()
@@ -155,6 +231,24 @@ data class McpServerConfig(
                 }
             }
 
+            val rawFallbacks = mutableListOf<String>()
+            val fbArr = obj.optJSONArray("fallback_endpoint_urls")
+            if (fbArr != null) {
+                for (i in 0 until fbArr.length()) {
+                    val v = fbArr.optString(i, "").trim()
+                    if (v.isNotEmpty()) rawFallbacks += v
+                }
+            }
+            val cleanFallbacks = sanitizeFallbackUrls(url, rawFallbacks)
+            val cleanReachable = sanitizeReachableEndpointUrl(
+                primaryEndpointUrl = url,
+                fallbackEndpointUrls = cleanFallbacks,
+                candidate = obj.optString("last_reachable_endpoint_url", ""),
+            )
+            val cleanServiceName = sanitizeDiscoveredServiceName(
+                obj.optString("discovered_service_name", ""),
+            )
+
             val rawHandle = obj.optString("handle", "").trim()
             return McpServerConfig(
                 id = id,
@@ -174,6 +268,9 @@ data class McpServerConfig(
                 lastError = obj.optString("last_error", ""),
                 hasStoredCredentials = hasStoredCredentials,
                 poisonedOnDiscovery = obj.optBoolean("poisoned_on_discovery", false),
+                fallbackEndpointUrls = cleanFallbacks,
+                lastReachableEndpointUrl = cleanReachable,
+                discoveredServiceName = cleanServiceName,
             )
         }
     }
@@ -246,12 +343,23 @@ class McpServerStore(
     fun upsertServer(config: McpServerConfig): List<McpServerConfig> = synchronized(lock) {
         val cleanId = sanitizeServerId(config.id)
         val cleanHandle = normalizeHandle(config.handle.ifBlank { cleanId })
+        val cleanEndpointUrl = config.endpointUrl.trim()
+        val cleanFallbacks = McpServerConfig.sanitizeFallbackUrls(cleanEndpointUrl, config.fallbackEndpointUrls)
+        val cleanReachable = McpServerConfig.sanitizeReachableEndpointUrl(
+            primaryEndpointUrl = cleanEndpointUrl,
+            fallbackEndpointUrls = cleanFallbacks,
+            candidate = config.lastReachableEndpointUrl,
+        )
+        val cleanService = McpServerConfig.sanitizeDiscoveredServiceName(config.discoveredServiceName)
         val clean = config.copy(
             id = cleanId,
             handle = cleanHandle,
             name = config.name.trim().ifBlank { cleanHandle },
-            endpointUrl = config.endpointUrl.trim(),
+            endpointUrl = cleanEndpointUrl,
             hasStoredCredentials = hasCredentialsLocked(cleanId),
+            fallbackEndpointUrls = cleanFallbacks,
+            lastReachableEndpointUrl = cleanReachable,
+            discoveredServiceName = cleanService,
         )
         val existing = loadServers().toMutableList()
         val idx = existing.indexOfFirst { it.id == cleanId }
@@ -262,6 +370,73 @@ class McpServerStore(
         }
         saveServersLocked(existing)
         existing
+    }
+
+    /**
+     * Records the most recently reachable endpoint URL for [serverId] after Happy-Eyeballs or
+     * sequential failover, enforcing [McpPolicyFirewall.validateEndpointUrl] and membership in the
+     * server's configured primary or fallback URLs.
+     */
+    fun recordReachableEndpoint(serverId: String, reachableUrl: String): List<McpServerConfig> = synchronized(lock) {
+        val cleanId = sanitizeServerId(serverId)
+        val existing = loadServers()
+        var changed = false
+        val updated = existing.map { s ->
+            if (s.id != cleanId) return@map s
+            val validReachable = McpServerConfig.sanitizeReachableEndpointUrl(
+                primaryEndpointUrl = s.endpointUrl,
+                fallbackEndpointUrls = s.fallbackEndpointUrls,
+                candidate = reachableUrl,
+            )
+            if (validReachable.isEmpty() || validReachable == s.lastReachableEndpointUrl) {
+                s
+            } else {
+                changed = true
+                s.copy(lastReachableEndpointUrl = validReachable)
+            }
+        }
+        if (changed) saveServersLocked(updated)
+        updated
+    }
+
+    /**
+     * Atomically updates a server's primary LAN [McpServerConfig.endpointUrl] after an mDNS
+     * stale-DHCP re-resolution matching [expectedServiceName]. Enforces both
+     * [McpPolicyFirewall.validateEndpointUrl] and private LAN/Tailscale tier restrictions so
+     * mDNS can never redirect traffic to a public or policy-violating URL.
+     */
+    fun updatePrimaryEndpointFromMdns(
+        serverId: String,
+        newPrimaryEndpointUrl: String,
+        expectedServiceName: String,
+    ): List<McpServerConfig> = synchronized(lock) {
+        val cleanId = sanitizeServerId(serverId)
+        val trimmedUrl = newPrimaryEndpointUrl.trim()
+        val cleanService = McpServerConfig.sanitizeDiscoveredServiceName(expectedServiceName)
+        if (trimmedUrl.isEmpty() || cleanService.isEmpty()) return@synchronized loadServers()
+        if (McpPolicyFirewall.validateEndpointUrl(trimmedUrl) != null) return@synchronized loadServers()
+        if (McpNetworkSecurityGuard.inferNetworkTierForEndpoint(trimmedUrl) == McpNetworkTier.PUBLIC_HTTPS) {
+            return@synchronized loadServers()
+        }
+        val existing = loadServers()
+        var changed = false
+        val updated = existing.map { s ->
+            if (s.id != cleanId) return@map s
+            if (!s.discoveredServiceName.equals(cleanService, ignoreCase = true)) return@map s
+            val cleanFallbacks = McpServerConfig.sanitizeFallbackUrls(trimmedUrl, s.fallbackEndpointUrls)
+            if (s.endpointUrl == trimmedUrl && s.lastReachableEndpointUrl == trimmedUrl && s.fallbackEndpointUrls == cleanFallbacks) {
+                s
+            } else {
+                changed = true
+                s.copy(
+                    endpointUrl = trimmedUrl,
+                    fallbackEndpointUrls = cleanFallbacks,
+                    lastReachableEndpointUrl = trimmedUrl,
+                )
+            }
+        }
+        if (changed) saveServersLocked(updated)
+        updated
     }
 
     fun removeServer(serverId: String): List<McpServerConfig> = synchronized(lock) {
@@ -702,6 +877,29 @@ object McpConfigImporter {
                     errors += "$handle: $urlErr"
                     continue
                 }
+                val rawFallbackCandidates = mutableListOf<String>()
+                val fbArray = entry.optJSONArray("fallbackUrls") ?: entry.optJSONArray("fallback_endpoint_urls")
+                if (fbArray != null) {
+                    for (i in 0 until fbArray.length()) {
+                        val candidate = fbArray.optString(i, "").trim()
+                        if (candidate.isNotEmpty()) rawFallbackCandidates += candidate
+                    }
+                }
+                val tsSingle = entry.optString("tailscaleUrl", "").trim()
+                    .ifBlank { entry.optString("ts", "").trim() }
+                if (tsSingle.isNotEmpty()) {
+                    rawFallbackCandidates += McpPairUriParser.normalizeMcpEndpointUrl(tsSingle)
+                }
+                val validatedFallbacks = mutableListOf<String>()
+                for (fb in rawFallbackCandidates) {
+                    val fbErr = McpPolicyFirewall.validateEndpointUrl(fb)
+                    if (fbErr != null) {
+                        errors += "$handle fallback '$fb': $fbErr"
+                    } else {
+                        validatedFallbacks += fb
+                    }
+                }
+                val cleanFallbacks = McpServerConfig.sanitizeFallbackUrls(url, validatedFallbacks)
                 val headersObj = entry.optJSONObject("headers")
                 val customHeaders = linkedMapOf<String, String>()
                 var bearer = ""
@@ -749,6 +947,7 @@ object McpConfigImporter {
                         authMode = authMode,
                         policyProfile = profile,
                         customHeaderKeys = customHeaders.keys.toSet(),
+                        fallbackEndpointUrls = cleanFallbacks,
                     ),
                     bearerToken = bearer,
                     customHeaders = customHeaders,
