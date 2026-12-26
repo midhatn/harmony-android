@@ -129,4 +129,18 @@
     <string name="office_doc_excel_label">إكسل (\u2066.xlsx\u2069)</string>
     <string name="office_doc_powerpoint_label">باوربوينت (\u2066.pptx\u2069)</string>
     <string name="office_doc_share_failed_toast">تعذّرت مشاركة مستند أوفيس</string>
+    <string name="shortcut_recent_chat_fallback">محادثة حديثة</string>
+    <string name="widget_harmony_label">اختصارات هارموني السريعة</string>
+    <string name="widget_harmony_description">محادثة جديدة وصوت وكاميرا \u2066OCR\u2069 واستوديو الصور بنقرة واحدة</string>
+    <string name="widget_status_ready">هارموني · جاهز</string>
+    <string name="widget_status_engine_active">هارموني · المحرك نشط</string>
+    <string name="widget_status_active_agents">هارموني · %1$d نشط</string>
+    <string name="widget_action_new_chat">محادثة</string>
+    <string name="widget_action_new_chat_cd">بدء محادثة جديدة في هارموني</string>
+    <string name="widget_action_voice">صوت</string>
+    <string name="widget_action_voice_cd">فتح المحادثة الصوتية في هارموني</string>
+    <string name="widget_action_camera_ocr">كاميرا \u2066OCR\u2069</string>
+    <string name="widget_action_camera_ocr_cd">التقاط صورة للرؤية وقراءة النص في هارموني</string>
+    <string name="widget_action_image_studio">الصور</string>
+    <string name="widget_action_image_studio_cd">فتح استوديو الصور في هارموني</string>
 </resources>

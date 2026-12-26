@@ -46,6 +46,96 @@ data class ThermalHeadroomThresholds(
 }
 
 /**
+ * Immutable snapshot of the 30-second monotonic cooling hysteresis latch inside
+ * [ThermalTelemetryCache].
+ */
+data class ThermalHysteresisSnapshot(
+    val rawStatus: Int = PowerManager.THERMAL_STATUS_NONE,
+    val effectiveStatus: Int = PowerManager.THERMAL_STATUS_NONE,
+    val coolingHoldActive: Boolean = false,
+    val coolingHoldRemainingMs: Long = 0L,
+    val throttleActive: Boolean = false,
+)
+
+/**
+ * 30-second monotonic `elapsedRealtime` cooling hysteresis preventing `MODERATE` <-> `LIGHT`
+ * thermal throttling oscillation on sustained NPU/CPU inference workloads:
+ *
+ * - Escalates **immediately** (0 ms delay) whenever OS thermal status rises to `MODERATE` or higher.
+ * - Requires [coolingHoldMs] (default `30_000 ms`) of **uninterrupted** cooler monotonic time
+ *   before stepping back down from a latched `MODERATE+` state.
+ * - Any brief spike back to `>= latchedStatus` resets the cooling hold timer immediately.
+ * - Ignores unknown/vendor-private status values outside Android's standard `0..6` range
+ *   (`THERMAL_STATUS_NONE..THERMAL_STATUS_SHUTDOWN`) so unexpected HAL values never drop protection.
+ */
+class ThermalCoolingHysteresis(
+    val coolingHoldMs: Long = DEFAULT_COOLING_HYSTERESIS_MS,
+) {
+    private var lastValidRawStatus: Int = PowerManager.THERMAL_STATUS_NONE
+    private var latchedStatus: Int = PowerManager.THERMAL_STATUS_NONE
+    private var coolingStartedAtMs: Long = Long.MIN_VALUE
+
+    fun reset() {
+        lastValidRawStatus = PowerManager.THERMAL_STATUS_NONE
+        latchedStatus = PowerManager.THERMAL_STATUS_NONE
+        coolingStartedAtMs = Long.MIN_VALUE
+    }
+
+    fun update(rawStatus: Int, nowMs: Long): ThermalHysteresisSnapshot {
+        val sanitizedRaw = if (isKnownAndroidThermalStatus(rawStatus)) {
+            lastValidRawStatus = rawStatus
+            rawStatus
+        } else {
+            lastValidRawStatus
+        }
+
+        if (sanitizedRaw >= latchedStatus) {
+            // Immediate escalation (or staying at/above latched level): cancel any cooling timer.
+            latchedStatus = sanitizedRaw
+            coolingStartedAtMs = Long.MIN_VALUE
+        } else if (latchedStatus < PowerManager.THERMAL_STATUS_MODERATE) {
+            // Both levels are cool (LIGHT -> NONE): track immediately with zero hold delay.
+            latchedStatus = sanitizedRaw
+            coolingStartedAtMs = Long.MIN_VALUE
+        } else {
+            // Cooling from a throttled state (MODERATE+): enforce uninterrupted 30 s monotonic hold.
+            if (coolingStartedAtMs == Long.MIN_VALUE || nowMs < coolingStartedAtMs) {
+                coolingStartedAtMs = nowMs
+            }
+            val elapsedMs = nowMs - coolingStartedAtMs
+            if (elapsedMs >= coolingHoldMs) {
+                latchedStatus = sanitizedRaw
+                coolingStartedAtMs = Long.MIN_VALUE
+            }
+        }
+
+        val holdActive = coolingStartedAtMs != Long.MIN_VALUE && sanitizedRaw < latchedStatus
+        val remainingMs = if (holdActive && nowMs >= coolingStartedAtMs) {
+            (coolingHoldMs - (nowMs - coolingStartedAtMs)).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+        return ThermalHysteresisSnapshot(
+            rawStatus = lastValidRawStatus,
+            effectiveStatus = latchedStatus,
+            coolingHoldActive = holdActive,
+            coolingHoldRemainingMs = remainingMs,
+            throttleActive = latchedStatus >= PowerManager.THERMAL_STATUS_MODERATE,
+        )
+    }
+
+    fun currentSnapshot(nowMs: Long): ThermalHysteresisSnapshot = update(lastValidRawStatus, nowMs)
+
+    companion object {
+        const val DEFAULT_COOLING_HYSTERESIS_MS: Long = 30_000L
+
+        fun isKnownAndroidThermalStatus(status: Int): Boolean =
+            status in PowerManager.THERMAL_STATUS_NONE..PowerManager.THERMAL_STATUS_SHUTDOWN
+    }
+}
+
+/**
  * Snapshot returned by [ThermalTelemetryCache.read].
  *
  * Critical invariant: [headroom30s] is nullable `Float?` and NEVER collapses `Float.NaN` or
@@ -59,6 +149,10 @@ data class CachedThermalReading(
     val headroomSampledAtMs: Long,
     val usedCachedHeadroom: Boolean,
     val usedStatusFallback: Boolean,
+    val effectiveThermalStatus: Int = thermalStatus,
+    val isCoolingHoldActive: Boolean = false,
+    val coolingHoldRemainingMs: Long = 0L,
+    val isThrottleActive: Boolean = effectiveThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE,
 )
 
 /**
@@ -67,6 +161,8 @@ data class CachedThermalReading(
  *
  * - Caches `getThermalHeadroom(30)` for `11_000 ms` (strictly `> 10 s` Android rate limit).
  * - Keeps `currentThermalStatus` live (`<= 1_500 ms` TTL) independently from the 11 s headroom TTL.
+ * - Enforces a `30_000 ms` monotonic (`elapsedRealtime`) cooling hysteresis on [effectiveThermalStatus]
+ *   to prevent `MODERATE` <-> `LIGHT` oscillation on sustained NPU loads while escalating immediately.
  * - On Android 15+ (API 35+), caches `PowerManager.getThermalHeadroomThresholds()` once and
  *   derives calibrated `severe` / `moderate` thresholds (`1.0f` / `0.80f` fallback on API < 35).
  * - **NEVER converts `NaN` or negative headroom to `0.0f`:** falls back conservatively to the last
@@ -78,8 +174,10 @@ class ThermalTelemetryCache(
     val headroomTtlMs: Long = HEADROOM_CACHE_TTL_MS,
     val statusTtlMs: Long = STATUS_CACHE_TTL_MS,
     val maxHeadroomStalenessMs: Long = MAX_HEADROOM_STALENESS_MS,
+    val coolingHysteresisMs: Long = COOLING_HYSTERESIS_MS,
 ) {
     private val lock = Any()
+    private val coolingHysteresis = ThermalCoolingHysteresis(coolingHoldMs = coolingHysteresisMs)
 
     private var thresholdsLoaded: Boolean = false
     private var cachedThresholds: ThermalHeadroomThresholds = ThermalHeadroomThresholds()
@@ -93,6 +191,7 @@ class ThermalTelemetryCache(
 
     fun resetForTest() {
         synchronized(lock) {
+            coolingHysteresis.reset()
             thresholdsLoaded = false
             cachedThresholds = ThermalHeadroomThresholds()
             cachedStatus = PowerManager.THERMAL_STATUS_NONE
@@ -101,6 +200,10 @@ class ThermalTelemetryCache(
             lastValidHeadroom = null
             lastValidHeadroomAtMs = Long.MIN_VALUE
         }
+    }
+
+    fun currentHysteresisSnapshot(): ThermalHysteresisSnapshot = synchronized(lock) {
+        coolingHysteresis.currentSnapshot(clockMs())
     }
 
     fun read(
@@ -122,9 +225,13 @@ class ThermalTelemetryCache(
             nowMs < lastStatusAtMs ||
             (nowMs - lastStatusAtMs) >= statusTtlMs
         if (statusStale) {
-            cachedStatus = runCatching { statusProvider() }.getOrDefault(cachedStatus)
+            val rawStatus = runCatching { statusProvider() }.getOrDefault(cachedStatus)
+            if (ThermalCoolingHysteresis.isKnownAndroidThermalStatus(rawStatus)) {
+                cachedStatus = rawStatus
+            }
             lastStatusAtMs = nowMs
         }
+        val hysteresis = coolingHysteresis.update(cachedStatus, nowMs)
 
         // Expire stale cached headroom once it exceeds maxHeadroomStalenessMs so an old hot/cool
         // reading can never stay pinned indefinitely while HAL returns NaN.
@@ -185,6 +292,10 @@ class ThermalTelemetryCache(
             headroomSampledAtMs = lastValidHeadroomAtMs,
             usedCachedHeadroom = usedCached,
             usedStatusFallback = usedFallback,
+            effectiveThermalStatus = hysteresis.effectiveStatus,
+            isCoolingHoldActive = hysteresis.coolingHoldActive,
+            coolingHoldRemainingMs = hysteresis.coolingHoldRemainingMs,
+            isThrottleActive = hysteresis.throttleActive,
         )
     }
 
@@ -223,7 +334,7 @@ class ThermalTelemetryCache(
             plugged != 0
 
         return ThermalAndBatterySnapshot(
-            thermalStatus = reading.thermalStatus,
+            thermalStatus = reading.effectiveThermalStatus,
             thermalHeadroom30s = reading.headroom30s ?: Float.NaN,
             batteryPercent = pct,
             isCharging = charging,
@@ -243,6 +354,7 @@ class ThermalTelemetryCache(
         const val HEADROOM_CACHE_TTL_MS: Long = 11_000L
         const val MAX_HEADROOM_STALENESS_MS: Long = 45_000L
         const val STATUS_CACHE_TTL_MS: Long = 1_500L
+        const val COOLING_HYSTERESIS_MS: Long = ThermalCoolingHysteresis.DEFAULT_COOLING_HYSTERESIS_MS
         const val MODERATE_FALLBACK_HEADROOM: Float = 0.85f
         const val SEVERE_FALLBACK_HEADROOM: Float = 1.0f
 

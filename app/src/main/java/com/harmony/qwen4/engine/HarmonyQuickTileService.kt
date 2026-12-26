@@ -4,18 +4,18 @@ package com.harmony.qwen4.engine
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
+import com.harmony.qwen4.ShortcutEntryActivity
 
 /**
  * 1-tap **"Harmony"** Android Quick Settings tile (ZERO permissions, ZERO Developer Options).
  *
- * - Tapping opens Harmony (`MainActivity`) immediately using Android 14–16 safe
- *   `startActivityAndCollapse(PendingIntent)`.
+ * - Wraps locked-screen taps in `unlockAndRun` so tapping from the lock screen unlocks cleanly
+ *   before launching Harmony through non-exported [ShortcutEntryActivity] using Android 14–16
+ *   safe `startActivityAndCollapse(PendingIntent)`.
  * - On Android 10+ (API 29+), displays live active parallel-agent count as the tile subtitle.
  */
 class HarmonyQuickTileService : TileService() {
@@ -27,10 +27,18 @@ class HarmonyQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            action = Intent.ACTION_MAIN
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
+        dispatchTileClick(
+            isLocked = isLocked,
+            unlockAndRunAction = { action -> unlockAndRun(action) },
+            launchAction = { launchHarmony() },
+        )
+    }
+
+    private fun launchHarmony() {
+        val launchIntent = ShortcutEntryActivity.buildIntent(
+            context = this,
+            action = ShortcutEntryActivity.ACTION_QS_TILE_OPEN,
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(
                 this,
@@ -68,6 +76,22 @@ class HarmonyQuickTileService : TileService() {
 
         fun formatSubtitle(activeAgents: Int, activeFmt: String, readyLabel: String): String =
             if (activeAgents > 0) activeFmt else readyLabel
+
+        /**
+         * Pure JVM-testable lock-screen-safe Quick Settings click dispatcher: wraps launch in
+         * [unlockAndRunAction] whenever the device keyguard is locked.
+         */
+        fun dispatchTileClick(
+            isLocked: Boolean,
+            unlockAndRunAction: (Runnable) -> Unit,
+            launchAction: () -> Unit,
+        ) {
+            if (isLocked) {
+                unlockAndRunAction(Runnable { launchAction() })
+            } else {
+                launchAction()
+            }
+        }
 
         /**
          * Pure reconciler ensuring stale `active_agent_count` persisted before a crash, force-stop,
