@@ -657,6 +657,158 @@ private fun MultiAgentTaskCardItem(
     }
 }
 
+/**
+ * Non-blocking contextual bottom approval card for WebView CUA web actions so users can keep
+ * scrolling and verifying the conversation behind it while enforcing tapjacking protection.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AgentWebActionApprovalBottomCard(
+    approval: PendingWebActionApproval,
+    onResolve: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val appStrings = LocalAppStrings.current
+    val strings = appStrings.multiAgent
+    val isArabic = appStrings.isArabic
+    val summary = remember(approval) {
+        McpHumanReadableFormatter.formatWebActionApproval(
+            actionKind = approval.actionKind,
+            url = approval.url,
+            targetLabel = approval.targetLabel,
+            detail = approval.detail,
+            normBoxLabel = approval.normBoxLabel,
+        )
+    }
+    var showTechnical by remember(approval.approvalId) { mutableStateOf(false) }
+
+    val hostView = LocalView.current
+    SideEffect {
+        hostView.filterTouchesWhenObscured = true
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 340.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = strings.webApprovalTitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = if (isArabic) summary.headlineAr else summary.headlineEn,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            val bullets = if (isArabic) summary.detailBulletsAr else summary.detailBulletsEn
+            if (bullets.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        bullets.forEach { line ->
+                            Text(
+                                text = "• $line",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+            TextButton(
+                onClick = { showTechnical = !showTechnical },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = if (showTechnical) {
+                        if (isArabic) "إخفاء التفاصيل التقنية" else "Hide technical details"
+                    } else {
+                        if (isArabic) "عرض التفاصيل التقنية" else "Show technical details"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            if (showTechnical) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 120.dp),
+                    ) {
+                        Text(
+                            text = summary.rawTechnicalJson,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                textDirection = TextDirection.Ltr,
+                            ),
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(8.dp),
+                        )
+                    }
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onResolve(false) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.webApprovalDenyBtn, color = MaterialTheme.colorScheme.error)
+                }
+                Button(
+                    onClick = { onResolve(true) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.webApprovalApproveBtn)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun AgentWebActionApprovalDialog(
     approval: PendingWebActionApproval,

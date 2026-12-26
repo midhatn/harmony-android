@@ -86,6 +86,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Language
@@ -94,6 +95,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
@@ -219,6 +221,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harmony.qwen4.R
+import com.harmony.qwen4.agent.AgentTaskStatus
 import com.harmony.qwen4.arabic.LocalTashkeelRenderState
 import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import com.harmony.qwen4.data.AgentMode
@@ -293,6 +296,7 @@ fun ChatScreen(
     var showCreativeStudioSheet by rememberSaveable { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var dismissedStatusBanner by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTopBannerKindName by rememberSaveable { mutableStateOf<String?>(null) }
     var lastAttachCount by remember { mutableIntStateOf(state.pendingDocuments.size + state.pendingAttachments.size) }
     var pendingIncognitoWipeAction by rememberSaveable { mutableStateOf<String?>(null) }
     var stickToBottom by remember { mutableStateOf(true) }
@@ -621,45 +625,6 @@ fun ChatScreen(
                 },
             )
 
-            // Subtle Temporary / Incognito Chat pill (pure RAM — reads 0 memories, writes 0 SQLite rows)
-            if (state.isIncognito) {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.VisibilityOff,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = strings.tempChatActiveBanner,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-
-            if (chatVoiceGate.usingSystemFallback && !state.isIncognito) {
-                SystemSpeechNoticeBanner(
-                    onDismiss = { chatVoiceGate.dismissSystemFallbackBanner() },
-                    modifier = Modifier.padding(vertical = 4.dp),
-                )
-            }
-
             // Opt-in live performance HUD (STRICTLY hidden by default — toggle in Developer & Engine Settings)
             if (state.showPerformanceStats) {
                 OptInPerformanceHudPill(
@@ -668,194 +633,281 @@ fun ChatScreen(
                 )
             }
 
-            // Play-Compliant Parallel Multi-Agent Control Strip (collapses cleanly; physical LTR Stop All kill switch)
-            if (state.multiAgentSnapshot.hasAnyVisibleWork) {
-                MultiAgentActiveStrip(
-                    snapshot = state.multiAgentSnapshot,
-                    onCancelTask = { tid -> vm.cancelAgentTask(tid) },
-                    onStopAllBackground = { vm.cancelAllBackgroundAgents() },
-                    onResolveUncertain = { tid, confirmed -> vm.resolveUncertainAgentTask(tid, confirmed) },
-                    onResumePausedAgents = { vm.resumePausedAgents() },
-                    onSetCuaExecutionMode = { mode -> vm.setCuaExecutionMode(mode) },
-                    onDismissTeachGuide = { vm.dismissTeachGuideStep() },
-                )
-            }
-
-            // Friendly context window reminder (>= 85%) or automatic prompt-window trim pill ([P0-1])
-            if (state.showContextWarning || state.trimmedOlderTurnsCount > 0) {
-                val warnBg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
-                val warnFg = if (isDark) Color(0xFFFDE68A) else Color(0xFF78350F)
-                val warnBorder = if (isDark) Color(0xFFF59E0B).copy(alpha = 0.35f) else Color(0xFFD97706).copy(alpha = 0.45f)
-                val bannerText = if (state.trimmedOlderTurnsCount > 0) {
-                    strings.contextWindowTrimmedBanner(
-                        maxCtxLabel = ContextMeter.formatCompact(state.contextMaxTokens),
-                        droppedTurns = state.trimmedOlderTurnsCount,
-                    )
-                } else {
-                    strings.longChatWarning
-                }
-                Surface(
-                    color = warnBg,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, warnBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = bannerText,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = warnFg,
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .align(Alignment.CenterVertically),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(
-                                onClick = { vm.compactConversationInPlace() },
-                                enabled = !state.isCompacting && !state.isGenerating,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) {
-                                Text(if (state.isCompacting) strings.compactingLabel else strings.compactMemoryAction, fontSize = 12.sp)
-                            }
-                            if (state.trimmedOlderTurnsCount > 0 && !state.showContextWarning) {
-                                TextButton(
-                                    onClick = { vm.dismissContextTrimmedNotice() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                ) {
-                                    Text(strings.gotItLabel, fontSize = 12.sp)
-                                }
-                            } else {
-                                TextButton(
-                                    onClick = { vm.newChat() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                ) {
-                                    Text(strings.newChatShort, fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Non-silent database / corrupt-row load recovery notice ([P0-3])
-            if (state.historyLoadErrorBanner.isNotBlank()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = if (adaptive.isCompactHeight) 3.dp else 6.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(
-                            horizontal = 12.dp,
-                            vertical = if (adaptive.isCompactHeight) 4.dp else 6.dp,
-                        ),
-                    ) {
-                        Text(
-                            text = state.historyLoadErrorBanner,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(onClick = { vm.dismissHistoryLoadErrorBanner() }) {
-                            Text(strings.gotItLabel, color = MaterialTheme.colorScheme.onErrorContainer)
-                        }
-                    }
-                }
-            }
-
-            // Self-heal notice if previous session recovered from OS memory pressure
-            if (state.selfHealBanner.isNotBlank()) {
-                val localizedSelfHeal = remember(state.selfHealBanner, strings.isArabic) {
-                    formatSelfHealBanner(state.selfHealBanner, strings.isArabic)
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = if (adaptive.isCompactHeight) 3.dp else 6.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(
-                            horizontal = 12.dp,
-                            vertical = if (adaptive.isCompactHeight) 4.dp else 6.dp,
-                        ),
-                    ) {
-                        Text(
-                            text = localizedSelfHeal,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(onClick = { vm.dismissSelfHealBanner() }) {
-                            Text(strings.gotItLabel)
-                        }
-                    }
-                }
-            }
-
-            if (state.siliconSanityBanner.isNotBlank()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            horizontal = 12.dp,
-                            vertical = if (adaptive.isCompactHeight) 2.dp else 4.dp,
-                        ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(
-                            horizontal = 12.dp,
-                            vertical = if (adaptive.isCompactHeight) 4.dp else 8.dp,
-                        ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = state.siliconSanityBanner,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier
-                                .weight(1f)
-                                .semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        TextButton(onClick = { vm.dismissSiliconSanityBanner() }) {
-                            Text(strings.gotItLabel)
-                        }
-                    }
-                }
-            }
-
             // Gentle cold-start pill ONLY while actively warming up (never raw 1/4..4/4 spam!)
             val showWarmingPill = state.engineStatusBanner.isNotBlank() &&
                 state.engineStatusBanner != dismissedStatusBanner &&
                 !(state.telemetry.running && state.engineStatusBanner.startsWith("4/4")) &&
                 !state.engineStatusBanner.startsWith("Stopping")
-            if (showWarmingPill) {
-                GentleStatusPill(
-                    banner = state.engineStatusBanner,
-                    onDismiss = { dismissedStatusBanner = state.engineStatusBanner },
-                )
+
+            // Wave-D2 UX #8A: Priority-collapsed top banner slot (max 1 visible banner + compact +N switcher)
+            // so stacked status banners never crush the chat canvas on narrow phones or at 200% font scale!
+            val bannerCandidates = buildList {
+                if (state.multiAgentSnapshot.hasAnyVisibleWork) {
+                    val visibleAgentCards = state.multiAgentSnapshot.cards.filter {
+                        it.task.status.isActiveOrPaused || it.task.status == AgentTaskStatus.RECONCILE_REQUIRED
+                    }
+                    add(
+                        TopBannerEntry(
+                            kind = TopBannerKind.MULTI_AGENT_ACTIVE,
+                            summaryLabel = formatMultiAgentStripLabel(
+                                cards = visibleAgentCards,
+                                strings = strings.multiAgent,
+                                screenLockedPaused = state.multiAgentSnapshot.screenLockedPaused,
+                            ),
+                        ),
+                    )
+                }
+                if (state.siliconSanityBanner.isNotBlank()) {
+                    add(TopBannerEntry(TopBannerKind.SILICON_SANITY, state.siliconSanityBanner))
+                }
+                if (state.historyLoadErrorBanner.isNotBlank()) {
+                    add(TopBannerEntry(TopBannerKind.HISTORY_LOAD_ERROR, state.historyLoadErrorBanner))
+                }
+                if (state.showContextWarning || state.trimmedOlderTurnsCount > 0) {
+                    val ctxLabel = if (state.trimmedOlderTurnsCount > 0) {
+                        strings.contextWindowTrimmedBanner(
+                            maxCtxLabel = ContextMeter.formatCompact(state.contextMaxTokens),
+                            droppedTurns = state.trimmedOlderTurnsCount,
+                        )
+                    } else {
+                        strings.longChatWarning
+                    }
+                    add(TopBannerEntry(TopBannerKind.CONTEXT_WARNING, ctxLabel))
+                }
+                if (state.selfHealBanner.isNotBlank()) {
+                    add(TopBannerEntry(TopBannerKind.SELF_HEAL, formatSelfHealBanner(state.selfHealBanner, strings.isArabic)))
+                }
+                if (chatVoiceGate.usingSystemFallback && !state.isIncognito) {
+                    add(TopBannerEntry(TopBannerKind.SYSTEM_SPEECH_FALLBACK, strings.voiceInputDesc))
+                }
+                if (showWarmingPill) {
+                    add(TopBannerEntry(TopBannerKind.ENGINE_WARMING, formatGentleStatusBanner(state.engineStatusBanner, strings.isArabic)))
+                }
+                if (state.isIncognito) {
+                    add(TopBannerEntry(TopBannerKind.INCOGNITO_ACTIVE, strings.tempChatActiveBanner))
+                }
             }
+            val selectedTopKind = selectedTopBannerKindName?.let { name ->
+                TopBannerKind.entries.firstOrNull { it.name == name }
+            }
+            val bannerResolution = remember(bannerCandidates, selectedTopKind) {
+                TopBannerPriorityResolver.resolve(bannerCandidates, selectedKind = selectedTopKind)
+            }
+            PriorityCollapsedTopBannerHost(
+                resolution = bannerResolution,
+                onSelectKind = { kind -> selectedTopBannerKindName = kind.name },
+                renderBanner = { kind ->
+                    when (kind) {
+                        TopBannerKind.MULTI_AGENT_ACTIVE -> {
+                            MultiAgentActiveStrip(
+                                snapshot = state.multiAgentSnapshot,
+                                onCancelTask = { tid -> vm.cancelAgentTask(tid) },
+                                onStopAllBackground = { vm.cancelAllBackgroundAgents() },
+                                onResolveUncertain = { tid, confirmed -> vm.resolveUncertainAgentTask(tid, confirmed) },
+                                onResumePausedAgents = { vm.resumePausedAgents() },
+                                onSetCuaExecutionMode = { mode -> vm.setCuaExecutionMode(mode) },
+                                onDismissTeachGuide = { vm.dismissTeachGuideStep() },
+                            )
+                        }
+                        TopBannerKind.SILICON_SANITY -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = if (adaptive.isCompactHeight) 2.dp else 4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(
+                                        horizontal = 12.dp,
+                                        vertical = if (adaptive.isCompactHeight) 4.dp else 8.dp,
+                                    ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = state.siliconSanityBanner,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .semantics { liveRegion = LiveRegionMode.Polite },
+                                    )
+                                    TextButton(onClick = { vm.dismissSiliconSanityBanner() }) {
+                                        Text(strings.gotItLabel)
+                                    }
+                                }
+                            }
+                        }
+                        TopBannerKind.HISTORY_LOAD_ERROR -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = if (adaptive.isCompactHeight) 3.dp else 6.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(
+                                        horizontal = 12.dp,
+                                        vertical = if (adaptive.isCompactHeight) 4.dp else 6.dp,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = state.historyLoadErrorBanner,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { vm.dismissHistoryLoadErrorBanner() }) {
+                                        Text(strings.gotItLabel, color = MaterialTheme.colorScheme.onErrorContainer)
+                                    }
+                                }
+                            }
+                        }
+                        TopBannerKind.CONTEXT_WARNING -> {
+                            val warnBg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
+                            val warnFg = if (isDark) Color(0xFFFDE68A) else Color(0xFF78350F)
+                            val warnBorder = if (isDark) Color(0xFFF59E0B).copy(alpha = 0.35f) else Color(0xFFD97706).copy(alpha = 0.45f)
+                            val bannerText = if (state.trimmedOlderTurnsCount > 0) {
+                                strings.contextWindowTrimmedBanner(
+                                    maxCtxLabel = ContextMeter.formatCompact(state.contextMaxTokens),
+                                    droppedTurns = state.trimmedOlderTurnsCount,
+                                )
+                            } else {
+                                strings.longChatWarning
+                            }
+                            Surface(
+                                color = warnBg,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, warnBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = bannerText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = warnFg,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .align(Alignment.CenterVertically),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(
+                                            onClick = { vm.compactConversationInPlace() },
+                                            enabled = !state.isCompacting && !state.isGenerating,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text(if (state.isCompacting) strings.compactingLabel else strings.compactMemoryAction, fontSize = 12.sp)
+                                        }
+                                        if (state.trimmedOlderTurnsCount > 0 && !state.showContextWarning) {
+                                            TextButton(
+                                                onClick = { vm.dismissContextTrimmedNotice() },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            ) {
+                                                Text(strings.gotItLabel, fontSize = 12.sp)
+                                            }
+                                        } else {
+                                            TextButton(
+                                                onClick = { vm.newChat() },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            ) {
+                                                Text(strings.newChatShort, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        TopBannerKind.SELF_HEAL -> {
+                            val localizedSelfHeal = remember(state.selfHealBanner, strings.isArabic) {
+                                formatSelfHealBanner(state.selfHealBanner, strings.isArabic)
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = if (adaptive.isCompactHeight) 3.dp else 6.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(
+                                        horizontal = 12.dp,
+                                        vertical = if (adaptive.isCompactHeight) 4.dp else 6.dp,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = localizedSelfHeal,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { vm.dismissSelfHealBanner() }) {
+                                        Text(strings.gotItLabel)
+                                    }
+                                }
+                            }
+                        }
+                        TopBannerKind.SYSTEM_SPEECH_FALLBACK -> {
+                            SystemSpeechNoticeBanner(
+                                onDismiss = { chatVoiceGate.dismissSystemFallbackBanner() },
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                        }
+                        TopBannerKind.ENGINE_WARMING -> {
+                            GentleStatusPill(
+                                banner = state.engineStatusBanner,
+                                onDismiss = { dismissedStatusBanner = state.engineStatusBanner },
+                            )
+                        }
+                        TopBannerKind.INCOGNITO_ACTIVE -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.VisibilityOff,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = strings.tempChatActiveBanner,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+            )
 
             // Main Canvas: Onboarding | Spacious Starter Grid | Editorial Conversation Feed
             Box(
@@ -1110,6 +1162,13 @@ fun ChatScreen(
                                                 stickToBottom = true
                                                 vm.sendMessageWithPrompt(prompt)
                                             },
+                                            onQuote = { targetMsg ->
+                                                vm.setQuotedReply(targetMsg)
+                                                runCatching { composerFocusRequester.requestFocus() }
+                                            },
+                                            onExpandProcessAnchorHold = {
+                                                stickToBottom = false
+                                            },
                                         )
                                         if (showCompactedDividerAfter) {
                                             CompactedMemoryDividerPill(
@@ -1146,15 +1205,69 @@ fun ChatScreen(
                                 .align(Alignment.BottomEnd)
                                 .padding(8.dp),
                         ) {
-                            Icon(Icons.Default.ArrowDownward, contentDescription = strings.scrollToBottomDesc)
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.ArrowDownward,
+                                    contentDescription = if (state.isGenerating) {
+                                        strings.streamingNewOutputDesc
+                                    } else {
+                                        strings.scrollToBottomDesc
+                                    },
+                                )
+                                if (state.isGenerating) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            // Wave-D2 UX #3: Single calm live activity pill during generation (isolated streaming flow -> 0 ChatScreen recompositions)
+            if (state.isGenerating || state.isCompacting || state.waraqaOcrRunning || state.readingDocumentName != null) {
+                ActiveLiveActivityPillHost(
+                    state = state,
+                    activeStreamingFlow = vm.activeStreamingMessage,
+                    onClick = {
+                        stickToBottom = true
+                        scope.launch {
+                            val totalItems = listState.layoutInfo.totalItemsCount
+                            if (totalItems > 0) listState.animateScrollToItem(totalItems - 1)
+                        }
+                    },
+                )
+            }
+
+            // Wave-D2 UX #6: Non-blocking contextual approval bottom cards anchored above composer so users can still read the conversation above!
+            state.pendingMcpApproval?.let { req ->
+                McpToolApprovalBottomCard(
+                    request = req,
+                    onChoose = { choice -> vm.resolveMcpApproval(choice, expectedRequestId = req.requestId) },
+                )
+            }
+            state.pendingMcpElicitation?.let { req ->
+                McpElicitationBottomCard(
+                    request = req,
+                    onRespond = { response -> vm.resolveMcpElicitation(response, expectedRequestId = req.requestId) },
+                )
+            }
+            state.multiAgentSnapshot.pendingWebApproval?.let { approval ->
+                AgentWebActionApprovalBottomCard(
+                    approval = approval,
+                    onResolve = { ok -> vm.resolvePendingWebApproval(ok) },
+                )
+            }
+
             // Ultra-clean 4-icon flagship composer bar
             UnifiedComposerBar(
                 state = state,
+                streamingContextUsedTokensFlow = vm.streamingContextUsedTokens,
                 focusRequester = composerFocusRequester,
                 voiceAvailable = voiceAvailable,
                 onTextChange = { vm.updateComposerTextFromIme(it) },
@@ -1350,6 +1463,22 @@ fun ChatScreen(
                         vm.sendMessage()
                     }
                 },
+                onQueueNext = { vm.queueFollowUpPrompt() },
+                onSteerNow = {
+                    stickToBottom = true
+                    vm.steerWithPrompt()
+                },
+                onSteerQueued = { id ->
+                    stickToBottom = true
+                    vm.steerQueuedPrompt(id)
+                },
+                onEditQueued = { id -> vm.editQueuedPrompt(id) },
+                onRemoveQueued = { id -> vm.removeQueuedPrompt(id) },
+                onRevokeAutoApprove = {
+                    vm.revokeSessionAutoApprove()
+                    onToast(strings.autoApprovingRevokedToast)
+                },
+                onClearQuote = { vm.clearQuotedReply() },
                 onAbort = { vm.abortGeneration() },
             )
         }
@@ -2014,32 +2143,11 @@ fun ChatScreen(
 
     OfflineSpeechGateDialogs(controller = chatVoiceGate)
 
-    state.pendingMcpApproval?.let { req ->
-        McpToolApprovalDialog(
-            request = req,
-            onChoose = { choice -> vm.resolveMcpApproval(choice, expectedRequestId = req.requestId) },
-        )
-    }
-
-    state.pendingMcpElicitation?.let { req ->
-        McpElicitationDialog(
-            request = req,
-            onRespond = { response -> vm.resolveMcpElicitation(response, expectedRequestId = req.requestId) },
-        )
-    }
-
     state.pendingMcpTofuMismatch?.let { mismatch ->
         McpTofuRetrustDialog(
             mismatch = mismatch,
             onRetrust = { vm.retrustMcpTofuPin(mismatch) },
             onBlock = { vm.dismissMcpTofuMismatch() },
-        )
-    }
-
-    state.multiAgentSnapshot.pendingWebApproval?.let { approval ->
-        AgentWebActionApprovalDialog(
-            approval = approval,
-            onResolve = { ok -> vm.resolvePendingWebApproval(ok) },
         )
     }
 
@@ -2904,10 +3012,54 @@ private fun AttachOptionTile(
     }
 }
 
+@Composable
+private fun ActiveLiveActivityPillHost(
+    state: HarmonyUiState,
+    activeStreamingFlow: StateFlow<ActiveStreamingMessageState>,
+    onClick: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val liveStream = activeStreamingFlow.collectAsStateWithLifecycle().value
+    val activeAssistant = state.messages.lastOrNull { it.role == "assistant" }
+    val activity = remember(
+        state.isGenerating,
+        state.isCompacting,
+        state.waraqaOcrRunning,
+        state.readingDocumentName,
+        activeAssistant?.agentSteps,
+        liveStream.toolCalls,
+        liveStream.reasoning.isNotBlank(),
+        liveStream.hasAnswerStarted,
+        liveStream.thinkingMs / 1000L,
+        strings.isArabic,
+    ) {
+        TurnProcessSummarizer.resolveLiveActivity(
+            isGenerating = state.isGenerating,
+            isCompacting = state.isCompacting,
+            waraqaOcrRunning = state.waraqaOcrRunning,
+            readingDocumentName = state.readingDocumentName,
+            agentSteps = activeAssistant?.agentSteps.orEmpty(),
+            toolCalls = liveStream.toolCalls.ifEmpty { activeAssistant?.toolCalls.orEmpty() },
+            hasReasoning = liveStream.reasoning.isNotBlank() || activeAssistant?.reasoning?.isNotBlank() == true,
+            hasAnswerStarted = liveStream.hasAnswerStarted || activeAssistant?.hasAnswerStarted == true,
+            thinkingMs = liveStream.thinkingMs,
+            isArabic = strings.isArabic,
+        )
+    }
+    if (activity != null) {
+        SingleLiveActivityPill(
+            activity = activity,
+            onClick = onClick,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UnifiedComposerBar(
     state: HarmonyUiState,
+    streamingContextUsedTokensFlow: StateFlow<Int?>? = null,
     focusRequester: FocusRequester,
     voiceAvailable: Boolean,
     onTextChange: (String) -> Unit,
@@ -2927,6 +3079,13 @@ private fun UnifiedComposerBar(
     onNewChat: () -> Unit,
     onSelectImagePackMode: (String) -> Unit,
     onSend: () -> Unit,
+    onQueueNext: () -> Unit = {},
+    onSteerNow: () -> Unit = {},
+    onSteerQueued: (String) -> Unit = {},
+    onEditQueued: (String) -> Unit = {},
+    onRemoveQueued: (String) -> Unit = {},
+    onRevokeAutoApprove: () -> Unit = {},
+    onClearQuote: () -> Unit = {},
     onAbort: () -> Unit,
 ) {
     val isDark = LocalHarmonyDarkTheme.current
@@ -2986,13 +3145,38 @@ private fun UnifiedComposerBar(
         }
         onSend()
     }
+    val queueWithLatestText: () -> Unit = {
+        val latest = composerFieldState.text.toString()
+        if (latest != latestComposerText) {
+            latestOnTextChange(latest)
+        }
+        onQueueNext()
+    }
+    val steerWithLatestText: () -> Unit = {
+        val latest = composerFieldState.text.toString()
+        if (latest != latestComposerText) {
+            latestOnTextChange(latest)
+        }
+        onSteerNow()
+    }
+    var showFullScreenDraftSheet by rememberSaveable { mutableStateOf(false) }
+    var composerVisualLines by remember { mutableIntStateOf(1) }
+    var lastEscPressMs by remember { mutableLongStateOf(0L) }
+    val activeConvKey = state.activeConversationId.ifBlank { "active_draft" }
+    val queuedForActiveChat = remember(state.queuedPrompts, activeConvKey) {
+        PromptQueueReducer.forConversation(state.queuedPrompts, activeConvKey)
+    }
 
     val hasAttachments = state.pendingAttachments.isNotEmpty()
     val hasDocuments = state.pendingDocuments.isNotEmpty()
-    val hasInput = composerFieldState.text.isNotBlank() ||
-        state.composerText.isNotBlank() ||
-        hasAttachments ||
-        hasDocuments
+    val hasDraftText = composerFieldState.text.isNotBlank() || state.composerText.isNotBlank()
+    val hasInput = hasDraftText || hasAttachments || hasDocuments
+    val showExpandDraftButton = remember(composerFieldState.text.toString(), composerVisualLines) {
+        ComposerDraftMetrics.shouldShowExpandButton(
+            text = composerFieldState.text.toString(),
+            visualLineCount = composerVisualLines,
+        )
+    }
     val matchingSlash = remember(state.composerText) { SlashCommand.matching(state.composerText) }
     val detectedUrl = remember(state.composerText, state.agentMode) {
         if (state.agentMode == AgentMode.OFF) {
@@ -3003,6 +3187,30 @@ private fun UnifiedComposerBar(
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
+        // Wave-D2 UX #6: Dismissible session auto-approve status chip (revokes session grants on tap)
+        if (state.sessionAutoApprovedTools.isNotEmpty()) {
+            SessionAutoApproveChip(
+                grants = state.sessionAutoApprovedTools,
+                onRevoke = onRevokeAutoApprove,
+            )
+        }
+
+        // Wave-D2 UX #2: Queued follow-up prompts tray + Mid-generation Send Next / Steer Now pills
+        if (queuedForActiveChat.isNotEmpty()) {
+            QueuedPromptsTray(
+                items = queuedForActiveChat,
+                onSteerItem = onSteerQueued,
+                onEditItem = onEditQueued,
+                onRemoveItem = onRemoveQueued,
+            )
+        }
+        if (state.isGenerating && hasDraftText) {
+            MidStreamQueueAndSteerBar(
+                onSendNext = queueWithLatestText,
+                onSteerNow = steerWithLatestText,
+            )
+        }
+
         // Legacy dual-pack switcher pill — hidden for 100% of default single-model users (shown ONLY if both legacy FLUX.2 & Ming are installed!)
         if (ImageModelCatalog.hasDualImagePacksInstalled(state.installedImagePackIds) &&
             !state.isGenerating &&
@@ -3500,6 +3708,14 @@ private fun UnifiedComposerBar(
                 }
             }
 
+            // Wave-D2 UX #7: Dismissible Quote-to-Composer chip pinned right above input
+            state.pendingQuotedReply?.let { quoted ->
+                QuotedReplyComposerChip(
+                    quote = quoted,
+                    onRemove = onClearQuote,
+                )
+            }
+
             // Borderless full-width input (BiDi content-aligned for mixed Arabic & English,
             // WhatsApp-parity native keyboard suggestions in Normal Chat, private IME in Incognito)
             Box(
@@ -3508,6 +3724,11 @@ private fun UnifiedComposerBar(
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
                 val isNarrowComposer = LocalConfiguration.current.screenWidthDp < 360
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                Box(modifier = Modifier.weight(1f)) {
                 IncognitoKeyboardScope(enabled = state.isIncognito) {
                     BasicTextField(
                         state = composerFieldState,
@@ -3521,6 +3742,9 @@ private fun UnifiedComposerBar(
                             minHeightInLines = 1,
                             maxHeightInLines = if (adaptive.isCompactHeight || isNarrowComposer) 3 else 6,
                         ),
+                        onTextLayout = { getResult ->
+                            composerVisualLines = getResult()?.lineCount ?: 1
+                        },
                         decorator = { innerTextField ->
                             Box(modifier = Modifier.fillMaxWidth()) {
                                 if (composerFieldState.text.isEmpty()) {
@@ -3554,9 +3778,21 @@ private fun UnifiedComposerBar(
                                     if (hasInput && !state.isGenerating) {
                                         sendWithLatestText()
                                         true
+                                    } else if (hasDraftText && state.isGenerating) {
+                                        queueWithLatestText()
+                                        true
                                     } else {
                                         false
                                     }
+                                } else if (keyEvent.key == Key.Escape && state.isGenerating) {
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    if (nowMs - lastEscPressMs <= 500L) {
+                                        lastEscPressMs = 0L
+                                        onAbort()
+                                    } else {
+                                        lastEscPressMs = nowMs
+                                    }
+                                    true
                                 } else if (keyEvent.key == Key.N && keyEvent.isCtrlPressed) {
                                     onNewChat()
                                     true
@@ -3566,6 +3802,30 @@ private fun UnifiedComposerBar(
                             },
                     )
                 }
+                }
+                if (showExpandDraftButton) {
+                    IconButton(
+                        onClick = { showFullScreenDraftSheet = true },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.OpenInFull,
+                            contentDescription = strings.expandDraftDesc,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                }
+            }
+
+            if (showFullScreenDraftSheet) {
+                FullScreenDraftSheetDialog(
+                    textFieldState = composerFieldState,
+                    isIncognito = state.isIncognito,
+                    keyboardOptions = composerKeyboardOptions,
+                    onDismiss = { showFullScreenDraftSheet = false },
+                )
             }
 
             // Single uncluttered 4-icon action row with WCAG 48dp minimum touch targets
@@ -3577,28 +3837,13 @@ private fun UnifiedComposerBar(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onOpenAttachSheet),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(mutedCircleBg),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = strings.addAttachmentDesc,
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
+                    AmbientContextAttachButton(
+                        baseUsedTokens = state.contextUsedTokens,
+                        maxContextTokens = state.contextMaxTokens,
+                        streamingContextUsedTokensFlow = streamingContextUsedTokensFlow,
+                        mutedCircleBg = mutedCircleBg,
+                        onClick = onOpenAttachSheet,
+                    )
 
                     Box(
                         modifier = Modifier
@@ -3795,10 +4040,38 @@ internal fun ChatHistoryDrawerSheet(
     val scrollFooterWithHistory = adaptive.isCompactHeight || fontScale >= 1.3f
     val drawerListState = rememberLazyListState()
     val drawerScope = rememberCoroutineScope()
-    val grouped = remember(state.conversations) {
-        ChatHistoryStore.groupByDateBucket(
-            state.conversations.filter { it.id.isNotBlank() && it.title.isNotBlank() },
+    var selectedFilterMode by rememberSaveable { mutableStateOf(DrawerFilterMode.ALL) }
+    val showStatusFilterBar = remember(
+        state.conversations,
+        state.generatingConversationId,
+        state.unreadConversationIds,
+        state.needsActionConversationIds,
+    ) {
+        DrawerStatusBadgeResolver.shouldShowFilterChips(
+            conversations = state.conversations,
+            generatingConversationId = state.generatingConversationId,
+            unreadConversationIds = state.unreadConversationIds,
+            needsActionConversationIds = state.needsActionConversationIds,
         )
+    }
+    val effectiveFilterMode = if (showStatusFilterBar) selectedFilterMode else DrawerFilterMode.ALL
+    val filteredConversations = remember(
+        state.conversations,
+        effectiveFilterMode,
+        state.generatingConversationId,
+        state.unreadConversationIds,
+        state.needsActionConversationIds,
+    ) {
+        DrawerStatusBadgeResolver.filterConversations(
+            conversations = state.conversations.filter { it.id.isNotBlank() && it.title.isNotBlank() },
+            filterMode = effectiveFilterMode,
+            generatingConversationId = state.generatingConversationId,
+            unreadConversationIds = state.unreadConversationIds,
+            needsActionConversationIds = state.needsActionConversationIds,
+        )
+    }
+    val grouped = remember(filteredConversations) {
+        ChatHistoryStore.groupByDateBucket(filteredConversations)
     }
 
     val stackHeader = shouldStackDrawerHeader(fontScale)
@@ -3900,6 +4173,14 @@ internal fun ChatHistoryDrawerSheet(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(50),
             )
+
+            // Wave-D2 UX #5: On-demand status filter chips (auto-hidden when no chats are generating/unread/pending)
+            if (showStatusFilterBar) {
+                DrawerStatusFilterBar(
+                    selectedMode = effectiveFilterMode,
+                    onSelectMode = { selectedFilterMode = it },
+                )
+            }
 
             // Quick Personal Memory / Editable Notes trigger (bilingual EN+AR, scrub-erase on disk)
             Surface(
@@ -4098,6 +4379,15 @@ internal fun ChatHistoryDrawerSheet(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    val badgeKind = DrawerStatusBadgeResolver.resolveBadge(
+                                        conversationId = conv.id,
+                                        activeConversationId = state.activeConversationId,
+                                        generatingConversationId = state.generatingConversationId,
+                                        unreadConversationIds = state.unreadConversationIds,
+                                        needsActionConversationIds = state.needsActionConversationIds,
+                                        hasDraft = conv.draftText.isNotBlank(),
+                                    )
+                                    DrawerConversationStatusBadge(kind = badgeKind)
                                     Box {
                                         IconButton(
                                             onClick = { menuExpanded = true },
@@ -4487,6 +4777,8 @@ private fun ChatMessageCard(
     onOpenSource: (WebSource) -> Unit,
     onCycleAutoTashkeel: (() -> Unit)? = null,
     onFollowUpClick: (String) -> Unit,
+    onQuote: (ChatMessage) -> Unit = {},
+    onExpandProcessAnchorHold: () -> Unit = {},
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
@@ -4504,7 +4796,7 @@ private fun ChatMessageCard(
     val displayHasAnswerStarted = liveStream?.hasAnswerStarted ?: msg.hasAnswerStarted
     val displayToolCalls = liveStream?.toolCalls ?: msg.toolCalls
     var userPinnedReasoning by remember(msg.id) { mutableStateOf<Boolean?>(null) }
-    val showReasoning = userPinnedReasoning ?: (isStreaming && !displayHasAnswerStarted && displayReasoning.isNotBlank())
+    var unifiedProcessExpanded by remember(msg.id) { mutableStateOf(false) }
     var showTools by remember(msg.id) { mutableStateOf(false) }
 
     if (isUser) {
@@ -4668,6 +4960,17 @@ private fun ChatMessageCard(
                         )
                     }
                     IconButton(
+                        onClick = { onQuote(msg) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.FormatQuote,
+                            contentDescription = strings.quoteMessageDesc,
+                            tint = userActionTint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    IconButton(
                         onClick = onEditUser,
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                     ) {
@@ -4695,141 +4998,66 @@ private fun ChatMessageCard(
             .padding(horizontal = 2.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (renderHeader) {
-            // Collapsible live Research / Serial Agent Steps accordion (auto-expands while running, auto-collapses when answer starts)
-            if ((msg.agentSteps.isNotEmpty() || msg.agentSummaryLabel.isNotBlank()) && !msg.redacted) {
-            ResearchStepsCard(
-                messageId = msg.id,
-                steps = msg.agentSteps,
-                summaryLabel = msg.agentSummaryLabel,
-                isRunningBeforeAnswer = isStreaming && !displayHasAnswerStarted,
-            )
-        }
-
-        // Collapsible subtle thinking pill (only when reasoning exists)
-        if (displayReasoning.isNotBlank() && !msg.redacted) {
-            val secs = String.format("%.1fs", (displayThinkingMs / 1000.0).coerceAtLeast(0.1))
-            val stillThinking = isStreaming && !displayHasAnswerStarted
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .semantics {
-                        stateDescription = if (showReasoning) strings.expandedStateDesc else strings.collapsedStateDesc
-                    }
-                    .clickable { userPinnedReasoning = !showReasoning },
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Psychology,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(Modifier.width(7.dp))
-                        val secsIsolated = isolateLtr(secs)
-                        Text(
-                            text = if (stillThinking) {
-                                "${strings.thinkingElapsedPrefix} ($secsIsolated)"
-                            } else {
-                                "${strings.thoughtForPrefix} $secsIsolated"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (stillThinking) {
-                            SlowBlinkCursorDot(modifier = Modifier.padding(end = 6.dp))
-                        }
-                        Icon(
-                            if (showReasoning) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    if (showReasoning) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = displayReasoning,
-                            style = TextStyle(
-                                fontSize = 13.5.sp,
-                                lineHeight = 20.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textDirection = TextDirection.Content,
-                            ),
-                        )
-                    }
+        if (renderHeader && !msg.redacted) {
+            if (isStreaming) {
+                // Wave-D2 UX #1 + UX #3 (live): fixed-height 3-line rolling thinking viewport (zero scroll jitter!)
+                // while reasoning streams; avoid stacking redundant cards alongside the single live activity pill.
+                if (displayReasoning.isNotBlank()) {
+                    val stillThinking = !displayHasAnswerStarted
+                    RollingThinkingViewportCard(
+                        reasoning = displayReasoning,
+                        thinkingMs = displayThinkingMs,
+                        stillThinking = stillThinking,
+                        expandedFull = userPinnedReasoning == true,
+                        stepCount = msg.agentSteps.size + displayToolCalls.size,
+                        onToggleExpand = { willExpand ->
+                            userPinnedReasoning = willExpand
+                            if (willExpand) onExpandProcessAnchorHold()
+                        },
+                    )
+                } else if (msg.agentSteps.isNotEmpty() || msg.agentSummaryLabel.isNotBlank()) {
+                    ResearchStepsCard(
+                        messageId = msg.id,
+                        steps = msg.agentSteps,
+                        summaryLabel = msg.agentSummaryLabel,
+                        isRunningBeforeAnswer = !displayHasAnswerStarted,
+                    )
                 }
-            }
-        }
-
-            // Collapsible tool calls block
-            if (displayToolCalls.isNotEmpty() && !msg.redacted) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .semantics {
-                            stateDescription = if (showTools) strings.expandedStateDesc else strings.collapsedStateDesc
-                        }
-                        .clickable { showTools = !showTools },
+            } else {
+                // Wave-D2 UX #3 (post-turn): fold thinking + research steps + tool calls into ONE calm collapsible 1-line summary row!
+                val postTurnSummary = remember(
+                    displayThinkingMs,
+                    displayReasoning,
+                    msg.agentSteps,
+                    msg.agentSummaryLabel,
+                    displayToolCalls,
+                    msg.sources.size,
+                    strings.isArabic,
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                Icons.Default.Build,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "${strings.toolCallsTitle} (${displayToolCalls.size})",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                if (showTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(17.dp),
-                            )
-                        }
-                        if (showTools) {
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    displayToolCalls.forEach { tc ->
-                                        val formatted = remember(tc.arguments) { ToolCallFormatter.formatSafe(tc.arguments) }
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(
-                                            text = if (formatted.isValidJson) tc.name else "${tc.name} (raw view)",
-                                            style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
-                                            color = MaterialTheme.colorScheme.secondary,
-                                        )
-                                        Text(
-                                            text = formatted.text,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            style = TextStyle(textDirection = TextDirection.Ltr),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    TurnProcessSummarizer.summarizeCompletedTurn(
+                        thinkingMs = displayThinkingMs,
+                        reasoning = displayReasoning,
+                        agentSteps = msg.agentSteps,
+                        agentSummaryLabel = msg.agentSummaryLabel,
+                        toolCalls = displayToolCalls,
+                        sourceCount = msg.sources.size,
+                        isArabic = strings.isArabic,
+                    )
+                }
+                if (postTurnSummary.hasAnyProcess) {
+                    UnifiedTurnProcessSummaryCard(
+                        summary = postTurnSummary,
+                        reasoning = displayReasoning,
+                        agentSteps = msg.agentSteps,
+                        toolCalls = displayToolCalls,
+                        expanded = unifiedProcessExpanded,
+                        showRawTools = showTools,
+                        onToggleExpanded = { willExpand ->
+                            unifiedProcessExpanded = willExpand
+                            if (willExpand) onExpandProcessAnchorHold()
+                        },
+                        onToggleRawTools = { showTools = !showTools },
+                    )
                 }
             }
         }
@@ -4928,13 +5156,38 @@ private fun ChatMessageCard(
             }
         }
 
-        // [P1-2] / [P1-3] Honest interrupted-stream recovery chip (Continue / Retry) & zero floating
-        // action buttons hanging beneath an empty ghost assistant row!
+        // [P1-2] / [P1-3] + Wave-D2 UX #4: Honest inline Continue / Retry failure recovery row
+        // for interrupted turns, context compaction, loop stops, or mid-stream errors (with plain cause + collapsible Details).
         val isOrphanEmpty = !isStreaming && HarmonyViewModel.isOrphanEmptyAssistantRow(msg)
-        if (renderFooter && !isStreaming && !msg.redacted && (msg.interrupted || isOrphanEmpty)) {
+        val failurePresentation = remember(
+            isStreaming,
+            msg.redacted,
+            msg.interrupted,
+            isOrphanEmpty,
+            msg.loopStopped,
+            msg.failureDetail,
+            msg.hitContextCompaction,
+            msg.content.isNotBlank(),
+            strings.isArabic,
+        ) {
+            if (!isStreaming && !msg.redacted) {
+                TurnFailureClassifier.classify(
+                    interrupted = msg.interrupted || isOrphanEmpty,
+                    loopStopped = msg.loopStopped,
+                    errorDetail = msg.failureDetail,
+                    hitContextCompaction = msg.hitContextCompaction,
+                    hasPartialContent = msg.content.isNotBlank(),
+                    isArabic = strings.isArabic,
+                )
+            } else {
+                null
+            }
+        }
+        if (renderFooter && failurePresentation != null) {
             InterruptedResponseRecoveryChip(
                 hasPartialContent = msg.content.isNotBlank(),
                 enabled = !isGeneratingAny,
+                failurePresentation = failurePresentation,
                 onContinue = onContinueInterrupted,
                 onRetry = onRegenerate,
             )
@@ -4957,6 +5210,17 @@ private fun ChatMessageCard(
                         Icon(
                             Icons.Default.ContentCopy,
                             contentDescription = strings.copyLabel,
+                            tint = actionTint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = { onQuote(msg) },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.FormatQuote,
+                            contentDescription = strings.quoteMessageDesc,
                             tint = actionTint,
                             modifier = Modifier.size(18.dp),
                         )
@@ -5120,14 +5384,21 @@ private fun ChatMessageCard(
 private fun InterruptedResponseRecoveryChip(
     hasPartialContent: Boolean,
     enabled: Boolean,
+    failurePresentation: TurnFailurePresentation? = null,
     onContinue: () -> Unit,
     onRetry: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
+    var showDetails by remember(failurePresentation?.technicalDetails) { mutableStateOf(false) }
     val bg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
     val fg = if (isDark) Color(0xFFFDE68A) else Color(0xFF78350F)
     val border = if (isDark) Color(0xFFF59E0B).copy(alpha = 0.35f) else Color(0xFFD97706).copy(alpha = 0.45f)
+    val headlineText = failurePresentation?.headline
+        ?: if (hasPartialContent) strings.interruptedResponseLabel else strings.interruptedEmptyLabel
+    val guidanceText = failurePresentation?.guidance.orEmpty()
+    val technicalDetails = failurePresentation?.technicalDetails.orEmpty()
+
     Surface(
         color = bg,
         shape = RoundedCornerShape(14.dp),
@@ -5136,37 +5407,84 @@ private fun InterruptedResponseRecoveryChip(
             .fillMaxWidth()
             .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = if (hasPartialContent) strings.interruptedResponseLabel else strings.interruptedEmptyLabel,
-                style = MaterialTheme.typography.labelMedium,
-                color = fg,
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .align(Alignment.CenterVertically),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (hasPartialContent) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .align(Alignment.CenterVertically),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = headlineText,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = fg,
+                    )
+                    if (guidanceText.isNotBlank()) {
+                        Text(
+                            text = guidanceText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = fg.copy(alpha = 0.88f),
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (hasPartialContent) {
+                        TextButton(
+                            onClick = onContinue,
+                            enabled = enabled,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(strings.continueActionLabel, color = fg, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                     TextButton(
-                        onClick = onContinue,
+                        onClick = onRetry,
                         enabled = enabled,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text(strings.continueActionLabel, color = fg, fontWeight = FontWeight.SemiBold)
+                        Text(strings.retryDesc, color = fg, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (technicalDetails.isNotBlank()) {
+                        TextButton(
+                            onClick = { showDetails = !showDetails },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                text = if (showDetails) strings.failureDetailsHideLabel else strings.failureDetailsShowLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = fg.copy(alpha = 0.85f),
+                            )
+                        }
                     }
                 }
-                TextButton(
-                    onClick = onRetry,
-                    enabled = enabled,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(strings.retryDesc, color = fg, fontWeight = FontWeight.SemiBold)
+            }
+            if (showDetails && technicalDetails.isNotBlank()) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = technicalDetails,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            style = TextStyle(textDirection = TextDirection.Ltr),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
                 }
             }
         }

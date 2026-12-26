@@ -3178,3 +3178,59 @@ val AppStrings.sideloadExternalFolderTitle: String get() = if (isArabic) "إصد
 val AppStrings.sideloadExternalFolderLabel: String get() = if (isArabic) "مسار المجلد الخارجي (اختياري)" else "Optional external directory path"
 val AppStrings.sideloadScanExternalBtn: String get() = if (isArabic) "فحص المجلد الخارجي" else "Scan External Folder"
 val AppStrings.sideloadUpdatedExternalToast: String get() = if (isArabic) "تم تحديث مجلد الفحص الخارجي" else "Updated external scan directory"
+
+// =============================================================================
+// v4.1 Wave-D2 Pocket-Agent Compose UX Bilingual Copy (EN + AR RTL)
+// =============================================================================
+val AppStrings.sendNextLabel: String get() = if (isArabic) "إرسال تالياً" else "Send Next"
+val AppStrings.steerNowLabel: String get() = if (isArabic) "توجيه الآن" else "Steer Now"
+val AppStrings.queuedPromptsHeader: String get() = if (isArabic) "في قائمة الانتظار" else "Queued next"
+val AppStrings.editQueuedDesc: String get() = if (isArabic) "تعديل الرسالة المنتظرة" else "Edit queued message"
+val AppStrings.removeQueuedDesc: String get() = if (isArabic) "إزالة من قائمة الانتظار" else "Remove queued message"
+val AppStrings.quoteMessageDesc: String get() = if (isArabic) "اقتباس" else "Quote"
+val AppStrings.quotingAssistantLabel: String get() = if (isArabic) "اقتباس من الرد" else "Quoting reply"
+val AppStrings.quotingUserLabel: String get() = if (isArabic) "اقتباس من رسالتك" else "Quoting your message"
+val AppStrings.removeQuoteDesc: String get() = if (isArabic) "إزالة الاقتباس" else "Remove quote"
+val AppStrings.expandDraftDesc: String get() = if (isArabic) "توسيع المسودة بملء الشاشة" else "Expand draft full screen"
+val AppStrings.fullScreenDraftTitle: String get() = if (isArabic) "تحرير الرسالة" else "Draft Message"
+val AppStrings.fullScreenDraftDoneBtn: String get() = if (isArabic) "تم" else "Done"
+fun AppStrings.draftLineAndCharCount(lines: Int, chars: Int): String = if (isArabic) {
+    "${isolateLtr(lines.toString())} أسطر · ${isolateLtr(chars.toString())} حرفاً"
+} else {
+    "$lines lines · $chars chars"
+}
+val AppStrings.drawerBadgeGenerating: String get() = if (isArabic) "جارٍ التوليد…" else "Generating…"
+val AppStrings.drawerBadgeUnread: String get() = if (isArabic) "رد غير مقروء" else "Unread reply"
+val AppStrings.drawerBadgeNeedsAction: String get() = if (isArabic) "يتطلب إجراء" else "Needs action"
+val AppStrings.drawerBadgeDraft: String get() = if (isArabic) "مسودة" else "Draft"
+val AppStrings.drawerFilterAll: String get() = if (isArabic) "الكل" else "All"
+val AppStrings.drawerFilterActive: String get() = if (isArabic) "نشطة" else "Active"
+val AppStrings.drawerFilterNeedsAction: String get() = if (isArabic) "تتطلب إجراء" else "Needs action"
+val AppStrings.backgroundStreamContinuingToast: String get() = if (isArabic) "يكمل الرد في الخلفية — سيظهر تنبيه عند اكتماله" else "Reply finishing in background — badge will update when ready"
+val AppStrings.autoApprovingRevokedToast: String get() = if (isArabic) "تم إيقاف الموافقة التلقائية لهذه الجلسة" else "Turned off session auto-approval"
+val AppStrings.revokeAutoApproveDesc: String get() = if (isArabic) "إيقاف الموافقة التلقائية للجلسة" else "Turn off session auto-approving"
+val AppStrings.failureDetailsShowLabel: String get() = if (isArabic) "التفاصيل" else "Details"
+val AppStrings.failureDetailsHideLabel: String get() = if (isArabic) "إخفاء التفاصيل" else "Hide details"
+fun AppStrings.bannerOverflowPillLabel(extraCount: Int): String = if (isArabic) {
+    "+${isolateLtr(extraCount.toString())}"
+} else {
+    "+$extraCount"
+}
+fun AppStrings.bannerOverflowPillDesc(extraCount: Int): String = if (isArabic) {
+    "عرض ${isolateLtr(extraCount.toString())} تنبيهات إضافية"
+} else {
+    "Show $extraCount more notices"
+}
+val AppStrings.devOpsSearchPlaceholder: String get() = if (isArabic) "البحث في خيارات المطوّرين (تشكيل، ذاكرة، منفذ، MCP…)" else "Search Developer Options (NPU, MCP, port, memory, voice…)"
+val AppStrings.devOpsSearchClearDesc: String get() = if (isArabic) "مسح البحث" else "Clear search"
+val AppStrings.devOpsSearchEmptyTitle: String get() = if (isArabic) "لا توجد إعدادات مطابقة لبحثك" else "No matching developer options"
+val AppStrings.devOpsSearchResetBtn: String get() = if (isArabic) "إظهار جميع الخيارات" else "Show all options"
+fun AppStrings.contextUsagePercentDesc(percent: Int): String = if (isArabic) {
+    "امتلاء السياق ${isolateLtr("$percent%")}"
+} else {
+    "Context window $percent% full"
+}
+val AppStrings.streamingNewOutputDesc: String get() = if (isArabic) "التمرير للأسفل — يتدفق رد جديد" else "Scroll to bottom — new output streaming"
+val AppStrings.turnProcessReasoningSection: String get() = if (isArabic) "التفكير" else "Thinking"
+val AppStrings.turnProcessStepsSection: String get() = if (isArabic) "الخطوات" else "Steps"
+val AppStrings.turnProcessToolsSection: String get() = if (isArabic) "الأدوات" else "Tools"

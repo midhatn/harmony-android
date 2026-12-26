@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
@@ -576,6 +579,11 @@ fun DeveloperOptionsScreen(
     var editingMemoryId by rememberSaveable { mutableStateOf<String?>(null) }
     var showConfirmClearMemoriesDialog by rememberSaveable { mutableStateOf(false) }
     var showConfirmDeleteAllDialog by rememberSaveable { mutableStateOf(false) }
+    var devSearchQuery by rememberSaveable { mutableStateOf("") }
+    val matchingDevSections = remember(devSearchQuery) {
+        DevOpsSearchRegistry.matchingSections(devSearchQuery)
+    }
+    fun showDevSection(id: DevOpsSectionId): Boolean = id in matchingDevSections
 
     val editingMemory = remember(editingMemoryId, state.memories) {
         editingMemoryId?.let { id -> state.memories.firstOrNull { it.id == id } }
@@ -668,6 +676,49 @@ fun DeveloperOptionsScreen(
             )
         }
 
+        // Bilingual EN/AR instant search strictly inside Developer Options (never in 5-item Consumer Settings)
+        OutlinedTextField(
+            value = devSearchQuery,
+            onValueChange = { devSearchQuery = it },
+            placeholder = {
+                Text(
+                    text = strings.devOpsSearchPlaceholder,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+            trailingIcon = if (devSearchQuery.isNotBlank()) {
+                {
+                    IconButton(
+                        onClick = { devSearchQuery = "" },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = strings.devOpsSearchClearDesc,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            } else {
+                null
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+        )
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -675,8 +726,41 @@ fun DeveloperOptionsScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (devSearchQuery.isNotBlank() && matchingDevSections.isEmpty()) {
+                item(key = "devops_search_empty") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = strings.devOpsSearchEmptyTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedButton(
+                                onClick = { devSearchQuery = "" },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(strings.devOpsSearchResetBtn)
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Dedicated API Hub & Custom Models (BYOM) & Storage Maintenance
-            item {
+            if (showDevSection(DevOpsSectionId.API_HUB_CTA)) item {
                 OutlinedButton(
                     onClick = onOpenApiHub,
                     shape = RoundedCornerShape(16.dp),
@@ -690,7 +774,7 @@ fun DeveloperOptionsScreen(
                 }
             }
 
-            item {
+            if (showDevSection(DevOpsSectionId.BYOM_STORAGE)) item {
                 DeveloperByomStorageCard(
                     state = state,
                     vm = vm,
@@ -709,7 +793,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 2. Chat Engine Runtime, Swift Mode & Export Controls
-            item {
+            if (showDevSection(DevOpsSectionId.ANSWER_STYLE_ENGINE)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -919,7 +1003,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1B. Personalize Harmony (Claude Styles + ChatGPT Custom Instructions + Live Voice Speed)
-            item {
+            if (showDevSection(DevOpsSectionId.PERSONALIZATION)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1322,7 +1406,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1B-1.5. On-Device Self-Improving Memory & Rules (consumer-plain, 100% local, zero jargon)
-            item {
+            if (showDevSection(DevOpsSectionId.MEMORY)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1625,7 +1709,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1B-2. Consumer-Simple Free-First Web Research (3 plain toggles; Advanced providers tucked away!)
-            item {
+            if (showDevSection(DevOpsSectionId.WEB_RESEARCH)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1997,7 +2081,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1C. Privacy, Permissions & Legal (Play Store Transparency & User Data Controls)
-            item {
+            if (showDevSection(DevOpsSectionId.PRIVACY_LEGAL)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -2197,7 +2281,7 @@ fun DeveloperOptionsScreen(
             }
 
             // Bidirectional MCP Servers, Sideload CUA & Optional Workspace Folder
-            item {
+            if (showDevSection(DevOpsSectionId.MCP_SERVERS)) item {
                 McpServersSettingsSection(
                     state = state,
                     vm = vm,
@@ -2206,7 +2290,7 @@ fun DeveloperOptionsScreen(
             }
 
             // AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
-            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled) {
+            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled && showDevSection(DevOpsSectionId.SAF_AND_AGENTS)) {
                 item {
                     val cua = state.sideloadCuaState
                     Card(
@@ -2352,7 +2436,7 @@ fun DeveloperOptionsScreen(
             }
 
             // Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
-            item {
+            if (showDevSection(DevOpsSectionId.SAF_AND_AGENTS)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -2462,7 +2546,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 2a. Display, Telemetry HUD, Photo Detail Level, OCR, Image Studio & Context Memory Length
-            item {
+            if (showDevSection(DevOpsSectionId.DISPLAY_VISION_CONTEXT)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
@@ -2983,7 +3067,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2b. Engine Accelerators (Waves 12–15: Adaptive K, Spine Tree, Typing Pre-Warm, .q4state, Two-Pass, RSI, Top-K, GPU Share)
-                item {
+                if (showDevSection(DevOpsSectionId.ENGINE_ACCELERATORS) || showDevSection(DevOpsSectionId.V41_CONTROLS)) item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),
@@ -3708,7 +3792,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2c. Local OpenAI API (:engine) & Backend Mode
-                item {
+                if (showDevSection(DevOpsSectionId.LOCAL_API_HERMES_NETWORK)) item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),
@@ -3864,7 +3948,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2d. Hermes APK & Termux Python Snippets (live Bearer key masked by default; opt-in reveal toggle)
-                item {
+                if (showDevSection(DevOpsSectionId.LOCAL_API_HERMES_NETWORK)) item {
                     val rawHermesSnippet = remember(state.port, state.apiKey, state.telemetry.modelProfile) {
                         vm.buildHermesConfigSnippet()
                     }
@@ -3955,7 +4039,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2e. API Security, Port & LAN Binding
-                item {
+                if (showDevSection(DevOpsSectionId.LOCAL_API_HERMES_NETWORK)) item {
                     val portNum = portInput.toIntOrNull()
                     val portInvalid = portInput.isNotBlank() && (portNum == null || portNum !in 1024..65535)
                     val localApiCfg = remember(
@@ -4162,7 +4246,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2f. Hardware Diagnostics, Background Survival & Provenance
-                item {
+                if (showDevSection(DevOpsSectionId.DIAGNOSTICS)) item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),

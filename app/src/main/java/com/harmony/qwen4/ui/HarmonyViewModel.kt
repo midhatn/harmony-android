@@ -369,6 +369,8 @@ data class ChatMessage(
     val harmonizedImageRevision: Int = 0,
     val officeArtifactPaths: List<String> = emptyList(),
     val interrupted: Boolean = false,
+    val failureDetail: String = "",
+    val hitContextCompaction: Boolean = false,
 )
 
 @Immutable
@@ -659,6 +661,13 @@ data class HarmonyUiState(
     val audioNpuHmxSupported: Boolean = false,
     val audioBackendName: String = "",
     val voiceNpuStatus: VoiceNpuStatus = VoiceNpuStatus.AUTO_CPU_FALLBACK,
+    // v4.1 Wave-D2 Pocket-Agent Compose UX state (prompt queue, background drawer badges, session auto-approve, quote)
+    val queuedPrompts: List<QueuedPromptItem> = emptyList(),
+    val generatingConversationId: String? = null,
+    val unreadConversationIds: Set<String> = emptySet(),
+    val needsActionConversationIds: Set<String> = emptySet(),
+    val sessionAutoApprovedTools: List<SessionAutoApproveGrant> = emptyList(),
+    val pendingQuotedReply: QuotedMessageDraft? = null,
 ) {
     /**
      * Records user typing from `TextFieldState` without bumping [composerExternalVersion], so
@@ -4421,6 +4430,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     lastTtftMs = null,
                     contextUsedTokens = 0,
                     showContextWarning = false,
+                    queuedPrompts = emptyList(),
+                    generatingConversationId = null,
+                    unreadConversationIds = emptySet(),
+                    needsActionConversationIds = emptySet(),
+                    sessionAutoApprovedTools = emptyList(),
+                    pendingQuotedReply = null,
                 )
             }
         }
@@ -4492,6 +4507,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 contextUsedTokens = 0,
                 showContextWarning = false,
                 visionFreedNotice = false,
+                pendingQuotedReply = null,
             )
         }
     }
@@ -5551,6 +5567,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 contextUsedTokens = 0,
                 showContextWarning = false,
                 visionFreedNotice = false,
+                pendingQuotedReply = null,
             )
         }
     }
@@ -5569,11 +5586,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         selectConversationJob?.cancel()
         cancelLoadEarlierMessages()
         ttsController.stop()
-        if (_ui.value.isGenerating) abortGeneration()
-        clearActiveStreamingState()
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
         val wasIncognito = _ui.value.isIncognito
+        val keepBackgroundStream = DrawerStatusBadgeResolver.shouldKeepBackgroundStreamOnSwitch(
+            isGenerating = _ui.value.isGenerating,
+            isIncognito = wasIncognito,
+            currentConversationId = prevId,
+            targetConversationId = convId,
+        )
+        if (!keepBackgroundStream) {
+            if (_ui.value.isGenerating) abortGeneration()
+            clearActiveStreamingState()
+        }
         pendingSelectConversationId = convId
         incognitoActiveFlag.set(false)
         selectConversationJob = viewModelScope.launch(Dispatchers.IO) {
@@ -5619,8 +5644,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             _ui.update {
                 if (pendingSelectConversationId != convId) return@update it
+                val isConvGenerating = it.generatingConversationId == convId
                 it.copy(
                     isIncognito = false,
+                    isGenerating = isConvGenerating,
                     activeConversationId = convId,
                     activeConversationTitle = conv?.title ?: "Chat",
                     activeMemorySnapshot = conv?.memorySnapshot.orEmpty(),
@@ -5634,12 +5661,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerExternalVersion = it.composerExternalVersion + 1L,
                     pendingAttachments = emptyList(),
                     pendingDocuments = emptyList(),
+                    pendingQuotedReply = null,
                     readingDocumentName = null,
                     lastTtftMs = loaded.lastOrNull { m -> m.role == "assistant" }?.ttftMs,
                     contextUsedTokens = used,
                     trimmedOlderTurnsCount = 0,
                     historyLoadErrorBanner = errorBanner,
                     showContextWarning = used >= (maxCtx * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
+                    unreadConversationIds = it.unreadConversationIds - convId,
+                    needsActionConversationIds = it.needsActionConversationIds - convId,
                 )
             }
         }
@@ -5741,6 +5771,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { Q4pcCacheManager.deleteConversationSnapshots(repo.stateCacheDir, convId) }
             val list = runCatching { historyStore.listConversations(_ui.value.historySearchQuery) }.getOrDefault(emptyList())
             val deletingActive = _ui.value.activeConversationId == convId
+            if (_ui.value.generatingConversationId == convId) {
+                withContext(Dispatchers.Main) { abortGeneration() }
+            }
             if (deletingActive) {
                 attachmentPrewarmer.cancelAll(clearCache = true)
                 clearPendingAttachmentSourceTracking()
@@ -5768,8 +5801,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerExternalVersion = if (deletingActive) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
                     pendingAttachments = if (deletingActive) emptyList() else cur.pendingAttachments,
                     pendingDocuments = if (deletingActive) emptyList() else cur.pendingDocuments,
+                    pendingQuotedReply = if (deletingActive) null else cur.pendingQuotedReply,
                     contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
                     showContextWarning = if (deletingActive) false else cur.showContextWarning,
+                    unreadConversationIds = cur.unreadConversationIds - convId,
+                    needsActionConversationIds = cur.needsActionConversationIds - convId,
+                    queuedPrompts = PromptQueueReducer.clearForConversation(cur.queuedPrompts, convId),
                 )
             }
         }
@@ -6244,10 +6281,87 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setQuotedReply(message: ChatMessage) {
+        val draft = QuoteComposerFormatter.buildQuoteDraft(
+            messageId = message.id,
+            authorRole = message.role,
+            rawContent = message.content,
+        ) ?: return
+        _ui.update { it.copy(pendingQuotedReply = draft) }
+    }
+
+    fun clearQuotedReply() {
+        _ui.update { it.copy(pendingQuotedReply = null) }
+    }
+
+    fun queueFollowUpPrompt(rawPrompt: String = _ui.value.composerText) {
+        val state = _ui.value
+        val composed = QuoteComposerFormatter.composePromptWithQuote(state.pendingQuotedReply, rawPrompt)
+        if (composed.isBlank()) return
+        if (!state.isGenerating) {
+            _ui.update { it.copy(pendingQuotedReply = null) }
+            sendMessageInternal(rawPrompt = composed, clearComposer = true)
+            return
+        }
+        val convKey = state.activeConversationId.ifBlank { "active_draft" }
+        val nextQueue = PromptQueueReducer.enqueue(
+            queue = state.queuedPrompts,
+            rawText = composed,
+            conversationId = convKey,
+            mode = QueuedPromptMode.SEND_NEXT,
+            nowMs = System.currentTimeMillis(),
+        )
+        _ui.update {
+            it.withExternalComposerText("").copy(
+                queuedPrompts = nextQueue,
+                pendingQuotedReply = null,
+            )
+        }
+    }
+
+    fun steerWithPrompt(rawPrompt: String = _ui.value.composerText) {
+        val state = _ui.value
+        val composed = QuoteComposerFormatter.composePromptWithQuote(state.pendingQuotedReply, rawPrompt)
+        if (composed.isBlank()) return
+        _ui.update { it.withExternalComposerText("").copy(pendingQuotedReply = null) }
+        if (state.isGenerating || state.generatingConversationId != null) {
+            abortGeneration()
+        }
+        sendMessageInternal(rawPrompt = composed, clearComposer = true)
+    }
+
+    fun steerQueuedPrompt(itemId: String) {
+        val state = _ui.value
+        val item = state.queuedPrompts.firstOrNull { it.id == itemId } ?: return
+        _ui.update { it.copy(queuedPrompts = PromptQueueReducer.remove(it.queuedPrompts, itemId)) }
+        if (state.isGenerating || state.generatingConversationId != null) {
+            abortGeneration()
+        }
+        sendMessageInternal(rawPrompt = item.text, clearComposer = false)
+    }
+
+    fun editQueuedPrompt(itemId: String) {
+        val state = _ui.value
+        val item = state.queuedPrompts.firstOrNull { it.id == itemId } ?: return
+        _ui.update {
+            it.withExternalComposerText(item.text).copy(
+                queuedPrompts = PromptQueueReducer.remove(it.queuedPrompts, itemId),
+            )
+        }
+    }
+
+    fun removeQueuedPrompt(itemId: String) {
+        _ui.update { it.copy(queuedPrompts = PromptQueueReducer.remove(it.queuedPrompts, itemId)) }
+    }
+
     fun sendMessage() {
         val state = _ui.value
+        val composed = QuoteComposerFormatter.composePromptWithQuote(state.pendingQuotedReply, state.composerText)
+        if (state.pendingQuotedReply != null) {
+            _ui.update { it.copy(pendingQuotedReply = null) }
+        }
         sendMessageInternal(
-            rawPrompt = state.composerText,
+            rawPrompt = composed,
             clearComposer = true,
         )
     }
@@ -6265,6 +6379,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         voiceMode: Boolean = false,
         explicitAttachments: List<MediaAttachment>? = null,
     ) {
+        // Single-flight local NPU guard: if a different background chat is still streaming, finish/stop it cleanly before starting here.
+        val bgGenConvId = _ui.value.generatingConversationId
+        if (bgGenConvId != null && bgGenConvId != _ui.value.activeConversationId) {
+            abortGeneration()
+        }
         cancelTypingPrewarm(resetFingerprint = true)
         memoryReflectionJob?.cancel()
         if (autoSanityInFlight) {
@@ -7055,6 +7174,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _activeStreamingContent.value = ""
         _activeStreamingReasoning.value = ""
         _streamingContextUsedTokens.value = null
+        _ui.update { cur ->
+            cur.copy(
+                generatingConversationId = convId.ifBlank { cur.activeConversationId.ifBlank { null } },
+                unreadConversationIds = cur.unreadConversationIds - convId,
+                needsActionConversationIds = cur.needsActionConversationIds - convId,
+            )
+        }
 
         val coalescer = StreamingTokenCoalescer(
             scope = viewModelScope,
@@ -7154,6 +7280,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
             // Final turn commit: write exact accumulated message into root HarmonyUiState once and clear hot flows.
             _ui.update { cur ->
+                val matchesActiveUi = (cur.activeConversationId == convId && cur.isIncognito == isIncognitoTurn)
+                if (!matchesActiveUi) return@update cur
                 val list = cur.messages
                 val updated = if (list.isNotEmpty() && list[list.lastIndex].id == assistantMsgId) {
                     val last = list[list.lastIndex]
@@ -7217,6 +7345,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             var completedPreparedAgentTurn: SerialAgentRunner.PreparedAgentTurn? = null
             var streamEncounteredError = false
             var streamInterrupted = false
+            var streamFailureDetail = ""
+            var hitCompactionTrim = false
             var voiceTtsTurnLeasePrepared = false
             val keepAliveAcquired = endpoint.mode != EndpointMode.DEMO_REPLAY
             if (keepAliveAcquired) {
@@ -7705,9 +7835,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
                 finalWireMsgs = boundedFinal.messages
                 val totalDroppedTurns = hydratedWindow.droppedTurns + boundedFinal.droppedTurns
+                if (totalDroppedTurns > 0) {
+                    hitCompactionTrim = true
+                }
                 if (activeTurnId.get() == turnId) {
                     _ui.update { cur ->
-                        cur.copy(trimmedOlderTurnsCount = totalDroppedTurns)
+                        if (cur.activeConversationId == convId && cur.isIncognito == isIncognitoTurn) {
+                            cur.copy(trimmedOlderTurnsCount = totalDroppedTurns)
+                        } else {
+                            cur
+                        }
                     }
                 }
 
@@ -7912,6 +8049,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                         is ChatStreamEvent.Error -> {
                             streamEncounteredError = true
+                            streamFailureDetail = ev.message.trim()
                             if (ev.interrupted) {
                                 streamInterrupted = true
                             }
@@ -7919,15 +8057,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             val existingContent = coalescer.currentContentString()
                             val hasPartialContent = existingContent.isNotBlank() || tail.contentDelta.isNotBlank()
                             val errExtra = when {
-                                // [P1-2] Honest mid-stream interruption: preserve clean partial content and
-                                // let ChatScreen show the bilingual interrupted Continue/Retry recovery chip!
-                                ev.interrupted && hasPartialContent -> ""
-                                !hasPartialContent -> formatStreamErrorMessage(
+                                // [P1-2] + Wave-D2 UX #4: keep partial prose clean; inline recovery row displays
+                                // human-readable cause + collapsible technical details + Continue/Retry buttons.
+                                hasPartialContent -> ""
+                                else -> formatStreamErrorMessage(
                                     httpCode = ev.httpCode,
                                     rawMessage = ev.message,
                                     endpointRootUrl = endpoint.normalizedRootUrl,
                                 )
-                                else -> "\n\n[Stream interrupted: ${ev.message}]"
                             }
                             coalescer.append(
                                 reasoningDelta = tail.reasoningDelta,
@@ -8152,10 +8289,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     is ChatStreamEvent.Error -> {
                                         roundFailed = true
                                         streamEncounteredError = true
+                                        streamFailureDetail = ev.message.trim()
                                         if (ev.interrupted) streamInterrupted = true
                                         val tail2 = thinkTracker.flushTail(now2)
                                         val hasPartial2 = coalescer.currentContentString().isNotBlank() || tail2.contentDelta.isNotBlank()
-                                        val extra2 = if (ev.interrupted && hasPartial2) "" else "\n\n[MCP follow-up error: ${ev.message}]"
+                                        val extra2 = if (hasPartial2) "" else "\n\n[MCP follow-up error: ${ev.message}]"
                                         coalescer.append(
                                             reasoningDelta = tail2.reasoningDelta,
                                             contentDelta = tail2.contentDelta + extra2,
@@ -8291,6 +8429,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     currentSessionEpoch = chatSessionEpoch.get(),
                     turnSessionEpoch = launchEpoch,
                 )
+                val viewingTurnChatNow = sameActiveChat ||
+                    (!isIncognitoTurn && !_ui.value.isIncognito && convId.isNotBlank() && _ui.value.activeConversationId == convId)
                 val isCurrentTurn = shouldClearGeneratingFlag(
                     currentTurnId = activeTurnId.get(),
                     turnId = turnId,
@@ -8298,34 +8438,46 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val finalContentBlank = coalescer.currentContentString().isBlank()
                 val markFinalInterrupted = streamInterrupted ||
                     (streamEncounteredError && !finalContentBlank) ||
-                    (!isCurrentTurn && sameActiveChat && !loopTriggered)
+                    (!isCurrentTurn && viewingTurnChatNow && !loopTriggered)
+                val bgFinishNeeded = DrawerStatusBadgeResolver.shouldPersistBackgroundCompletion(
+                    sameActiveChat = viewingTurnChatNow,
+                    isIncognitoTurn = isIncognitoTurn,
+                    conversationId = convId,
+                    isCurrentTurn = isCurrentTurn,
+                )
+                val snapFinalContent = coalescer.currentContentString()
+                val snapFinalReasoning = coalescer.currentReasoningString()
+                val snapFinalThinkMs = thinkTracker.elapsedThinkingMs(SystemClock.elapsedRealtime())
+                val snapFinalTools = toolCallsAcc.toList()
                 if (isCurrentTurn) {
                     coalescer.finish(emitIfClean = true)
                     clearActiveStreamingState()
-                    if (sameActiveChat) {
+                    if (viewingTurnChatNow) {
                         updateAssistantMessage(assistantMsgId) { m ->
-                            m.copy(interrupted = markFinalInterrupted)
+                            m.copy(
+                                interrupted = markFinalInterrupted,
+                                failureDetail = streamFailureDetail,
+                                hitContextCompaction = hitCompactionTrim,
+                            )
                         }
                     }
                 } else {
                     // Synchronously commit any buffered tokens before cancelling on abortGeneration()
                     // so Stop loses 0 ms of trailing text when staying on the same chat (#156 [PR153-4]).
-                    if (sameActiveChat) {
-                        val bufferedReasoning = coalescer.currentReasoningString()
-                        val bufferedContent = coalescer.currentContentString()
-                        val elapsedThink = thinkTracker.elapsedThinkingMs(SystemClock.elapsedRealtime())
-                        val ansStarted = thinkTracker.hasFirstAnswerToken || bufferedContent.isNotBlank()
-                        val tcSnap = toolCallsAcc.toList()
+                    if (viewingTurnChatNow) {
+                        val ansStarted = thinkTracker.hasFirstAnswerToken || snapFinalContent.isNotBlank()
                         updateAssistantMessage(assistantMsgId) { m ->
                             m.copy(
-                                reasoning = bufferedReasoning,
-                                content = bufferedContent,
-                                thinkingMs = elapsedThink,
+                                reasoning = snapFinalReasoning,
+                                content = snapFinalContent,
+                                thinkingMs = snapFinalThinkMs,
                                 hasAnswerStarted = ansStarted,
                                 loopStopped = loopTriggered,
-                                toolCalls = tcSnap,
+                                toolCalls = snapFinalTools,
                                 ttftMs = m.ttftMs ?: firstTokMs,
                                 interrupted = markFinalInterrupted,
+                                failureDetail = streamFailureDetail,
+                                hitContextCompaction = hitCompactionTrim,
                             )
                         }
                     }
@@ -8334,7 +8486,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         clearActiveStreamingState()
                     }
                 }
-                if (sameActiveChat) {
+                if (viewingTurnChatNow) {
                     completedPreparedAgentTurn?.let { prep ->
                         val finalizedSteps = if (streamEncounteredError || finalContentBlank) {
                             prep.finalSteps.mapIndexed { idx, step ->
@@ -8352,16 +8504,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 }
-                val showVisionFreed = sameActiveChat && hadMedia && !_ui.value.telemetry.visionLoaded
+                val showVisionFreed = viewingTurnChatNow && hadMedia && !_ui.value.telemetry.visionLoaded
                 if (isCurrentTurn || showVisionFreed) {
                     _ui.update { cur ->
+                        val clearGenFlag = isCurrentTurn && (cur.activeConversationId == convId || cur.generatingConversationId == convId)
+                        val clearBgId = isCurrentTurn && cur.generatingConversationId == convId
                         cur.copy(
-                            isGenerating = if (isCurrentTurn) false else cur.isGenerating,
+                            isGenerating = if (clearGenFlag) false else cur.isGenerating,
+                            generatingConversationId = if (clearBgId) null else cur.generatingConversationId,
                             visionFreedNotice = if (showVisionFreed) true else cur.visionFreedNotice,
                         )
                     }
                 }
-                if (sameActiveChat) {
+                if (viewingTurnChatNow) {
                     val curSnap = _ui.value
                     val finalAssistant = curSnap.messages.firstOrNull { it.id == assistantMsgId }
                     if (finalAssistant != null) {
@@ -8392,17 +8547,81 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             checkpointCoordinator = checkpointCoordinator,
                         )
                     }
+                } else if (bgFinishNeeded) {
+                    // Wave-D2 UX #5: user switched to another chat while this stream was running —
+                    // persist the completed reply cleanly into SQLite and light up the drawer badge!
+                    val bgCompletedMsg = ChatMessage(
+                        id = assistantMsgId,
+                        seq = assistantSeq,
+                        role = "assistant",
+                        content = snapFinalContent,
+                        reasoning = snapFinalReasoning,
+                        thinkingMs = snapFinalThinkMs,
+                        hasAnswerStarted = snapFinalContent.isNotBlank(),
+                        loopStopped = loopTriggered,
+                        toolCalls = snapFinalTools,
+                        agentSummaryLabel = completedPreparedAgentTurn?.summaryLabel.orEmpty(),
+                        sources = completedPreparedAgentTurn?.sources.orEmpty(),
+                        ttftMs = firstTokMs,
+                        interrupted = markFinalInterrupted,
+                        failureDetail = streamFailureDetail,
+                        hitContextCompaction = hitCompactionTrim,
+                    )
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            historyStore.upsertMessage(bgCompletedMsg.toStoredMessage(convId, assistantSeq))
+                            if (snapFinalContent.isNotBlank()) {
+                                localLscSearch.append(
+                                    id = bgCompletedMsg.id,
+                                    source = LscSourceKind.CHAT_TURN,
+                                    conversationId = convId,
+                                    text = snapFinalContent,
+                                )
+                            }
+                            val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
+                            _ui.update { cur ->
+                                cur.copy(
+                                    conversations = refreshed,
+                                    unreadConversationIds = if (snapFinalContent.isNotBlank() && cur.activeConversationId != convId) {
+                                        cur.unreadConversationIds + convId
+                                    } else {
+                                        cur.unreadConversationIds
+                                    },
+                                    needsActionConversationIds = if ((markFinalInterrupted || streamEncounteredError) && cur.activeConversationId != convId) {
+                                        cur.needsActionConversationIds + convId
+                                    } else {
+                                        cur.needsActionConversationIds
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
-                val finalContent = coalescer.currentContentString()
-                if (sameActiveChat && !isIncognitoTurn && !uiForeground.value && finalContent.isNotBlank()) {
+                val finalContent = snapFinalContent
+                if (viewingTurnChatNow && !isIncognitoTurn && !uiForeground.value && finalContent.isNotBlank()) {
                     postBackgroundReplyReadyNotification(convTitle, finalContent)
                 }
-                if (sameActiveChat && finalContent.isNotBlank() && !isIncognitoTurn && !_ui.value.isIncognito) {
+                if (viewingTurnChatNow && finalContent.isNotBlank() && !isIncognitoTurn && !_ui.value.isIncognito) {
                     turnsSinceLastReflection++
                     scheduleTier2IdleReflection(
                         convId = convId,
                         recentUserTurns = promptHistory.filter { it.role == "user" }.takeLast(2).map { it.content },
                     )
+                }
+                // Wave-D2 UX #2: auto-dispatch next queued follow-up prompt when turn completes cleanly!
+                if (viewingTurnChatNow && isCurrentTurn && !markFinalInterrupted && !streamEncounteredError && !loopTriggered) {
+                    val convKey = convId.ifBlank { "active_draft" }
+                    var poppedNext: QueuedPromptItem? = null
+                    _ui.update { cur ->
+                        val (nextItem, remaining) = PromptQueueReducer.popNextForConversation(cur.queuedPrompts, convKey)
+                        poppedNext = nextItem
+                        if (nextItem != null) cur.copy(queuedPrompts = remaining) else cur
+                    }
+                    poppedNext?.let { nextPrompt ->
+                        viewModelScope.launch {
+                            sendMessageWithPrompt(nextPrompt.text)
+                        }
+                    }
                 }
             }
         }
@@ -8691,7 +8910,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 cur.messages
             }
-            cur.copy(messages = updatedMessages, isGenerating = false)
+            cur.copy(
+                messages = updatedMessages,
+                isGenerating = false,
+                generatingConversationId = null,
+            )
         }
         clearActiveStreamingState()
         if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
@@ -11043,8 +11266,44 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             pendingMcpApprovals.removeFirst()
             head to pendingMcpApprovals.firstOrNull()?.request
         }
-        _ui.update { it.copy(pendingMcpApproval = nextRequest) }
+        _ui.update { cur ->
+            val updatedGrants = if (choice == McpApprovalChoice.ALWAYS_ALLOW) {
+                SessionAutoApproveReducer.recordGrant(
+                    grants = cur.sessionAutoApprovedTools,
+                    serverId = resolvedEntry.request.serverId,
+                    serverName = resolvedEntry.request.serverName,
+                    toolName = resolvedEntry.request.toolName,
+                )
+            } else {
+                cur.sessionAutoApprovedTools
+            }
+            val clearedAttention = if (nextRequest == null) {
+                val targetId = cur.generatingConversationId ?: cur.activeConversationId
+                cur.needsActionConversationIds - targetId
+            } else {
+                cur.needsActionConversationIds
+            }
+            cur.copy(
+                pendingMcpApproval = nextRequest,
+                sessionAutoApprovedTools = updatedGrants,
+                needsActionConversationIds = clearedAttention,
+            )
+        }
         resolvedEntry.deferred.complete(choice)
+    }
+
+    fun revokeSessionAutoApprove() {
+        val grants = _ui.value.sessionAutoApprovedTools
+        _ui.update { it.copy(sessionAutoApprovedTools = SessionAutoApproveReducer.revokeAll()) }
+        if (grants.isEmpty()) return
+        val serverIds = grants.mapTo(LinkedHashSet()) { it.serverId }
+        viewModelScope.launch(Dispatchers.IO) {
+            var latestServers = _ui.value.mcpServers
+            for (sid in serverIds) {
+                latestServers = mcpServerStore.clearAlwaysAllowedTools(sid)
+            }
+            _ui.update { it.copy(mcpServers = latestServers) }
+        }
     }
 
     fun resolveMcpElicitation(
@@ -11132,7 +11391,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             pendingMcpApprovals.size == 1
         }
         if (shouldDisplayNow) {
-            _ui.update { it.copy(pendingMcpApproval = request) }
+            _ui.update { cur ->
+                val targetConvId = cur.generatingConversationId ?: cur.activeConversationId
+                cur.copy(
+                    pendingMcpApproval = request,
+                    needsActionConversationIds = if (targetConvId.isNotBlank()) {
+                        cur.needsActionConversationIds + targetConvId
+                    } else {
+                        cur.needsActionConversationIds
+                    },
+                )
+            }
         }
         return try {
             entry.deferred.await()

@@ -1454,7 +1454,16 @@ fun MarkdownBlocksSliceBody(
                             // Standard non-artifact code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
                             var wrapCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
                             val codeScroll = rememberScrollState()
+                            val isUnifiedDiff = remember(block.lang, block.code) {
+                                DiffBlockClassifier.isDiffBlock(block.lang, block.code)
+                            }
+                            val diffStats = remember(isUnifiedDiff, block.code) {
+                                if (isUnifiedDiff) DiffBlockClassifier.computeDiffStats(block.code) else null
+                            }
                             val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
+                            val diffLines = remember(isUnifiedDiff, displayCode) {
+                                if (isUnifiedDiff) displayCode.lines() else emptyList()
+                            }
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 Surface(
                                     color = codeBg,
@@ -1469,7 +1478,7 @@ fun MarkdownBlocksSliceBody(
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
                                             Text(
-                                                text = block.lang.ifBlank { "code" },
+                                                text = block.lang.ifBlank { if (isUnifiedDiff) "diff" else "code" },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = codeLangFg,
                                                 fontFamily = FontFamily.Monospace,
@@ -1477,6 +1486,41 @@ fun MarkdownBlocksSliceBody(
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f),
                                             )
+                                            if (diffStats != null && (diffStats.first > 0 || diffStats.second > 0)) {
+                                                val addColors = DiffBlockClassifier.colorsFor(DiffLineKind.ADDED, isDark)
+                                                val remColors = DiffBlockClassifier.colorsFor(DiffLineKind.REMOVED, isDark)
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Surface(
+                                                        color = addColors.background,
+                                                        shape = RoundedCornerShape(6.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "+${diffStats.first}",
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = addColors.foreground,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                    Surface(
+                                                        color = remColors.background,
+                                                        shape = RoundedCornerShape(6.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "−${diffStats.second}",
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = remColors.foreground,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             TextButton(onClick = { wrapCode = !wrapCode }) {
                                                 Text(
                                                     text = if (wrapCode) {
@@ -1505,15 +1549,44 @@ fun MarkdownBlocksSliceBody(
                                                         if (wrapCode) Modifier else Modifier.horizontalScroll(codeScroll),
                                                     ),
                                             ) {
-                                                Text(
-                                                    text = displayCode,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 17.sp,
-                                                    style = TextStyle(textDirection = TextDirection.Ltr),
-                                                    softWrap = wrapCode,
-                                                    color = codeFg,
-                                                )
+                                                if (isUnifiedDiff && diffLines.isNotEmpty()) {
+                                                    Column(
+                                                        modifier = if (wrapCode) {
+                                                            Modifier.fillMaxWidth()
+                                                        } else {
+                                                            Modifier.width(IntrinsicSize.Max)
+                                                        },
+                                                    ) {
+                                                        diffLines.forEach { rawLine ->
+                                                            val kind = DiffBlockClassifier.classifyLine(rawLine)
+                                                            val tint = DiffBlockClassifier.colorsFor(kind, isDark)
+                                                            Text(
+                                                                text = rawLine.ifEmpty { " " },
+                                                                fontFamily = FontFamily.Monospace,
+                                                                fontSize = 12.sp,
+                                                                lineHeight = 18.sp,
+                                                                fontWeight = if (kind == DiffLineKind.HUNK_HEADER) FontWeight.SemiBold else FontWeight.Normal,
+                                                                style = TextStyle(textDirection = TextDirection.Ltr),
+                                                                softWrap = wrapCode,
+                                                                color = tint.foreground,
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .background(tint.background)
+                                                                    .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                } else {
+                                                    Text(
+                                                        text = displayCode,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 12.sp,
+                                                        lineHeight = 17.sp,
+                                                        style = TextStyle(textDirection = TextDirection.Ltr),
+                                                        softWrap = wrapCode,
+                                                        color = codeFg,
+                                                    )
+                                                }
                                             }
                                             if (!wrapCode && codeScroll.canScrollForward) {
                                                 Box(

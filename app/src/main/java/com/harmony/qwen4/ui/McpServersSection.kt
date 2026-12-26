@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -1129,7 +1131,7 @@ private fun McpServerEntryCard(
                         )
                         if (!liveControl?.lastLabel.isNullOrBlank()) {
                             Text(
-                                text = "${liveControl?.lastTool?.takeIf { it.isNotBlank() }?.let { "$it: " }.orEmpty()}${liveControl?.lastLabel}",
+                                text = "${liveControl.lastTool.takeIf { it.isNotBlank() }?.let { "$it: " }.orEmpty()}${liveControl.lastLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -1423,6 +1425,355 @@ private fun AddCustomMcpServerDialog(
             }
         },
     )
+}
+
+/**
+ * Non-blocking contextual bottom card (`Deny / Allow Once / Always Allow`) anchored above the
+ * chat composer so users can continue scrolling and reading the conversation behind it while
+ * preserving tapjacking protection (`filterTouchesWhenObscured = true`) and demoting `Always Allow`
+ * to a quiet text action to prevent accidental over-granting.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun McpToolApprovalBottomCard(
+    request: McpToolApprovalRequest,
+    onChoose: (McpApprovalChoice) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val appStrings = LocalAppStrings.current
+    val strings = appStrings.mcp
+    val isArabic = appStrings.isArabic
+    val isDestructive = request.riskTier == McpRiskTier.DESTRUCTIVE ||
+        request.isRugPullQuarantined ||
+        request.isTaintEscalated
+    val riskLabel = when (request.riskTier) {
+        McpRiskTier.DESTRUCTIVE -> strings.riskDestructiveLabel
+        McpRiskTier.STANDARD_WRITE -> strings.riskWriteLabel
+        McpRiskTier.READ_ONLY -> strings.riskReadOnlyLabel
+    }
+    val summary = remember(request) {
+        McpHumanReadableFormatter.formatMcpApproval(
+            serverName = request.serverName,
+            toolName = request.toolName,
+            redactedArgsJson = request.redactedArgsJson,
+            riskTier = request.riskTier,
+            isRugPullQuarantined = request.isRugPullQuarantined,
+        )
+    }
+    var showRawJson by remember(request.requestId) { mutableStateOf(false) }
+
+    val hostView = LocalView.current
+    SideEffect {
+        hostView.filterTouchesWhenObscured = true
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(
+            width = if (isDestructive) 1.5.dp else 1.dp,
+            color = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isArabic) summary.headlineAr else summary.headlineEn,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = "${strings.approvalServerLabel}: ${request.serverName} · ${request.toolName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Surface(
+                color = if (isDestructive) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer
+                },
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text(
+                    text = buildString {
+                        append("${strings.approvalRiskLabel}: $riskLabel")
+                        if (request.isTaintEscalated) {
+                            append(
+                                if (isArabic) {
+                                    " · تصعيد أمان (${request.taintLevel.wire})"
+                                } else {
+                                    " · Taint Escalated (${request.taintLevel.wire})"
+                                },
+                            )
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isDestructive) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+            val bullets = if (isArabic) summary.detailBulletsAr else summary.detailBulletsEn
+            if (bullets.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        bullets.forEach { line ->
+                            Text(
+                                text = "• $line",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+            TextButton(
+                onClick = { showRawJson = !showRawJson },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = if (showRawJson) {
+                        if (isArabic) "إخفاء التفاصيل التقنية" else "Hide technical details"
+                    } else {
+                        if (isArabic) "عرض التفاصيل التقنية (JSON)" else "Show technical details (JSON)"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            if (showRawJson) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 120.dp),
+                    ) {
+                        Text(
+                            text = summary.rawTechnicalJson.ifBlank { request.redactedArgsJson },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                textDirection = TextDirection.Ltr,
+                            ),
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(8.dp),
+                        )
+                    }
+                }
+            }
+            // Paired primary actions (Decline | Allow Once) + quiet demoted Always Allow link
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onChoose(McpApprovalChoice.DENY) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.approvalDenyBtn, color = MaterialTheme.colorScheme.error)
+                }
+                Button(
+                    onClick = { onChoose(McpApprovalChoice.ALLOW_ONCE) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.approvalAllowOnceBtn)
+                }
+                if (!isDestructive) {
+                    TextButton(
+                        onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = strings.approvalAlwaysAllowBtn,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Non-blocking contextual bottom card for MCP `elicitation/create` input requests.
+ * Persists user draft field inputs across recomposition via `rememberSaveable`.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun McpElicitationBottomCard(
+    request: McpElicitationRequest,
+    onRespond: (McpElicitationResponse) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isArabic = LocalAppStrings.current.isArabic
+    val fieldKeys = remember(request.requestId, request.requestedSchemaJson) {
+        val props = request.requestedSchemaObject().optJSONObject("properties")
+        buildList {
+            if (props != null) {
+                val it = props.keys()
+                while (it.hasNext()) add(it.next())
+            }
+        }.sorted()
+    }
+    var serializedDraft by rememberSaveable(request.requestId) { mutableStateOf("{}") }
+    val fieldValues = remember(serializedDraft, fieldKeys) {
+        val obj = runCatching { JSONObject(serializedDraft) }.getOrNull() ?: JSONObject()
+        fieldKeys.associateWith { key -> obj.optString(key, "") }
+    }
+    val hostView = LocalView.current
+    SideEffect {
+        hostView.filterTouchesWhenObscured = true
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isArabic) "طلب تأكيد من خادم MCP" else "MCP Server Input Request",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    if (request.serverName.isNotBlank()) {
+                        Text(
+                            text = request.serverName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = request.message.ifBlank {
+                    if (isArabic) "يطلب الخادم تأكيدك قبل المتابعة." else "The MCP server requests your confirmation to continue."
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            val propsObj = remember(request.requestedSchemaJson) {
+                request.requestedSchemaObject().optJSONObject("properties")
+            }
+            fieldKeys.forEach { key ->
+                val propDesc = propsObj?.optJSONObject(key)?.optString("description", "").orEmpty()
+                OutlinedTextField(
+                    value = fieldValues[key].orEmpty(),
+                    onValueChange = { next ->
+                        val updated = JSONObject().apply {
+                            for ((k, v) in fieldValues) put(k, if (k == key) next else v)
+                        }
+                        serializedDraft = updated.toString()
+                    },
+                    label = { Text(key) },
+                    supportingText = if (propDesc.isNotBlank()) {
+                        { Text(propDesc, style = MaterialTheme.typography.labelSmall) }
+                    } else {
+                        null
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onRespond(McpElicitationResponse(McpElicitationAction.DECLINE)) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(if (isArabic) "رفض" else "Decline", color = MaterialTheme.colorScheme.error)
+                }
+                Button(
+                    onClick = {
+                        val content = JSONObject().apply {
+                            for ((k, v) in fieldValues) put(k, v)
+                        }
+                        onRespond(McpElicitationResponse(McpElicitationAction.ACCEPT, content))
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(if (isArabic) "موافقة" else "Accept")
+                }
+                TextButton(
+                    onClick = { onRespond(McpElicitationResponse(McpElicitationAction.CANCEL)) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(if (isArabic) "إلغاء" else "Cancel")
+                }
+            }
+        }
+    }
 }
 
 /**
