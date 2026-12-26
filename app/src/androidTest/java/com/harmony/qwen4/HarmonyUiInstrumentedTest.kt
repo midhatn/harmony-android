@@ -83,6 +83,8 @@ import com.harmony.qwen4.ui.backToChatDesc
 import com.harmony.qwen4.ui.backToSettingsDesc
 import com.harmony.qwen4.ui.branchHereDesc
 import com.harmony.qwen4.ui.computeAdaptiveSpec
+import com.harmony.qwen4.ui.devDiagnosticsSectionTitle
+import com.harmony.qwen4.ui.devV41SectionTitle
 import com.harmony.qwen4.ui.developerOptionsSubtitle
 import com.harmony.qwen4.ui.developerOptionsTitle
 import com.harmony.qwen4.ui.editAndResendDesc
@@ -206,7 +208,7 @@ class HarmonyUiInstrumentedTest {
     @Test
     fun onboarding_verifies2336GiBCorePackListLazyImageStudioAndStorageOk() {
         val coreBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals("Expected exactly 8 Core AI artifacts", 8, coreBundle.size)
+        assertEquals("Expected exactly 9 Core AI artifacts", 9, coreBundle.size)
         assertFalse(
             "Core AI pack list must exclude optional Image Generation artifacts",
             coreBundle.any { it.role == ModelRole.IMAGE_PACK },
@@ -642,8 +644,7 @@ class HarmonyUiInstrumentedTest {
         composeRule.onNodeWithText(ArabicStrings.onboardingTitle, substring = false).assertIsDisplayed()
         composeRule
             .onNode(
-                hasText(ArabicStrings.packCoreTitle, substring = true) and
-                    hasText(coreGibLabel, substring = true) and
+                hasText(ArabicStrings.packCoreDownloadCta("~$coreGibLabel"), substring = false) and
                     hasClickAction(),
             )
             .performScrollTo()
@@ -869,14 +870,20 @@ class HarmonyUiInstrumentedTest {
                 }
             }
 
-            composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (${isolateLtr("+16.1 GB")})").assertIsDisplayed()
+            val defaultPack = ImageModelCatalog.defaultOfficialPack()
+            assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, defaultPack.id)
+            val expectedSizeGb = ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes)
+            assertEquals("6.2 GB", expectedSizeGb)
+
+            composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (${isolateLtr("+$expectedSizeGb")})").assertIsDisplayed()
             composeRule.onNodeWithText(EnglishStrings.packImageSubtitle).assertIsDisplayed()
-            composeRule.onNodeWithText("Recommended over Wi-Fi (~16.1 GB, SHA-256 verified)")
-                .assertIsDisplayed()
+            composeRule.onNodeWithText(
+                EnglishStrings.imageGen.installPackWifiHintFor(isArabic = false, sizeGbLabel = expectedSizeGb),
+            ).assertIsDisplayed()
             composeRule.onNodeWithText(EnglishStrings.imageGen.ram12Vs16TransparencyNote)
                 .assertIsDisplayed()
 
-            composeRule.onNodeWithText("${EnglishStrings.packActionDownload} ${EnglishStrings.packImageTitle} (${isolateLtr("+16.1 GB")})")
+            composeRule.onNodeWithText("${EnglishStrings.packActionDownload} ${EnglishStrings.packImageTitle} (${isolateLtr("+$expectedSizeGb")})")
                 .performScrollTo()
                 .assertIsDisplayed()
                 .performClick()
@@ -1032,8 +1039,10 @@ class HarmonyUiInstrumentedTest {
         composeRule.onNodeWithText("Display, Vision & Context").assertIsDisplayed()
         list.performScrollToNode(hasText("Engine Accelerators (Waves 12–15)"))
         composeRule.onNodeWithText("Engine Accelerators (Waves 12–15)").assertIsDisplayed()
-        list.performScrollToNode(hasText("Hardware Diagnostics & Background Survival"))
-        composeRule.onNodeWithText("Hardware Diagnostics & Background Survival").assertIsDisplayed()
+        list.performScrollToNode(hasText(EnglishStrings.devV41SectionTitle))
+        composeRule.onNodeWithText(EnglishStrings.devV41SectionTitle).assertIsDisplayed()
+        list.performScrollToNode(hasText(EnglishStrings.devDiagnosticsSectionTitle))
+        composeRule.onNodeWithText(EnglishStrings.devDiagnosticsSectionTitle).assertIsDisplayed()
 
         composeRule.onNodeWithContentDescription(EnglishStrings.backToSettingsDesc)
             .assertIsDisplayed()
@@ -1073,7 +1082,8 @@ class HarmonyUiInstrumentedTest {
 
     @Test
     fun imageStudio_modelsScreenInstalledPackDisplaysActiveAndRemoveControls() {
-        val flagship = ImageModelCatalog.MING_IMAGE_02_PACK
+        val flagship = ImageModelCatalog.defaultOfficialPack()
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, flagship.id)
         val state = tier1ReadyState(freeGiB = 80L, totalGiB = 256L).copy(
             installedImagePackIds = setOf(flagship.id),
             installedImagePackName = flagship.displayName,

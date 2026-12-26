@@ -2921,14 +2921,15 @@ fun DeveloperOptionsScreen(
                             }
 
                             // Context Memory Length (8K / 32K / 128K / 256K / 1M Native Lazy UFS Spill)
+                            val compactContextLabel = ContextMeter.formatCompact(state.contextMaxTokens)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "Context Memory Length (${ContextMeter.formatCompact(state.contextMaxTokens)})",
+                                    text = strings.devContextMemoryTitle(compactContextLabel),
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "16K hot RAM (~138 MiB) + lazy 4K UFS spill above 16K (0 B disk until >16K).",
+                                    text = strings.devContextMemorySubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -2943,7 +2944,7 @@ fun DeveloperOptionsScreen(
                                             selected = state.contextMaxTokens == preset.tokens,
                                             onClick = {
                                                 vm.setMaxContext(preset.tokens)
-                                                onToast("Context set to ${preset.shortLabel}")
+                                                onToast(strings.devContextSetToast(preset.shortLabel))
                                             },
                                             label = { Text(preset.shortLabel, maxLines = 1, softWrap = false) },
                                         )
@@ -2954,10 +2955,11 @@ fun DeveloperOptionsScreen(
                                         onClick = {
                                             onRequestNotifications()
                                             vm.applyMaxContextAndRestart(state.contextMaxTokens)
-                                            onToast("Restarting engine with ${ContextMeter.formatCompact(state.contextMaxTokens)} context…")
+                                            onToast(strings.devContextRestartingToast(compactContextLabel))
                                         },
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                     ) {
-                                        Text("Apply & Restart Engine (${ContextMeter.formatCompact(state.contextMaxTokens)})")
+                                        Text(strings.devContextApplyRestartBtn(compactContextLabel))
                                     }
                                 }
                             }
