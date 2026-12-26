@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
@@ -148,6 +149,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -213,6 +215,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harmony.qwen4.R
 import com.harmony.qwen4.arabic.LocalTashkeelRenderState
 import com.harmony.qwen4.arabic.TashkeelKitabEngine
@@ -245,6 +248,7 @@ import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.office.OfficeFormat
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
@@ -456,6 +460,8 @@ fun ChatScreen(
 
     // Intent-aware auto-scroll: yields immediately if user scrolls upward during streaming
     val canScrollForward by remember { derivedStateOf { listState.canScrollForward } }
+    val currentStickToBottom by rememberUpdatedState(stickToBottom)
+    val currentLastMessageIndex by rememberUpdatedState(state.messages.lastIndex)
     LaunchedEffect(listState.isScrollInProgress, canScrollForward) {
         if (listState.isScrollInProgress && canScrollForward) {
             stickToBottom = false
@@ -463,13 +469,47 @@ fun ChatScreen(
             stickToBottom = true
         }
     }
-    LaunchedEffect(
-        state.messages.size,
-        state.messages.lastOrNull()?.content?.length,
-        state.messages.lastOrNull()?.reasoning?.length,
-    ) {
+    // 1. Structural message additions (new user/assistant turn) -> scroll immediately
+    LaunchedEffect(state.messages.size) {
         if (stickToBottom && state.messages.isNotEmpty()) {
             listState.scrollToItem(state.messages.lastIndex, scrollOffset = Int.MAX_VALUE)
+        }
+    }
+    // 2. Live streaming auto-scroll ([P0-7]): collects hot stream INSIDE coroutine (ZERO ChatScreen
+    //    recomposition!) and throttles scrollToItem to <= ~14 Hz (72 ms) while streaming!
+    LaunchedEffect(state.isGenerating) {
+        if (!state.isGenerating) return@LaunchedEffect
+        var lastScrollMs = 0L
+        var lastScrollLen = -1
+        vm.activeStreamingMessage.collect { live ->
+            if (!live.isActive) return@collect
+            val totalLen = live.content.length + live.reasoning.length
+            if (totalLen == lastScrollLen) return@collect
+            if (!currentStickToBottom || currentLastMessageIndex < 0) return@collect
+            val now = SystemClock.elapsedRealtime()
+            val waitMs = STREAMING_SCROLL_THROTTLE_MS - (now - lastScrollMs)
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+            val latest = vm.activeStreamingMessage.value
+            val latestLen = latest.content.length + latest.reasoning.length
+            val idx = currentLastMessageIndex
+            if (currentStickToBottom && idx >= 0) {
+                lastScrollLen = latestLen
+                lastScrollMs = SystemClock.elapsedRealtime()
+                listState.scrollToItem(idx, scrollOffset = Int.MAX_VALUE)
+            }
+        }
+    }
+
+    // [P1-2] Single completion haptic strictly when a new generated image finishes (never on LazyColumn
+    // scroll or Settings -> Back re-entry!)
+    val chatHapticView = LocalView.current
+    var seenImageGenNonce by remember { mutableLongStateOf(state.lastCompletedImageGenNonce) }
+    LaunchedEffect(state.lastCompletedImageGenNonce) {
+        if (state.lastCompletedImageGenNonce > seenImageGenNonce) {
+            seenImageGenNonce = state.lastCompletedImageGenNonce
+            runCatching { chatHapticView.performHapticFeedback(HapticFeedbackConstants.CONFIRM) }
         }
     }
 
@@ -590,7 +630,10 @@ fun ChatScreen(
 
             // Opt-in live performance HUD (STRICTLY hidden by default — toggle in Developer & Engine Settings)
             if (state.showPerformanceStats) {
-                OptInPerformanceHudPill(state = state)
+                OptInPerformanceHudPill(
+                    state = state,
+                    streamingContextUsedTokensFlow = vm.streamingContextUsedTokens,
+                )
             }
 
             // Play-Compliant Parallel Multi-Agent Control Strip (collapses cleanly; physical LTR Stop All kill switch)
@@ -819,6 +862,7 @@ fun ChatScreen(
                                 ChatMessageCard(
                                     msg = msg,
                                     isStreaming = isStreamingMsg,
+                                    activeStreamingFlow = if (isStreamingMsg) vm.activeStreamingMessage else null,
                                     isGeneratingAny = state.isGenerating,
                                     isLatestAssistant = isLast && msg.role == "assistant",
                                     prevUserHadMedia = prevUserHadMedia,
@@ -2067,8 +2111,17 @@ private fun MinimalChatTopBar(
 }
 
 @Composable
-private fun OptInPerformanceHudPill(state: HarmonyUiState) {
+private fun OptInPerformanceHudPill(
+    state: HarmonyUiState,
+    streamingContextUsedTokensFlow: StateFlow<Int?>? = null,
+) {
     val strings = LocalAppStrings.current
+    val liveContextUsed = if (streamingContextUsedTokensFlow != null) {
+        streamingContextUsedTokensFlow.collectAsStateWithLifecycle().value
+    } else {
+        null
+    }
+    val effectiveContextUsed = liveContextUsed ?: state.contextUsedTokens
     val tel = state.telemetry
     val isNpu = tel.backend.contains("dsp", ignoreCase = true) || tel.backend.contains("hexagon", ignoreCase = true)
     val backendLabel = when {
@@ -2080,7 +2133,7 @@ private fun OptInPerformanceHudPill(state: HarmonyUiState) {
     }
     val tpsStr = if (tel.lastWriteTps > 0.05) String.format(Locale.US, "%.1f tok/s", tel.lastWriteTps) else "-- tok/s"
     val ttftStr = state.lastTtftMs?.let { "${it}ms" } ?: "--"
-    val ctxStr = "${ContextMeter.formatCompact(state.contextUsedTokens)}/${ContextMeter.formatCompact(state.contextMaxTokens)}"
+    val ctxStr = "${ContextMeter.formatCompact(effectiveContextUsed)}/${ContextMeter.formatCompact(state.contextMaxTokens)}"
     val specSuffix = tel.formatSpecTelemetryCompact().let { if (it.isNotEmpty()) " • $it" else "" }
     val metricsPart = isolateLtr("$tpsStr • TTFT $ttftStr • Ctx $ctxStr • :${state.port}$specSuffix")
 
@@ -4134,11 +4187,14 @@ private fun DrawerFooterNavRow(
     }
 }
 
+private const val STREAMING_SCROLL_THROTTLE_MS: Long = 72L
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChatMessageCard(
     msg: ChatMessage,
     isStreaming: Boolean,
+    activeStreamingFlow: StateFlow<ActiveStreamingMessageState>? = null,
     isGeneratingAny: Boolean,
     isLatestAssistant: Boolean,
     prevUserHadMedia: Boolean,
@@ -4173,8 +4229,19 @@ private fun ChatMessageCard(
     val strings = LocalAppStrings.current
     val tashkeelState = LocalTashkeelRenderState.current
     val isUser = msg.role == "user"
+    // [P0-7] Subscribe to hot streaming StateFlow ONLY inside the single active streaming assistant card!
+    val liveStream = if (!isUser && isStreaming && activeStreamingFlow != null) {
+        activeStreamingFlow.collectAsStateWithLifecycle().value.takeIf { it.messageId == msg.id }
+    } else {
+        null
+    }
+    val displayContent = liveStream?.content ?: msg.content
+    val displayReasoning = liveStream?.reasoning ?: msg.reasoning
+    val displayThinkingMs = liveStream?.thinkingMs ?: msg.thinkingMs
+    val displayHasAnswerStarted = liveStream?.hasAnswerStarted ?: msg.hasAnswerStarted
+    val displayToolCalls = liveStream?.toolCalls ?: msg.toolCalls
     var userPinnedReasoning by remember(msg.id) { mutableStateOf<Boolean?>(null) }
-    val showReasoning = userPinnedReasoning ?: (isStreaming && !msg.hasAnswerStarted && msg.reasoning.isNotBlank())
+    val showReasoning = userPinnedReasoning ?: (isStreaming && !displayHasAnswerStarted && displayReasoning.isNotBlank())
     var showTools by remember(msg.id) { mutableStateOf(false) }
 
     if (isUser) {
@@ -4367,14 +4434,14 @@ private fun ChatMessageCard(
                 messageId = msg.id,
                 steps = msg.agentSteps,
                 summaryLabel = msg.agentSummaryLabel,
-                isRunningBeforeAnswer = isStreaming && !msg.hasAnswerStarted,
+                isRunningBeforeAnswer = isStreaming && !displayHasAnswerStarted,
             )
         }
 
         // Collapsible subtle thinking pill (only when reasoning exists)
-        if (msg.reasoning.isNotBlank() && !msg.redacted) {
-            val secs = String.format("%.1fs", (msg.thinkingMs / 1000.0).coerceAtLeast(0.1))
-            val stillThinking = isStreaming && !msg.hasAnswerStarted
+        if (displayReasoning.isNotBlank() && !msg.redacted) {
+            val secs = String.format("%.1fs", (displayThinkingMs / 1000.0).coerceAtLeast(0.1))
+            val stillThinking = isStreaming && !displayHasAnswerStarted
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(14.dp),
@@ -4421,7 +4488,7 @@ private fun ChatMessageCard(
                     if (showReasoning) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = msg.reasoning,
+                            text = displayReasoning,
                             style = TextStyle(
                                 fontSize = 13.5.sp,
                                 lineHeight = 20.sp,
@@ -4435,7 +4502,7 @@ private fun ChatMessageCard(
         }
 
         // Collapsible tool calls block
-        if (msg.toolCalls.isNotEmpty() && !msg.redacted) {
+        if (displayToolCalls.isNotEmpty() && !msg.redacted) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(14.dp),
@@ -4459,7 +4526,7 @@ private fun ChatMessageCard(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "${strings.toolCallsTitle} (${msg.toolCalls.size})",
+                            text = "${strings.toolCallsTitle} (${displayToolCalls.size})",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -4474,7 +4541,7 @@ private fun ChatMessageCard(
                     if (showTools) {
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                             Column(modifier = Modifier.fillMaxWidth()) {
-                                msg.toolCalls.forEach { tc ->
+                                displayToolCalls.forEach { tc ->
                                     val formatted = remember(tc.arguments) { ToolCallFormatter.formatSafe(tc.arguments) }
                                     Spacer(Modifier.height(4.dp))
                                     Text(
@@ -4552,12 +4619,12 @@ private fun ChatMessageCard(
                 }
             }
 
-            if (msg.content.isBlank() && isStreaming && msg.reasoning.isBlank() && msg.agentSteps.isEmpty() && imgGen == null && msg.generatedImageRefs.isEmpty()) {
+            if (displayContent.isBlank() && isStreaming && displayReasoning.isBlank() && msg.agentSteps.isEmpty() && imgGen == null && msg.generatedImageRefs.isEmpty()) {
                 SlowBlinkCursorDot(modifier = Modifier.padding(vertical = 4.dp))
-            } else if (msg.content.isNotBlank()) {
+            } else if (displayContent.isNotBlank()) {
                 if (isStreaming) {
                     MarkdownMessageBody(
-                        text = msg.content,
+                        text = displayContent,
                         isStreaming = true,
                         onCopyCode = onCopy,
                         onPreviewArtifact = onPreviewArtifact,
@@ -4567,7 +4634,7 @@ private fun ChatMessageCard(
                     // Partial text selection cleanly enabled for completed replies (disabled during live streaming so handles never jump)
                     SelectionContainer {
                         MarkdownMessageBody(
-                            text = msg.content,
+                            text = displayContent,
                             isStreaming = false,
                             onCopyCode = onCopy,
                             onPreviewArtifact = onPreviewArtifact,

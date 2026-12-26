@@ -36,12 +36,20 @@ class StreamingTokenCoalescer(
         val content: String,
         val isFinal: Boolean,
         val timestampMs: Long,
+        val contentEstimatedTokens: Int = -1,
+        val reasoningEstimatedTokens: Int = -1,
     )
 
     private val lock = Any()
     private val emitLock = Any()
     private val reasoningBuf = StringBuilder()
     private val contentBuf = StringBuilder()
+    private val reasoningEstimator = ContextMeter.IncrementalEstimator()
+    private val contentEstimator = ContextMeter.IncrementalEstimator()
+    private var cachedReasoningStr: String = ""
+    private var cachedContentStr: String = ""
+    private var reasoningStringDirty: Boolean = false
+    private var contentStringDirty: Boolean = false
     private val finished = AtomicBoolean(false)
 
     @Volatile
@@ -66,15 +74,18 @@ class StreamingTokenCoalescer(
 
     fun contentLength(): Int = synchronized(lock) { contentBuf.length }
 
-    fun currentReasoningString(): String = synchronized(lock) { reasoningBuf.toString() }
+    fun currentReasoningString(): String = synchronized(lock) { snapshotReasoningLocked() }
 
-    fun currentContentString(): String = synchronized(lock) { contentBuf.toString() }
+    fun currentContentString(): String = synchronized(lock) { snapshotContentLocked() }
 
     fun replaceReasoning(replacement: String, forceFlush: Boolean = false) {
         val pending = synchronized(lock) {
             if (finished.get() || cancelled) return
             reasoningBuf.setLength(0)
             reasoningBuf.append(replacement)
+            reasoningEstimator.reset(replacement)
+            cachedReasoningStr = replacement
+            reasoningStringDirty = false
             dirty = true
             maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
         }
@@ -88,6 +99,9 @@ class StreamingTokenCoalescer(
             if (finished.get() || cancelled) return
             contentBuf.setLength(0)
             contentBuf.append(replacement)
+            contentEstimator.reset(replacement)
+            cachedContentStr = replacement
+            contentStringDirty = false
             dirty = true
             maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
         }
@@ -100,6 +114,9 @@ class StreamingTokenCoalescer(
         val pending = synchronized(lock) {
             if (finished.get() || cancelled) return
             contentBuf.setLength(0)
+            contentEstimator.reset()
+            cachedContentStr = ""
+            contentStringDirty = false
             dirty = true
             maybeBuildFlushSnapshotLocked(forceImmediate = forceFlush, isFinal = false)
         }
@@ -118,10 +135,14 @@ class StreamingTokenCoalescer(
             if (finished.get() || cancelled) return
             if (reasoningDelta.isNotEmpty()) {
                 reasoningBuf.append(reasoningDelta)
+                reasoningEstimator.append(reasoningDelta)
+                reasoningStringDirty = true
                 dirty = true
             }
             if (contentDelta.isNotEmpty()) {
                 contentBuf.append(contentDelta)
+                contentEstimator.append(contentDelta)
+                contentStringDirty = true
                 dirty = true
             }
             maybeBuildFlushSnapshotLocked(forceImmediate = forceImmediate, isFinal = false)
@@ -224,16 +245,34 @@ class StreamingTokenCoalescer(
         return null
     }
 
+    private fun snapshotReasoningLocked(): String {
+        if (reasoningStringDirty) {
+            cachedReasoningStr = reasoningBuf.toString()
+            reasoningStringDirty = false
+        }
+        return cachedReasoningStr
+    }
+
+    private fun snapshotContentLocked(): String {
+        if (contentStringDirty) {
+            cachedContentStr = contentBuf.toString()
+            contentStringDirty = false
+        }
+        return cachedContentStr
+    }
+
     private fun buildSequencedSnapshotLocked(nowMs: Long, isFinal: Boolean): Pair<Long, Snapshot> {
         dirty = false
         hasEmittedFirst = true
         lastFlushMs = nowMs
         val seq = ++nextEmitSeq
         return seq to Snapshot(
-            reasoning = reasoningBuf.toString(),
-            content = contentBuf.toString(),
+            reasoning = snapshotReasoningLocked(),
+            content = snapshotContentLocked(),
             isFinal = isFinal,
             timestampMs = nowMs,
+            contentEstimatedTokens = contentEstimator.currentTokens(),
+            reasoningEstimatedTokens = reasoningEstimator.currentTokens(),
         )
     }
 
@@ -253,6 +292,11 @@ class StreamingContextTokenTracker(
 ) {
     @Volatile
     private var reportedUsageTotal: Int = -1
+    private val estimatorLock = Any()
+    private val contentEstimator = ContextMeter.IncrementalEstimator()
+    private val reasoningEstimator = ContextMeter.IncrementalEstimator()
+    private var lastTrackedContent: String = ""
+    private var lastTrackedReasoning: String = ""
 
     /**
      * Records authoritative server-reported `usage` (`prompt_tokens + completion_tokens`) so live
@@ -267,16 +311,72 @@ class StreamingContextTokenTracker(
         return total
     }
 
+    /**
+     * O(1) total lookup when token counts were maintained incrementally by [StreamingTokenCoalescer].
+     */
+    fun estimateTotalFromCounts(
+        contentTokens: Int,
+        reasoningTokens: Int,
+    ): Int {
+        val reported = reportedUsageTotal
+        if (reported > 0) return reported
+        val activeTokens = contentTokens.coerceAtLeast(0) +
+            reasoningTokens.coerceAtLeast(0) +
+            if (includePerMessageOverhead) 4 else 0
+        return (basePriorTokens + activeTokens).coerceAtLeast(0)
+    }
+
     fun estimateTotal(
         streamingContent: CharSequence,
         streamingReasoning: CharSequence,
     ): Int {
         val reported = reportedUsageTotal
         if (reported > 0) return reported
-        val activeTokens = ContextMeter.estimateTokens(streamingContent) +
-            ContextMeter.estimateTokens(streamingReasoning) +
-            if (includePerMessageOverhead) 4 else 0
+        val activeTokens = synchronized(estimatorLock) {
+            val contentTok = updateIncrementalEstimateLocked(
+                estimator = contentEstimator,
+                previous = lastTrackedContent,
+                current = streamingContent,
+                setPrevious = { lastTrackedContent = it },
+            )
+            val reasoningTok = updateIncrementalEstimateLocked(
+                estimator = reasoningEstimator,
+                previous = lastTrackedReasoning,
+                current = streamingReasoning,
+                setPrevious = { lastTrackedReasoning = it },
+            )
+            contentTok + reasoningTok + if (includePerMessageOverhead) 4 else 0
+        }
         return (basePriorTokens + activeTokens).coerceAtLeast(0)
+    }
+
+    private fun updateIncrementalEstimateLocked(
+        estimator: ContextMeter.IncrementalEstimator,
+        previous: String,
+        current: CharSequence,
+        setPrevious: (String) -> Unit,
+    ): Int {
+        if (current is String && current === previous) {
+            return estimator.currentTokens()
+        }
+        val prevLen = previous.length
+        if (current is String && prevLen > 0 && current.length >= prevLen && matchesPrefixAnchors(current, previous)) {
+            if (current.length > prevLen) {
+                estimator.append(current, startIndex = prevLen, endIndex = current.length)
+                setPrevious(current)
+            }
+            return estimator.currentTokens()
+        }
+        estimator.reset(current)
+        setPrevious(if (current is String) current else "")
+        return estimator.currentTokens()
+    }
+
+    private fun matchesPrefixAnchors(current: CharSequence, previous: String): Boolean {
+        val len = previous.length
+        if (current[0] != previous[0] || current[len - 1] != previous[len - 1]) return false
+        if (len > 2 && current[len ushr 1] != previous[len ushr 1]) return false
+        return true
     }
 
     companion object {

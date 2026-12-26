@@ -506,12 +506,12 @@ class QaEnginePipelineHardeningUnitTest {
         assertTrue(ChatHistoryStore.isBm25UnsupportedError(RuntimeException("unable to use function bm25 in the requested context")))
         assertFalse(ChatHistoryStore.isBm25UnsupportedError(RuntimeException("database is locked")))
 
-        // Source-level verification of single PRAGMA probe, onOpen inspection, and unicode61 on messages_fts FTS4
+        // Source-level verification of single PRAGMA probe, onOpen inspection, and external-content unicode61 on messages_fts FTS4
         val storeSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/ChatHistoryStore.kt").readText()
         assertTrue(storeSrc.contains("PRAGMA compile_options"))
         assertTrue(storeSrc.contains("override fun onOpen(db: SQLiteDatabase)"))
         assertTrue(storeSrc.contains("FROM sqlite_master"))
-        assertTrue(storeSrc.contains("messages_fts USING fts4(msg_id, conv_id, content, notindexed=msg_id, notindexed=conv_id, tokenize=unicode61)"))
+        assertTrue(storeSrc.contains("""messages_fts USING fts4(content=\"messages\", content, tokenize=unicode61)"""))
     }
 
     // ---- 6. MCP harmony_generate_image forwarding + wiring invariants ----

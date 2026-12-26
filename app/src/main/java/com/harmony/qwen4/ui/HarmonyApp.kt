@@ -166,6 +166,8 @@ fun HarmonyApp(
     vm: HarmonyViewModel,
     isArabic: Boolean? = null,
 ) {
+    // Root collects cold/discrete UI state only; hot 41.6 Hz streaming tokens live in
+    // vm.activeStreamingMessage collected strictly inside the active streaming ChatMessageCard ([P0-7]).
     val state by vm.ui.collectAsStateWithLifecycle()
     val tashkeelState by vm.tashkeelRenderState.collectAsStateWithLifecycle()
     val effectiveDarkTheme = LocalHarmonyDarkTheme.current

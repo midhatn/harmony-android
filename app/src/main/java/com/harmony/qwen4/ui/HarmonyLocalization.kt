@@ -508,7 +508,7 @@ data class AppStrings(
     val mobileDataWaitForWifiBtn: String,
     val mobileDataProceedAnywayBtn: String,
     val offlineDownloadBlockedToast: String,
-    // Pre-download hardware compatibility gate (< 12 GB RAM / CPU-only SoC)
+    // Pre-download hardware compatibility gate (< 8 GB RAM / CPU-only SoC)
     val hwRamRequiredTitle: String,
     val hwRamRequiredBodyFallback: String,
     val hwTryInteractiveDemoCta: String,
@@ -803,9 +803,9 @@ data class AppStrings(
         val clean = detectedRamLabel.trim()
         if (clean.isEmpty()) return hwRamRequiredBodyFallback
         return if (isArabic) {
-            "يحتوي جهازك على ذاكرة $clean. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 12 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر."
+            "يحتوي جهازك على ذاكرة $clean. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 8 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر."
         } else {
-            "Your phone has $clean of memory. Harmony's full offline AI needs at least 12 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model."
+            "Your phone has $clean of memory. Harmony's full offline AI needs at least 8 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model."
         }
     }
 
@@ -966,8 +966,8 @@ val EnglishStrings = AppStrings(
     mobileDataWaitForWifiBtn = "Wait for Wi-Fi",
     mobileDataProceedAnywayBtn = "Download on Mobile Data",
     offlineDownloadBlockedToast = "No internet connection — connect to Wi-Fi to download Harmony AI.",
-    hwRamRequiredTitle = "12 GB RAM Required",
-    hwRamRequiredBodyFallback = "Harmony's full offline AI needs at least 12 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model.",
+    hwRamRequiredTitle = "8 GB RAM Required",
+    hwRamRequiredBodyFallback = "Harmony's full offline AI needs at least 8 GB of RAM to run smoothly without closing unexpectedly. You can explore every feature right now in the interactive demo, or load a smaller custom model.",
     hwTryInteractiveDemoCta = "Try Interactive Demo",
     hwLoadSmallerCustomModelLink = "Load a smaller custom model",
     hwCpuSlowNoticeTitle = "Snapdragon AI Chip Recommended",
@@ -1488,8 +1488,8 @@ val ArabicStrings = AppStrings(
     mobileDataWaitForWifiBtn = "الانتظار حتى Wi-Fi",
     mobileDataProceedAnywayBtn = "التحميل عبر بيانات الجوال",
     offlineDownloadBlockedToast = "لا يوجد اتصال بالإنترنت — اتصل بشبكة Wi-Fi لبدء التحميل.",
-    hwRamRequiredTitle = "يتطلب ذاكرة 12 GB RAM",
-    hwRamRequiredBodyFallback = "يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 12 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.",
+    hwRamRequiredTitle = "يتطلب ذاكرة 8 GB RAM",
+    hwRamRequiredBodyFallback = "يحتاج الذكاء الاصطناعي الكامل في هارموني إلى 8 GB RAM على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.",
     hwTryInteractiveDemoCta = "تجربة المعاينة التفاعلية",
     hwLoadSmallerCustomModelLink = "تحميل نموذج مخصص أصغر",
     hwCpuSlowNoticeTitle = "يُنصح بشريحة ذكاء Snapdragon",

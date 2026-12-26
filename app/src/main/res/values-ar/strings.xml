@@ -18,8 +18,8 @@
     <string name="notif_channel_engine_desc">عرض الحالة وزر الإيقاف السريع أثناء عمل محرك الذكاء الاصطناعي المحلي.</string>
     <string name="notif_channel_download_name">تنزيل النماذج</string>
     <string name="notif_channel_download_desc">إشعارات التقدم لتنزيل أوزان النماذج القابل للاستئناف.</string>
-    <string name="hw_gate_ram_required_title">يتطلب ذاكرة \u206612 GB RAM\u2069</string>
-    <string name="hw_gate_ram_required_body">يحتوي جهازك على ذاكرة \u2066%1$s\u2069. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى \u206612 GB RAM\u2069 على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.</string>
+    <string name="hw_gate_ram_required_title">يتطلب ذاكرة \u20668 GB RAM\u2069</string>
+    <string name="hw_gate_ram_required_body">يحتوي جهازك على ذاكرة \u2066%1$s\u2069. يحتاج الذكاء الاصطناعي الكامل في هارموني إلى \u20668 GB RAM\u2069 على الأقل للعمل بسلاسة دون توقف مفاجئ. يمكنك استكشاف جميع الميزات فوراً في المعاينة التفاعلية، أو تحميل نموذج مخصص أصغر.</string>
     <string name="hw_gate_try_demo_cta">تجربة المعاينة التفاعلية</string>
     <string name="hw_gate_load_smaller_model_link">تحميل نموذج مخصص أصغر</string>
     <string name="hw_gate_cpu_slow_title">يُنصح بشريحة ذكاء Snapdragon</string>

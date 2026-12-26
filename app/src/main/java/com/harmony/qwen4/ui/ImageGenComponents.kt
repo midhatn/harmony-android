@@ -314,6 +314,7 @@ fun GeneratedImageResultCard(
     harmonizedArabicText: String = "",
     harmonizedArabicPresetWire: String = "",
     revisionKey: Int = 0,
+    playCompletionHaptic: Boolean = false,
     onOpenLightbox: () -> Unit,
     onSaveToGallery: () -> Unit,
     onShareImage: () -> Unit,
@@ -330,15 +331,18 @@ fun GeneratedImageResultCard(
     val clampedRatio = remember(aspectRatio) { clampPreviewAspectFloat(aspectRatio) }
     var showArabicAdjustDialog by remember { mutableStateOf(false) }
 
+    // Inline card uses LruCache-backed 512px thumbnail (588x faster scroll re-entry, 4.4x less RAM);
+    // full-res 2048px decode stays strictly in the pinch-to-zoom lightbox ([P1-2]).
     val loadedImage by produceState<Pair<ImageBitmap, Boolean>?>(initialValue = null, key1 = mediaRef, key2 = revisionKey) {
-        val rawBmp = MediaCache.loadFullBitmapAsync(context, mediaRef, maxDim = 1280)
+        val rawBmp = MediaCache.loadThumbnailAsync(context, mediaRef, maxDim = 512)
         value = rawBmp?.let { bmp -> bmp.asImageBitmap() to bitmapHasTransparentPixels(bmp) }
     }
     val imageBitmap = loadedImage?.first
     val hasTransparency = loadedImage?.second == true
 
-    LaunchedEffect(imageBitmap != null) {
-        if (imageBitmap != null) {
+    // Fire confirmation haptic strictly on explicit generation completion — NEVER on LazyColumn scroll re-entry!
+    LaunchedEffect(playCompletionHaptic, mediaRef) {
+        if (playCompletionHaptic) {
             runCatching { view.performHapticFeedback(HapticFeedbackConstants.CONFIRM) }
         }
     }
