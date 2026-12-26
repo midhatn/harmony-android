@@ -21,7 +21,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -90,8 +92,31 @@ class VideoZoomToolset(
     private val frameExtractor: ZoomFrameExtractor,
     private val allowedLocalRootDir: File? = null,
     private val maxDim: Int = DEFAULT_ZOOM_MAX_DIM,
+    private val maxCallsPerTurn: Int = MAX_CALLS_PER_TURN,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val safeMaxCallsPerTurn: Int = maxCallsPerTurn.coerceAtLeast(1)
+    private val executedZoomCalls = AtomicInteger(0)
+
+    val zoomCallsExecuted: Int
+        get() = executedZoomCalls.get()
+
+    val maxZoomCallsPerTurn: Int
+        get() = safeMaxCallsPerTurn
+
+    val remainingZoomCalls: Int
+        get() = (safeMaxCallsPerTurn - executedZoomCalls.get()).coerceAtLeast(0)
+
+    val isZoomBudgetExhausted: Boolean
+        get() = executedZoomCalls.get() >= safeMaxCallsPerTurn
+
+    private fun tryReserveZoomCallSlot(): Int {
+        while (true) {
+            val cur = executedZoomCalls.get()
+            if (cur >= safeMaxCallsPerTurn) return -1
+            if (executedZoomCalls.compareAndSet(cur, cur + 1)) return cur + 1
+        }
+    }
 
     /**
      * Scopes `video_inspect_clip` strictly to turns with an active video attachment so non-video
@@ -123,7 +148,7 @@ class VideoZoomToolset(
                     },
                 )
             }
-            appendLine("Workflow: skim the initial adaptive keyframes & timeline first; if you need to read fine text, count rapid actions, or verify a brief moment, call `video_inspect_clip` with `start_sec`, `end_sec` (window clamped to 1..30 s), and `frames` (2..8, default 6).")
+            appendLine("Workflow: skim the initial adaptive keyframes & timeline first; if you need to read fine text, count rapid actions, or verify a brief moment, call `video_inspect_clip` with `start_sec`, `end_sec` (window clamped to 1..30 s), and optional `frames` (2..8, default 6) or `fps` (0.25..4.0). Max $safeMaxCallsPerTurn zoom calls per turn.")
             appendLine("To invoke the tool, emit a JSON block wrapped in <tool_call> and </tool_call> tags:")
             appendLine("""<tool_call>{"name": "video_inspect_clip", "arguments": {"start_sec": 70.0, "end_sec": 76.0, "frames": 6}}</tool_call>""")
             appendLine("<tools>")
@@ -187,14 +212,32 @@ class VideoZoomToolset(
             } else {
                 null
             }
+            val fpsArg: Double? = if (args.has("fps") && !args.isNull("fps")) {
+                parseFiniteDoubleArg(args, "fps")
+                    ?: return errorOutcome(call.id, toolName, "Invalid numeric parameter 'fps'.", startedMs)
+            } else {
+                null
+            }
 
             val plan = planZoomWindow(
                 startSecRaw = startSec,
                 endSecRaw = endSec,
                 framesRaw = framesArg,
                 durationMs = targetHandle.durationMs,
+                fpsRaw = fpsArg,
             ).getOrElse { err ->
                 return errorOutcome(call.id, toolName, err.message ?: "Invalid temporal zoom window", startedMs)
+            }
+
+            val callOrdinal = tryReserveZoomCallSlot()
+            if (callOrdinal < 0) {
+                return errorOutcome(
+                    callId = call.id,
+                    toolName = toolName,
+                    error = "Video zoom call cap ($safeMaxCallsPerTurn per turn) reached. Synthesize your final answer from the keyframes and zoomed frames already inspected.",
+                    startedMs = startedMs,
+                    decisionLabel = "BLOCKED_ZOOM_CALL_LIMIT",
+                )
             }
 
             val safeMaxDim = maxDim.coerceIn(256, 1536)
@@ -267,6 +310,9 @@ class VideoZoomToolset(
                 .put("window_clamped", plan.windowClamped)
                 .put("frames_extracted", extracted.size)
                 .put("frames_clamped", plan.framesClamped)
+                .put("effective_fps", round2(plan.effectiveFps))
+                .put("zoom_calls_used", callOrdinal)
+                .put("zoom_calls_limit", safeMaxCallsPerTurn)
                 .put("timestamps", tsArr)
                 .put("timeline", timelineLine)
 
@@ -330,6 +376,9 @@ class VideoZoomToolset(
         const val MAX_ZOOM_FRAMES: Int = 8
         const val MIN_WINDOW_SEC: Double = 1.0
         const val MAX_WINDOW_SEC: Double = 30.0
+        const val MIN_ZOOM_FPS: Double = 0.25
+        const val MAX_ZOOM_FPS: Double = 4.0
+        const val MAX_CALLS_PER_TURN: Int = 3
         const val DEFAULT_ZOOM_MAX_DIM: Int = 1024
 
         private val SAFE_VIDEO_ID_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -376,6 +425,12 @@ class VideoZoomToolset(
                                             JSONObject()
                                                 .put("type", "integer")
                                                 .put("description", "Number of dense high-detail frames to extract (default 6, clamped to 2..8)."),
+                                        )
+                                        .put(
+                                            "fps",
+                                            JSONObject()
+                                                .put("type", "number")
+                                                .put("description", "Optional sampling rate in frames per second (clamped to 0.25..4.0; used to derive frame count clamped to 2..8 when 'frames' is omitted)."),
                                         )
                                         .put(
                                             "video_id",
@@ -455,12 +510,16 @@ class VideoZoomToolset(
             endSecRaw: Double,
             framesRaw: Int? = DEFAULT_ZOOM_FRAMES,
             durationMs: Long,
+            fpsRaw: Double? = null,
         ): Result<ZoomWindowPlan> {
             if (durationMs <= 0L) {
                 return Result.failure(IllegalArgumentException("Active video duration is invalid ($durationMs ms)."))
             }
             if (!startSecRaw.isFinite() || !endSecRaw.isFinite()) {
                 return Result.failure(IllegalArgumentException("start_sec and end_sec must be finite numbers."))
+            }
+            if (fpsRaw != null && (!fpsRaw.isFinite() || fpsRaw <= 0.0)) {
+                return Result.failure(IllegalArgumentException("fps ($fpsRaw) must be a finite positive number."))
             }
             val durationSec = durationMs.toDouble() / 1_000.0
             if (startSecRaw < 0.0) {
@@ -506,9 +565,21 @@ class VideoZoomToolset(
                 windowClamped = abs((clampedEnd - clampedStart) - rawSpan) > 1e-6
             }
 
-            val requestedFrames = framesRaw ?: DEFAULT_ZOOM_FRAMES
-            val clampedFrames = requestedFrames.coerceIn(MIN_ZOOM_FRAMES, MAX_ZOOM_FRAMES)
-            val framesClamped = clampedFrames != requestedFrames
+            val clampedFrames: Int
+            val framesClamped: Boolean
+            if (framesRaw != null) {
+                clampedFrames = framesRaw.coerceIn(MIN_ZOOM_FRAMES, MAX_ZOOM_FRAMES)
+                framesClamped = clampedFrames != framesRaw
+            } else if (fpsRaw != null) {
+                val clampedFps = fpsRaw.coerceIn(MIN_ZOOM_FPS, MAX_ZOOM_FPS)
+                val effectiveSpanSec = (clampedEnd - clampedStart).coerceAtLeast(0.1)
+                val derivedRaw = (effectiveSpanSec * clampedFps).roundToInt()
+                clampedFrames = derivedRaw.coerceIn(MIN_ZOOM_FRAMES, MAX_ZOOM_FRAMES)
+                framesClamped = (clampedFrames != derivedRaw) || abs(clampedFps - fpsRaw) > 1e-9
+            } else {
+                clampedFrames = DEFAULT_ZOOM_FRAMES.coerceIn(MIN_ZOOM_FRAMES, MAX_ZOOM_FRAMES)
+                framesClamped = false
+            }
 
             val startUs = (clampedStart * 1_000_000.0).roundToLong().coerceIn(0L, durationMs * 1_000L)
             val maxEndUs = (durationMs * 1_000L).coerceAtLeast(startUs)

@@ -408,6 +408,88 @@ object MediaEncoder {
         return out
     }
 
+    /**
+     * Pure-JVM-testable audio-visual + streaming-speech timeline resolver closing `[P2]`:
+     * - When [enableAudioVisualAnalysis] and [isNativeAvReady] are `true`, attempts the full
+     *   `AudioVisualVideoAnalyzer` pipeline (`CED-Tiny` + `CAM++` + `YuNet` + `LR-ASD` + optional
+     *   offline `Cohere 2.0` speech transcription).
+     * - If that returns `null`/blank (for example, `withExtractedTempWav` returns `null` because
+     *   `cacheDir` is full, or native diarization fails) OR throws a non-cancellation error, falls
+     *   back cleanly to zero-disk streaming [VideoAudioTrackTranscriber] whenever
+     *   [hasSpeechTranscriber] is `true`.
+     * - Always propagates [CancellationException] immediately without swallowing or running fallback.
+     */
+    internal suspend fun resolveVideoAudioTimeline(
+        enableAudioVisualAnalysis: Boolean,
+        isNativeAvReady: () -> Boolean,
+        hasSpeechTranscriber: Boolean,
+        runAudioVisualAnalysis: suspend () -> String?,
+        runStreamingSpeechFallback: suspend () -> String?,
+    ): String? {
+        currentCoroutineContext().ensureActive()
+        if (enableAudioVisualAnalysis && isNativeAvReady()) {
+            val avBlock = try {
+                runAudioVisualAnalysis()?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+            if (avBlock != null) {
+                return avBlock
+            }
+        }
+        if (!hasSpeechTranscriber) return null
+        currentCoroutineContext().ensureActive()
+        return try {
+            runStreamingSpeechFallback()?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Analyzes a video [Uri] strictly on [Dispatchers.IO] to produce a grounded
+     * `[Audio-visual timeline]` (`CED-Tiny` + `CAM++` + `YuNet` + `LR-ASD` + offline `Cohere 2.0`
+     * speech transcription), falling back cleanly to zero-disk streaming
+     * [VideoAudioTrackTranscriber.transcribeVideoUri] if the native AV pipeline is unavailable,
+     * not downloaded, fails, or returns `null` (e.g., `withExtractedTempWav` returns `null` when
+     * `cacheDir` is full).
+     */
+    suspend fun analyzeVideoUri(
+        context: Context,
+        uri: Uri,
+        audioModelsDir: File = AudioModelCatalog.audioModelsDir(context),
+        audioTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
+        enableAudioVisualAnalysis: Boolean = true,
+        audioVisualAnalyzer: AudioVisualVideoAnalyzer = AudioVisualVideoAnalyzer,
+    ): String? = withContext(Dispatchers.IO) {
+        resolveVideoAudioTimeline(
+            enableAudioVisualAnalysis = enableAudioVisualAnalysis,
+            isNativeAvReady = { audioVisualAnalyzer.isNativePipelineReady(audioModelsDir) },
+            hasSpeechTranscriber = audioTranscriber != null,
+            runAudioVisualAnalysis = {
+                audioVisualAnalyzer.analyzeVideoUri(
+                    context = context,
+                    uri = uri,
+                    audioModelsDir = audioModelsDir,
+                    speechTranscriber = audioTranscriber,
+                    fallbackToStreamingSpeechOnWavFailure = false,
+                )?.formattedBlock
+            },
+            runStreamingSpeechFallback = {
+                val transcriber = audioTranscriber ?: return@resolveVideoAudioTimeline null
+                VideoAudioTrackTranscriber.transcribeVideoUri(
+                    context = context,
+                    uri = uri,
+                    transcriber = transcriber,
+                )?.formattedBlock
+            },
+        )
+    }
+
     suspend fun encodeVideoFrames(
         context: Context,
         uri: Uri,
@@ -415,6 +497,8 @@ object MediaEncoder {
         maxDim: Int = preset.maxDim,
         audioTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
         enableAudioVisualAnalysis: Boolean = true,
+        audioModelsDir: File = AudioModelCatalog.audioModelsDir(context),
+        audioVisualAnalyzer: AudioVisualVideoAnalyzer = AudioVisualVideoAnalyzer,
     ): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
@@ -522,31 +606,14 @@ object MediaEncoder {
                 ) ?: return@withContext Result.failure(IllegalStateException("Could not extract video frames"))
 
                 val audioTranscript = if (finalized.kind == MediaAttachment.Kind.VIDEO) {
-                    try {
-                        val audioDir = AudioModelCatalog.audioModelsDir(context)
-                        if (enableAudioVisualAnalysis &&
-                            AudioVisualVideoAnalyzer.isNativePipelineReady(audioDir)
-                        ) {
-                            AudioVisualVideoAnalyzer.analyzeVideoUri(
-                                context = context,
-                                uri = uri,
-                                audioModelsDir = audioDir,
-                                speechTranscriber = audioTranscriber,
-                            )?.formattedBlock?.takeIf { it.isNotBlank() }
-                        } else if (audioTranscriber != null) {
-                            VideoAudioTrackTranscriber.transcribeVideoUri(
-                                context = context,
-                                uri = uri,
-                                transcriber = audioTranscriber,
-                            )?.formattedBlock?.takeIf { it.isNotBlank() }
-                        } else {
-                            null
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        null
-                    }
+                    analyzeVideoUri(
+                        context = context,
+                        uri = uri,
+                        audioModelsDir = audioModelsDir,
+                        audioTranscriber = audioTranscriber,
+                        enableAudioVisualAnalysis = enableAudioVisualAnalysis,
+                        audioVisualAnalyzer = audioVisualAnalyzer,
+                    )
                 } else {
                     null
                 }
@@ -560,6 +627,7 @@ object MediaEncoder {
                         frameTimestampsMs = finalized.frameTimestampsMs,
                         durationMs = finalized.durationMs,
                         audioTranscript = audioTranscript,
+                        sourceUri = if (finalized.kind == MediaAttachment.Kind.VIDEO) uri.toString() else "",
                     ),
                 )
             } catch (ce: CancellationException) {
