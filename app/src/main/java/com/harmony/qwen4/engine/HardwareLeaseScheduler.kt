@@ -13,6 +13,7 @@ import com.harmony.qwen4.data.ThermalAndBatterySnapshot
 import com.harmony.qwen4.data.ThermalRetryPolicy
 import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.ocr.WaraqaOcrService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -909,6 +910,14 @@ interface HardwareLeaseExecutor {
     suspend fun releaseVoiceWeightsForTurnTaking(reason: String) {}
 
     /**
+     * Releases warm heavy OCR (`Nuqta-0.8B` `~1.01 GiB`) / HMX weights right before an exclusive
+     * `:image` handoff so `:app` does not hold `1.01 GiB` while `:image` allocates VRAM/RAM.
+     */
+    suspend fun releaseOcrWeightsForHandoff(reason: String) {
+        runCatching { WaraqaOcrService.releaseForImageHandoff() }
+    }
+
+    /**
      * Timestamped thermal sample hook for [EarnedRecoveryThermalGate] freshness & monotonicity checks.
      */
     fun readThermalGateSample(nowMs: Long): ThermalGateSample {
@@ -1173,6 +1182,76 @@ class HardwareLeaseScheduler(
     suspend fun completeVisionTurn(
         leaseResult: VisionLeaseResult,
         reason: String = "chat_vision_post_encode",
+    ): Boolean {
+        if (!leaseResult.shrunkEngineBeforeLoad) return false
+        val fresh = executor.readLiveMemorySnapshot()
+        val decision = regrowChurnGuard.canRegrow(
+            nowMs = clockNs() / 1_000_000L,
+            memAvailMb = fresh.effectiveAvailMb,
+            swapTotalMb = fresh.swapTotalMb,
+            swapFreeMb = fresh.swapFreeMb,
+            ramTier = fresh.ramTier,
+        )
+        if (!decision.allowed) return false
+        return runCatching { executor.reclaimEngineAfterLease(reason) }.getOrDefault(false)
+    }
+
+    /**
+     * `[P0-4]` RAM-tier-aware OCR (`Nuqta-0.8B` `Q4VLOCR`, `~1.01 GiB` peak RSS) pre-load lease
+     * coordination hook: shrinks `:engine` elastic pools BEFORE `Nuqta-0.8B` maps `1.01 GiB` in
+     * `:app` on `<= 12 GB` devices (especially `8 GB` phones) and pressured `16 GB+` devices.
+     */
+    suspend fun prepareForOcrTurn(
+        reason: String = "vlocr_nuqta_turn",
+        isVlocrHeavyPack: Boolean = true,
+    ): OcrLeaseResult {
+        val snapshot = executor.readLiveMemorySnapshot()
+        val policy = DeviceMemoryTierPolicy.resolveOcrLeasePolicy(
+            snapshot = snapshot,
+            isVlocrHeavyPack = isVlocrHeavyPack,
+        )
+        if (policy == OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD) {
+            val nowMs = clockNs() / 1_000_000L
+            val targetMb = if (isVlocrHeavyPack) {
+                DeviceMemoryTierPolicy.OCR_VLOCR_ESTIMATED_RAM_MB
+            } else {
+                DeviceMemoryTierPolicy.VISION_VIT_ESTIMATED_RAM_MB
+            }
+            regrowChurnGuard.recordProactiveLeaseShrink(reason = reason, nowMs = nowMs)
+            val shrunk = runCatching {
+                executor.shrinkEngineForLease(
+                    reason = reason,
+                    targetReclaimMb = targetMb,
+                )
+            }.getOrDefault(false)
+            return OcrLeaseResult(
+                policy = policy,
+                leaseRequirement = LeaseRequirement.SHRINK_LLM_BEFORE_LOAD,
+                ramTier = snapshot.ramTier,
+                shrunkEngineBeforeLoad = shrunk,
+                targetReclaimMb = targetMb,
+                snapshot = snapshot,
+                reason = "${snapshot.ramTier.wire}:$reason",
+            )
+        }
+        return OcrLeaseResult(
+            policy = policy,
+            leaseRequirement = LeaseRequirement.ENGINE_RESIDENT,
+            ramTier = snapshot.ramTier,
+            shrunkEngineBeforeLoad = false,
+            targetReclaimMb = 0L,
+            snapshot = snapshot,
+            reason = "16gb_co_resident",
+        )
+    }
+
+    /**
+     * Completes an OCR (`Nuqta-0.8B`) turn, requesting `:engine` elastic regrow ONLY if the turn
+     * previously shrank `:engine` AND [regrowChurnGuard] permits regrow safely.
+     */
+    suspend fun completeOcrTurn(
+        leaseResult: OcrLeaseResult,
+        reason: String = "vlocr_nuqta_post_scan",
     ): Boolean {
         if (!leaseResult.shrunkEngineBeforeLoad) return false
         val fresh = executor.readLiveMemorySnapshot()
@@ -1929,6 +2008,7 @@ class HardwareLeaseScheduler(
         block: suspend (remTimeoutMs: Long) -> StageDirective,
     ): StageDirective {
         if (!alreadySuspended) {
+            runCatching { executor.releaseOcrWeightsForHandoff("exclusive_ephemeral:${stage.stageId}") }
             if (preShrinkBeforeSuspend && !executor.defersSuspendAndMemCheckToService) {
                 regrowChurnGuard.recordProactiveLeaseShrink(
                     reason = "image_gen_8gb_pre_unload",

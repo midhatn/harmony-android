@@ -178,12 +178,21 @@ class FullDuplexVoiceSession(
     private val smartTurnThreshold: Float = HarmonyAudioNative.SMART_TURN_DEFAULT_THRESHOLD,
     private val asrExecutor: ((() -> Unit) -> Unit)? = null,
     private val arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
+    private val smartTurnDispatcher: CoroutineDispatcher = ttsDispatcher,
 ) {
     private sealed interface TtsQueueItem {
         val epoch: Long
         data class SpeakClause(override val epoch: Long, val text: String) : TtsQueueItem
         data class StreamDone(override val epoch: Long) : TtsQueueItem
     }
+
+    private class SmartTurnRequest(
+        val turnGen: Long,
+        val epoch: Long,
+        val utteranceFrameCount: Int,
+        val framesSnapshot: Array<ShortArray>,
+        val sampleRate: Int,
+    )
 
     private val lock = Any()
     private val turnEpoch = AtomicLong(0L)
@@ -192,6 +201,19 @@ class FullDuplexVoiceSession(
     private val pendingTtsItems = AtomicInteger(0)
     private var ttsWorkerScope: CoroutineScope? = null
     private var ttsWorkerJob: Job? = null
+
+    // [P0-3] Lock-free single-flight conflated background Smart Turn v3.2 worker:
+    // `harmony-fd-mic` writes the newest frame-reference snapshot to `latestSmartTurnRequest`
+    // and pokes `smartTurnSignal` (O(1), non-blocking) so `AudioRecord.read()` NEVER stalls.
+    private val latestSmartTurnRequest = AtomicReference<SmartTurnRequest?>(null)
+    private val smartTurnSignal = Channel<Unit>(capacity = Channel.CONFLATED)
+    private val smartTurnBusy = AtomicBoolean(false)
+    private val smartTurnSkippedRedundantCount = AtomicInteger(0)
+    private var smartTurnWorkerScope: CoroutineScope? = null
+    private var smartTurnWorkerJob: Job? = null
+    private var activeSmartTurnTurnGen: Long = 0L
+    private var lastSubmittedSmartTurnGen: Long = -1L
+    private var lastSubmittedSmartTurnFrameCount: Int = -1
 
     private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAMES_CAP + 1)
     private val capturedUtterance = ArrayList<ShortArray>(128)
@@ -284,11 +306,13 @@ class FullDuplexVoiceSession(
             consecutiveSilenceFrames = 0
             tentativeSpeechFramesTotal = 0
             smartTurnHoldExtraFrames = 0
+            resetSmartTurnTrackingLocked()
             streamDoneForEpoch = -1L
             splitter.reset()
             spokenClausesCurrentTurn.clear()
             drainPendingTtsQueueLocked()
             ensureTtsWorkerLocked()
+            ensureSmartTurnWorkerLocked()
             runCatching { playbackSink.setPlaybackSpeed(speechRate) }
             withVadHandle { h -> backend.vadReset(h) }
             _snapshot.value = _snapshot.value.copy(
@@ -314,6 +338,7 @@ class FullDuplexVoiceSession(
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
             drainPendingTtsQueueLocked()
+            resetSmartTurnTrackingLocked()
             playbackSink.flushImmediately()
             preRollFrames.clear()
             capturedUtterance.clear()
@@ -341,6 +366,7 @@ class FullDuplexVoiceSession(
         consecutiveSilenceFrames = 0
         tentativeSpeechFramesTotal = 0
         smartTurnHoldExtraFrames = 0
+        resetSmartTurnTrackingLocked()
         _snapshot.value = _snapshot.value.copy(
             state = FullDuplexState.THINKING_AND_SPEAKING,
             epoch = ep,
@@ -373,6 +399,7 @@ class FullDuplexVoiceSession(
                     consecutiveSpeechFrames = 0
                     consecutiveSilenceFrames = 0
                     tentativeSpeechFramesTotal = 0
+                    resetSmartTurnTrackingLocked()
                     playbackSink.flushImmediately()
                     withVadHandle { h -> backend.vadReset(h) }
                     _snapshot.value = _snapshot.value.copy(
@@ -390,6 +417,7 @@ class FullDuplexVoiceSession(
                         preRollFrames.clear()
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
+                        resetSmartTurnTrackingLocked()
                         val ep = turnEpoch.incrementAndGet()
                         withVadHandle { h -> backend.vadReset(h) }
                         _snapshot.value = _snapshot.value.copy(
@@ -424,7 +452,7 @@ class FullDuplexVoiceSession(
         var bargeInPayload: Pair<Long, String>? = null
         var utteranceToTranscribe: Pair<Long, ShortArray>? = null
         var drainedToListeningEpoch: Long? = null
-        var smartTurnCandidate: Triple<Long, ShortArray, Int>? = null
+        var smartTurnCandidate: SmartTurnRequest? = null
 
         synchronized(lock) {
             val curState = _snapshot.value.state
@@ -488,6 +516,7 @@ class FullDuplexVoiceSession(
                             consecutiveSilenceFrames = 0
                             tentativeSpeechFramesTotal = 0
                             smartTurnHoldExtraFrames = 0
+                            resetSmartTurnTrackingLocked()
                             playbackSink.flushImmediately()
                             _snapshot.value = _snapshot.value.copy(
                                 state = FullDuplexState.USER_SPEAKING,
@@ -534,6 +563,7 @@ class FullDuplexVoiceSession(
                             for (f in preRollFrames) capturedUtterance += f
                             consecutiveSilenceFrames = 0
                             smartTurnHoldExtraFrames = 0
+                            resetSmartTurnTrackingLocked()
                             _snapshot.value = _snapshot.value.copy(
                                 state = FullDuplexState.USER_SPEAKING,
                                 vadProbability = prob,
@@ -573,6 +603,7 @@ class FullDuplexVoiceSession(
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
                         smartTurnHoldExtraFrames = 0
+                        resetSmartTurnTrackingLocked()
                         val ep = turnEpoch.incrementAndGet()
                         withVadHandle { h -> backend.vadReset(h) }
                         _snapshot.value = _snapshot.value.copy(
@@ -586,7 +617,25 @@ class FullDuplexVoiceSession(
                             consecutiveSilenceFrames % SMART_TURN_EVAL_STRIDE_FRAMES == 0 &&
                             activeSpeechFrames >= speechStartFrames
                         ) {
-                            smartTurnCandidate = Triple(turnEpoch.get(), flattenShortFrames(capturedUtterance), sampleRate)
+                            val frameCount = capturedUtterance.size
+                            if (activeSmartTurnTurnGen != lastSubmittedSmartTurnGen ||
+                                frameCount > lastSubmittedSmartTurnFrameCount
+                            ) {
+                                lastSubmittedSmartTurnGen = activeSmartTurnTurnGen
+                                lastSubmittedSmartTurnFrameCount = frameCount
+                                ensureSmartTurnWorkerLocked()
+                                // Lightweight reference-array snapshot (< 5 us) — full PCM flatten
+                                // and Smart Turn v3.2 inference run strictly on the background worker!
+                                smartTurnCandidate = SmartTurnRequest(
+                                    turnGen = activeSmartTurnTurnGen,
+                                    epoch = turnEpoch.get(),
+                                    utteranceFrameCount = frameCount,
+                                    framesSnapshot = capturedUtterance.toTypedArray(),
+                                    sampleRate = sampleRate,
+                                )
+                            } else {
+                                smartTurnSkippedRedundantCount.incrementAndGet()
+                            }
                         }
                         _snapshot.value = _snapshot.value.copy(vadProbability = prob)
                     }
@@ -610,53 +659,10 @@ class FullDuplexVoiceSession(
             callbacks.onBargeIn(newEp, interrupted)
         }
 
-        // Run V8 Smart Turn v3 scoring strictly off-lock under ref-counted borrow lease (0 UAF, 0 lock hold!)
-        smartTurnCandidate?.let { (candidateEpoch, pcmSnapshot, sr) ->
-            var usedSmartTurn = false
-            val predicted = withSmartTurnHandle { stHandle ->
-                if (stHandle != 0L) {
-                    usedSmartTurn = true
-                    runCatching {
-                        backend.smartTurnPredict(stHandle, pcmSnapshot, sr, smartTurnThreshold)
-                    }.getOrDefault(-1f)
-                } else {
-                    -1f
-                }
-            }
-            if (usedSmartTurn) {
-                synchronized(lock) {
-                    if (turnEpoch.get() == candidateEpoch && _snapshot.value.state == FullDuplexState.USER_SPEAKING) {
-                        val validProb = predicted in 0f..1f
-                        val nextProb = if (validProb) predicted else _snapshot.value.lastSmartTurnProb
-                        if (validProb && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty()) {
-                            val merged = flattenShortFrames(capturedUtterance)
-                            capturedUtterance.clear()
-                            preRollFrames.clear()
-                            consecutiveSpeechFrames = 0
-                            consecutiveSilenceFrames = 0
-                            smartTurnHoldExtraFrames = 0
-                            val ep = turnEpoch.incrementAndGet()
-                            withVadHandle { h -> backend.vadReset(h) }
-                            _snapshot.value = _snapshot.value.copy(
-                                state = FullDuplexState.TRANSCRIBING,
-                                epoch = ep,
-                                smartTurnActive = true,
-                                lastSmartTurnProb = nextProb,
-                            )
-                            utteranceToTranscribe = ep to merged
-                        } else {
-                            // User is mid-thought (prob < threshold) -> extend silence patience so we do not cut them off!
-                            if (validProb) {
-                                smartTurnHoldExtraFrames = SMART_TURN_HOLD_EXTRA_FRAMES
-                            }
-                            _snapshot.value = _snapshot.value.copy(
-                                smartTurnActive = true,
-                                lastSmartTurnProb = nextProb,
-                            )
-                        }
-                    }
-                }
-            }
+        // [P0-3] Lock-free conflated handoff to single-flight background Smart Turn v3.2 worker
+        // (zero Smart Turn inference or full-utterance PCM copy on `harmony-fd-mic`!).
+        smartTurnCandidate?.let { req ->
+            submitSmartTurnSnapshot(req)
         }
 
         utteranceToTranscribe?.let { (ep, mergedPcm) ->
@@ -745,6 +751,7 @@ class FullDuplexVoiceSession(
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
             drainPendingTtsQueueLocked()
+            resetSmartTurnTrackingLocked()
             splitter.reset()
             playbackSink.flushImmediately()
         }
@@ -753,10 +760,12 @@ class FullDuplexVoiceSession(
 
     fun stop() {
         var scopeToCancel: CoroutineScope? = null
+        var smartTurnScopeToCancel: CoroutineScope? = null
         synchronized(lock) {
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
             drainPendingTtsQueueLocked()
+            resetSmartTurnTrackingLocked()
             playbackSink.flushImmediately()
             preRollFrames.clear()
             capturedUtterance.clear()
@@ -770,6 +779,9 @@ class FullDuplexVoiceSession(
             scopeToCancel = ttsWorkerScope
             ttsWorkerScope = null
             ttsWorkerJob = null
+            smartTurnScopeToCancel = smartTurnWorkerScope
+            smartTurnWorkerScope = null
+            smartTurnWorkerJob = null
             _snapshot.value = _snapshot.value.copy(
                 state = FullDuplexState.IDLE,
                 epoch = turnEpoch.get(),
@@ -781,6 +793,7 @@ class FullDuplexVoiceSession(
         }
         abortNativeTtsSafe()
         scopeToCancel?.cancel()
+        smartTurnScopeToCancel?.cancel()
     }
 
     /**
@@ -793,6 +806,157 @@ class FullDuplexVoiceSession(
             Thread.sleep(2L)
         }
         return pendingTtsItems.get() <= 0
+    }
+
+    /**
+     * Deterministic pure-JVM test helper waiting until the single-flight Smart Turn v3.2 worker
+     * finishes any in-flight or conflated prediction (returns `true` if idle before [timeoutMs]).
+     */
+    internal fun awaitPendingSmartTurnIdle(timeoutMs: Long = 2_000L): Boolean {
+        val deadline = System.nanoTime() + timeoutMs.coerceAtLeast(1L) * 1_000_000L
+        while ((smartTurnBusy.get() || latestSmartTurnRequest.get() != null) && System.nanoTime() < deadline) {
+            Thread.sleep(2L)
+        }
+        return !smartTurnBusy.get() && latestSmartTurnRequest.get() == null
+    }
+
+    internal val skippedRedundantSmartTurnCount: Int
+        get() = smartTurnSkippedRedundantCount.get()
+
+    /**
+     * Attempts to request a Smart Turn evaluation on the current captured utterance without adding
+     * any new mic frames; returns `false` and increments [skippedRedundantSmartTurnCount] when the
+     * audio snapshot has not advanced since the last submission/inference.
+     */
+    internal fun requestSmartTurnEvalIfAdvanced(sampleRate: Int = CAPTURE_SAMPLE_RATE): Boolean {
+        val req: SmartTurnRequest? = synchronized(lock) {
+            if (_snapshot.value.state != FullDuplexState.USER_SPEAKING || capturedUtterance.isEmpty()) {
+                return false
+            }
+            val frameCount = capturedUtterance.size
+            if (activeSmartTurnTurnGen == lastSubmittedSmartTurnGen &&
+                frameCount <= lastSubmittedSmartTurnFrameCount
+            ) {
+                smartTurnSkippedRedundantCount.incrementAndGet()
+                return false
+            }
+            lastSubmittedSmartTurnGen = activeSmartTurnTurnGen
+            lastSubmittedSmartTurnFrameCount = frameCount
+            ensureSmartTurnWorkerLocked()
+            SmartTurnRequest(
+                turnGen = activeSmartTurnTurnGen,
+                epoch = turnEpoch.get(),
+                utteranceFrameCount = frameCount,
+                framesSnapshot = capturedUtterance.toTypedArray(),
+                sampleRate = sampleRate,
+            )
+        }
+        if (req == null) return false
+        submitSmartTurnSnapshot(req)
+        return true
+    }
+
+    private fun resetSmartTurnTrackingLocked() {
+        activeSmartTurnTurnGen++
+        lastSubmittedSmartTurnGen = -1L
+        lastSubmittedSmartTurnFrameCount = -1
+        latestSmartTurnRequest.set(null)
+        while (smartTurnSignal.tryReceive().isSuccess) {
+            // Drain stale wake signal cleanly
+        }
+    }
+
+    private fun submitSmartTurnSnapshot(req: SmartTurnRequest) {
+        latestSmartTurnRequest.set(req)
+        smartTurnSignal.trySend(Unit)
+    }
+
+    private fun ensureSmartTurnWorkerLocked() {
+        if (smartTurnWorkerJob?.isActive == true) return
+        val scope = CoroutineScope(SupervisorJob() + smartTurnDispatcher)
+        smartTurnWorkerScope = scope
+        smartTurnWorkerJob = scope.launch {
+            var lastScoredTurnGen = Long.MIN_VALUE
+            var lastScoredFrameCount = -1
+            for (signal in smartTurnSignal) {
+                @Suppress("UNUSED_EXPRESSION")
+                signal
+                smartTurnBusy.set(true)
+                try {
+                    while (true) {
+                        val req = latestSmartTurnRequest.getAndSet(null) ?: break
+                        if (req.epoch != turnEpoch.get()) continue
+                        if (req.turnGen == lastScoredTurnGen && req.utteranceFrameCount <= lastScoredFrameCount) {
+                            smartTurnSkippedRedundantCount.incrementAndGet()
+                            continue
+                        }
+                        val pcmSnapshot = flattenShortFramesArray(req.framesSnapshot)
+                        var usedSmartTurn = false
+                        val predicted = withSmartTurnHandle { stHandle ->
+                            if (stHandle != 0L) {
+                                usedSmartTurn = true
+                                runCatching {
+                                    backend.smartTurnPredict(stHandle, pcmSnapshot, req.sampleRate, smartTurnThreshold)
+                                }.getOrDefault(-1f)
+                            } else {
+                                -1f
+                            }
+                        }
+                        lastScoredTurnGen = req.turnGen
+                        lastScoredFrameCount = req.utteranceFrameCount
+                        if (usedSmartTurn) {
+                            applySmartTurnPrediction(req.epoch, req.sampleRate, predicted)
+                        }
+                    }
+                } finally {
+                    smartTurnBusy.set(false)
+                }
+            }
+        }
+    }
+
+    private fun applySmartTurnPrediction(
+        candidateEpoch: Long,
+        sampleRate: Int,
+        predicted: Float,
+    ) {
+        var utteranceToTranscribe: Pair<Long, ShortArray>? = null
+        synchronized(lock) {
+            if (turnEpoch.get() == candidateEpoch && _snapshot.value.state == FullDuplexState.USER_SPEAKING) {
+                val validProb = predicted in 0f..1f
+                val nextProb = if (validProb) predicted else _snapshot.value.lastSmartTurnProb
+                if (validProb && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty()) {
+                    val merged = flattenShortFrames(capturedUtterance)
+                    capturedUtterance.clear()
+                    preRollFrames.clear()
+                    consecutiveSpeechFrames = 0
+                    consecutiveSilenceFrames = 0
+                    smartTurnHoldExtraFrames = 0
+                    resetSmartTurnTrackingLocked()
+                    val ep = turnEpoch.incrementAndGet()
+                    withVadHandle { h -> backend.vadReset(h) }
+                    _snapshot.value = _snapshot.value.copy(
+                        state = FullDuplexState.TRANSCRIBING,
+                        epoch = ep,
+                        smartTurnActive = true,
+                        lastSmartTurnProb = nextProb,
+                    )
+                    utteranceToTranscribe = ep to merged
+                } else {
+                    // User is mid-thought (prob < threshold) -> extend silence patience so we do not cut them off!
+                    if (validProb) {
+                        smartTurnHoldExtraFrames = SMART_TURN_HOLD_EXTRA_FRAMES
+                    }
+                    _snapshot.value = _snapshot.value.copy(
+                        smartTurnActive = true,
+                        lastSmartTurnProb = nextProb,
+                    )
+                }
+            }
+        }
+        utteranceToTranscribe?.let { (ep, mergedPcm) ->
+            dispatchTranscription(ep, mergedPcm, sampleRate)
+        }
     }
 
     private fun ensureTtsWorkerLocked() {
@@ -1055,6 +1219,18 @@ class FullDuplexVoiceSession(
         }
 
         private fun flattenShortFrames(frames: List<ShortArray>): ShortArray {
+            var total = 0
+            for (f in frames) total += f.size
+            val out = ShortArray(total)
+            var pos = 0
+            for (f in frames) {
+                System.arraycopy(f, 0, out, pos, f.size)
+                pos += f.size
+            }
+            return out
+        }
+
+        private fun flattenShortFramesArray(frames: Array<ShortArray>): ShortArray {
             var total = 0
             for (f in frames) total += f.size
             val out = ShortArray(total)

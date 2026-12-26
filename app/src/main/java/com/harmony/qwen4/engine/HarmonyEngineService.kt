@@ -94,6 +94,7 @@ class HarmonyEngineService : Service() {
 
     private val stopping = AtomicBoolean(false)
     private val nativeStopDispatched = AtomicBoolean(false)
+    private val q4pcMaintenanceInFlight = AtomicBoolean(false)
 
     @Volatile
     private var activeImageServiceMessenger: Messenger? = null
@@ -915,22 +916,25 @@ class HarmonyEngineService : Service() {
             try {
                 syncPowerLocks(busy = true, lanMode = false)
 
-                // Step 1: Shrink elastic caches (8 GB..10 GB) & suspend `:engine` cleanly if Qwen4 is running
+                // Step 1: Suspend `:engine` cleanly if Qwen4 is running.
+                // [P2-1] Skip redundant pre-suspend loopback HTTP shrink/trim immediately before
+                // nativeSuspendEngine tears down `:engine`, and run Q4PC cache maintenance off the
+                // critical suspend path on a single-flight background IO job.
                 if (hadLiveEngine) {
-                    if (imgProfile.shrinkAndUnloadEngineBeforeImage) {
-                        runCatching {
-                            localTrimClient.shrinkEngineElastic(port = activePort, apiKey = activeApiKey)
-                            localTrimClient.trimEngineMemory(port = activePort, apiKey = activeApiKey, level = "critical")
-                        }
-                    }
-                    if (!isIncognito) {
-                        runCatching {
-                            val (availB, totalB) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
-                            Q4pcCacheManager.maintainCacheDir(
-                                q4pcDir = Q4pcCacheManager.canonicalCacheDir(this@HarmonyEngineService),
-                                availableBytes = availB,
-                                totalStorageBytes = totalB,
-                            )
+                    if (!isIncognito && q4pcMaintenanceInFlight.compareAndSet(false, true)) {
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                runCatching {
+                                    val (availB, totalB) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
+                                    Q4pcCacheManager.maintainCacheDir(
+                                        q4pcDir = Q4pcCacheManager.canonicalCacheDir(this@HarmonyEngineService),
+                                        availableBytes = availB,
+                                        totalStorageBytes = totalB,
+                                    )
+                                }
+                            } finally {
+                                q4pcMaintenanceInFlight.set(false)
+                            }
                         }
                     }
                     lease.transitionTo(HardwareLeaseState.SUSPENDING)

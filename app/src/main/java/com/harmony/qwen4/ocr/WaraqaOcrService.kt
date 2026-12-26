@@ -13,7 +13,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
@@ -28,6 +38,292 @@ data class WaraqaPdfExportResult(
 )
 
 /**
+ * Fail-closed verified-pack stamp persisted for V8 `Q4VLOCR` (`Nuqta-0.8B` `.q4vo`/`.q4vlocr`)
+ * packs, matching Cohere's `.q4aud_verify_cache` design (`canonicalPath + fileLength +
+ * lastModifiedMs + sha256`).
+ */
+data class VlocrPackStamp(
+    val canonicalPath: String,
+    val fileLength: Long,
+    val lastModifiedMs: Long,
+    val sha256: String,
+)
+
+/**
+ * Result of verifying a `Q4VLOCR` pack through [VlocrPackVerifyCache].
+ */
+data class VlocrPackVerificationResult(
+    val ok: Boolean,
+    val sha256: String = "",
+    val fromStampCache: Boolean = false,
+    val error: String = "",
+)
+
+/**
+ * Fail-closed verified-pack stamp cache for `Nuqta-0.8B` (`952.8 MiB` `.q4vo`/`.q4vlocr`) packs
+ * (`[P0-4]`):
+ * - First-ever scan computes full streaming SHA-256 (`64 KiB` buffer, TOCTOU post-stat verified),
+ *   enforces any pinned digest (e.g. `ModelCatalog.V8_NUQTA_OCR_SHA256`), and writes an atomic
+ *   owner-only sidecar stamp (`<name>.q4vo_verify_cache`).
+ * - Subsequent scans validate `(canonicalPath, fileLength, lastModifiedMs, sha256)` against the
+ *   in-memory/on-disk stamp in `< 1 ms`, skipping redundant `6,508 ms` SHA-256 re-hashing.
+ * - Any file size change, `lastModified` change, canonical path mismatch, corrupt stamp, or
+ *   pinned SHA-256 mismatch fails closed and re-verifies full SHA-256.
+ */
+class VlocrPackVerifyCache(
+    private val stampDirOverride: File? = null,
+) {
+    private val cacheLock = Any()
+    private val memoryCache = HashMap<String, VlocrPackStamp>()
+    private val sha256ComputeCount = AtomicInteger(0)
+
+    fun totalSha256Computations(): Int = sha256ComputeCount.get()
+
+    fun stampFileFor(modelFile: File): File {
+        val dir = stampDirOverride ?: modelFile.parentFile ?: File(".")
+        return File(dir, ".${modelFile.name}$STAMP_FILE_SUFFIX")
+    }
+
+    fun resolveExpectedSha256(
+        modelFile: File,
+        expectedSha256Override: String = "",
+    ): String {
+        val explicit = expectedSha256Override.trim().lowercase(Locale.ROOT)
+        if (explicit.isNotEmpty()) return explicit
+        if (modelFile.name.equals(com.harmony.qwen4.models.ModelCatalog.V8_NUQTA_OCR_FILENAME, ignoreCase = true)) {
+            return com.harmony.qwen4.models.ModelCatalog.V8_NUQTA_OCR_SHA256.lowercase(Locale.ROOT)
+        }
+        return ""
+    }
+
+    fun invalidate(modelFile: File? = null) {
+        synchronized(cacheLock) {
+            if (modelFile == null) {
+                memoryCache.clear()
+            } else {
+                val canonical = runCatching { modelFile.canonicalPath }.getOrDefault(modelFile.absolutePath)
+                memoryCache.remove(canonical)
+                runCatching { stampFileFor(modelFile).delete() }
+            }
+        }
+    }
+
+    fun verifyPackFailClosed(
+        modelFile: File,
+        expectedSha256Override: String = "",
+        forceReverify: Boolean = false,
+    ): VlocrPackVerificationResult {
+        if (!modelFile.isFile || modelFile.length() < 4L) {
+            return VlocrPackVerificationResult(
+                ok = false,
+                error = "Q4VLOCR model file missing or truncated (${modelFile.name})",
+            )
+        }
+        if (WaraqaNativeBridge.detectContainerFormat(modelFile) != OcrContainerFormat.Q4VLOCR) {
+            return VlocrPackVerificationResult(
+                ok = false,
+                error = "Unsupported Q4VLOCR container magic for ${modelFile.name}",
+            )
+        }
+        val canonicalPath = runCatching { modelFile.canonicalPath }.getOrDefault(modelFile.absolutePath)
+        val sizeBefore = modelFile.length()
+        val mtimeBefore = modelFile.lastModified()
+        if (sizeBefore <= 0L) {
+            return VlocrPackVerificationResult(
+                ok = false,
+                error = "Q4VLOCR model file has invalid length ($sizeBefore)",
+            )
+        }
+        val expectedSha = resolveExpectedSha256(modelFile, expectedSha256Override)
+
+        if (!forceReverify) {
+            val cachedStamp = synchronized(cacheLock) { memoryCache[canonicalPath] }
+                ?: readStampFromDisk(stampFileFor(modelFile))
+            if (cachedStamp != null &&
+                isValidStampMatch(
+                    stamp = cachedStamp,
+                    canonicalPath = canonicalPath,
+                    fileLength = sizeBefore,
+                    lastModifiedMs = mtimeBefore,
+                    expectedSha256 = expectedSha,
+                )
+            ) {
+                synchronized(cacheLock) { memoryCache[canonicalPath] = cachedStamp }
+                return VlocrPackVerificationResult(
+                    ok = true,
+                    sha256 = cachedStamp.sha256,
+                    fromStampCache = true,
+                )
+            }
+        }
+
+        val computed = try {
+            computeFileSha256(modelFile)
+        } catch (t: Throwable) {
+            return VlocrPackVerificationResult(
+                ok = false,
+                error = "Q4VLOCR SHA-256 verification read failed: ${t.message ?: t.javaClass.simpleName}",
+            )
+        }
+        sha256ComputeCount.incrementAndGet()
+
+        // Fail-closed TOCTOU re-stat: reject if file changed while streaming SHA-256.
+        if (!modelFile.isFile || modelFile.length() != sizeBefore || modelFile.lastModified() != mtimeBefore) {
+            invalidate(modelFile)
+            return VlocrPackVerificationResult(
+                ok = false,
+                error = "Q4VLOCR model file mutated during SHA-256 verification",
+            )
+        }
+
+        if (expectedSha.isNotEmpty() && !computed.equals(expectedSha, ignoreCase = true)) {
+            invalidate(modelFile)
+            return VlocrPackVerificationResult(
+                ok = false,
+                sha256 = computed,
+                error = "Q4VLOCR SHA-256 mismatch for ${modelFile.name} (expected ${expectedSha.take(12)}…, got ${computed.take(12)}…)",
+            )
+        }
+
+        val freshStamp = VlocrPackStamp(
+            canonicalPath = canonicalPath,
+            fileLength = sizeBefore,
+            lastModifiedMs = mtimeBefore,
+            sha256 = computed,
+        )
+        writeStampAtomically(stampFileFor(modelFile), freshStamp)
+        synchronized(cacheLock) { memoryCache[canonicalPath] = freshStamp }
+        return VlocrPackVerificationResult(
+            ok = true,
+            sha256 = computed,
+            fromStampCache = false,
+        )
+    }
+
+    private fun isValidStampMatch(
+        stamp: VlocrPackStamp,
+        canonicalPath: String,
+        fileLength: Long,
+        lastModifiedMs: Long,
+        expectedSha256: String,
+    ): Boolean {
+        if (stamp.canonicalPath != canonicalPath) return false
+        if (stamp.fileLength != fileLength || fileLength <= 0L) return false
+        if (stamp.lastModifiedMs != lastModifiedMs || lastModifiedMs <= 0L) return false
+        if (!isValidSha256Hex(stamp.sha256)) return false
+        if (expectedSha256.isNotEmpty() && !stamp.sha256.equals(expectedSha256, ignoreCase = true)) {
+            return false
+        }
+        return true
+    }
+
+    private fun readStampFromDisk(stampFile: File): VlocrPackStamp? {
+        if (!stampFile.isFile || stampFile.length() !in 16L..MAX_STAMP_FILE_BYTES) return null
+        return runCatching {
+            var version = -1
+            var path = ""
+            var size = -1L
+            var mtime = -1L
+            var sha = ""
+            stampFile.readLines(Charsets.UTF_8).forEach { line ->
+                val eq = line.indexOf('=')
+                if (eq > 0) {
+                    val k = line.substring(0, eq).trim()
+                    val v = line.substring(eq + 1).trim()
+                    when (k) {
+                        "v" -> version = v.toIntOrNull() ?: -1
+                        "path" -> path = v
+                        "size" -> size = v.toLongOrNull() ?: -1L
+                        "mtime" -> mtime = v.toLongOrNull() ?: -1L
+                        "sha256" -> sha = v.lowercase(Locale.ROOT)
+                    }
+                }
+            }
+            if (version != STAMP_FORMAT_VERSION || path.isEmpty() || size <= 0L || mtime <= 0L || !isValidSha256Hex(sha)) {
+                null
+            } else {
+                VlocrPackStamp(
+                    canonicalPath = path,
+                    fileLength = size,
+                    lastModifiedMs = mtime,
+                    sha256 = sha,
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun writeStampAtomically(stampFile: File, stamp: VlocrPackStamp) {
+        val parent = stampFile.parentFile ?: return
+        if (!parent.isDirectory && !parent.mkdirs()) return
+        val tmp = File(parent, "${stampFile.name}.tmp.${System.nanoTime()}")
+        val payload = buildString {
+            append("v=").append(STAMP_FORMAT_VERSION).append('\n')
+            append("path=").append(stamp.canonicalPath).append('\n')
+            append("size=").append(stamp.fileLength).append('\n')
+            append("mtime=").append(stamp.lastModifiedMs).append('\n')
+            append("sha256=").append(stamp.sha256).append('\n')
+        }.toByteArray(Charsets.UTF_8)
+        runCatching {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            runCatching {
+                tmp.setReadable(false, false)
+                tmp.setReadable(true, true)
+                tmp.setWritable(false, false)
+                tmp.setWritable(true, true)
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    stampFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tmp.toPath(),
+                    stampFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }.onFailure {
+            runCatching { tmp.delete() }
+        }
+    }
+
+    companion object {
+        const val STAMP_FILE_SUFFIX: String = ".q4vo_verify_cache"
+        const val STAMP_FORMAT_VERSION: Int = 1
+        private const val MAX_STAMP_FILE_BYTES: Long = 8_192L
+
+        fun isValidSha256Hex(raw: String): Boolean {
+            if (raw.length != 64) return false
+            for (ch in raw) {
+                val ok = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+                if (!ok) return false
+            }
+            return true
+        }
+
+        fun computeFileSha256(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            return md.digest().joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF) }
+        }
+    }
+}
+
+/**
  * Pure JVM-testable session manager backing [WaraqaOcrService].
  *
  * Keeps `libharmony_ocr_engine.so` lazily initialized (`numThreads = 4`, `< 40 MB` CPU RAM),
@@ -39,17 +335,44 @@ class WaraqaOcrSessionManager(
     private val backend: WaraqaOcrBackend = NativeWaraqaOcrBackend,
     private val numThreads: Int = DEFAULT_NUM_THREADS,
     private val isNpuIdleProvider: () -> Boolean = { false },
+    private val vlocrIdleTtlMs: Long = DEFAULT_VLOCR_IDLE_TTL_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    val vlocrVerifyCache: VlocrPackVerifyCache = VlocrPackVerifyCache(),
+    private val idleTimerScheduler: ((delayMs: Long, action: () -> Unit) -> () -> Unit)? = null,
 ) {
     private val lock = Any()
     private var nativeHandle: Long = 0L
     private var loadedModelPath: String = ""
     private var loadedDspLibDir: String? = null
 
+    // [P0-4] Warm V8 Q4VLOCR (Nuqta-0.8B) handle with idle-TTL auto-release timer
+    private var vlocrHandle: Long = 0L
+    private var vlocrLoadedCanonicalPath: String = ""
+    private var vlocrLoadedSize: Long = -1L
+    private var vlocrLoadedMtime: Long = -1L
+    private var vlocrLastUsedAtMs: Long = 0L
+    private var vlocrTimerGeneration: Long = 0L
+    private var cancelVlocrIdleTimer: (() -> Unit)? = null
+
     @Volatile
     private var uthmaniNormalizeEnabled: Boolean = false
 
     val isInitialized: Boolean
         get() = synchronized(lock) { nativeHandle != 0L }
+
+    val isVlocrInitialized: Boolean
+        get() = synchronized(lock) { vlocrHandle != 0L }
+
+    fun isVlocrWarmFor(modelPath: String): Boolean {
+        val file = File(modelPath)
+        val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        return synchronized(lock) {
+            vlocrHandle != 0L &&
+                vlocrLoadedCanonicalPath == canonical &&
+                vlocrLoadedSize == file.length() &&
+                vlocrLoadedMtime == file.lastModified()
+        }
+    }
 
     val isUthmaniNormalizeEnabled: Boolean
         get() = uthmaniNormalizeEnabled
@@ -369,7 +692,14 @@ class WaraqaOcrSessionManager(
         )
     }
 
+    @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
+        // Heavy Q4VLOCR (Nuqta-0.8B ~1.01 GiB) releases immediately on ANY memory-pressure signal
+        // (`>= TRIM_MEMORY_RUNNING_MODERATE`) or UI hidden; lightweight <40 MB legacy handle stays
+        // warm until `>= TRIM_MEMORY_UI_HIDDEN`.
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            releaseVlocr()
+        }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             close()
         }
@@ -380,6 +710,12 @@ class WaraqaOcrSessionManager(
      * header starts with `Q4VO`, automatically enabling 15-line Mushaf vertical strip-tiling
      * (`height > 1.35 * width` or [forceTile] = `true`) and falling back cleanly to legacy
      * `.q4ocr` when a legacy container is passed.
+     *
+     * `[P0-4]`:
+     * - Verifies the pack fail-closed through [vlocrVerifyCache] (first-ever scan hashes full
+     *   SHA-256 and writes an atomic `.q4vo_verify_cache` stamp; subsequent scans skip re-hashing).
+     * - Keeps a warm `Q4VLOCR` handle across scans with a clean [vlocrIdleTtlMs] (`30 s`) idle-TTL
+     *   auto-release timer, released immediately on [release], [close], [onTrimMemory], or image handoff.
      */
     fun recognizeAutoFormatRgba(
         modelPath: String,
@@ -392,6 +728,7 @@ class WaraqaOcrSessionManager(
         maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
         forceTile: Boolean = false,
         verifyCrc32: Boolean = false,
+        expectedSha256: String = "",
     ): WaraqaPageResult {
         if (!isValidRgbaBuffer(width, height, rgbaBytes.size)) {
             return WaraqaPageResult(
@@ -400,7 +737,8 @@ class WaraqaOcrSessionManager(
                 error = "Invalid RGBA image buffer (${width}x$height, bytes=${rgbaBytes.size})",
             )
         }
-        val format = WaraqaNativeBridge.detectContainerFormat(File(modelPath))
+        val modelFile = File(modelPath)
+        val format = WaraqaNativeBridge.detectContainerFormat(modelFile)
         if (format == OcrContainerFormat.LEGACY_Q4OCR) {
             return recognizePageRgba(
                 modelPath = modelPath,
@@ -425,16 +763,34 @@ class WaraqaOcrSessionManager(
                 error = formatUnavailableMessage(backend.unavailableReason),
             )
         }
+
+        // Fail-closed verified-pack stamp cache check (canonicalPath + length + lastModified + SHA-256)
+        val verification = vlocrVerifyCache.verifyPackFailClosed(
+            modelFile = modelFile,
+            expectedSha256Override = expectedSha256,
+        )
+        if (!verification.ok) {
+            releaseVlocr()
+            return WaraqaPageResult(
+                text = "",
+                available = true,
+                error = verification.error.ifBlank { "Q4VLOCR pack verification failed for $modelPath" },
+            )
+        }
+
+        val canonicalPath = runCatching { modelFile.canonicalPath }.getOrDefault(modelFile.absolutePath)
+        val fileSize = modelFile.length()
+        val fileMtime = modelFile.lastModified()
+
         return synchronized(lock) {
-            val handle = try {
-                backend.vlocrOpen(modelPath, numThreads.coerceIn(1, 8), verifyCrc32)
-            } catch (t: Throwable) {
-                return@synchronized WaraqaPageResult(
-                    text = "",
-                    available = false,
-                    error = "Q4VLOCR open failed: ${t.message ?: t.javaClass.simpleName}",
-                )
-            }
+            cancelVlocrIdleTimerLocked()
+            val handle = ensureWarmVlocrHandleLocked(
+                modelPath = modelPath,
+                canonicalPath = canonicalPath,
+                fileSize = fileSize,
+                fileMtime = fileMtime,
+                verifyCrc32 = verifyCrc32,
+            )
             if (handle <= 0L) {
                 return@synchronized WaraqaPageResult(
                     text = "",
@@ -442,7 +798,7 @@ class WaraqaOcrSessionManager(
                     error = "nativeVlocrOpen returned null handle for $modelPath",
                 )
             }
-            try {
+            val result = try {
                 val useTiled = forceTile || WaraqaNativeBridge.shouldAutoTileMushaf(width, height)
                 val rawJson = if (useTiled) {
                     backend.vlocrRecognizeTiledRgba(handle, rgbaBytes, width, height, maxTokens, maxStrips)
@@ -456,31 +812,132 @@ class WaraqaOcrSessionManager(
                     available = true,
                     error = "Q4VLOCR recognition error: ${t.message ?: t.javaClass.simpleName}",
                 )
-            } finally {
-                runCatching { backend.vlocrClose(handle) }
             }
+            vlocrLastUsedAtMs = clockMs()
+            scheduleVlocrIdleReleaseLocked()
+            result
+        }
+    }
+
+    private fun ensureWarmVlocrHandleLocked(
+        modelPath: String,
+        canonicalPath: String,
+        fileSize: Long,
+        fileMtime: Long,
+        verifyCrc32: Boolean,
+    ): Long {
+        if (vlocrHandle != 0L &&
+            vlocrLoadedCanonicalPath == canonicalPath &&
+            vlocrLoadedSize == fileSize &&
+            vlocrLoadedMtime == fileMtime
+        ) {
+            return vlocrHandle
+        }
+        if (vlocrHandle != 0L) {
+            closeVlocrLocked()
+        }
+        val opened = try {
+            backend.vlocrOpen(modelPath, numThreads.coerceIn(1, 8), verifyCrc32)
+        } catch (_: Throwable) {
+            0L
+        }
+        if (opened <= 0L) return 0L
+        vlocrHandle = opened
+        vlocrLoadedCanonicalPath = canonicalPath
+        vlocrLoadedSize = fileSize
+        vlocrLoadedMtime = fileMtime
+        vlocrLastUsedAtMs = clockMs()
+        return opened
+    }
+
+    private fun cancelVlocrIdleTimerLocked() {
+        vlocrTimerGeneration++
+        cancelVlocrIdleTimer?.invoke()
+        cancelVlocrIdleTimer = null
+    }
+
+    private fun scheduleVlocrIdleReleaseLocked() {
+        cancelVlocrIdleTimerLocked()
+        val ttl = vlocrIdleTtlMs
+        if (vlocrHandle == 0L || ttl <= 0L) return
+        val expectedGen = vlocrTimerGeneration
+        val scheduler = idleTimerScheduler
+        cancelVlocrIdleTimer = if (scheduler != null) {
+            scheduler(ttl) { releaseVlocrIfIdleExpired(expectedGen) }
+        } else {
+            val future = sharedIdleTimerExecutor.schedule(
+                { releaseVlocrIfIdleExpired(expectedGen) },
+                ttl,
+                TimeUnit.MILLISECONDS,
+            )
+            val cancelFn: () -> Unit = { future.cancel(false) }
+            cancelFn
         }
     }
 
     /**
-     * Releases an active Hybrid Hexagon HMX OCR session so Hexagon VTCM is completely free before
-     * launching Qwen4 chat or `:image` batches on single-VTCM Snapdragon devices (SM8750/SM8850),
-     * while preserving CPU-only OCR sessions untouched.
+     * Releases the warm `Q4VLOCR` handle if it has remained idle for at least [vlocrIdleTtlMs].
+     * Exposed for deterministic pure-JVM TTL tests and invoked automatically by the 30 s idle timer.
+     */
+    fun releaseVlocrIfIdleExpired(expectedGeneration: Long? = null): Boolean = synchronized(lock) {
+        if (vlocrHandle == 0L) return@synchronized false
+        if (expectedGeneration != null && expectedGeneration != vlocrTimerGeneration) {
+            return@synchronized false
+        }
+        val elapsed = (clockMs() - vlocrLastUsedAtMs).coerceAtLeast(0L)
+        if (vlocrIdleTtlMs > 0L && elapsed < vlocrIdleTtlMs) return@synchronized false
+        closeVlocrLocked()
+    }
+
+    private fun closeVlocrLocked(): Boolean {
+        cancelVlocrIdleTimerLocked()
+        val handle = vlocrHandle
+        vlocrHandle = 0L
+        vlocrLoadedCanonicalPath = ""
+        vlocrLoadedSize = -1L
+        vlocrLoadedMtime = -1L
+        vlocrLastUsedAtMs = 0L
+        if (handle != 0L) {
+            runCatching { backend.vlocrClose(handle) }
+            return true
+        }
+        return false
+    }
+
+    fun releaseVlocr(): Boolean = synchronized(lock) {
+        closeVlocrLocked()
+    }
+
+    /**
+     * Releases an active Hybrid Hexagon HMX OCR session AND any warm `Q4VLOCR` (`Nuqta-0.8B`
+     * `~1.01 GiB`) handle so Hexagon VTCM and host DRAM are completely free before launching
+     * Qwen4 chat or `:image` batches on single-VTCM / 8 GB Snapdragon devices, while preserving
+     * lightweight `< 40 MB` CPU-only legacy `.q4ocr` sessions untouched.
      */
     fun releaseHmxIfActive(): Boolean = synchronized(lock) {
+        var releasedAny = false
         if (nativeHandle != 0L && !loadedDspLibDir.isNullOrBlank()) {
             runCatching { backend.destroy(nativeHandle) }
             nativeHandle = 0L
             loadedModelPath = ""
             loadedDspLibDir = null
-            true
-        } else {
-            false
+            releasedAny = true
         }
+        if (closeVlocrLocked()) {
+            releasedAny = true
+        }
+        releasedAny
+    }
+
+    fun releaseForImageHandoff(): Boolean = releaseHmxIfActive()
+
+    fun release() {
+        close()
     }
 
     fun close() {
         synchronized(lock) {
+            closeVlocrLocked()
             if (nativeHandle != 0L) {
                 runCatching { backend.destroy(nativeHandle) }
                 nativeHandle = 0L
@@ -493,10 +950,17 @@ class WaraqaOcrSessionManager(
     companion object {
         const val DEFAULT_NUM_THREADS: Int = 4
         const val DEFAULT_MAX_PDF_PAGES: Int = 30
+        const val DEFAULT_VLOCR_IDLE_TTL_MS: Long = 30_000L
         const val PDF_TARGET_DPI: Float = 200f
         const val PDF_MAX_SIDE_PX: Int = 2048
         const val SCANNED_PDF_MIN_CHARS_PER_PAGE: Int = 30
         const val MAX_OCR_IMAGE_PIXELS: Long = 64_000_000L
+
+        private val sharedIdleTimerExecutor: ScheduledExecutorService by lazy {
+            Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "harmony-ocr-vlocr-ttl").apply { isDaemon = true }
+            }
+        }
 
         /**
          * 64-bit overflow-safe RGBA buffer validation guarding JNI calls against 32-bit
@@ -545,6 +1009,45 @@ class WaraqaOcrSessionManager(
             val outW = (rawW * clampScale).roundToInt().coerceIn(64, maxSidePx)
             val outH = (rawH * clampScale).roundToInt().coerceIn(64, maxSidePx)
             return outW to outH
+        }
+
+        /**
+         * In-place white-paper alpha compositing over a tightly packed `[R, G, B, A]` buffer
+         * filled directly via `Bitmap.copyPixelsToBuffer` (`[P0-4]` / `[P2-4]`), eliminating the
+         * redundant `16 MiB` intermediate `IntArray` copy on `2048×2048` OCR scans (`32 MiB -> 16 MiB`).
+         */
+        fun compositeRgbaBytesInPlaceOnWhite(
+            rgba: ByteArray,
+            premultiplied: Boolean = true,
+        ): ByteArray {
+            val end = rgba.size - (rgba.size % 4)
+            var i = 0
+            while (i < end) {
+                val a = rgba[i + 3].toInt() and 0xFF
+                if (a != 255) {
+                    if (a == 0) {
+                        rgba[i] = 0xFF.toByte()
+                        rgba[i + 1] = 0xFF.toByte()
+                        rgba[i + 2] = 0xFF.toByte()
+                    } else if (premultiplied) {
+                        val invA = 255 - a
+                        rgba[i] = minOf(255, (rgba[i].toInt() and 0xFF) + invA).toByte()
+                        rgba[i + 1] = minOf(255, (rgba[i + 1].toInt() and 0xFF) + invA).toByte()
+                        rgba[i + 2] = minOf(255, (rgba[i + 2].toInt() and 0xFF) + invA).toByte()
+                    } else {
+                        val invA = 255 - a
+                        val r = rgba[i].toInt() and 0xFF
+                        val g = rgba[i + 1].toInt() and 0xFF
+                        val b = rgba[i + 2].toInt() and 0xFF
+                        rgba[i] = ((r * a + 255 * invA + 127) / 255).toByte()
+                        rgba[i + 1] = ((g * a + 255 * invA + 127) / 255).toByte()
+                        rgba[i + 2] = ((b * a + 255 * invA + 127) / 255).toByte()
+                    }
+                    rgba[i + 3] = 0xFF.toByte()
+                }
+                i += 4
+            }
+            return rgba
         }
 
         /**
@@ -688,11 +1191,29 @@ object WaraqaOcrService {
     @Volatile
     private var externalPackResolver: ((WaraqaOcrPackChoice) -> File?)? = null
 
+    @Volatile
+    private var ocrLeasePrepareHook: (suspend (reason: String) -> Any?)? = null
+
+    @Volatile
+    private var ocrLeaseCompleteHook: (suspend (leaseToken: Any?) -> Unit)? = null
+
     private val session = WaraqaOcrSessionManager(
         backend = NativeWaraqaOcrBackend,
         numThreads = DEFAULT_NUM_THREADS,
         isNpuIdleProvider = { npuIdleProvider() },
     )
+
+    /**
+     * Registers optional lease coordination hooks (wired to `HardwareLeaseScheduler.prepareForOcrTurn`
+     * / `completeOcrTurn`) without coupling `com.harmony.qwen4.ocr` directly to the LLM service.
+     */
+    fun setOcrLeaseHooks(
+        prepare: (suspend (reason: String) -> Any?)?,
+        complete: (suspend (leaseToken: Any?) -> Unit)? = null,
+    ) {
+        ocrLeasePrepareHook = prepare
+        ocrLeaseCompleteHook = complete
+    }
 
     val selectedOcrPack: WaraqaOcrPackChoice
         get() = selectedPack
@@ -858,15 +1379,26 @@ object WaraqaOcrService {
                 error = "Could not extract RGBA pixels: ${t.message ?: t.javaClass.simpleName}",
             )
         }
-        session.recognizeAutoFormatRgba(
-            modelPath = vlocrModelFile.absolutePath,
-            rgbaBytes = rgba,
-            width = bitmap.width,
-            height = bitmap.height,
-            maxTokens = maxTokens,
-            maxStrips = maxStrips,
-            forceTile = forceTile,
-        )
+        val leaseToken = if (!session.isVlocrWarmFor(vlocrModelFile.absolutePath)) {
+            runCatching { ocrLeasePrepareHook?.invoke("vlocr_nuqta_bitmap") }.getOrNull()
+        } else {
+            null
+        }
+        try {
+            session.recognizeAutoFormatRgba(
+                modelPath = vlocrModelFile.absolutePath,
+                rgbaBytes = rgba,
+                width = bitmap.width,
+                height = bitmap.height,
+                maxTokens = maxTokens,
+                maxStrips = maxStrips,
+                forceTile = forceTile,
+            )
+        } finally {
+            if (leaseToken != null) {
+                runCatching { ocrLeaseCompleteHook?.invoke(leaseToken) }
+            }
+        }
     }
 
     /**
@@ -1143,10 +1675,24 @@ object WaraqaOcrService {
 
     fun releaseHmxIfActive(): Boolean = session.releaseHmxIfActive()
 
+    fun releaseVlocr(): Boolean = session.releaseVlocr()
+
+    fun releaseForImageHandoff(): Boolean = session.releaseForImageHandoff()
+
+    fun release() {
+        session.release()
+    }
+
     fun close() {
         session.close()
     }
 
+    /**
+     * Direct single-buffer RGBA extraction via `Bitmap.copyPixelsToBuffer` (`[P0-4]` / `[P2-4]`):
+     * allocates ONE packed `[R, G, B, A]` `ByteArray` (`16 MiB` at `2048×2048`, eliminating the
+     * previous `16 MiB` `IntArray` + `16 MiB` `ByteArray` double-copy) and composites transparent
+     * pixels onto opaque white in-place when `hasAlpha()` is true.
+     */
     private fun bitmapToRgbaBytes(bitmap: Bitmap): ByteArray {
         val w = bitmap.width
         val h = bitmap.height
@@ -1154,20 +1700,32 @@ object WaraqaOcrService {
         require(w > 0 && h > 0 && pixelCountLong <= WaraqaOcrSessionManager.MAX_OCR_IMAGE_PIXELS) {
             "Bitmap dimensions out of safe OCR bounds (${w}x$h)"
         }
-        val pixels = IntArray(pixelCountLong.toInt())
+        val out = ByteArray((pixelCountLong * 4L).toInt())
         if (bitmap.config == Bitmap.Config.ARGB_8888) {
-            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            bitmap.copyPixelsToBuffer(ByteBuffer.wrap(out))
+            if (bitmap.hasAlpha()) {
+                WaraqaOcrSessionManager.compositeRgbaBytesInPlaceOnWhite(
+                    rgba = out,
+                    premultiplied = bitmap.isPremultiplied,
+                )
+            }
         } else {
             val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                 ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { fallback ->
                     Canvas(fallback).drawBitmap(bitmap, 0f, 0f, null)
                 }
             try {
-                copy.getPixels(pixels, 0, w, 0, 0, w, h)
+                copy.copyPixelsToBuffer(ByteBuffer.wrap(out))
+                if (copy.hasAlpha()) {
+                    WaraqaOcrSessionManager.compositeRgbaBytesInPlaceOnWhite(
+                        rgba = out,
+                        premultiplied = copy.isPremultiplied,
+                    )
+                }
             } finally {
                 copy.recycle()
             }
         }
-        return WaraqaOcrSessionManager.argbPixelsToRgbaBytes(pixels, w, h, compositeAlphaOnWhite = true)
+        return out
     }
 }

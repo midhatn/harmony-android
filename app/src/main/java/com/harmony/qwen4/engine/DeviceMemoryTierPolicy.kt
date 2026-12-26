@@ -61,14 +61,17 @@ data class LiveMemorySnapshot(
         get() = DeviceMemoryTierPolicy.classifyRamTier(memTotalMb)
 
     /**
-     * `true` when ZRAM/swap is nearly exhausted (`swapTotalMb >= 512` and `swapFreeMb <= 256`),
-     * signaling imminent Android LMKD PSI kills even if `MemAvailable` still sits slightly above floor.
+     * `true` when ZRAM/swap is nearly exhausted (`swapTotalMb >= 1,024` and
+     * `swapFreeMb <= max(512 MiB, 15% of swapTotalMb)` — strictly above Android 16 `lmkd`'s `10%`
+     * kill floor), signaling imminent Android LMKD PSI kills even if `MemAvailable` still sits
+     * slightly above floor.
      */
     val isSwapExhausted: Boolean
         get() = DeviceMemoryTierPolicy.isSwapExhausted(swapTotalMb = swapTotalMb, swapFreeMb = swapFreeMb)
 
     /**
-     * `true` when ZRAM/swap free headroom is tightly constrained (`swapTotalMb >= 1024` and `swapFreeMb <= 512`).
+     * `true` when ZRAM/swap free headroom is tightly constrained (`swapTotalMb >= 1,024` and
+     * `swapFreeMb <= max(768 MiB, 22% of swapTotalMb)`).
      */
     val isSwapConstrained: Boolean
         get() = DeviceMemoryTierPolicy.isSwapConstrained(swapTotalMb = swapTotalMb, swapFreeMb = swapFreeMb)
@@ -154,6 +157,30 @@ data class VisionLeaseResult(
     val leaseRequirement: LeaseRequirement,
     val ramTier: DeviceRamTier,
     val shrunkEngineBeforeLoad: Boolean,
+    val snapshot: LiveMemorySnapshot,
+    val reason: String,
+)
+
+/**
+ * Heavy Vision-Language OCR (`Nuqta-0.8B` `Q4VLOCR`, `~1.01 GiB` peak RSS) RAM-tier leasing mode.
+ */
+enum class OcrLeasePolicy(val wire: String) {
+    /** 16 GB+ with healthy memory headroom: `Nuqta-0.8B` runs co-resident alongside resident LLM. */
+    CO_RESIDENT("co_resident"),
+
+    /** `<= 12 GB` devices (or pressured 16 GB+): shrink LLM elastic pool BEFORE `Nuqta-0.8B` maps memory. */
+    SHRINK_LLM_BEFORE_LOAD("shrink_llm_before_load"),
+}
+
+/**
+ * Result of executing an OCR (`Nuqta-0.8B` `Q4VLOCR`) pre-load lease check/handoff.
+ */
+data class OcrLeaseResult(
+    val policy: OcrLeasePolicy,
+    val leaseRequirement: LeaseRequirement,
+    val ramTier: DeviceRamTier,
+    val shrunkEngineBeforeLoad: Boolean,
+    val targetReclaimMb: Long,
     val snapshot: LiveMemorySnapshot,
     val reason: String,
 )
@@ -268,6 +295,7 @@ object DeviceMemoryTierPolicy {
 
     /** Verified component peak memory footprints (`MOBIINFER_8GB_12GB_V7_ARCHITECTURE.md` §4). */
     const val VISION_VIT_ESTIMATED_RAM_MB: Long = 520L
+    const val OCR_VLOCR_ESTIMATED_RAM_MB: Long = 1_060L
     const val VOICE_ASR_ESTIMATED_RAM_MB: Long = 320L
     const val VOICE_TTS_ESTIMATED_RAM_MB: Long = 800L
     const val VOICE_COMBINED_ESTIMATED_RAM_MB: Long = 1_120L
@@ -275,13 +303,26 @@ object DeviceMemoryTierPolicy {
 
     /** Live pressure thresholds for escalating 16 GB+ co-resident policies automatically. */
     const val VISION_16GB_PRESSURE_FLOOR_MB: Long = 1_800L
+    const val OCR_16GB_PRESSURE_FLOOR_MB: Long = 2_200L
     const val VOICE_16GB_PRESSURE_FLOOR_MB: Long = 1_800L
 
-    /** `/proc/meminfo` ZRAM `SwapFree` exhaustion thresholds. */
-    const val SWAP_EXHAUSTION_MIN_TOTAL_MB: Long = 512L
-    const val SWAP_EXHAUSTION_CRITICAL_FREE_MB: Long = 256L
+    /**
+     * `/proc/meminfo` proportional ZRAM `SwapFree` exhaustion thresholds (`[P0-6]`):
+     * Android 16 `lmkd` kills at `SwapFree < 10% of SwapTotal` (`596 MiB` on 6 GB ZRAM, `897 MiB`
+     * on 9 GB ZRAM). Using `max(512 MiB, 15% of SwapTotal)` critical (`893-894 MiB` on 6 GB ZRAM /
+     * `1,346 MiB` on 9 GB ZRAM) and `max(768 MiB, 22% of SwapTotal)` constrained ensures Harmony
+     * trims proactively strictly ABOVE Android 16 `lmkd`'s kill floor.
+     */
+    const val SWAP_EXHAUSTION_MIN_TOTAL_MB: Long = 1_024L
+    const val SWAP_EXHAUSTION_CRITICAL_FREE_FLOOR_MB: Long = 512L
+    const val SWAP_EXHAUSTION_CRITICAL_PCT: Long = 15L
     const val SWAP_CONSTRAINED_MIN_TOTAL_MB: Long = 1_024L
-    const val SWAP_CONSTRAINED_FREE_MB: Long = 512L
+    const val SWAP_CONSTRAINED_FREE_FLOOR_MB: Long = 768L
+    const val SWAP_CONSTRAINED_PCT: Long = 22L
+
+    /** Floor aliases kept for source compatibility with callers reading baseline swap floors. */
+    const val SWAP_EXHAUSTION_CRITICAL_FREE_MB: Long = SWAP_EXHAUSTION_CRITICAL_FREE_FLOOR_MB
+    const val SWAP_CONSTRAINED_FREE_MB: Long = SWAP_CONSTRAINED_FREE_FLOOR_MB
 
     /** Automatic 8 GB & 12 GB engine runtime caps (100% automatic behind the scenes). */
     const val EIGHT_GB_DMA40_CAP_MB: Long = 3_072L
@@ -305,13 +346,40 @@ object DeviceMemoryTierPolicy {
         if (totalRamBytes <= 0L) DeviceRamTier.TIER_16GB_PLUS
         else classifyRamTier(totalRamBytes / (1024L * 1024L))
 
-    fun isSwapExhausted(swapTotalMb: Long, swapFreeMb: Long): Boolean =
-        swapTotalMb >= SWAP_EXHAUSTION_MIN_TOTAL_MB &&
-            swapFreeMb in 0L..SWAP_EXHAUSTION_CRITICAL_FREE_MB
+    /**
+     * Proportional critical `SwapFree` watermark in MiB: `max(512, (swapTotalMb * 15) / 100)`,
+     * strictly above Android 16 `lmkd`'s `10%` ZRAM kill floor. Returns `0` when ZRAM is absent
+     * or below [SWAP_EXHAUSTION_MIN_TOTAL_MB].
+     */
+    fun criticalSwapFreeWatermarkMb(swapTotalMb: Long): Long {
+        if (swapTotalMb < SWAP_EXHAUSTION_MIN_TOTAL_MB) return 0L
+        return maxOf(
+            SWAP_EXHAUSTION_CRITICAL_FREE_FLOOR_MB,
+            (swapTotalMb * SWAP_EXHAUSTION_CRITICAL_PCT) / 100L,
+        )
+    }
 
-    fun isSwapConstrained(swapTotalMb: Long, swapFreeMb: Long): Boolean =
-        swapTotalMb >= SWAP_CONSTRAINED_MIN_TOTAL_MB &&
-            swapFreeMb in 0L..SWAP_CONSTRAINED_FREE_MB
+    /**
+     * Proportional constrained `SwapFree` watermark in MiB: `max(768, (swapTotalMb * 22) / 100)`.
+     * Returns `0` when ZRAM is absent or below [SWAP_CONSTRAINED_MIN_TOTAL_MB].
+     */
+    fun constrainedSwapFreeWatermarkMb(swapTotalMb: Long): Long {
+        if (swapTotalMb < SWAP_CONSTRAINED_MIN_TOTAL_MB) return 0L
+        return maxOf(
+            SWAP_CONSTRAINED_FREE_FLOOR_MB,
+            (swapTotalMb * SWAP_CONSTRAINED_PCT) / 100L,
+        )
+    }
+
+    fun isSwapExhausted(swapTotalMb: Long, swapFreeMb: Long): Boolean {
+        val criticalFreeMb = criticalSwapFreeWatermarkMb(swapTotalMb)
+        return criticalFreeMb > 0L && swapFreeMb in 0L..criticalFreeMb
+    }
+
+    fun isSwapConstrained(swapTotalMb: Long, swapFreeMb: Long): Boolean {
+        val constrainedFreeMb = constrainedSwapFreeWatermarkMb(swapTotalMb)
+        return constrainedFreeMb > 0L && swapFreeMb in 0L..constrainedFreeMb
+    }
 
     /**
      * Detects aggressive OEM LMKD / NPU mmap churn platforms (Xiaomi / Redmi / POCO / BlackShark
@@ -355,6 +423,41 @@ object DeviceMemoryTierPolicy {
             VisionLeasePolicy.SHRINK_LLM_BEFORE_LOAD
         } else {
             VisionLeasePolicy.CO_RESIDENT
+        }
+    }
+
+    /**
+     * Resolves OCR (`Nuqta-0.8B` `Q4VLOCR`, `~1.01 GiB` peak RSS) leasing policy:
+     * - Heavy `Q4VLOCR` pack on `<= 12 GB` devices (`SUB_8GB`, `TIER_8GB`, `TIER_12GB`): ALWAYS
+     *   [OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD] so `:engine` releases elastic DMA-BUF headroom
+     *   before `Nuqta-0.8B` maps `1.01 GiB` in `:app`.
+     * - Heavy `Q4VLOCR` pack on `16 GB+` devices: [OcrLeasePolicy.CO_RESIDENT] when healthy,
+     *   escalating to [OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD] under `lowMemory`, ZRAM exhaustion,
+     *   or `effectiveAvailMb < 2,200 MiB`.
+     * - Lightweight legacy `.q4ocr` (`< 40 MiB`): [OcrLeasePolicy.CO_RESIDENT] unless under
+     *   explicit `lowMemory` / swap exhaustion.
+     */
+    fun resolveOcrLeasePolicy(
+        snapshot: LiveMemorySnapshot,
+        isVlocrHeavyPack: Boolean = true,
+    ): OcrLeasePolicy {
+        if (!isVlocrHeavyPack) {
+            return if (snapshot.lowMemoryFlag || snapshot.isSwapExhausted) {
+                OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD
+            } else {
+                OcrLeasePolicy.CO_RESIDENT
+            }
+        }
+        if (snapshot.ramTier != DeviceRamTier.TIER_16GB_PLUS) {
+            return OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD
+        }
+        val underPressure = snapshot.lowMemoryFlag ||
+            snapshot.isSwapExhausted ||
+            (snapshot.effectiveAvailMb in 1L until OCR_16GB_PRESSURE_FLOOR_MB)
+        return if (underPressure) {
+            OcrLeasePolicy.SHRINK_LLM_BEFORE_LOAD
+        } else {
+            OcrLeasePolicy.CO_RESIDENT
         }
     }
 
