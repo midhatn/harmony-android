@@ -70,6 +70,7 @@ data class StoredMessage(
     val harmonizedArabicText: String = "",
     val harmonizedArabicPresetWire: String = "",
     val officeArtifactPaths: List<String> = emptyList(),
+    val interrupted: Boolean = false,
 )
 
 /**
@@ -167,7 +168,9 @@ class ChatHistoryStore(context: Context) :
                 flag_category TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 recalled_context TEXT NOT NULL DEFAULT '',
-                generated_media_json TEXT NOT NULL DEFAULT ''
+                generated_media_json TEXT NOT NULL DEFAULT '',
+                est_tokens INTEGER NOT NULL DEFAULT 0,
+                interrupted INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -254,6 +257,10 @@ class ChatHistoryStore(context: Context) :
             // [P0-1] Re-normalize stored memories & doc_chunks with underscore-free "grx" trigrams
             // and rebuild FTS4/FTS5 virtual tables so Android SQLite unicode61 never splits trigrams.
             reindexNormalizedTextAndFtsForGrx(db)
+        }
+        if (oldVersion < 9) {
+            addColumnIfMissing(db, "messages", "est_tokens", "INTEGER NOT NULL DEFAULT 0")
+            addColumnIfMissing(db, "messages", "interrupted", "INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -569,6 +576,34 @@ class ChatHistoryStore(context: Context) :
     }
 
     /**
+     * Deletes a single message row by ID (used to prune orphaned empty ghost assistant rows on load `[P1-3]`).
+     */
+    fun deleteMessageById(msgId: String) {
+        if (msgId.isBlank()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (ftsReady) {
+                runCatching {
+                    if (messagesFtsExternal) {
+                        val rowId = findIndexedMessageRowId(db, msgId)
+                        if (rowId != null) {
+                            db.execSQL("DELETE FROM messages_fts WHERE docid = ?", arrayOf<Any>(rowId))
+                        }
+                    } else {
+                        db.delete("messages_fts", "msg_id = ?", arrayOf(msgId))
+                    }
+                }.onFailure { ftsReady = false }
+            }
+            db.delete("messages", "id = ?", arrayOf(msgId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        deleteOverflowFilesForMessage(overflowDir, msgId)
+    }
+
+    /**
      * Deletes messages at or after `fromSeq` (used on edit-resend / regenerate without rewriting older rows).
      */
     fun deleteMessagesFromSeq(convId: String, fromSeq: Int) {
@@ -656,6 +691,8 @@ class ChatHistoryStore(context: Context) :
         val summary: ConversationSummary?,
         val totalMessages: Int,
         val recentMessages: List<StoredMessage>,
+        val fullContextTokens: Int = -1,
+        val corruptRowsSkipped: Int = 0,
     )
 
     @Immutable
@@ -686,6 +723,7 @@ class ChatHistoryStore(context: Context) :
                 arrayOf(convId),
             ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
+            val corruptCounter = IntArray(1)
             val recent = loadMessagesWithBlobRecovery(
                 db = db,
                 fullQuerySql = """
@@ -705,11 +743,21 @@ class ChatHistoryStore(context: Context) :
                 args = arrayOf(convId, bounded.toString()),
                 reverseOrder = true,
                 initialCapacity = minOf(bounded, total.coerceAtLeast(1)),
+                corruptCounter = corruptCounter,
             )
+            val compSummary = summary?.compactedSummary.orEmpty()
+            val compUpTo = summary?.compactedUpToSeq ?: -1
+            val fullTokens = if (total > recent.size) {
+                computeConversationTokenCountInDb(db, convId, compSummary, compUpTo)
+            } else {
+                computeStoredMessagesTokenCount(recent, compSummary, compUpTo)
+            }
             return ConversationWindow(
                 summary = summary,
                 totalMessages = total,
                 recentMessages = recent,
+                fullContextTokens = fullTokens,
+                corruptRowsSkipped = corruptCounter[0],
             )
         }
         if (db.isReadOnly) {
@@ -728,6 +776,181 @@ class ChatHistoryStore(context: Context) :
         // API 31-34 WAL mode: execute read queries directly on WAL's concurrent reader pool
         // without calling beginTransactionNonExclusive() (BEGIN IMMEDIATE RESERVED write lock).
         return runQueries()
+    }
+
+    /**
+     * Computes true full-conversation uncompacted token count directly from SQLite (`[P0-2]`),
+     * independent of UI pagination (`DEFAULT_PAGE_SIZE = 60`). Uses O(1)-column `est_tokens` for
+     * v8 rows and accurately falls back to full content estimation for legacy / externally inserted
+     * rows where `est_tokens == 0`.
+     */
+    fun computeConversationTokenCount(
+        convId: String,
+        compactedSummary: String = "",
+        compactedUpToSeq: Int = -1,
+    ): Int {
+        val db = readableDatabase
+        return computeConversationTokenCountInDb(db, convId, compactedSummary, compactedUpToSeq)
+    }
+
+    private fun computeConversationTokenCountInDb(
+        db: SQLiteDatabase,
+        convId: String,
+        compactedSummary: String,
+        compactedUpToSeq: Int,
+    ): Int {
+        val hasCompaction = compactedSummary.isNotBlank() && compactedUpToSeq >= 0
+        val minSeqExclusive = if (hasCompaction) compactedUpToSeq else -1
+        val summaryTokens = if (hasCompaction) ContextMeter.estimateTokens(compactedSummary) + 16 else 0
+
+        // Check if an uncompacted non-redacted turn already carries authoritative server usage
+        if (!hasCompaction) {
+            var lastUsageSeq = -1
+            var lastUsageTotal = 0
+            runCatching {
+                db.rawQuery(
+                    """
+                    SELECT seq, prompt_tokens, completion_tokens
+                    FROM messages
+                    WHERE conv_id = ? AND seq > ? AND (prompt_tokens > 0 OR completion_tokens > 0)
+                    ORDER BY seq DESC
+                    LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(convId, minSeqExclusive.toString()),
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        lastUsageSeq = c.getInt(0)
+                        lastUsageTotal = (c.getInt(1) + c.getInt(2)).coerceAtLeast(0)
+                    }
+                }
+            }
+            if (lastUsageSeq >= 0 && lastUsageTotal > 0) {
+                val tailExtra = sumTokensInDbAfterSeq(db, convId, lastUsageSeq, includeOverhead = false)
+                return (lastUsageTotal + tailExtra).coerceAtLeast(0)
+            }
+        }
+
+        val rowsTotal = sumTokensInDbAfterSeq(db, convId, minSeqExclusive, includeOverhead = true)
+        return (summaryTokens + rowsTotal).coerceAtLeast(0)
+    }
+
+    private fun sumTokensInDbAfterSeq(
+        db: SQLiteDatabase,
+        convId: String,
+        minSeqExclusive: Int,
+        includeOverhead: Boolean,
+    ): Int {
+        var total = 0L
+        var missingEstCount = 0
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT COALESCE(SUM(CASE WHEN est_tokens > 0 THEN est_tokens ELSE 0 END), 0),
+                       SUM(CASE WHEN est_tokens <= 0 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN est_tokens > 0 THEN 1 ELSE 0 END)
+                FROM messages
+                WHERE conv_id = ? AND seq > ?
+                """.trimIndent(),
+                arrayOf(convId, minSeqExclusive.toString()),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val precomputedSum = c.getLong(0)
+                    missingEstCount = c.getInt(1)
+                    val precomputedCount = c.getInt(2)
+                    total += if (includeOverhead) precomputedSum else (precomputedSum - precomputedCount * 4L).coerceAtLeast(0L)
+                }
+            }
+        }
+        if (missingEstCount > 0) {
+            // Legacy v7 / externally inserted rows where est_tokens == 0: compute exact token counts safely!
+            val legacyRows = loadMessagesWithBlobRecovery(
+                db = db,
+                fullQuerySql = """
+                    SELECT $MSG_COLUMNS
+                    FROM messages
+                    WHERE conv_id = ? AND seq > ? AND est_tokens <= 0
+                    ORDER BY seq ASC
+                """.trimIndent(),
+                idFallbackSql = """
+                    SELECT id
+                    FROM messages
+                    WHERE conv_id = ? AND seq > ? AND est_tokens <= 0
+                    ORDER BY seq ASC
+                """.trimIndent(),
+                args = arrayOf(convId, minSeqExclusive.toString()),
+                reverseOrder = false,
+                initialCapacity = missingEstCount.coerceAtMost(512),
+            )
+            for (m in legacyRows) {
+                total += ContextMeter.estimateTokens(m.content) +
+                    ContextMeter.estimateTokens(m.reasoning) +
+                    if (includeOverhead) 4 else 0
+            }
+        }
+        return total.coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(0)
+    }
+
+    /**
+     * Fetches the full prompt history window from SQLite bounded by [maxPromptTokens] (`[P0-2]`):
+     * never arbitrarily truncated at the 60-message UI pagination ceiling! Walks newest-to-oldest
+     * in batches until `maxPromptTokens` (plus headroom for extractive fallback summary) is covered,
+     * then returns messages in ascending `seq` order.
+     */
+    fun loadPromptWindowMessages(
+        convId: String,
+        compactedUpToSeq: Int = -1,
+        maxPromptTokens: Int,
+        maxRows: Int = 512,
+    ): List<StoredMessage> {
+        val db = readableDatabase
+        val minSeqExclusive = if (compactedUpToSeq >= 0) compactedUpToSeq else -1
+        val targetTokens = if (maxPromptTokens == Int.MAX_VALUE || maxPromptTokens <= 0) {
+            Int.MAX_VALUE
+        } else {
+            (maxPromptTokens.toLong() + 1024L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+        val rowCap = maxRows.coerceIn(1, 2000)
+        val batchSize = 64
+        val collectedDesc = ArrayList<StoredMessage>(minOf(rowCap, 128))
+        var cursorBeforeSeq = Int.MAX_VALUE
+        var accTokens = 0L
+
+        while (collectedDesc.size < rowCap) {
+            val remainingRows = (rowCap - collectedDesc.size).coerceAtMost(batchSize)
+            val batch = loadMessagesWithBlobRecovery(
+                db = db,
+                fullQuerySql = """
+                    SELECT $MSG_COLUMNS
+                    FROM messages
+                    WHERE conv_id = ? AND seq > ? AND seq < ? AND redacted = 0
+                    ORDER BY seq DESC
+                    LIMIT ?
+                """.trimIndent(),
+                idFallbackSql = """
+                    SELECT id
+                    FROM messages
+                    WHERE conv_id = ? AND seq > ? AND seq < ? AND redacted = 0
+                    ORDER BY seq DESC
+                    LIMIT ?
+                """.trimIndent(),
+                args = arrayOf(convId, minSeqExclusive.toString(), cursorBeforeSeq.toString(), remainingRows.toString()),
+                reverseOrder = false,
+                initialCapacity = remainingRows,
+            )
+            if (batch.isEmpty()) break
+            for (m in batch) {
+                collectedDesc += m
+                accTokens += ContextMeter.estimateTokens(m.content) + ContextMeter.estimateTokens(m.recalledContext) + 6L
+                cursorBeforeSeq = minOf(cursorBeforeSeq, m.seq)
+                if (targetTokens != Int.MAX_VALUE && accTokens >= targetTokens && collectedDesc.size >= 2) {
+                    break
+                }
+            }
+            if (batch.size < remainingRows) break
+            if (targetTokens != Int.MAX_VALUE && accTokens >= targetTokens) break
+        }
+        collectedDesc.reverse()
+        return collectedDesc
     }
 
     fun countMessages(convId: String): Int {
@@ -857,6 +1080,7 @@ class ChatHistoryStore(context: Context) :
         args: Array<String>,
         reverseOrder: Boolean,
         initialCapacity: Int,
+        corruptCounter: IntArray? = null,
     ): List<StoredMessage> {
         try {
             val out = ArrayList<StoredMessage>(initialCapacity.coerceAtLeast(1))
@@ -869,7 +1093,7 @@ class ChatHistoryStore(context: Context) :
             return out
         } catch (t: Throwable) {
             if (!isBlobTooBigError(t)) throw t
-            return loadMessagesByIdWithSubstrRecovery(db, idFallbackSql, args, reverseOrder)
+            return loadMessagesByIdWithSubstrRecovery(db, idFallbackSql, args, reverseOrder, corruptCounter)
         }
     }
 
@@ -878,6 +1102,7 @@ class ChatHistoryStore(context: Context) :
         idQuerySql: String,
         args: Array<String>,
         reverseOrder: Boolean,
+        corruptCounter: IntArray? = null,
     ): List<StoredMessage> {
         val ids = ArrayList<String>()
         db.rawQuery(idQuerySql, args).use { c ->
@@ -892,8 +1117,18 @@ class ChatHistoryStore(context: Context) :
                     if (c.moveToFirst()) readMessageRow(c) else null
                 }
             } catch (t: Throwable) {
-                if (!isBlobTooBigError(t)) throw t
-                readOversizedMessageRowBySubstr(db, id)
+                if (isBlobTooBigError(t)) {
+                    runCatching { readOversizedMessageRowBySubstr(db, id) }
+                        .onFailure { if (corruptCounter != null) corruptCounter[0]++ }
+                        .getOrNull()
+                } else {
+                    if (corruptCounter != null) {
+                        corruptCounter[0]++
+                        null
+                    } else {
+                        throw t
+                    }
+                }
             }
             if (single != null) {
                 out += single
@@ -925,6 +1160,7 @@ class ChatHistoryStore(context: Context) :
         var createdAtMs = 0L
         var recalledContext = ""
         var generatedMediaRaw = ""
+        var interrupted = false
         var contentLen = 0
         var reasoningLen = 0
         var toolCallsLen = 0
@@ -935,6 +1171,7 @@ class ChatHistoryStore(context: Context) :
             SELECT conv_id, seq, role, thinking_ms, attachment_labels, media_refs_json,
                    agent_summary, ttft_ms, tok_per_sec, prompt_tokens, completion_tokens,
                    flagged, redacted, flag_category, created_at, recalled_context, generated_media_json,
+                   interrupted,
                    LENGTH(content), LENGTH(reasoning), LENGTH(tool_calls_json), LENGTH(sources_json)
             FROM messages
             WHERE id = ?
@@ -960,10 +1197,11 @@ class ChatHistoryStore(context: Context) :
             createdAtMs = c.getLong(14)
             recalledContext = c.getString(15) ?: ""
             generatedMediaRaw = c.getString(16) ?: ""
-            contentLen = c.getInt(17)
-            reasoningLen = c.getInt(18)
-            toolCallsLen = c.getInt(19)
-            sourcesLen = c.getInt(20)
+            interrupted = c.getInt(17) != 0
+            contentLen = c.getInt(18)
+            reasoningLen = c.getInt(19)
+            toolCallsLen = c.getInt(20)
+            sourcesLen = c.getInt(21)
             true
         }
         if (!found) return null
@@ -1001,6 +1239,7 @@ class ChatHistoryStore(context: Context) :
             harmonizedArabicText = genMeta.harmonizedArabicText,
             harmonizedArabicPresetWire = genMeta.harmonizedArabicPresetWire,
             officeArtifactPaths = genMeta.officeArtifactPaths,
+            interrupted = interrupted,
         )
     }
 
@@ -1316,6 +1555,8 @@ class ChatHistoryStore(context: Context) :
                 ),
             ),
         )
+        stmt.bindLong(23, estimateStoredMessageTokens(m).toLong())
+        stmt.bindLong(24, if (m.interrupted) 1L else 0L)
         return stmt.executeInsert()
     }
 
@@ -1372,6 +1613,8 @@ class ChatHistoryStore(context: Context) :
                     ),
                 ),
             )
+            put("est_tokens", estimateStoredMessageTokens(m))
+            put("interrupted", if (m.interrupted) 1 else 0)
         }
         val newRowId = db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         if (ftsReady) {
@@ -1436,6 +1679,7 @@ class ChatHistoryStore(context: Context) :
         val toolCallsRaw = c.getString(7) ?: "[]"
         val sourcesRaw = c.getString(10) ?: "[]"
         val generatedMeta = decodeGeneratedMediaJson(if (c.columnCount > 21) c.getString(21) ?: "" else "")
+        val interruptedFlag = if (c.columnCount > 22) c.getInt(22) != 0 else false
         return StoredMessage(
             id = c.getString(0),
             convId = c.getString(1),
@@ -1463,6 +1707,7 @@ class ChatHistoryStore(context: Context) :
             harmonizedArabicText = generatedMeta.harmonizedArabicText,
             harmonizedArabicPresetWire = generatedMeta.harmonizedArabicPresetWire,
             officeArtifactPaths = generatedMeta.officeArtifactPaths,
+            interrupted = interruptedFlag,
         )
     }
 
@@ -2468,7 +2713,7 @@ class ChatHistoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "harmony_chat_history.db"
-        const val DB_VERSION = 8
+        const val DB_VERSION = 9
         const val DEFAULT_PAGE_SIZE = 60
 
         /**
@@ -2504,6 +2749,34 @@ class ChatHistoryStore(context: Context) :
                 }
             }
             return score
+        }
+
+        fun estimateStoredMessageTokens(m: StoredMessage): Int =
+            (ContextMeter.estimateTokens(m.content) + ContextMeter.estimateTokens(m.reasoning) + 4).coerceAtLeast(4)
+
+        fun computeStoredMessagesTokenCount(
+            messages: List<StoredMessage>,
+            compactedSummary: String = "",
+            compactedUpToSeq: Int = -1,
+        ): Int {
+            val hasCompaction = compactedSummary.isNotBlank() && compactedUpToSeq >= 0
+            val activeWindow = if (hasCompaction) {
+                messages.filter { it.seq > compactedUpToSeq }
+            } else {
+                messages
+            }
+            val summaryTokens = if (hasCompaction) ContextMeter.estimateTokens(compactedSummary) + 16 else 0
+            val lastUsage = activeWindow.lastOrNull { it.promptTokens > 0 || it.completionTokens > 0 }
+            if (lastUsage != null && !hasCompaction) {
+                val tailIdx = activeWindow.indexOfLast { it.id == lastUsage.id }
+                val extra = activeWindow.drop(tailIdx + 1).sumOf {
+                    ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning)
+                }
+                return (lastUsage.promptTokens + lastUsage.completionTokens + extra).coerceAtLeast(0)
+            }
+            return summaryTokens + activeWindow.sumOf {
+                ContextMeter.estimateTokens(it.content) + ContextMeter.estimateTokens(it.reasoning) + 4
+            }
         }
 
         const val OVERFLOW_DIR_NAME = "overflow"
@@ -2570,8 +2843,8 @@ class ChatHistoryStore(context: Context) :
                 "id, conv_id, seq, role, content, reasoning, thinking_ms, " +
                 "tool_calls_json, attachment_labels, media_refs_json, sources_json, agent_summary, " +
                 "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, " +
-                "flag_category, created_at, recalled_context, generated_media_json" +
-                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "flag_category, created_at, recalled_context, generated_media_json, est_tokens, interrupted" +
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
         internal const val MEM_FTS_5 = 5
         internal const val MEM_FTS_4 = 4
@@ -2928,7 +3201,7 @@ class ChatHistoryStore(context: Context) :
             "id, conv_id, seq, role, content, reasoning, thinking_ms, " +
                 "tool_calls_json, attachment_labels, media_refs_json, sources_json, agent_summary, " +
                 "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, flag_category, " +
-                "created_at, recalled_context, generated_media_json"
+                "created_at, recalled_context, generated_media_json, interrupted"
 
         private const val MEM_COLUMNS =
             "id, category, content, normalized_text, content_hash, confidence, pinned, " +

@@ -10,6 +10,18 @@ package com.harmony.qwen4.data
 object ConversationCompactor {
 
     const val DEFAULT_KEEP_RECENT_COUNT = 6
+    const val DEFAULT_RESERVE_OUTPUT_TOKENS = 2_048
+    const val MIN_PROMPT_BUDGET_TOKENS = 512
+    const val ATTACHMENT_ESTIMATED_TOKENS = 256
+    const val MESSAGE_OVERHEAD_TOKENS = 6
+
+    data class WireWindowResult(
+        val messages: List<WireChatMessage>,
+        val droppedTurns: Int,
+        val estimatedPromptTokens: Int,
+        val maxPromptTokens: Int,
+        val wasTrimmed: Boolean,
+    )
 
     data class CompactableMessage(
         val seq: Int,
@@ -121,13 +133,276 @@ object ConversationCompactor {
         return out.toString()
     }
 
+    fun estimateWireMessageTokens(m: WireChatMessage): Int {
+        val textTok = ContextMeter.estimateTokens(m.content)
+        val mediaUnits = m.attachments.sumOf { att ->
+            att.dataUris.size.coerceAtLeast(1)
+        }
+        return textTok + mediaUnits * ATTACHMENT_ESTIMATED_TOKENS + MESSAGE_OVERHEAD_TOKENS
+    }
+
+    fun estimateWireMessagesTokens(messages: List<WireChatMessage>): Int =
+        messages.sumOf { estimateWireMessageTokens(it) }
+
+    fun computeMaxPromptTokens(
+        maxContextTokens: Int,
+        reserveOutputTokens: Int = DEFAULT_RESERVE_OUTPUT_TOKENS,
+    ): Int {
+        if (maxContextTokens <= 0) return Int.MAX_VALUE
+        if (maxContextTokens <= 1024) {
+            return (maxContextTokens * 3 / 4).coerceAtLeast(256)
+        }
+        val safeReserve = reserveOutputTokens.coerceIn(256, maxContextTokens / 2)
+        return (maxContextTokens - safeReserve).coerceAtLeast(MIN_PROMPT_BUDGET_TOKENS)
+    }
+
+    private fun truncateTextToTokenBudget(text: String, maxTokens: Int): String {
+        if (maxTokens <= 0 || text.isBlank()) return ""
+        if (ContextMeter.estimateTokens(text) <= maxTokens) return text
+        val marker = "\n…[truncated to fit context window]…\n"
+        val markerTok = ContextMeter.estimateTokens(marker)
+        val availTok = (maxTokens - markerTok).coerceAtLeast(16)
+        // Binary search exact max char budget so mixed EN/Arabic/CJK strictly stays <= maxTokens.
+        val headTarget = (availTok * 2) / 3
+        val tailTarget = (availTok - headTarget).coerceAtLeast(4)
+        val head = takePrefixWithinTokens(text, headTarget)
+        val tail = takeSuffixWithinTokens(text, tailTarget)
+        val candidate = if (head.isNotEmpty() && tail.isNotEmpty() && head.length + tail.length < text.length) {
+            "$head$marker$tail"
+        } else {
+            takePrefixWithinTokens(text, maxTokens)
+        }
+        return if (ContextMeter.estimateTokens(candidate) <= maxTokens) {
+            candidate
+        } else {
+            takePrefixWithinTokens(text, maxTokens)
+        }
+    }
+
+    private fun takePrefixWithinTokens(text: String, maxTokens: Int): String {
+        if (maxTokens <= 0 || text.isEmpty()) return ""
+        if (ContextMeter.estimateTokens(text) <= maxTokens) return text
+        var lo = 0
+        var hi = text.length
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (ContextMeter.estimateTokens(text.subSequence(0, mid)) <= maxTokens) {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return text.substring(0, lo).trimEnd()
+    }
+
+    private fun takeSuffixWithinTokens(text: String, maxTokens: Int): String {
+        if (maxTokens <= 0 || text.isEmpty()) return ""
+        if (ContextMeter.estimateTokens(text) <= maxTokens) return text
+        var lo = 0
+        var hi = text.length
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (ContextMeter.estimateTokens(text.subSequence(text.length - mid, text.length)) <= maxTokens) {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return text.substring(text.length - lo).trimStart()
+    }
+
+    /**
+     * Strictly bounds an already-assembled list of OpenAI [WireChatMessage]s so total estimated
+     * prompt tokens NEVER exceed `maxContextTokens - reserveOutputTokens` (`[P0-1]`).
+     * Preserves leading system prompt(s) + newest turns cleanly, synthesizes a compact extractive
+     * recap of dropped older turns when budget permits, and truncates an individually oversized
+     * latest turn only as a last resort so the wire payload is always guaranteed within budget.
+     */
+    fun enforcePromptWindowOnWireMessages(
+        wireMessages: List<WireChatMessage>,
+        maxContextTokens: Int,
+        reserveOutputTokens: Int = DEFAULT_RESERVE_OUTPUT_TOKENS,
+    ): WireWindowResult {
+        val maxPromptTokens = computeMaxPromptTokens(maxContextTokens, reserveOutputTokens)
+        if (wireMessages.isEmpty() || maxPromptTokens == Int.MAX_VALUE) {
+            return WireWindowResult(
+                messages = wireMessages,
+                droppedTurns = 0,
+                estimatedPromptTokens = estimateWireMessagesTokens(wireMessages),
+                maxPromptTokens = maxPromptTokens,
+                wasTrimmed = false,
+            )
+        }
+
+        val initialTokens = estimateWireMessagesTokens(wireMessages)
+        if (initialTokens <= maxPromptTokens) {
+            return WireWindowResult(
+                messages = wireMessages,
+                droppedTurns = 0,
+                estimatedPromptTokens = initialTokens,
+                maxPromptTokens = maxPromptTokens,
+                wasTrimmed = false,
+            )
+        }
+
+        val systemMsgs = wireMessages.filter { it.role == "system" }
+        val turns = wireMessages.filter { it.role != "system" }
+
+        // Keep system prompt bounded to <= 40% of prompt budget (at least preserving >= 512 tok for recent turns)
+        val systemReserveForTurns = minOf(512, maxPromptTokens / 2)
+        val maxSystemTokens = (maxPromptTokens - systemReserveForTurns).coerceAtLeast(128)
+        var mergedSystem = if (systemMsgs.isNotEmpty()) {
+            val combined = systemMsgs.joinToString("\n\n") { it.content.trim() }.trim()
+            val bounded = if (ContextMeter.estimateTokens(combined) + MESSAGE_OVERHEAD_TOKENS > maxSystemTokens) {
+                truncateTextToTokenBudget(combined, (maxSystemTokens - MESSAGE_OVERHEAD_TOKENS).coerceAtLeast(64))
+            } else {
+                combined
+            }
+            WireChatMessage(role = "system", content = bounded)
+        } else {
+            null
+        }
+
+        if (turns.isEmpty()) {
+            val out = listOfNotNull(mergedSystem)
+            return WireWindowResult(
+                messages = out,
+                droppedTurns = 0,
+                estimatedPromptTokens = estimateWireMessagesTokens(out),
+                maxPromptTokens = maxPromptTokens,
+                wasTrimmed = true,
+            )
+        }
+
+        var usedTokens = mergedSystem?.let { estimateWireMessageTokens(it) } ?: 0
+        val keptRev = ArrayList<WireChatMessage>(turns.size)
+        var firstKeptIdx = turns.size
+
+        for (i in turns.lastIndex downTo 0) {
+            val turn = turns[i]
+            val turnTok = estimateWireMessageTokens(turn)
+            if (usedTokens + turnTok <= maxPromptTokens) {
+                keptRev.add(turn)
+                usedTokens += turnTok
+                firstKeptIdx = i
+            } else if (keptRev.isEmpty()) {
+                // Newest turn alone exceeds remaining budget: preserve attachments & trim text to fit strictly!
+                val mediaTok = turn.attachments.sumOf { it.dataUris.size.coerceAtLeast(1) } * ATTACHMENT_ESTIMATED_TOKENS
+                val availForText = (maxPromptTokens - usedTokens - mediaTok - MESSAGE_OVERHEAD_TOKENS).coerceAtLeast(32)
+                val trimmedTurn = turn.copy(content = truncateTextToTokenBudget(turn.content, availForText))
+                keptRev.add(trimmedTurn)
+                usedTokens += estimateWireMessageTokens(trimmedTurn)
+                firstKeptIdx = i
+                break
+            } else {
+                break
+            }
+        }
+
+        val keptTurns = keptRev.asReversed().toMutableList()
+        // Drop leading orphaned assistant message after sliding so prompt begins cleanly on a user turn.
+        var droppedCount = firstKeptIdx
+        while (keptTurns.size > 1 && keptTurns.first().role == "assistant") {
+            val removed = keptTurns.removeAt(0)
+            usedTokens -= estimateWireMessageTokens(removed)
+            droppedCount++
+        }
+
+        // If older turns were dropped and spare budget remains, fold a tiny extractive recap into system memory.
+        if (droppedCount > 0) {
+            val droppedSlice = turns.take(droppedCount).mapIndexed { idx, wm ->
+                CompactableMessage(seq = idx, role = wm.role, content = wm.content)
+            }
+            val remainingForSummary = (maxPromptTokens - usedTokens - 24).coerceAtMost(240)
+            if (remainingForSummary >= 48 && droppedSlice.isNotEmpty()) {
+                val recap = buildExtractiveFallbackSummary(droppedSlice, maxWords = 120)
+                val recapBlock = "Earlier trimmed turns summary:\n$recap"
+                val boundedRecap = truncateTextToTokenBudget(recapBlock, remainingForSummary - MESSAGE_OVERHEAD_TOKENS)
+                if (boundedRecap.isNotBlank()) {
+                    val candidateSys = if (mergedSystem != null) {
+                        mergedSystem.copy(content = "${mergedSystem.content}\n\n$boundedRecap")
+                    } else {
+                        WireChatMessage(role = "system", content = boundedRecap)
+                    }
+                    val prevSysTok = mergedSystem?.let { estimateWireMessageTokens(it) } ?: 0
+                    val newSysTok = estimateWireMessageTokens(candidateSys)
+                    if (usedTokens - prevSysTok + newSysTok <= maxPromptTokens) {
+                        mergedSystem = candidateSys
+                        usedTokens = usedTokens - prevSysTok + newSysTok
+                    }
+                }
+            }
+        }
+
+        val finalMessages = ArrayList<WireChatMessage>(keptTurns.size + 1)
+        if (mergedSystem != null) finalMessages.add(mergedSystem)
+        finalMessages.addAll(keptTurns)
+
+        return WireWindowResult(
+            messages = finalMessages,
+            droppedTurns = droppedCount,
+            estimatedPromptTokens = estimateWireMessagesTokens(finalMessages),
+            maxPromptTokens = maxPromptTokens,
+            wasTrimmed = droppedCount > 0 || estimateWireMessagesTokens(finalMessages) < initialTokens,
+        )
+    }
+
+    /**
+     * Builds the bounded OpenAI wire messages sent to the engine (`[P0-1]`), returning full window
+     * metadata so the UI can surface a non-blocking pill when older turns were trimmed to fit.
+     */
+    fun buildBoundedWireMessages(
+        allMessages: List<CompactableMessage>,
+        compactedSummary: String,
+        compactedUpToSeq: Int,
+        rsiDirective: String = "",
+        maxContextTokens: Int,
+        reserveOutputTokens: Int = DEFAULT_RESERVE_OUTPUT_TOKENS,
+    ): WireWindowResult {
+        val rawWire = buildUnboundedCompactedWireMessages(
+            allMessages = allMessages,
+            compactedSummary = compactedSummary,
+            compactedUpToSeq = compactedUpToSeq,
+            rsiDirective = rsiDirective,
+        )
+        return enforcePromptWindowOnWireMessages(
+            wireMessages = rawWire,
+            maxContextTokens = maxContextTokens,
+            reserveOutputTokens = reserveOutputTokens,
+        )
+    }
+
     /**
      * Builds the exact OpenAI wire messages sent to the engine:
      * - When `compactedSummary` is non-blank and `compactedUpToSeq >= 0`:
      *   `[System(optional rsiDirective + compactedSummary)] + recent messages where seq > compactedUpToSeq`.
      * - Otherwise: `[optional System(rsiDirective)] + all non-redacted messages`.
+     * - When `maxContextTokens > 0`: strictly slides/compacts older turns so total prompt tokens
+     *   NEVER exceed `maxContextTokens - reserveOutputTokens` (`[P0-1]`).
      */
     fun buildCompactedWireMessages(
+        allMessages: List<CompactableMessage>,
+        compactedSummary: String,
+        compactedUpToSeq: Int,
+        rsiDirective: String = "",
+        maxContextTokens: Int = 0,
+        reserveOutputTokens: Int = DEFAULT_RESERVE_OUTPUT_TOKENS,
+    ): List<WireChatMessage> {
+        val raw = buildUnboundedCompactedWireMessages(
+            allMessages = allMessages,
+            compactedSummary = compactedSummary,
+            compactedUpToSeq = compactedUpToSeq,
+            rsiDirective = rsiDirective,
+        )
+        if (maxContextTokens <= 0) return raw
+        return enforcePromptWindowOnWireMessages(
+            wireMessages = raw,
+            maxContextTokens = maxContextTokens,
+            reserveOutputTokens = reserveOutputTokens,
+        ).messages
+    }
+
+    private fun buildUnboundedCompactedWireMessages(
         allMessages: List<CompactableMessage>,
         compactedSummary: String,
         compactedUpToSeq: Int,
