@@ -1493,7 +1493,7 @@ val ArabicStrings = AppStrings(
     hwTryInteractiveDemoCta = "تجربة المعاينة التفاعلية",
     hwLoadSmallerCustomModelLink = "تحميل نموذج مخصص أصغر",
     hwCpuSlowNoticeTitle = "يُنصح بشريحة ذكاء Snapdragon",
-    hwCpuSlowNoticeBody = "تتطلب محادثة \u206635B\u2069 المحلية السريعة شريحة \u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و\u2066Gen 6\u2069 و\u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل نواة هارموني \u2066V8\u2069 (حزمة الصوت \u2066~1.3 GiB\u2069 وتوليد الصور \u2066~6.2 GiB\u2069 اختياريان).",
+    hwCpuSlowNoticeBody = "تتطلب محادثة \u206635B\u2069 المحلية السريعة شريحة \u2066Snapdragon 8 Elite\u2069 (بما فيها \u2066Gen 5\u2069 و \u2066Gen 6\u2069 و \u2066Extreme\u2069) أو \u20668 Gen 5\u2069. جرّب المعاينة التفاعلية أو قراءة ورقة أو خادم \u2066HTTPS\u2069 المخصص قبل تنزيل نواة هارموني \u2066V8\u2069 (حزمة الصوت \u2066~1.3 GiB\u2069 وتوليد الصور \u2066~6.2 GiB\u2069 اختياريان).",
     hwCpuSlowDialogTitle = "تنزيل نواة هارموني V8؟",
     hwCpuSlowDialogBody = "بدون مسرّع ذكاء \u2066Snapdragon\u2069 المدعوم، لن تتسارع محادثة \u206635B\u2069 المحلية على هذا الجهاز (جرّب المعاينة التفاعلية أو ورقة \u2066OCR\u2069 أو خادم \u2066HTTPS\u2069 المخصص). هل تريد المتابعة لتنزيل نواة هارموني \u2066V8\u2069؟",
     hwCpuSlowProceedAnywayBtn = "متابعة التنزيل",
@@ -1576,7 +1576,7 @@ val ArabicStrings = AppStrings(
     ),
     files = FileReaderStrings(
         attachFileTitle = "إرفاق ملف",
-        attachFileSubtitle = "\u2066PDF\u2069 و\u2066Markdown\u2069 و\u2066HTML\u2069 و\u2066Word\u2069 و\u2066Excel\u2069 و\u2066PowerPoint\u2069 و\u2066EPUB\u2069 وكود",
+        attachFileSubtitle = "\u2066PDF\u2069 و \u2066Markdown\u2069 و \u2066HTML\u2069 و \u2066Word\u2069 و \u2066Excel\u2069 و \u2066PowerPoint\u2069 و \u2066EPUB\u2069 وكود",
         readingFilePrefix = "جارٍ قراءة",
         composerFilePlaceholder = "اسأل أي شيء عن هذا الملف…",
         quickChipSummarize = "لخّص",
@@ -1688,7 +1688,7 @@ val ArabicStrings = AppStrings(
         sectionTitle = "خوادم \u2066MCP\u2069 (التحكم بالحاسوب والأدوات)",
         sectionSubtitle = "اربط \u2066harmony_mcp\u2069 أو أي خادم \u2066MCP\u2069 عبر \u2066Streamable HTTP\u2069 مع جدار حماية وموافقة حسب المخاطر.",
         pcPresetTitle = "ربط سريع لجهاز (\u2066@pc\u2069 · \u2066@mac\u2069 · \u2066@server\u2069)",
-        pcPresetSubtitle = "إعدادات بنقرة واحدة لحاسوب \u2066Windows/Linux\u2069 (\u2066@pc\u2069 عبر \u2066gemini-pc-mcp\u2069) أو \u2066Mac\u2069 (\u2066@mac\u2069) أو خادم (\u2066@server\u2069) على \u2066:8765/mcp\u2069 — أو أي اسم مختصر \u2066@handle\u2069.",
+        pcPresetSubtitle = "إعدادات بنقرة واحدة لحاسوب \u2066Windows/Linux\u2069 (\u2066@pc\u2069 عبر \u2066gemini-pc-mcp\u2069) أو \u2066Mac\u2069 (\u2066@mac\u2069) أو خادم (\u2066@server\u2069) على المنفذ \u20668765/mcp\u2069 — أو أي اسم مختصر (\u2066@handle\u2069).",
         pcPresetHostLabel = "عنوان الجهاز (LAN / Tailscale أو 127.0.0.1)",
         pcPresetConnectBtn = "إضافة الإعداد",
         serverHandleLabel = "الاسم المختصر \u2066@handle\u2069",
@@ -1763,20 +1763,20 @@ val ArabicStrings = AppStrings(
         studioSubtitle = "تحويل الشرائح إلى PPTX وبناء واجهات الويب من الصور 100% محلياً",
         tabSlideToPptx = "شريحة ← PPTX",
         tabPictureToCode = "صورة ← كود",
-        slideToPptxTitle = "تحويل شريحة إلى \u2066PowerPoint\u2069 قابل للتعديل (\u2066.pptx\u2069)",
+        slideToPptxTitle = "تحويل شريحة إلى \u2066PowerPoint\u2069 قابل للتعديل (\u2066\u200E.pptx\u2069)",
         slideToPptxSubtitle = "يستخرج النص العربي والإنجليزي والأشكال الأصلية والصور المقصوصة بدقة مع خلفية نظيفة خالية من النص.",
         pickSlideImageBtn = "اختيار صورة شريحة أو لقطة شاشة",
-        exportPptxBtn = "مشاركة / فتح .pptx",
-        pictureToCodeTitle = "صورة ← كود ويب تفاعلي (HTML/CSS/JS)",
-        pictureToCodeSubtitle = "يقص الأصول الحقيقية داخل assets/*.png ويولّد HTML5 + CSS + JS متجاوباً يدعم العربية RTL مع معاينة حية.",
+        exportPptxBtn = "مشاركة / فتح \u2066\u200E.pptx\u2069",
+        pictureToCodeTitle = "صورة ← كود ويب تفاعلي (\u2066HTML/CSS/JS\u2069)",
+        pictureToCodeSubtitle = "يقص الأصول الحقيقية داخل \u2066assets/*.png\u2069 ويولّد \u2066HTML5 + CSS + JS\u2069 متجاوباً يدعم العربية \u2066RTL\u2069 مع معاينة حية.",
         visualFirstToggleTitle = "توليد بصري أولاً (وصف ← كود)",
-        visualFirstToggleSubtitle = "تخطيط التصميم البصري عبر Ming-Image قبل توليد كود الويب المتجاوب.",
+        visualFirstToggleSubtitle = "تخطيط التصميم البصري عبر \u2066Ming-Image\u2069 قبل توليد كود الويب المتجاوب.",
         briefInputLabel = "وصف اختياري للتطبيق أو الواجهة",
         pickUiScreenshotBtn = "اختيار لقطة شاشة أو رسم أولي",
         generateVisualFirstBtn = "توليد واجهة ويب بصرية",
-        copyCodeBtn = "نسخ HTML",
-        copiedCodeToast = "تم نسخ كود HTML",
-        exportZipBtn = "تصدير .zip",
+        copyCodeBtn = "نسخ \u2066HTML\u2069",
+        copiedCodeToast = "تم نسخ كود \u2066HTML\u2069",
+        exportZipBtn = "تصدير \u2066\u200E.zip\u2069",
         saveToWorkspaceBtn = "حفظ في مساحة العمل",
         processingLabel = "جاري المعالجة محلياً…",
     ),
@@ -1823,7 +1823,7 @@ val ArabicStrings = AppStrings(
         voicePresetLabel = "شخصية الصوت (6 أصوات اصطناعية مدمجة)",
         voicePresetSyntheticCaption = "أصوات اصطناعية غير حقيقية مدمجة فقط (بدون تقليد أو استنساخ لأي شخص حقيقي).",
         aboutModelLicensesTitle = "تراخيص وإسنادات النماذج مفتوحة الأوزان",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B و Qwen3-4B (Qwen Team): رخصة Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): رخصة Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): رخصة Apache-2.0.\n• Supertonic-3 (Supertone Inc.): رخصة BigScience Open RAIL-M 1.0 (مع قيود الملحق A المرفقة في assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): رخصة BSD-2-Clause.\n• Nuqta-Arabic-OCR-0.8B و Waraqa OCR: رخصة Apache-2.0.\n• نص القرآن العثماني (Tanzil — tanzil.net): رخصة CC BY 3.0 (حرفي 100%).\n• محرك العروض العربي (ieasybooks/poetry-kitab): رخصة MIT.\n• التشكيل التلقائي الحي (iEasyBooks / Tashkeel Kitab المشتق من Kitab / Scheherazade New): رخصة MIT + SIL OFL 1.1 (مرفقة في assets/licenses/SIL_OFL_1_1.txt).\n• التوافق المحلي السابق Audar-TTS-V1-Flash: رخصة AudarAI Open License v1.0.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (@abualhesh): 28 تقرير تدقيق في الأمان والتزامن وDSP وJNI عبر harmony-hexagon-v81 و harmony-android (انظر CONTRIBUTORS.md).",
+        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Supertonic-3 (Supertone Inc.)\u2069: رخصة \u2066BigScience Open RAIL-M 1.0\u2069 (مع قيود الملحق \u2066A\u2069 المرفقة في \u2066assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt\u2069).\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• \u2066Nuqta-Arabic-OCR-0.8B\u2069 و \u2066Waraqa OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• التوافق المحلي السابق \u2066Audar-TTS-V1-Flash\u2069: رخصة \u2066AudarAI Open License v1.0\u2069.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206628\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 و \u2066harmony-android\u2069 (انظر \u2066CONTRIBUTORS.md\u2069).",
         openAudarLicenseBtn = "رخصة AudarAI Open v1.0",
     ),
     webResearchSectionTitle = "بحث الويب",
@@ -1967,13 +1967,13 @@ val AppStrings.packCoreSubtitle: String get() = if (isArabic) {
 }
 val AppStrings.packImageTitle: String get() = if (isArabic) "توليد الصور" else "Image Generation"
 val AppStrings.packImageSubtitle: String get() = if (isArabic) {
-    "إنشاء وتعديل صور واقعية محلياً 100% عبر FLUX.2-klein-4B (يتطلب 8 GB+ ذاكرة)."
+    "إنشاء وتعديل صور واقعية محلياً \u2066100%\u2069 عبر \u2066FLUX.2-klein-4B\u2069 (يتطلب ذاكرة \u20668\u00A0GB+\u2069)."
 } else {
     "Create and edit photorealistic images 100% offline with FLUX.2-klein-4B (8 GB+ RAM)."
 }
 val AppStrings.packVoiceTitle: String get() = if (isArabic) "حزمة الصوت" else "Voice Pack"
 val AppStrings.packVoiceSubtitle: String get() = if (isArabic) {
-    "محادثة صوتية فورية بدون إنترنت (Cohere Transcribe 2.0 وSupertonic-3 وSmart Turn v3.2)."
+    "محادثة صوتية فورية بدون إنترنت (\u2066Cohere Transcribe 2.0\u2069 و \u2066Supertonic-3\u2069 و \u2066Smart Turn v3.2\u2069)."
 } else {
     "Offline full-duplex voice (Cohere Transcribe 2.0 ASR, Supertonic-3 44.1 kHz TTS & Smart Turn v3.2)."
 }
@@ -1990,7 +1990,7 @@ val AppStrings.packsOverviewCaption: String get() = if (isArabic) {
     "3 simple 1-click packs — Core AI is required; Image Generation and Voice are optional."
 }
 val AppStrings.onboardingOptionalLaterBadge: String get() = if (isArabic) "اختياري · لاحقاً" else "Optional · anytime"
-val AppStrings.packImageLowRamBadge: String get() = if (isArabic) "${isolateLtr("8 GB+")} ذاكرة" else "8 GB+ RAM"
+val AppStrings.packImageLowRamBadge: String get() = if (isArabic) "${isolateLtr("8\u00A0GB+")} ذاكرة" else "8 GB+ RAM"
 
 fun AppStrings.packImageLowRamNotice(detectedRamLabel: String): String {
     val cleanRam = detectedRamLabel.trim()
@@ -2035,7 +2035,7 @@ val AppStrings.backToSettingsDesc: String get() = if (isArabic) "العودة إ
 val AppStrings.backToDeveloperOptionsDesc: String get() = if (isArabic) "العودة إلى خيارات المطور" else "Back to Developer Options"
 val AppStrings.devVoiceAudioTitle: String get() = if (isArabic) "ضبط الصوت والميكروفون" else "Voice & Audio Tuning"
 val AppStrings.devApiMcpWorkspaceTitle: String get() = if (isArabic) {
-    "الواجهة البرمجية المحلية وMCP ومساحة العمل"
+    "الواجهة البرمجية المحلية و \u2066MCP\u2069 ومساحة العمل"
 } else {
     "Local API, MCP & Workspace"
 }
@@ -2360,12 +2360,12 @@ val AppStrings.devAutoTashkeelPaletteTitle: String get() = if (isArabic) {
 }
 
 fun AppStrings.autoTashkeelPaletteLabel(choice: com.harmony.qwen4.arabic.TashkeelPaletteChoice): String = when (choice) {
-    com.harmony.qwen4.arabic.TashkeelPaletteChoice.AUTO -> if (isArabic) "تلقائي (فاتح/داكن/سيبيا)" else "Auto (Light/Dark/Sepia)"
-    com.harmony.qwen4.arabic.TashkeelPaletteChoice.BLUE -> if (isArabic) "أزرق (0)" else "Blue (0)"
-    com.harmony.qwen4.arabic.TashkeelPaletteChoice.BLACK -> if (isArabic) "أسود (1)" else "Black (1)"
-    com.harmony.qwen4.arabic.TashkeelPaletteChoice.WHITE -> if (isArabic) "أبيض (2)" else "White (2)"
-    com.harmony.qwen4.arabic.TashkeelPaletteChoice.AMBER -> if (isArabic) "كهرماني (3)" else "Amber (3)"
-    com.harmony.qwen4.arabic.TashkeelPaletteChoice.EMERALD -> if (isArabic) "زمردي (4)" else "Emerald (4)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.AUTO -> if (isArabic) "تلقائي (فاتح/داكن)" else "Auto (Light/Dark)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.BLUE -> if (isArabic) "أزرق (\u20660\u2069)" else "Blue (0)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.BLACK -> if (isArabic) "أسود (\u20661\u2069)" else "Black (1)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.WHITE -> if (isArabic) "أبيض (\u20662\u2069)" else "White (2)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.AMBER -> if (isArabic) "كهرماني (\u20663\u2069)" else "Amber (3)"
+    com.harmony.qwen4.arabic.TashkeelPaletteChoice.EMERALD -> if (isArabic) "زمردي (\u20664\u2069)" else "Emerald (4)"
 }
 
 fun AppStrings.autoTashkeelFontStatusLabel(ttfInstalled: Boolean, woff2Installed: Boolean): String = when {
@@ -2480,7 +2480,7 @@ val AppStrings.devV41AceSkipTitle: String get() = if (isArabic) {
 }
 
 val AppStrings.devV41AceSkipSubtitle: String get() = if (isArabic) {
-    "معطّل افتراضياً — يتفعّل تلقائياً فقط بعد التحقق من SHA-256 وCRC32 لملف q4ac_v7_gsp.bin مع حفظ التباين وحماية العربية وأفضل 4 خبراء."
+    "معطّل افتراضياً — يتفعّل تلقائياً فقط بعد التحقق من \u2066SHA-256\u2069 و \u2066CRC32\u2069 لملف \u2066q4ac_v7_gsp.bin\u2069 مع حفظ التباين وحماية العربية وأفضل \u20664\u2069 خبراء."
 } else {
     "Off by default — auto-activates only when q4ac_v7_gsp.bin (20 KiB Q4AC v1) passes CRC32 + SHA-256 verification; preserves Eq. 4 variance, top-4 ranks & Arabic tokens."
 }
@@ -2521,7 +2521,7 @@ val AppStrings.devV41VoiceNpuTitle: String get() = if (isArabic) {
 }
 
 val AppStrings.devV41VoiceNpuSubtitle: String get() = if (isArabic) {
-    "الافتراضي: تلقائي / احتياطي المعالج — يسرّع Cohere ASR وSupertonic-3 على Hexagon HMX عند توفره مع رجوع تلقائي بدون فقدان إلى ARM64 CPU."
+    "الافتراضي: تلقائي / احتياطي المعالج — يسرّع \u2066Cohere ASR\u2069 و \u2066Supertonic-3\u2069 على \u2066Hexagon HMX\u2069 عند توفره مع رجوع تلقائي بدون فقدان إلى \u2066ARM64 CPU\u2069."
 } else {
     "Default: Auto / CPU Fallback — offloads Cohere ASR & Supertonic-3 onto the single-PD CDSP Hypervisor when available with lossless ARM64 CPU fallback."
 }
@@ -2644,3 +2644,509 @@ fun AppStrings.devContextApplyRestartBtn(compactLabel: String): String = if (isA
 } else {
     "Apply & Restart Engine ($compactLabel)"
 }
+
+
+// =========================================================================
+// v4.1 A11y, Arabic BiDi, Permission Settings Deep-Link & Full i18n Strings
+// =========================================================================
+
+val AppStrings.openAppSettingsBtn: String get() = if (isArabic) {
+    "فتح إعدادات التطبيق"
+} else {
+    "Open App Settings"
+}
+
+val AppStrings.openAppSettingsFailedToast: String get() = if (isArabic) {
+    "تعذّر فتح إعدادات التطبيق على هذا الجهاز"
+} else {
+    "Unable to open App Settings on this device"
+}
+
+val AppStrings.permMicDeniedDialogTitle: String get() = if (isArabic) {
+    "إذن الميكروفون معطّل"
+} else {
+    "Microphone Permission Disabled"
+}
+
+val AppStrings.permMicDeniedDialogBody: String get() = if (isArabic) {
+    "حظر نظام أندرويد طلبات إذن الميكروفون المتكررة لهذا التطبيق. ما يزال بإمكانك استخدام وضع الضغط للتحدث أو استيراد المذكرات الصوتية دون إذن، أو تفعيل الميكروفون من إعدادات التطبيق لتشغيل المحادثة الصوتية الفورية على الجهاز."
+} else {
+    "Android has blocked further microphone prompts for Harmony. You can keep using Tap-to-Talk or Audio Note import with zero mic permission, or enable Microphone in App Settings for 100% on-device Full-Duplex Barge-In."
+}
+
+val AppStrings.permNotifDeniedDialogTitle: String get() = if (isArabic) {
+    "إشعارات التطبيق معطّلة"
+} else {
+    "Notifications Disabled"
+}
+
+val AppStrings.permNotifDeniedDialogBody: String get() = if (isArabic) {
+    "تم تعطيل إذن الإشعارات بشكل دائم على مستوى النظام. ستستمر التنزيلات والمحرك بالعمل، ولكن لمتابعة التقدم في شريط الإشعارات افتح إعدادات التطبيق وفعّل الإشعارات."
+} else {
+    "Notifications are permanently disabled in Android settings. Downloads and the local engine still run, or open App Settings to re-enable progress notifications."
+}
+
+val AppStrings.permContinueWithoutNotifBtn: String get() = if (isArabic) {
+    "المتابعة بدون إشعارات"
+} else {
+    "Continue Without Notifications"
+}
+
+val AppStrings.fullDuplexMicInterruptedNotice: String get() = if (isArabic) {
+    "انقطع الميكروفون — تم التبديل إلى وضع الضغط للتحدث"
+} else {
+    "Microphone interrupted — switched to Tap-to-Talk mode"
+}
+
+val AppStrings.tashkeelContrastGuardedNotice: String get() = if (isArabic) {
+    "تم تكييف لون الحركات تلقائياً للحفاظ على تباين واضح على الخلفية الحالية."
+} else {
+    "Haraka palette auto-adapted to keep WCAG AA (>= 4.5:1) contrast on the active theme."
+}
+
+fun AppStrings.localizedArtifactTitle(rawTitle: String, kind: WebArtifact.Kind): String {
+    if (!isArabic) return rawTitle
+    return when (rawTitle) {
+        "Interactive HTML Preview" -> "معاينة \u2066HTML\u2069 تفاعلية"
+        "SVG Vector Preview" -> "معاينة رسم \u2066SVG\u2069 متجهي"
+        "CSV Data Table" -> "جدول بيانات \u2066CSV\u2069"
+        "Markdown Document" -> "مستند \u2066Markdown\u2069"
+        "JSON Data" -> "بيانات \u2066JSON\u2069"
+        "Code Snippet" -> "مقتطف برمجي"
+        else -> when {
+            rawTitle.isBlank() && kind == WebArtifact.Kind.HTML -> "معاينة \u2066HTML\u2069 تفاعلية"
+            rawTitle.isBlank() && kind == WebArtifact.Kind.SVG -> "معاينة رسم \u2066SVG\u2069 متجهي"
+            else -> rawTitle
+        }
+    }
+}
+
+fun AppStrings.localizedCanvasTitle(rawTitle: String): String {
+    if (!isArabic) return rawTitle
+    return when (rawTitle) {
+        "Interactive HTML Preview" -> "معاينة \u2066HTML\u2069 تفاعلية"
+        "SVG Vector Preview" -> "معاينة رسم \u2066SVG\u2069 متجهي"
+        "CSV Data Table" -> "جدول بيانات \u2066CSV\u2069"
+        "Markdown Document" -> "مستند \u2066Markdown\u2069"
+        "JSON Data" -> "بيانات \u2066JSON\u2069"
+        "Code Snippet" -> "مقتطف برمجي"
+        "HTML Preview" -> "معاينة \u2066HTML\u2069"
+        "SVG Preview" -> "معاينة \u2066SVG\u2069"
+        "Live Canvas" -> "اللوحة التفاعلية"
+        else -> rawTitle
+    }
+}
+
+val AppStrings.liveCanvasWebViewDesc: String get() = if (isArabic) {
+    "عارض المعاينة المحلية المعزولة بدون إنترنت"
+} else {
+    "Offline sandboxed interactive preview"
+}
+
+val AppStrings.fileSaverUnavailableToast: String get() = if (isArabic) {
+    "حفظ الملفات غير متاح على هذا الجهاز"
+} else {
+    "File saver unavailable on this device"
+}
+
+val AppStrings.cameraUnavailableToast: String get() = if (isArabic) {
+    "الكاميرا غير متاحة على هذا الجهاز"
+} else {
+    "Camera unavailable on this device"
+}
+
+val AppStrings.voiceInputUnavailableToast: String get() = if (isArabic) {
+    "الإدخال الصوتي غير متاح على هذا الجهاز"
+} else {
+    "Voice input unavailable on this device"
+}
+
+val AppStrings.unableToShareImageToast: String get() = if (isArabic) {
+    "تعذّرت مشاركة الصورة"
+} else {
+    "Unable to share image"
+}
+
+val AppStrings.imageUnavailableToShareToast: String get() = if (isArabic) {
+    "الصورة غير متاحة للمشاركة"
+} else {
+    "Image unavailable to share"
+}
+
+val AppStrings.unableToSharePhotoToast: String get() = if (isArabic) {
+    "تعذّرت مشاركة الصورة"
+} else {
+    "Unable to share photo"
+}
+
+val AppStrings.photoUnavailableToShareToast: String get() = if (isArabic) {
+    "الصورة غير متاحة للمشاركة"
+} else {
+    "Photo unavailable to share"
+}
+
+val AppStrings.sharePhotoChooserTitle: String get() = if (isArabic) {
+    "مشاركة الصورة"
+} else {
+    "Share Photo"
+}
+
+val AppStrings.couldNotOpenBrowserToast: String get() = if (isArabic) {
+    "تعذّر فتح المتصفح"
+} else {
+    "Could not open browser"
+}
+
+fun AppStrings.formatKbSize(sizeKb: Long): String = if (isArabic) {
+    "${isolateLtr(sizeKb.toString())} ك.ب"
+} else {
+    "$sizeKb KB"
+}
+
+fun AppStrings.copiedItemToast(label: String): String = if (isArabic) {
+    "تم نسخ $label"
+} else {
+    "Copied $label"
+}
+
+// Developer Options & Hardware Diagnostics Localization (complete EN + AR parity)
+val AppStrings.devSearxngClearedToast: String get() = if (isArabic) "تم مسح رابط \u2066SearXNG\u2069" else "SearXNG URL cleared"
+val AppStrings.devSearxngSavedToast: String get() = if (isArabic) "تم حفظ رابط \u2066SearXNG\u2069" else "SearXNG URL saved"
+val AppStrings.devSearxngInvalidToast: String get() = if (isArabic) "أدخل رابط \u2066http://\u2069 أو \u2066https://\u2069 صالحاً لـ \u2066SearXNG\u2069" else "Enter a valid http:// or https:// SearXNG URL"
+val AppStrings.devTavilySavedToast: String get() = if (isArabic) "تم حفظ مفتاح \u2066Tavily\u2069 بأمان" else "Tavily key saved securely"
+val AppStrings.devTavilySaveFailedToast: String get() = if (isArabic) "تعذّر حفظ المفتاح بأمان" else "Could not store key securely"
+val AppStrings.devTavilyClearedToast: String get() = if (isArabic) "تم مسح مفتاح \u2066Tavily\u2069" else "Tavily key cleared"
+val AppStrings.devPrivacyPolicyOpenFailedToast: String get() = if (isArabic) "تعذّر فتح سياسة الخصوصية" else "Unable to open Privacy Policy"
+val AppStrings.devSideloadCuaOnToast: String get() = if (isArabic) "التحكم الشامل بالنظام: مفعّل" else "Sideload OS-Wide CUA: ON"
+val AppStrings.devSideloadCuaOffToast: String get() = if (isArabic) "التحكم الشامل بالنظام: متوقف" else "Sideload OS-Wide CUA: OFF"
+val AppStrings.devCuaStepStartedToast: String get() = if (isArabic) "بدأت خطوة التحكم بالنظام" else "CUA step started"
+val AppStrings.devCuaStepBlockedToast: String get() = if (isArabic) "تم حظر خطوة التحكم بالنظام" else "CUA step blocked"
+val AppStrings.devCuaStoppedToast: String get() = if (isArabic) "تم إيقاف التحكم بالنظام" else "Sideload CUA stopped"
+
+val AppStrings.devDisplayVisionContextTitle: String get() = if (isArabic) "العرض والرؤية والسياق" else "Display, Vision & Context"
+val AppStrings.devShowLivePerfTitle: String get() = if (isArabic) "إظهار إحصاءات الأداء الحية" else "Show live performance stats"
+fun AppStrings.devLivePerfToast(enabled: Boolean): String = if (isArabic) {
+    if (enabled) "تم إظهار مؤشر الأداء الحي" else "تم إخفاء مؤشر الأداء الحي"
+} else {
+    "Live performance HUD ${if (enabled) "shown" else "hidden"}"
+}
+val AppStrings.devPhotoDetailTitle: String get() = if (isArabic) "مستوى تفاصيل الصور" else "Photo Detail Level"
+val AppStrings.devPhotoDetailSubtitle: String get() = if (isArabic) {
+    "تُلتقط صور الكاميرا تلقائياً بدقة \u20661024px\u2069 واضحة؛ اختر سريع لتوفير الذاكرة."
+} else {
+    "Camera captures default to crisp 1024px detail automatically; choose Fast to save memory."
+}
+val AppStrings.devPhotoDetailFast: String get() = if (isArabic) "سريع" else "Fast"
+val AppStrings.devPhotoDetailStandard: String get() = if (isArabic) "قياسي" else "Standard"
+val AppStrings.devPhotoDetailHigh: String get() = if (isArabic) "تفاصيل عالية" else "High Detail"
+fun AppStrings.devPhotoDetailToast(label: String): String = if (isArabic) "دقة الصور: $label" else "Photo detail: $label"
+
+val AppStrings.devSessionCacheEmpty: String get() = if (isArabic) "ذاكرة الجلسة المؤقتة: فارغة (\u20660 B\u2069 على القرص)" else "Session cache: empty (0 B on disk)"
+val AppStrings.devClearingSessionCacheToast: String get() = if (isArabic) "جارٍ مسح ذاكرة الجلسة المؤقتة…" else "Clearing session cache…"
+fun AppStrings.devTwoPassTitle(kSuper: Int): String = if (isArabic) "تعبئة فائقة ثنائية التمرير (\u2066K=$kSuper\u2069)" else "Two-Pass Ultra Prefill (K=$kSuper)"
+fun AppStrings.devTwoPassSubtitle(kSuper: Int): String = if (isArabic) {
+    "تعبئة طبقة تلو الأخرى على \u2066NPU\u2069 فقط (\u2066K=$kSuper\u2069، حصة \u2066GPU\u2069 مضبوطة على \u20660%\u2069؛ أعد تشغيل المحرك للتطبيق)."
+} else {
+    "Solo-NPU layer-major super-chunk prefill (K=$kSuper, GPU share forced to 0%; restart engine to apply)."
+}
+fun AppStrings.devTwoPassToast(kSuper: Int, enabled: Boolean): String = if (isArabic) {
+    "التعبئة الفائقة (\u2066K=$kSuper\u2069): ${if (enabled) "مفعّلة" else "معطّلة"}"
+} else {
+    "Two-Pass Ultra Prefill (K=$kSuper) ${if (enabled) "enabled" else "disabled"}"
+}
+fun AppStrings.devRsiModeTitle(shortLabel: String): String = if (isArabic) "وضع \u2066RSI\u2069 القابل للتحقق ($shortLabel)" else "Verifiable RSI Mode ($shortLabel)"
+val AppStrings.devPrefixCacheLruTitle: String get() = if (isArabic) "ذاكرة البادئة \u2066RAM LRU\u2069 (موجه النظام المثبّت \u2066L0\u2069)" else "Prefix Cache RAM LRU (Sticky L0 System Prompt)"
+val AppStrings.devPrefixAutoLabel: String get() = if (isArabic) "تلقائي (\u20662\u2069)" else "Auto (2)"
+val AppStrings.devPrefixDiskOnlyLabel: String get() = if (isArabic) "القرص فقط" else "Disk Only"
+val AppStrings.devPrefix1SlotLabel: String get() = if (isArabic) "خانة \u20661\u2069" else "1 Slot"
+val AppStrings.devPrefix2SlotsLabel: String get() = if (isArabic) "خانتان (\u20662\u2069)" else "2 Slots"
+val AppStrings.devMoeTopKTitle: String get() = if (isArabic) "خبراء \u2066MoE\u2069 النشطون (\u2066Top-K\u2069)" else "MoE Active Experts (Top-K)"
+val AppStrings.devMoeTopK16Unlocked: String get() = if (isArabic) "تم رصد ذاكرة \u206616 GB+\u2069: وضع الاستدلال العالي \u2066Top-16\u2069 متاح." else "16 GB+ physical RAM detected: Top-16 High-Reasoning mode unlocked."
+val AppStrings.devMoeTopK16Locked: String get() = if (isArabic) "يتطلب \u2066Top-16\u2069 ذاكرة \u2066>= 14.5 GiB DRAM\u2069 (وضع \u2066Top-8\u2069 القياسي نشط)." else "Top-16 requires >= 14.5 GiB physical DRAM (stock Top-8 active)."
+val AppStrings.devMoeTop8Chip: String get() = if (isArabic) "\u2066Top-8\u2069 (افتراضي)" else "Top-8 (Default)"
+val AppStrings.devMoeTop16Chip: String get() = if (isArabic) "\u2066Top-16\u2069 (\u206616 GB+\u2069)" else "Top-16 (16 GB+)"
+val AppStrings.devMoeTop8Toast: String get() = if (isArabic) "توجيه \u2066MoE\u2069: \u2066Top-8\u2069" else "MoE routing: Top-8"
+val AppStrings.devMoeTop16Toast: String get() = if (isArabic) "تم تفعيل \u2066Top-16\u2069 — أعد تشغيل المحرك للتطبيق" else "High-Reasoning Top-16 enabled — restart engine to apply"
+fun AppStrings.devVulkanGpuShareTitle(twoPass: Boolean, sharePct: Int): String = if (isArabic) {
+    if (twoPass) {
+        "حصة معالج الرسوم \u2066Vulkan 1.4\u2069 (\u20660%\u2069 · \u2066NPU\u2069 ثنائي التمرير)"
+    } else {
+        "حصة معالج الرسوم \u2066Vulkan 1.4\u2069 (\u2066$sharePct%\u2069)"
+    }
+} else {
+    if (twoPass) {
+        "Vulkan 1.4 Prefill GPU Share (0% · Two-Pass Solo NPU)"
+    } else {
+        "Vulkan 1.4 Prefill GPU Share ($sharePct%)"
+    }
+}
+val AppStrings.devApplyEngineRestartBtn: String get() = if (isArabic) "تطبيق إعدادات المحرك وإعادة التشغيل" else "Apply Engine Settings & Restart"
+val AppStrings.devRestartingEngineToast: String get() = if (isArabic) "جارٍ إعادة تشغيل المحرك بالإعدادات المحدّثة…" else "Restarting engine with updated settings…"
+
+val AppStrings.devLocalApiSectionTitle: String get() = if (isArabic) "واجهة \u2066OpenAI API\u2069 المحلية المشتركة (\u2066:engine\u2069)" else "Shared Local OpenAI API (:engine)"
+val AppStrings.devLocalApiStopBtn: String get() = if (isArabic) "إيقاف وتفريغ" else "Stop & Unload"
+val AppStrings.devLocalApiStartBtn: String get() = if (isArabic) "تشغيل الواجهة المحلية" else "Start Local API"
+val AppStrings.devLocalApiCopyUrlBtn: String get() = if (isArabic) "نسخ الرابط" else "Copy URL"
+val AppStrings.devLocalApiPinTileBtn: String get() = if (isArabic) "تثبيت الاختصار" else "Pin Tile"
+val AppStrings.devChatBackendModeTitle: String get() = if (isArabic) "وضع محرك المحادثة" else "Chat Backend Mode"
+val AppStrings.devBackendDemoLabel: String get() = if (isArabic) "معاينة" else "Demo"
+val AppStrings.devCustomUrlFieldLabel: String get() = if (isArabic) "رابط خادم \u2066HTTPS OpenAI\u2069 (مثل \u2066https://.../v1\u2069)" else "HTTPS OpenAI Base URL (e.g. https://.../v1)"
+val AppStrings.devCustomKeyFieldLabel: String get() = if (isArabic) "مفتاح \u2066Bearer API\u2069 (اختياري)" else "Optional Bearer API Key"
+val AppStrings.devSaveCustomEndpointBtn: String get() = if (isArabic) "حفظ الخادم المخصص" else "Save Custom Endpoint"
+val AppStrings.devSavedCustomEndpointToast: String get() = if (isArabic) "تم حفظ خادم \u2066HTTPS\u2069 المخصص" else "Saved Custom HTTPS endpoint"
+val AppStrings.devHermesSdkTitle: String get() = if (isArabic) "تطبيق \u2066Hermes APK\u2069 وحزمة \u2066Termux SDK\u2069" else "Hermes APK & Termux SDK"
+val AppStrings.devCopyHermesBtn: String get() = if (isArabic) "نسخ \u2066Hermes\u2069" else "Copy Hermes"
+val AppStrings.devCopyPythonBtn: String get() = if (isArabic) "نسخ \u2066Python\u2069" else "Copy Python"
+val AppStrings.devApiNetworkSectionTitle: String get() = if (isArabic) "خادم \u2066OpenAI API\u2069 المحلي وربط الشبكة" else "Local OpenAI API Server & Network Binding"
+val AppStrings.devEnableLocalApiTitle: String get() = if (isArabic) "تفعيل خادم \u2066OpenAI API\u2069 المحلي" else "Enable Local OpenAI API Server"
+fun AppStrings.devEnableLocalApiSubtitle(port: Int): String = if (isArabic) {
+    "معطّل افتراضياً · محلي فقط \u2066127.0.0.1:$port/v1\u2069"
+} else {
+    "Off by default • Loopback 127.0.0.1:$port/v1"
+}
+fun AppStrings.devLocalApiToggledToast(enabled: Boolean, port: Int): String = if (isArabic) {
+    if (enabled) "تم تفعيل خادم \u2066OpenAI API\u2069 المحلي على \u2066127.0.0.1:$port/v1\u2069" else "تم إيقاف خادم \u2066OpenAI API\u2069 المحلي"
+} else {
+    if (enabled) "Local OpenAI API enabled on 127.0.0.1:$port/v1 (256-bit Bearer key)" else "Local OpenAI API disabled"
+}
+val AppStrings.devPortLabel: String get() = if (isArabic) "المنفذ" else "Port"
+val AppStrings.devLanAccessTitle: String get() = if (isArabic) "الوصول عبر الشبكة المحلية (\u20660.0.0.0\u2069)" else "LAN Access (0.0.0.0)"
+val AppStrings.devLanAccessSubtitle: String get() = if (isArabic) "خيار ثانوي · يفرض مصادقة \u2066Bearer 256-bit\u2069 ثابتة الزمن" else "Secondary opt-in • Enforces 256-bit constant-time Bearer auth"
+val AppStrings.devLanActiveWarning: String get() = if (isArabic) "⚠ الوصول عبر الشبكة المحلية نشط — يظهر إشعار تحذيري دائم أثناء التشغيل." else "⚠ LAN Access active — persistent notification warning shown while serving."
+val AppStrings.devLanEndpointPrefix: String get() = if (isArabic) "نقطة الاتصال:" else "Endpoint:"
+val AppStrings.devLanWifiUnavailable: String get() = if (isArabic) "عنوان \u2066Wi-Fi IPv4\u2069 غير متاح (اتصل بشبكة \u2066Wi-Fi\u2069)" else "Wi-Fi IPv4 unavailable (connect to Wi-Fi)"
+val AppStrings.devInvalidPortError: String get() = if (isArabic) "أدخل منفذ \u2066TCP\u2069 صالحاً بين \u20661024\u2069 و \u206665535\u2069." else "Enter a valid TCP port between 1024 and 65535."
+val AppStrings.devBearerKeyDisabled: String get() = if (isArabic) "مفتاح \u2066Bearer\u2069: معطّل (محلي \u2066127.0.0.1\u2069 فقط)" else "Bearer Key: disabled (loopback 127.0.0.1 only)"
+fun AppStrings.devBearerKeyMasked(prefix12: String): String = if (isArabic) {
+    "مفتاح \u2066Bearer (256-bit)\u2069: \u2066${prefix12}••••••••\u2069"
+} else {
+    "Bearer Key (256-bit): ${prefix12}••••••••"
+}
+val AppStrings.devRotateKeyBtn: String get() = if (isArabic) "تدوير المفتاح" else "Rotate Key"
+val AppStrings.devRotateKeyToast: String get() = if (isArabic) "تم تدوير مفتاح \u2066Bearer API 256-bit\u2069" else "Rotated 256-bit Bearer API key"
+val AppStrings.devCopyKeyBtn: String get() = if (isArabic) "نسخ المفتاح" else "Copy Key"
+val AppStrings.devCopyCurlBtn: String get() = if (isArabic) "نسخ \u2066curl\u2069" else "Copy curl"
+
+// Hardware Diagnostics Card Localization (all 13 items on Arabic Diagnostics screen)
+fun AppStrings.localizeSocBadgeLabel(profile: com.harmony.qwen4.engine.DspSkelExtractor.SocProfile): String {
+    if (!isArabic) return profile.badgeLabel
+    val raw = profile.badgeLabel
+    val socToken = profile.detectedSoc.ifBlank { "unknown" }
+    return when {
+        raw.contains("Unsupported NPU SoC", ignoreCase = true) ->
+            "وضع معالج \u2066ARM64 CPU\u2069 (شريحة \u2066NPU\u2069 غير مدعومة: ${isolateLtr(socToken)})"
+        raw.contains("CPU Mode", ignoreCase = true) ->
+            "وضع معالج \u2066ARM64 CPU\u2069 (${isolateLtr(socToken)})"
+        raw.contains("Hexagon", ignoreCase = true) ->
+            "مسرّع \u2066Hexagon NPU\u2069 (${isolateLtr(socToken)})"
+        else -> raw
+    }
+}
+
+fun AppStrings.localizeDiagnosticsVersionLine(
+    versionName: String,
+    flavorLabel: String,
+    pageSize: Long,
+    hasCdsprpc: Boolean,
+    hasI8mm: Boolean,
+): String = if (isArabic) {
+    val yes = "نعم"
+    val no = "لا"
+    "${isolateLtr("v$versionName ($flavorLabel)")} · حجم الصفحة: ${isolateLtr("$pageSize B")} · " +
+        "\u2066FastRPC\u2069: ${if (hasCdsprpc) yes else no} · \u2066i8mm\u2069: ${if (hasI8mm) yes else no}"
+} else {
+    "v$versionName ($flavorLabel) • PageSize: $pageSize B • FastRPC: $hasCdsprpc • i8mm: $hasI8mm"
+}
+
+fun AppStrings.devDiagnosticsCapabilitiesHeader(formattedFamily: String): String = if (isArabic) {
+    "قدرات المحرك · ${isolateLtr(formattedFamily)}"
+} else {
+    "Engine Capabilities • $formattedFamily"
+}
+
+fun AppStrings.localizeDiagnosticsSourceLine(rawStatus: String): String {
+    if (!isArabic) return "Source: $rawStatus"
+    val translated = when {
+        rawStatus.contains("Official Harmony Catalog", ignoreCase = true) && rawStatus.contains("Locked Harmony Engine", ignoreCase = true) ->
+            "كتالوج هارموني الرسمي · محرك هارموني المقفل"
+        rawStatus.contains("Official Harmony Catalog", ignoreCase = true) ->
+            "كتالوج هارموني الرسمي"
+        rawStatus.contains("Custom", ignoreCase = true) || rawStatus.contains("BYOM", ignoreCase = true) ->
+            "نموذج مخصص (\u2066BYOM\u2069) · محرك هارموني المقفل"
+        else -> isolateLtr(rawStatus)
+    }
+    return "المصدر: $translated"
+}
+
+fun AppStrings.localizeDiagnosticsKernelLine(formattedKernel: String): String {
+    if (!isArabic) return "Kernel: $formattedKernel"
+    val translated = when {
+        formattedKernel.contains("no i8mm", ignoreCase = true) ->
+            "احتياطي معالج \u2066ARM64 NEON CPU\u2069 (بدون \u2066i8mm\u2069)"
+        formattedKernel.contains("CPU Fallback", ignoreCase = true) ->
+            "احتياطي معالج \u2066ARM64 NEON / i8mm CPU\u2069"
+        formattedKernel.contains("Hexagon", ignoreCase = true) ->
+            "مسرّع \u2066Hexagon NPU\u2069 (${isolateLtr(formattedKernel)})"
+        else -> isolateLtr(formattedKernel)
+    }
+    return "النواة: $translated"
+}
+
+fun AppStrings.localizeDiagnosticsDflash2Line(rawStatus: String): String {
+    if (!isArabic) return "DFlash2: $rawStatus"
+    val translated = when {
+        rawStatus.contains("Not installed", ignoreCase = true) ->
+            "غير مثبّت (اختياري \u2066263 MiB\u2069)"
+        rawStatus.contains("Active", ignoreCase = true) || rawStatus.contains("Ready", ignoreCase = true) ->
+            "جاهز ونشط (${isolateLtr(rawStatus)})"
+        else -> isolateLtr(rawStatus)
+    }
+    return "\u2066DFlash2\u2069: $translated"
+}
+
+fun AppStrings.localizeDiagnosticsSwiftOverlayLine(rawStatus: String): String {
+    if (!isArabic) return "Swift Overlay: $rawStatus"
+    val translated = when {
+        rawStatus.contains("Not downloaded", ignoreCase = true) ->
+            "غير محمّل (اختياري \u2066+0 B RAM\u2069)"
+        rawStatus.contains("Not installed", ignoreCase = true) ->
+            "غير مثبّت"
+        rawStatus.contains("Active", ignoreCase = true) || rawStatus.contains("Enabled", ignoreCase = true) ->
+            "نشط (${isolateLtr(rawStatus)})"
+        rawStatus.contains("Disabled", ignoreCase = true) || rawStatus.contains("Off", ignoreCase = true) ->
+            "متوقف"
+        else -> isolateLtr(rawStatus)
+    }
+    return "\u2066Swift Overlay\u2069: $translated"
+}
+
+fun AppStrings.localizeDiagnosticsQ4pcLine(rawStatus: String): String {
+    if (!isArabic) return "Q4PC Cache: $rawStatus"
+    val translated = rawStatus
+        .replace("Disk-Backed Auto", "تلقائي على القرص")
+        .replace("RAM LRU", "ذاكرة \u2066RAM LRU\u2069")
+        .replace("Disk Only", "القرص فقط")
+        .replace("Slots", "خانات")
+        .replace("Slot", "خانة")
+    return "ذاكرة \u2066Q4PC\u2069: $translated"
+}
+
+fun AppStrings.localizeRamThermalSiliconLine(
+    ramTierLabel: String,
+    thermalLabel: String,
+    siliconSummary: String,
+): String {
+    if (!isArabic) {
+        return "RAM Tier: $ramTierLabel • Thermal: $thermalLabel • Silicon Check: $siliconSummary"
+    }
+    val thermalAr = when {
+        thermalLabel.startsWith("NONE", ignoreCase = true) -> "طبيعية (\u20660\u2069)"
+        thermalLabel.startsWith("LIGHT", ignoreCase = true) -> "خفيفة (\u20661\u2069)"
+        thermalLabel.startsWith("MODERATE", ignoreCase = true) -> "متوسطة (\u20662\u2069)"
+        thermalLabel.startsWith("SEVERE", ignoreCase = true) -> "مرتفعة (\u20663\u2069)"
+        thermalLabel.startsWith("CRITICAL", ignoreCase = true) -> "حرجة (\u20664\u2069)"
+        else -> isolateLtr(thermalLabel)
+    }
+    val siliconAr = when {
+        siliconSummary.equals("NOT_RUN", ignoreCase = true) -> "لم يُشغَّل"
+        siliconSummary.startsWith("PASS", ignoreCase = true) -> "ناجح (${isolateLtr(siliconSummary)})"
+        siliconSummary.startsWith("FAIL", ignoreCase = true) -> "فشل (${isolateLtr(siliconSummary)})"
+        else -> isolateLtr(siliconSummary)
+    }
+    return "فئة الذاكرة: ${isolateLtr(ramTierLabel)} · الحرارة: $thermalAr · فحص العتاد: $siliconAr"
+}
+
+fun AppStrings.localizeOemBatteryGuide(oemName: String, stepsEn: String, unrestricted: Boolean): String {
+    if (!isArabic) {
+        return if (unrestricted) "$oemName: Battery Unrestricted" else "$oemName: $stepsEn"
+    }
+    if (unrestricted) {
+        return "${isolateLtr(oemName)}: البطارية غير مقيدة"
+    }
+    return "${isolateLtr(oemName)}: معلومات التطبيق ← استخدام بطارية التطبيق ← السماح بالاستخدام في الخلفية / غير مقيد لجلسات \u2066API\u2069 المحلية الطويلة."
+}
+
+fun AppStrings.localizeRepoLinksBlock(appUrl: String, engineUrl: String, hfRepoId: String): String = if (isArabic) {
+    "التطبيق: ${isolateLtr(appUrl)}\nالمحرك: ${isolateLtr(engineUrl)}\nالأوزان: ${isolateLtr(hfRepoId)}"
+} else {
+    "App: $appUrl\nEngine: $engineUrl\nWeights: $hfRepoId"
+}
+
+// ModelsScreen BYOM & Temp File Maintenance Localization (complete EN + AR parity)
+val AppStrings.cleaningTempFilesToast: String get() = if (isArabic) "جارٍ تنظيف الملفات المؤقتة…" else "Cleaning temporary files…"
+fun AppStrings.cleanTempFilesBtn(count: Int): String = if (isArabic) {
+    "تنظيف ${isolateLtr(count.toString())} مؤقت"
+} else {
+    "Clean $count Temp"
+}
+fun AppStrings.byomSelectedToast(name: String, engineRunning: Boolean): String = if (isArabic) {
+    if (engineRunning) {
+        "تم اختيار النموذج المخصص «$name» — أعد تشغيل المحرك من خيارات المطور للتطبيق"
+    } else {
+        "النموذج المخصص النشط: $name (محرك هارموني المقفل)"
+    }
+} else {
+    if (engineRunning) {
+        "Selected BYOM '$name' — restart engine in Developer Options to apply"
+    } else {
+        "Active BYOM: $name (Locked Harmony Engine)"
+    }
+}
+fun AppStrings.byomSwitchedOfficialToast(engineRunning: Boolean): String = if (isArabic) {
+    if (engineRunning) "تم التبديل إلى نموذج هارموني الرسمي — أعد تشغيل المحرك للتطبيق" else "تم التبديل إلى كتالوج هارموني الرسمي"
+} else {
+    if (engineRunning) "Switched to Official Harmony — restart engine to apply" else "Switched to Official Harmony Catalog"
+}
+fun AppStrings.byomDeletedToast(name: String): String = if (isArabic) "تم حذف الملف المخصص «$name»" else "Deleted BYOM profile '$name'"
+fun AppStrings.byomBannerText(activeCustomName: String?): String = if (isArabic) {
+    if (activeCustomName != null) {
+        "النشط: نموذج مخصص (\u2066BYOM\u2069: $activeCustomName) · محرك هارموني المقفل"
+    } else {
+        "محرك هارموني المقفل · لا يمكن استبدال ثنائيات المحرك؛ تُحمَّل أوزان النماذج الموثّقة فقط."
+    }
+} else {
+    if (activeCustomName != null) {
+        "Active: Custom Model (BYOM: $activeCustomName) · Locked Harmony Engine"
+    } else {
+        "Locked Harmony Engine · Engine binaries cannot be replaced; only verified model weights load."
+    }
+}
+val AppStrings.byomLoadCustomBtn: String get() = if (isArabic) "تحميل نموذج مخصص" else "Load Custom Model"
+val AppStrings.byomUseOfficialBtn: String get() = if (isArabic) "استخدام الرسمي" else "Use Official"
+val AppStrings.byomOfficialEngram: String get() = if (isArabic) "\u2066Engram\u2069 رسمي" else "Official Engram"
+val AppStrings.byomNoEngram: String get() = if (isArabic) "بدون \u2066Engram\u2069" else "No Engram"
+val AppStrings.byomOfficialTokenizer: String get() = if (isArabic) "مُرمِّز رسمي" else "Official Tokenizer"
+val AppStrings.byomActiveBtn: String get() = if (isArabic) "نشط" else "Active"
+val AppStrings.byomUseBtn: String get() = if (isArabic) "استخدام" else "Use"
+val AppStrings.byomRestartHint: String get() = if (isArabic) "أعد تشغيل المحرك \u2066:engine\u2069 في خيارات المطور عند تبديل النماذج أثناء التشغيل." else "Restart :engine in Developer Options if switching models while running."
+val AppStrings.byomDialogTitle: String get() = if (isArabic) "تحميل نموذج مخصص (\u2066BYOM\u2069)" else "Load Custom Model (BYOM)"
+val AppStrings.byomDialogSubtitle: String get() = if (isArabic) "محرك هارموني المقفل · فحص صارم لبايتات التوقيع" else "Locked Harmony Engine · Fail-closed magic-byte check"
+val AppStrings.byomRawGgufTitle: String get() = if (isArabic) "تم رصد ملف \u2066GGUF\u2069 خام — يلزم إعادة التعبئة" else "Raw GGUF Detected — Repack Required"
+val AppStrings.byomRawGgufBody: String get() = if (isArabic) "يشغّل محرك \u2066Hexagon\u2069 المقفل في هارموني حاويات مُعاد تعبئتها بدون فقدان:" else "Harmony's locked Hexagon engine runs lossless repacked containers:"
+val AppStrings.byomCopyRepackBtn: String get() = if (isArabic) "نسخ أوامر التعبئة" else "Copy Repack Commands"
+val AppStrings.byomProfileNameLabel: String get() = if (isArabic) "اسم الملف التعريفي" else "Profile Name"
+val AppStrings.byomSlot1Title: String get() = if (isArabic) "1. جذع النموذج (\u2066.q4rm\u2069 · مطلوب)" else "1. Model Trunk (.q4rm · Required)"
+val AppStrings.byomSlot2Title: String get() = if (isArabic) "2. استخدام ذاكرة \u2066Engram\u2069 الرسمية" else "2. Use Official Harmony Engram"
+val AppStrings.byomSlot2Subtitle: String get() = if (isArabic) "أوقف التشغيل لتحميل ملف \u2066.q4e\u2069 أو \u2066.q4e2\u2069 مخصص" else "Turn OFF to load custom .q4e or .q4e2"
+val AppStrings.byomSlot2CustomTitle: String get() = if (isArabic) "ذاكرة \u2066Engram\u2069 مخصصة (\u2066.q4e / .q4e2\u2069)" else "Custom Engram (.q4e / .q4e2)"
+val AppStrings.byomSlot3Title: String get() = if (isArabic) "3. استخدام مُرمِّز هارموني الرسمي" else "3. Use Official Harmony Tokenizer"
+val AppStrings.byomSlot3Subtitle: String get() = if (isArabic) "موصى به (يعيد استخدام \u2066tokenizer.q4t\u2069)" else "Recommended (reuses Harmony tokenizer.q4t)"
+val AppStrings.byomSlot3CustomTitle: String get() = if (isArabic) "مُرمِّز مخصص (\u2066.q4t\u2069)" else "Custom Tokenizer (.q4t)"
+val AppStrings.byomSlot4Title: String get() = if (isArabic) "4. مسرّع \u2066DFlash2\u2069 اختياري (\u2066.q4d\u2069)" else "4. Optional DFlash2 Drafter (.q4d)"
+val AppStrings.byomSlot5Title: String get() = if (isArabic) "5. طبقة إضافية اختيارية (\u2066.q4sc + .q4sc.json\u2069)" else "5. Optional Dense Overlay (.q4sc + .q4sc.json)"
+val AppStrings.byomSaveActivateBtn: String get() = if (isArabic) "حفظ وتفعيل" else "Save & Activate"
+fun AppStrings.byomActivatedToast(name: String): String = if (isArabic) "تم تفعيل النموذج المخصص «$name» (محرك هارموني المقفل)" else "Activated BYOM '$name' (Locked Harmony Engine)"
+val AppStrings.byomPickFileBtn: String get() = if (isArabic) "اختيار ملف" else "Pick File"
+val AppStrings.byomVerifyPathBtn: String get() = if (isArabic) "تحقق من المسار" else "Verify Path"
+val AppStrings.byomLocalPathLabel: String get() = if (isArabic) "مسار الملف المحلي (يُملأ تلقائياً بعد الاختيار)" else "Local file path (auto-filled after Pick)"
+val AppStrings.byomDirectUrlLabel: String get() = if (isArabic) "أو رابط \u2066HTTPS / HF\u2069 مباشر" else "Or direct HTTPS / HF URL"
+val AppStrings.byomDownloadUrlDesc: String get() = if (isArabic) "تنزيل من الرابط" else "Download from URL"
+fun AppStrings.byomDownloadingToast(filename: String): String = if (isArabic) {
+    "جارٍ تنزيل ${isolateLtr(filename)} عبر \u2066HTTPS\u2069 بـ \u20668\u2069 مسارات… اضغط تحقق من المسار بعد الانتهاء."
+} else {
+    "Downloading $filename via 8-stream HTTPS… tap Verify Path when complete."
+}
+val AppStrings.sideloadExternalFolderTitle: String get() = if (isArabic) "إصدار التحميل الجانبي: مجلد نماذج خارجي دون نسخ" else "Sideload Flavor: Zero-Copy External Model Folder"
+val AppStrings.sideloadExternalFolderLabel: String get() = if (isArabic) "مسار المجلد الخارجي (اختياري)" else "Optional external directory path"
+val AppStrings.sideloadScanExternalBtn: String get() = if (isArabic) "فحص المجلد الخارجي" else "Scan External Folder"
+val AppStrings.sideloadUpdatedExternalToast: String get() = if (isArabic) "تم تحديث مجلد الفحص الخارجي" else "Updated external scan directory"

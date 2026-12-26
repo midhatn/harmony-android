@@ -715,11 +715,11 @@ internal fun DeveloperByomStorageCard(
                         OutlinedButton(
                             onClick = {
                                 vm.cleanOrphanTempFiles()
-                                onToast("Cleaning temporary files…")
+                                onToast(strings.cleaningTempFilesToast)
                             },
                             modifier = Modifier.heightIn(min = 48.dp),
                         ) {
-                            Text("Clean ${state.storageSummary.orphanTempCount} Temp")
+                            Text(strings.cleanTempFilesBtn(state.storageSummary.orphanTempCount))
                         }
                     }
                 }
@@ -758,27 +758,15 @@ internal fun DeveloperByomStorageCard(
                     onOpenLoadDialog = { showCustomModelDialog = true },
                     onActivateProfile = { profile ->
                         vm.activateCustomProfile(profile.id)
-                        onToast(
-                            if (state.telemetry.running) {
-                                "Selected BYOM '${profile.displayName}' — restart engine in Developer Options to apply"
-                            } else {
-                                "Active BYOM: ${profile.displayName} (Locked Harmony Engine)"
-                            },
-                        )
+                        onToast(strings.byomSelectedToast(profile.displayName, state.telemetry.running))
                     },
                     onSwitchToOfficial = {
                         vm.switchToOfficialHarmonyModel()
-                        onToast(
-                            if (state.telemetry.running) {
-                                "Switched to Official Harmony — restart engine to apply"
-                            } else {
-                                "Switched to Official Harmony Catalog"
-                            },
-                        )
+                        onToast(strings.byomSwitchedOfficialToast(state.telemetry.running))
                     },
                     onDeleteProfile = { profile ->
                         vm.deleteCustomProfile(profile.id)
-                        onToast("Deleted BYOM profile '${profile.displayName}'")
+                        onToast(strings.byomDeletedToast(profile.displayName))
                     },
                 )
 
@@ -796,22 +784,22 @@ internal fun DeveloperByomStorageCard(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "Sideload Flavor: Zero-Copy External Model Folder",
+                                text = strings.sideloadExternalFolderTitle,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             OutlinedTextField(
                                 value = extPath,
                                 onValueChange = { extPath = it },
-                                label = { Text("Optional external directory path") },
+                                label = { Text(strings.sideloadExternalFolderLabel) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Button(onClick = {
                                 vm.setCustomExternalDir(extPath)
-                                onToast("Updated external scan directory")
+                                onToast(strings.sideloadUpdatedExternalToast)
                             }) {
-                                Text("Scan External Folder")
+                                Text(strings.sideloadScanExternalBtn)
                             }
                         }
                     }
@@ -827,7 +815,7 @@ internal fun DeveloperByomStorageCard(
             onRequestNotifications = onRequestNotifications,
             onCopyText = { label, text ->
                 clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-                onToast("Copied $label")
+                onToast(strings.copiedItemToast(label))
             },
             onToast = onToast,
             onDismiss = { showCustomModelDialog = false },
@@ -1229,11 +1217,7 @@ private fun CustomModelsSectionCard(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (activeCustom != null) {
-                        "Active: Custom Model (BYOM: ${activeCustom.displayName}) · Locked Harmony Engine"
-                    } else {
-                        "Locked Harmony Engine · Engine binaries cannot be replaced; only verified model weights load."
-                    },
+                    text = strings.byomBannerText(activeCustom?.displayName),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (activeCustom != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1247,11 +1231,11 @@ private fun CustomModelsSectionCard(
                 Button(onClick = onOpenLoadDialog) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Load Custom Model")
+                    Text(strings.byomLoadCustomBtn)
                 }
                 if (activeCustom != null) {
                     OutlinedButton(onClick = onSwitchToOfficial) {
-                        Text("Use Official")
+                        Text(strings.byomUseOfficialBtn)
                     }
                 }
             }
@@ -1261,12 +1245,12 @@ private fun CustomModelsSectionCard(
                 profiles.forEach { profile ->
                     val isActive = profile.id == activeCustomProfileId
                     val engramSummary = when {
-                        profile.useOfficialEngram -> "Official Engram"
+                        profile.useOfficialEngram -> strings.byomOfficialEngram
                         profile.engramBadge.isNotBlank() -> profile.engramBadge
                         profile.engramPath.isNotBlank() -> File(profile.engramPath).name
-                        else -> "No Engram"
+                        else -> strings.byomNoEngram
                     }
-                    val tokSummary = if (profile.useOfficialTokenizer) "Official Tokenizer" else File(profile.tokenizerPath).name
+                    val tokSummary = if (profile.useOfficialTokenizer) strings.byomOfficialTokenizer else File(profile.tokenizerPath).name
                     Surface(
                         color = if (isActive) {
                             MaterialTheme.colorScheme.secondaryContainer
@@ -1306,11 +1290,11 @@ private fun CustomModelsSectionCard(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (isActive) {
                                         OutlinedButton(onClick = {}, enabled = false) {
-                                            Text("Active")
+                                            Text(strings.byomActiveBtn)
                                         }
                                     } else {
                                         Button(onClick = { onActivateProfile(profile) }) {
-                                            Text("Use")
+                                            Text(strings.byomUseBtn)
                                         }
                                     }
                                     IconButton(
@@ -1327,7 +1311,7 @@ private fun CustomModelsSectionCard(
                             }
                             if (isActive && engineRunning) {
                                 Text(
-                                    text = "Restart :engine in Developer Options if switching models while running.",
+                                    text = strings.byomRestartHint,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1349,6 +1333,7 @@ private fun LoadCustomModelDialog(
     onToast: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     val draftProfileId = rememberSaveable { CustomModelProfile.newProfileId() }
     var profileName by rememberSaveable { mutableStateOf("") }
 
@@ -1442,9 +1427,9 @@ private fun LoadCustomModelDialog(
         onDismissRequest = onDismiss,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Load Custom Model (BYOM)", fontWeight = FontWeight.Bold)
+                Text(strings.byomDialogTitle, fontWeight = FontWeight.Bold)
                 Text(
-                    text = "Locked Harmony Engine · Fail-closed magic-byte check",
+                    text = strings.byomDialogSubtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary,
                 )
@@ -1509,14 +1494,14 @@ private fun LoadCustomModelDialog(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
-                                    text = "Raw GGUF Detected — Repack Required",
+                                    text = strings.byomRawGgufTitle,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 )
                             }
                             Text(
-                                text = "Harmony's locked Hexagon engine runs lossless repacked containers:",
+                                text = strings.byomRawGgufBody,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
@@ -1529,14 +1514,14 @@ private fun LoadCustomModelDialog(
                             OutlinedButton(
                                 onClick = {
                                     onCopyText(
-                                        "GGUF repack commands",
+                                        strings.byomCopyRepackBtn,
                                         "${gguf.repackTrunkCommand}\n${gguf.repackEngramCommand}",
                                     )
                                 },
                             ) {
                                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Copy Repack Commands", fontSize = 12.sp)
+                                Text(strings.byomCopyRepackBtn, fontSize = 12.sp)
                             }
                         }
                     }
@@ -1545,13 +1530,13 @@ private fun LoadCustomModelDialog(
                 OutlinedTextField(
                     value = profileName,
                     onValueChange = { profileName = it },
-                    label = { Text("Profile Name") },
+                    label = { Text(strings.byomProfileNameLabel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 CustomSlotSection(
-                    title = "1. Model Trunk (.q4rm · Required)",
+                    title = strings.byomSlot1Title,
                     path = trunkPath,
                     onPathChange = {
                         trunkPath = it
@@ -1574,7 +1559,7 @@ private fun LoadCustomModelDialog(
                         dl.onSuccess { dest ->
                             trunkPath = dest.absolutePath
                             trunkValidation = null
-                            onToast("Downloading ${dest.name} via 8-stream HTTPS… tap Verify Path when complete.")
+                            onToast(strings.byomDownloadingToast(dest.name))
                         }.onFailure { err ->
                             trunkValidation = HarmonyBinaryValidator.ValidationResult(
                                 valid = false,
@@ -1598,9 +1583,9 @@ private fun LoadCustomModelDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("2. Use Official Harmony Engram", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Text(strings.byomSlot2Title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "Turn OFF to load custom .q4e or .q4e2",
+                            text = strings.byomSlot2Subtitle,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1609,7 +1594,7 @@ private fun LoadCustomModelDialog(
                 }
                 if (!useOfficialEngram) {
                     CustomSlotSection(
-                        title = "Custom Engram (.q4e / .q4e2)",
+                        title = strings.byomSlot2CustomTitle,
                         path = engramPath,
                         onPathChange = {
                             engramPath = it
@@ -1632,7 +1617,7 @@ private fun LoadCustomModelDialog(
                             dl.onSuccess { dest ->
                                 engramPath = dest.absolutePath
                                 engramValidation = null
-                                onToast("Downloading ${dest.name} via 8-stream HTTPS… tap Verify Path when complete.")
+                                onToast(strings.byomDownloadingToast(dest.name))
                             }.onFailure { err ->
                                 engramValidation = HarmonyBinaryValidator.ValidationResult(
                                     valid = false,
@@ -1657,9 +1642,9 @@ private fun LoadCustomModelDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("3. Use Official Harmony Tokenizer", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Text(strings.byomSlot3Title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "Recommended (reuses Harmony tokenizer.q4t)",
+                            text = strings.byomSlot3Subtitle,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1668,7 +1653,7 @@ private fun LoadCustomModelDialog(
                 }
                 if (!useOfficialTokenizer) {
                     CustomSlotSection(
-                        title = "Custom Tokenizer (.q4t)",
+                        title = strings.byomSlot3CustomTitle,
                         path = tokenizerPath,
                         onPathChange = {
                             tokenizerPath = it
@@ -1692,7 +1677,7 @@ private fun LoadCustomModelDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
                 CustomSlotSection(
-                    title = "4. Optional DFlash2 Drafter (.q4d)",
+                    title = strings.byomSlot4Title,
                     path = drafterPath,
                     onPathChange = {
                         drafterPath = it
@@ -1713,7 +1698,7 @@ private fun LoadCustomModelDialog(
                 )
 
                 CustomSlotSection(
-                    title = "5. Optional Dense Overlay (.q4sc + .q4sc.json)",
+                    title = strings.byomSlot5Title,
                     path = overlayPath,
                     onPathChange = {
                         overlayPath = it
@@ -1778,16 +1763,16 @@ private fun LoadCustomModelDialog(
                         engramBadge = engramValidation?.badgeLabel.orEmpty(),
                     )
                     vm.saveCustomProfile(profile, activate = true)
-                    onToast("Activated BYOM '${profile.displayName}' (Locked Harmony Engine)")
+                    onToast(strings.byomActivatedToast(profile.displayName))
                     onDismiss()
                 },
             ) {
-                Text("Save & Activate")
+                Text(strings.byomSaveActivateBtn)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text(strings.cancelLabel)
             }
         },
     )
@@ -1806,6 +1791,7 @@ private fun CustomSlotSection(
     onValidatePath: () -> Unit,
     onDownloadUrl: (() -> Unit)?,
 ) {
+    val strings = LocalAppStrings.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
         FlowRow(
@@ -1815,20 +1801,20 @@ private fun CustomSlotSection(
             OutlinedButton(onClick = onPickSaf) {
                 Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Pick File", fontSize = 12.sp)
+                Text(strings.byomPickFileBtn, fontSize = 12.sp)
             }
             if (path.isNotBlank()) {
                 OutlinedButton(onClick = onValidatePath) {
                     Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Verify Path", fontSize = 12.sp)
+                    Text(strings.byomVerifyPathBtn, fontSize = 12.sp)
                 }
             }
         }
         OutlinedTextField(
             value = path,
             onValueChange = onPathChange,
-            label = { Text("Local file path (auto-filled after Pick)") },
+            label = { Text(strings.byomLocalPathLabel) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -1840,7 +1826,7 @@ private fun CustomSlotSection(
                 OutlinedTextField(
                     value = url,
                     onValueChange = onUrlChange,
-                    label = { Text("Or direct HTTPS / HF URL") },
+                    label = { Text(strings.byomDirectUrlLabel) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -1850,7 +1836,7 @@ private fun CustomSlotSection(
                 ) {
                     Icon(
                         Icons.Default.CloudDownload,
-                        contentDescription = "Download from URL",
+                        contentDescription = strings.byomDownloadUrlDesc,
                         modifier = Modifier.size(16.dp),
                     )
                 }

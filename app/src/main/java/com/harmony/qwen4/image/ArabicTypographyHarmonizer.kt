@@ -721,8 +721,8 @@ object ArabicTypographyHarmonizer {
             TashkeelCpalPalette.BLUE -> 0xFF2563EB.toInt()
             TashkeelCpalPalette.BLACK -> 0xFF111827.toInt()
             TashkeelCpalPalette.WHITE -> 0xFFF3F4F6.toInt()
-            TashkeelCpalPalette.AMBER -> 0xFFD97706.toInt()
-            TashkeelCpalPalette.EMERALD -> 0xFF059669.toInt()
+            TashkeelCpalPalette.AMBER -> 0xFF9A4D00.toInt()
+            TashkeelCpalPalette.EMERALD -> 0xFF047857.toInt()
         }
         val fixed = preferredChoice.fixedPalette
         if (fixed != null && ArabicTextOverlayCompositor.contrastRatio(argbFor(fixed), panelBgArgb) >= 4.5f) {

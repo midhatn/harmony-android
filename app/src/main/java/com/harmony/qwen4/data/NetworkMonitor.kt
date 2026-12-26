@@ -12,6 +12,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -21,13 +24,106 @@ enum class NetworkStatus {
     OFFLINE,
 }
 
+enum class EffectiveNetworkAccess {
+    AVAILABLE_UNMETERED,
+    AVAILABLE_METERED,
+    BLOCKED_BY_OS_POLICY,
+    OFFLINE,
+}
+
 /**
- * Live Wi-Fi awareness & mobile-data download guard backed by `ConnectivityManager`
- * (uses normal Play-safe `ACCESS_NETWORK_STATE` permission — zero dangerous permissions).
+ * Snapshot of OS/OEM background network firewall, Data Saver, or Doze blocking reported by
+ * `ConnectivityManager.NetworkCallback.onBlockedStatusChanged`.
+ */
+data class NetworkBlockState(
+    val blocked: Boolean = false,
+    val lastChangedAtMs: Long = 0L,
+    val blockTransitionCount: Int = 0,
+)
+
+/**
+ * Live Wi-Fi awareness, OEM/Doze/Data-Saver blocked-UID detection, & mobile-data download guard
+ * backed by `ConnectivityManager` (uses normal Play-safe `ACCESS_NETWORK_STATE` permission —
+ * zero dangerous permissions).
  */
 object NetworkMonitor {
 
     const val LARGE_DOWNLOAD_WARN_BYTES: Long = 500L * 1024L * 1024L // 500 MiB threshold
+
+    private val blockStateLock = Any()
+    private val _blockState = MutableStateFlow(NetworkBlockState())
+    private val _uidNetworkBlocked = MutableStateFlow(false)
+
+    /** Live stream of whether Android Doze / Data Saver / OEM firewall is blocking this UID's active network. */
+    val isUidNetworkBlocked: StateFlow<Boolean> = _uidNetworkBlocked.asStateFlow()
+
+    /** Full transition-counted state of `onBlockedStatusChanged` events for diagnostics (0 PII). */
+    val blockState: StateFlow<NetworkBlockState> = _blockState.asStateFlow()
+
+    fun isCurrentUidNetworkBlocked(): Boolean = _uidNetworkBlocked.value
+
+    fun currentBlockState(): NetworkBlockState = _blockState.value
+
+    /**
+     * Thread-safe, pure JVM-testable recorder for `NetworkCallback.onBlockedStatusChanged`.
+     * Increments [NetworkBlockState.blockTransitionCount] strictly on `false -> true` transitions.
+     */
+    fun recordBlockedStatusChange(
+        blocked: Boolean,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): NetworkBlockState = synchronized(blockStateLock) {
+        val prev = _blockState.value
+        val nextCount = if (blocked && !prev.blocked) {
+            prev.blockTransitionCount + 1
+        } else {
+            prev.blockTransitionCount
+        }
+        val changed = prev.blocked != blocked
+        val next = prev.copy(
+            blocked = blocked,
+            lastChangedAtMs = if (changed) timestampMs.coerceAtLeast(0L) else prev.lastChangedAtMs,
+            blockTransitionCount = nextCount,
+        )
+        _blockState.value = next
+        _uidNetworkBlocked.value = blocked
+        next
+    }
+
+    fun resetBlockedStateForTest() = synchronized(blockStateLock) {
+        _blockState.value = NetworkBlockState()
+        _uidNetworkBlocked.value = false
+    }
+
+    /**
+     * Combines transport-level [NetworkStatus] with UID-level [uidNetworkBlocked] from
+     * `onBlockedStatusChanged` so callers can distinguish OEM firewall / Data Saver / Doze blocks
+     * from genuine lack of connectivity.
+     */
+    fun classifyEffectiveNetworkAccess(
+        status: NetworkStatus,
+        uidNetworkBlocked: Boolean,
+    ): EffectiveNetworkAccess = when {
+        uidNetworkBlocked -> EffectiveNetworkAccess.BLOCKED_BY_OS_POLICY
+        status == NetworkStatus.OFFLINE -> EffectiveNetworkAccess.OFFLINE
+        status == NetworkStatus.WIFI_UNMETERED -> EffectiveNetworkAccess.AVAILABLE_UNMETERED
+        else -> EffectiveNetworkAccess.AVAILABLE_METERED
+    }
+
+    fun isDataSaverRestrictingBackground(restrictBackgroundStatus: Int): Boolean =
+        restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+
+    fun formatRestrictBackgroundStatus(restrictBackgroundStatus: Int): String = when (restrictBackgroundStatus) {
+        ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED -> "DISABLED"
+        ConnectivityManager.RESTRICT_BACKGROUND_STATUS_WHITELISTED -> "WHITELISTED"
+        ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED -> "ENABLED"
+        else -> "UNKNOWN"
+    }
+
+    fun readRestrictBackgroundStatus(context: Context): Int = runCatching {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching -1
+        cm.restrictBackgroundStatus
+    }.getOrDefault(-1)
 
     /**
      * Pure JVM-testable network capability classifier:
@@ -78,18 +174,33 @@ object NetworkMonitor {
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                trySend(currentNetworkStatus(appCtx))
+                trySend(
+                    if (_uidNetworkBlocked.value) NetworkStatus.OFFLINE else currentNetworkStatus(appCtx),
+                )
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                trySend(classifyCapabilities(networkCapabilities))
+                trySend(
+                    if (_uidNetworkBlocked.value) NetworkStatus.OFFLINE else classifyCapabilities(networkCapabilities),
+                )
+            }
+
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                recordBlockedStatusChange(blocked)
+                trySend(
+                    if (blocked) NetworkStatus.OFFLINE else currentNetworkStatus(appCtx),
+                )
             }
 
             override fun onLost(network: Network) {
+                if (runCatching { cm.activeNetwork }.getOrNull() == null) {
+                    recordBlockedStatusChange(false)
+                }
                 trySend(currentNetworkStatus(appCtx))
             }
 
             override fun onUnavailable() {
+                recordBlockedStatusChange(false)
                 trySend(NetworkStatus.OFFLINE)
             }
         }
