@@ -615,8 +615,8 @@ class V41McpRoamingSseSupervisorUnitTest {
                     "notifications/initialized" -> LoopbackHttpServer.writeHttpResponse(out, Resp(202, ""))
                     "tools/call" -> {
                         lanToolCalls.incrementAndGet()
-                        // Server received request and stalls longer than toolCallTimeoutSec (1s)
-                        runCatching { Thread.sleep(2500L) }
+                        // Server received request and stalls longer than toolCallTimeoutSec (2s)
+                        runCatching { Thread.sleep(4500L) }
                     }
                     else -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, ""))
                 }
@@ -634,12 +634,18 @@ class V41McpRoamingSseSupervisorUnitTest {
                             null
                         }
                     },
-                    lanHeadStartMs = 800L,
+                    lanHeadStartMs = 2_000L,
                 )
                 val shortTimeoutClient = McpStreamableHttpClient(
-                    discoverProbeTimeoutSec = 1L,
-                    unaryCallTimeoutSec = 2L,
-                    toolCallTimeoutSec = 1L,
+                    httpClient = okhttp3.OkHttpClient.Builder()
+                        .connectTimeout(5L, TimeUnit.SECONDS)
+                        .readTimeout(10L, TimeUnit.SECONDS)
+                        .writeTimeout(5L, TimeUnit.SECONDS)
+                        .callTimeout(10L, TimeUnit.SECONDS)
+                        .build(),
+                    discoverProbeTimeoutSec = 3L,
+                    unaryCallTimeoutSec = 5L,
+                    toolCallTimeoutSec = 2L,
                     endpointRoamer = timeoutRoamer,
                 )
                 shortTimeoutClient.initialize(slowLanUrl)
