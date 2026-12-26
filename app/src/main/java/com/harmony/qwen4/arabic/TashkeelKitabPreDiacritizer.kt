@@ -3,6 +3,7 @@ package com.harmony.qwen4.arabic
 
 import android.graphics.Typeface
 import android.graphics.text.TextRunShaper
+import android.os.Looper
 import android.text.TextPaint
 import com.harmony.qwen4.data.QuranQuoteGuard
 import java.io.File
@@ -85,6 +86,7 @@ object TashkeelKitabPreDiacritizer {
 
     const val ALREADY_VOCALIZED_RATIO_THRESHOLD: Float = 0.30f
     const val MAX_RUN_CHARS: Int = 1200
+    const val MAX_CMAP_ENTRIES: Int = 65_536
 
     private const val TAG_CMAP: Int = 0x636D6170 // "cmap"
     private const val TAG_GDEF: Int = 0x47444546 // "GDEF"
@@ -200,6 +202,18 @@ object TashkeelKitabPreDiacritizer {
     private data class ActiveRuntimeConfig(
         val mode: AutoTashkeelMode = AutoTashkeelMode.OFF,
         val verifiedTtfFile: File? = null,
+        val prewarmedGlyphMap: TashkeelFontGlyphMap? = null,
+        val prewarmedShaper: ArabicRunGlyphShaper? = null,
+    )
+
+    /**
+     * Immutable off-thread pre-warmed runtime bundle produced on `Dispatchers.IO` so Main-thread
+     * `OfflineTtsController` calls execute with ZERO disk I/O (`0` stat, `0` SHA-256, `0` RAF).
+     */
+    class PrewarmedRuntime internal constructor(
+        val verifiedTtfFile: File,
+        internal val glyphMap: TashkeelFontGlyphMap,
+        internal val shaper: ArabicRunGlyphShaper,
     )
 
     private data class SfntTableSlice(
@@ -217,45 +231,130 @@ object TashkeelKitabPreDiacritizer {
     }
 
     @Volatile
+    internal var mainThreadChecker: () -> Boolean = ::defaultIsRunningOnAndroidMainThread
+
+    internal fun resetMainThreadChecker() {
+        mainThreadChecker = ::defaultIsRunningOnAndroidMainThread
+    }
+
+    @Volatile
     private var runtimeConfig: ActiveRuntimeConfig = ActiveRuntimeConfig()
 
+    private fun defaultIsRunningOnAndroidMainThread(): Boolean = runCatching {
+        Looper.getMainLooper()?.isCurrentThread == true
+    }.getOrDefault(false)
+
+    internal fun isRunningOnAndroidMainThread(): Boolean = runCatching {
+        mainThreadChecker()
+    }.getOrDefault(false)
+
     /**
-     * Updates the active runtime pre-diacritizer configuration (called by `HarmonyViewModel` when
-     * `AutoTashkeelMode` or installed `TashkeelKitab-Harmony.ttf` state changes).
+     * Pre-warms SHA-256 verification, OpenType SFNT `post`/`cmap`/`GDEF` parsing, and Android
+     * `Typeface` strictly off the Main thread (`Dispatchers.IO`) so Main-thread TTS calls never
+     * perform disk I/O. Returns `null` fail-closed on missing/unverified font or Main-thread call.
      */
-    fun configureRuntime(mode: AutoTashkeelMode, verifiedTtfFile: File?) {
+    fun warmRuntimeCachesIo(
+        verifiedTtfFile: File?,
+        expectedSha256: String = TashkeelFontFormat.TTF.expectedSha256,
+        expectedSizeBytes: Long = TashkeelFontFormat.TTF.expectedSizeBytes,
+        shaperOverride: ArabicRunGlyphShaper? = null,
+    ): PrewarmedRuntime? {
+        if (isRunningOnAndroidMainThread()) return null
+        if (verifiedTtfFile == null || !verifiedTtfFile.isFile || !verifiedTtfFile.canRead()) return null
+        if (!isVerifiedFontCached(verifiedTtfFile, expectedSha256, expectedSizeBytes)) return null
+        val glyphMap = loadGlyphMapCached(verifiedTtfFile) ?: return null
+        val shaper = shaperOverride ?: buildAndroidTextRunShaper(verifiedTtfFile) ?: return null
+        return PrewarmedRuntime(
+            verifiedTtfFile = verifiedTtfFile,
+            glyphMap = glyphMap,
+            shaper = shaper,
+        )
+    }
+
+    /**
+     * Updates the active runtime pre-diacritizer configuration with ZERO disk I/O (`0` `File.isFile`
+     * calls), safe to invoke directly from the Android Main thread. Preserves any already
+     * pre-warmed [PrewarmedRuntime] for the same font path when switching between `INTERNAL_SS01`
+     * and `FULL`, and drops references immediately when disabled (`OFF`).
+     */
+    fun configureRuntime(
+        mode: AutoTashkeelMode,
+        verifiedTtfFile: File?,
+        prewarmed: PrewarmedRuntime? = null,
+    ) {
+        if (!mode.isEnabled || verifiedTtfFile == null) {
+            runtimeConfig = ActiveRuntimeConfig(
+                mode = mode,
+                verifiedTtfFile = null,
+                prewarmedGlyphMap = null,
+                prewarmedShaper = null,
+            )
+            return
+        }
+        val prev = runtimeConfig
+        val resolvedPrewarmed = when {
+            prewarmed != null && prewarmed.verifiedTtfFile.absolutePath == verifiedTtfFile.absolutePath -> prewarmed
+            prev.prewarmedGlyphMap != null &&
+                prev.prewarmedShaper != null &&
+                prev.verifiedTtfFile?.absolutePath == verifiedTtfFile.absolutePath ->
+                PrewarmedRuntime(verifiedTtfFile, prev.prewarmedGlyphMap, prev.prewarmedShaper)
+            else -> null
+        }
         runtimeConfig = ActiveRuntimeConfig(
             mode = mode,
-            verifiedTtfFile = if (mode.isEnabled && verifiedTtfFile != null && verifiedTtfFile.isFile) {
-                verifiedTtfFile
-            } else {
-                null
-            },
+            verifiedTtfFile = verifiedTtfFile,
+            prewarmedGlyphMap = resolvedPrewarmed?.glyphMap,
+            prewarmedShaper = resolvedPrewarmed?.shaper,
         )
     }
 
     fun currentRuntimeMode(): AutoTashkeelMode = runtimeConfig.mode
 
     fun isRuntimeActive(): Boolean =
-        runtimeConfig.mode.isEnabled && runtimeConfig.verifiedTtfFile?.isFile == true
+        runtimeConfig.mode.isEnabled && runtimeConfig.verifiedTtfFile != null
+
+    fun isRuntimePrewarmed(): Boolean =
+        runtimeConfig.mode.isEnabled &&
+            runtimeConfig.prewarmedGlyphMap != null &&
+            runtimeConfig.prewarmedShaper != null
 
     fun clearCaches() {
         glyphMapCache.clear()
         verifiedFontCache.clear()
         typefaceCache.clear()
+        val cur = runtimeConfig
+        if (cur.prewarmedGlyphMap != null || cur.prewarmedShaper != null) {
+            runtimeConfig = cur.copy(prewarmedGlyphMap = null, prewarmedShaper = null)
+        }
     }
 
     /**
      * Fast runtime entry point wired into `OfflineTtsController`, `OfflineAudioOrchestrator`, and
-     * `FullDuplexVoiceSession`. Returns [text] immediately in `O(1)` when disabled or font missing.
+     * `FullDuplexVoiceSession`:
+     * - When pre-warmed on `Dispatchers.IO`, executes 100% in memory with **ZERO disk I/O**
+     *   (safe even when invoked on the Android Main thread by `OfflineTtsController`).
+     * - When cold on the Android Main thread, fails closed immediately (returns [text] verbatim)
+     *   instead of performing synchronous disk hashing or `RandomAccessFile` I/O on UI thread.
      */
     fun preDiacritizeForSpeech(text: String): String {
         val cfg = runtimeConfig
-        if (!cfg.mode.isEnabled || cfg.verifiedTtfFile == null) return text
+        if (!cfg.mode.isEnabled) return text
+        val warmMap = cfg.prewarmedGlyphMap
+        val warmShaper = cfg.prewarmedShaper
+        if (warmMap != null && warmShaper != null) {
+            return preDiacritizeWithGlyphMap(
+                text = text,
+                mode = cfg.mode,
+                glyphMap = warmMap,
+                shaper = warmShaper,
+            )
+        }
+        val ttfFile = cfg.verifiedTtfFile ?: return text
+        if (isRunningOnAndroidMainThread()) return text
         return preDiacritize(
             text = text,
             mode = cfg.mode,
-            ttfFile = cfg.verifiedTtfFile,
+            ttfFile = ttfFile,
         )
     }
 
@@ -324,6 +423,7 @@ object TashkeelKitabPreDiacritizer {
         alreadyVocalizedThreshold: Float = ALREADY_VOCALIZED_RATIO_THRESHOLD,
     ): Boolean {
         if (!mode.isEnabled || text.isBlank()) return false
+        if (containsAnyOrnateQuranDelimiter(text)) return false
         if (QuranQuoteGuard.containsOrnateQuranQuotes(text)) return false
         if (TashkeelKitabEngine.isSacredQuranOrTajweedText(text)) return false
         val density = measureArabicVocalizationRatio(text)
@@ -332,12 +432,22 @@ object TashkeelKitabPreDiacritizer {
         return true
     }
 
+    private fun containsAnyOrnateQuranDelimiter(text: CharSequence): Boolean {
+        for (i in 0 until text.length) {
+            val ch = text[i]
+            if (ch == QuranQuoteGuard.ORNATE_OPEN || ch == QuranQuoteGuard.ORNATE_CLOSE) {
+                return true
+            }
+        }
+        return false
+    }
+
     /**
      * Pre-diacritizes eligible Arabic runs inside [text] using verified `TashkeelKitab-Harmony.ttf`
      * + Android API 31+ `TextRunShaper` (or [shaperOverride] for deterministic JVM tests).
      *
      * Always fails closed (returns [text] verbatim) on OFF mode, sacred Quran text, already-vocalized
-     * text (`>= 30%`), missing/unverified font, or any shaping error.
+     * text (`>= 30%`), missing/unverified font, Android Main-thread disk-I/O attempt, or any shaping error.
      */
     fun preDiacritize(
         text: String,
@@ -348,6 +458,7 @@ object TashkeelKitabPreDiacritizer {
         shaperOverride: ArabicRunGlyphShaper? = null,
     ): String {
         if (!isEligibleForPreDiacritization(text, mode)) return text
+        if (isRunningOnAndroidMainThread()) return text
         if (ttfFile == null || !ttfFile.isFile || !ttfFile.canRead()) return text
         if (!isVerifiedFontCached(ttfFile, expectedSha256, expectedSizeBytes)) return text
         val glyphMap = loadGlyphMapCached(ttfFile) ?: return text
@@ -515,7 +626,11 @@ object TashkeelKitabPreDiacritizer {
                             m.indexOf(SHADDA) >= 0 && m2.isEmpty() -> m2 = m
                             m == "$DAGGER_ALIF" && m2.isNotEmpty() && m3.isEmpty() ->
                                 m2 = normalizeDiacritics(m2 + m)
-                            m2.isEmpty() && m == "$KASRA" && i > 0 && bases[i - 1] != 'ا' -> m1 = m
+                            m2.isEmpty() && m == "$KASRA" -> {
+                                if (i == 0 || (bases[i - 1] != 'ا' && bases[i - 1] != '\u0671')) {
+                                    m1 = m
+                                }
+                            }
                             else -> m3 = m
                         }
                     }
@@ -741,8 +856,10 @@ object TashkeelKitabPreDiacritizer {
                     else -> break
                 }
             }
-            // If we hit MAX_RUN_CHARS mid-word, back up cleanly to the last space inside the run
-            if (j < n && (j - runStart) >= MAX_RUN_CHARS && text[j] in ARABIC_BASE_SET) {
+            // If we hit MAX_RUN_CHARS mid-word (base, combining mark, or tatweel), back up cleanly to last space
+            if (j < n && (j - runStart) >= MAX_RUN_CHARS &&
+                (text[j] in ARABIC_BASE_SET || isCombiningArabicMark(text[j]) || text[j] == TATWEEL)
+            ) {
                 var back = lastValidEnd
                 while (back > runStart && text[back] != ' ') {
                     back--
@@ -871,7 +988,7 @@ object TashkeelKitabPreDiacritizer {
             dirBb.int // checkSum
             val offset = dirBb.int.toLong() and 0xFFFFFFFFL
             val length = dirBb.int.toLong() and 0xFFFFFFFFL
-            if (offset + length > fileLen) return null
+            if (offset < 12L || length <= 0L || offset + length > fileLen) return null
             out[tag] = SfntTableSlice(offset = offset, length = length)
         }
         return out
@@ -886,13 +1003,14 @@ object TashkeelKitabPreDiacritizer {
     }
 
     private fun parsePostFormat20Names(postBytes: ByteArray): Array<String>? {
-        if (postBytes.size < 34) return null
+        val totalLen = postBytes.size.toLong()
+        if (totalLen < 34L) return null
         val bb = ByteBuffer.wrap(postBytes).order(ByteOrder.BIG_ENDIAN)
         val version = bb.int
         if (version != 0x00020000) return null
         val numGlyphs = bb.getShort(32).toInt() and 0xFFFF
-        val indexTableEnd = 34 + numGlyphs * 2
-        if (numGlyphs == 0 || indexTableEnd > postBytes.size) return null
+        val indexTableEnd = 34L + numGlyphs.toLong() * 2L
+        if (numGlyphs <= 0 || numGlyphs > 65_536 || indexTableEnd > totalLen) return null
 
         val nameIndices = IntArray(numGlyphs)
         var maxExtraIdx = -1
@@ -905,12 +1023,12 @@ object TashkeelKitabPreDiacritizer {
             }
         }
 
-        val pascalStrings = ArrayList<String>((maxExtraIdx + 1).coerceAtLeast(0))
-        var pos = indexTableEnd
+        val pascalStrings = ArrayList<String>((maxExtraIdx + 1).coerceIn(0, 65_536))
+        var pos = indexTableEnd.toInt()
         while (pos < postBytes.size) {
             val len = postBytes[pos].toInt() and 0xFF
             pos++
-            if (pos + len > postBytes.size) break
+            if (pos.toLong() + len.toLong() > totalLen) break
             pascalStrings.add(String(postBytes, pos, len, Charsets.ISO_8859_1))
             pos += len
         }
@@ -930,11 +1048,12 @@ object TashkeelKitabPreDiacritizer {
     }
 
     private fun parseCmapCodepoints(cmapBytes: ByteArray): Map<Int, Int> {
-        if (cmapBytes.size < 4) return emptyMap()
+        val totalLen = cmapBytes.size.toLong()
+        if (totalLen < 4L) return emptyMap()
         val bb = ByteBuffer.wrap(cmapBytes).order(ByteOrder.BIG_ENDIAN)
         bb.short // version
         val numTables = bb.short.toInt() and 0xFFFF
-        if (4 + numTables * 8 > cmapBytes.size) return emptyMap()
+        if (4L + numTables.toLong() * 8L > totalLen) return emptyMap()
 
         var bestOffset = -1
         var bestPriority = -1
@@ -943,8 +1062,9 @@ object TashkeelKitabPreDiacritizer {
             val recOff = 4 + i * 8
             val platformId = bb.getShort(recOff).toInt() and 0xFFFF
             val encodingId = bb.getShort(recOff + 2).toInt() and 0xFFFF
-            val subOffset = bb.getInt(recOff + 4)
-            if (subOffset < 0 || subOffset + 2 > cmapBytes.size) continue
+            val subOffsetLong = bb.getInt(recOff + 4).toLong() and 0xFFFFFFFFL
+            if (subOffsetLong + 2L > totalLen) continue
+            val subOffset = subOffsetLong.toInt()
             val format = bb.getShort(subOffset).toInt() and 0xFFFF
             if (format != 4 && format != 12) continue
             val priority = when {
@@ -969,39 +1089,49 @@ object TashkeelKitabPreDiacritizer {
     }
 
     private fun parseCmapFormat4(cmapBytes: ByteArray, subOffset: Int): Map<Int, Int> {
-        if (subOffset + 14 > cmapBytes.size) return emptyMap()
+        val totalLen = cmapBytes.size.toLong()
+        val subOffL = subOffset.toLong()
+        if (subOffL < 0L || subOffL + 14L > totalLen) return emptyMap()
         val bb = ByteBuffer.wrap(cmapBytes).order(ByteOrder.BIG_ENDIAN)
         val segCountX2 = bb.getShort(subOffset + 6).toInt() and 0xFFFF
+        if (segCountX2 <= 0 || (segCountX2 and 1) != 0) return emptyMap()
         val segCount = segCountX2 / 2
-        if (segCount <= 0) return emptyMap()
+        val segCountX2L = segCountX2.toLong()
 
-        val endCodeBase = subOffset + 14
-        val startCodeBase = endCodeBase + segCountX2 + 2 // +2 reservedPad
-        val idDeltaBase = startCodeBase + segCountX2
-        val idRangeOffsetBase = idDeltaBase + segCountX2
-        if (idRangeOffsetBase + segCountX2 > cmapBytes.size) return emptyMap()
+        val endCodeBase = subOffL + 14L
+        val startCodeBase = endCodeBase + segCountX2L + 2L // +2 reservedPad
+        val idDeltaBase = startCodeBase + segCountX2L
+        val idRangeOffsetBase = idDeltaBase + segCountX2L
+        if (idRangeOffsetBase + segCountX2L > totalLen) return emptyMap()
 
         val out = HashMap<Int, Int>(1024)
+        var visitedCodepoints = 0
         for (s in 0 until segCount) {
-            val endCode = bb.getShort(endCodeBase + s * 2).toInt() and 0xFFFF
-            val startCode = bb.getShort(startCodeBase + s * 2).toInt() and 0xFFFF
+            val s2 = s.toLong() * 2L
+            val endCode = bb.getShort((endCodeBase + s2).toInt()).toInt() and 0xFFFF
+            val startCode = bb.getShort((startCodeBase + s2).toInt()).toInt() and 0xFFFF
             if (startCode > endCode || startCode == 0xFFFF) continue
-            val idDelta = bb.getShort(idDeltaBase + s * 2).toInt()
-            val idRangeOffPos = idRangeOffsetBase + s * 2
-            val idRangeOff = bb.getShort(idRangeOffPos).toInt() and 0xFFFF
+            val segSpan = (endCode - startCode) + 1
+            if (visitedCodepoints + segSpan > MAX_CMAP_ENTRIES) return emptyMap()
+            val idDelta = bb.getShort((idDeltaBase + s2).toInt()).toInt()
+            val idRangeOffPos = idRangeOffsetBase + s2
+            val idRangeOff = bb.getShort(idRangeOffPos.toInt()).toInt() and 0xFFFF
             for (cp in startCode..endCode) {
+                visitedCodepoints++
+                if (visitedCodepoints > MAX_CMAP_ENTRIES) return emptyMap()
                 val gid = if (idRangeOff == 0) {
                     (cp + idDelta) and 0xFFFF
                 } else {
-                    val glyphAddr = idRangeOffPos + idRangeOff + (cp - startCode) * 2
-                    if (glyphAddr < 0 || glyphAddr + 2 > cmapBytes.size) {
+                    val glyphAddrLong = idRangeOffPos + idRangeOff.toLong() + (cp - startCode).toLong() * 2L
+                    if (glyphAddrLong < 0L || glyphAddrLong + 2L > totalLen) {
                         0
                     } else {
-                        val rawGid = bb.getShort(glyphAddr).toInt() and 0xFFFF
+                        val rawGid = bb.getShort(glyphAddrLong.toInt()).toInt() and 0xFFFF
                         if (rawGid == 0) 0 else (rawGid + idDelta) and 0xFFFF
                     }
                 }
                 if (gid != 0) {
+                    if (out.size >= MAX_CMAP_ENTRIES && !out.containsKey(cp)) return emptyMap()
                     out[cp] = gid
                 }
             }
@@ -1010,37 +1140,51 @@ object TashkeelKitabPreDiacritizer {
     }
 
     private fun parseCmapFormat12(cmapBytes: ByteArray, subOffset: Int): Map<Int, Int> {
-        if (subOffset + 16 > cmapBytes.size) return emptyMap()
+        val totalLen = cmapBytes.size.toLong()
+        val subOffL = subOffset.toLong()
+        if (subOffL < 0L || subOffL + 16L > totalLen) return emptyMap()
         val bb = ByteBuffer.wrap(cmapBytes).order(ByteOrder.BIG_ENDIAN)
-        val numGroups = bb.getInt(subOffset + 12)
-        if (numGroups <= 0 || subOffset + 16L + numGroups * 12L > cmapBytes.size) return emptyMap()
+        val numGroups = bb.getInt(subOffset + 12).toLong() and 0xFFFFFFFFL
+        if (numGroups <= 0L || subOffL + 16L + numGroups * 12L > totalLen) return emptyMap()
+
         val out = HashMap<Int, Int>(1024)
-        for (g in 0 until numGroups) {
-            val base = subOffset + 16 + g * 12
-            val startCp = bb.getInt(base)
-            val endCp = bb.getInt(base + 4)
-            val startGid = bb.getInt(base + 8)
-            if (startCp < 0 || endCp < startCp || endCp - startCp > 65_536) continue
-            for (cp in startCp..endCp) {
-                val gid = startGid + (cp - startCp)
-                if (gid > 0) out[cp] = gid
+        var totalMapped = 0L
+        for (g in 0L until numGroups) {
+            val base = (subOffL + 16L + g * 12L).toInt()
+            val startCp = bb.getInt(base).toLong() and 0xFFFFFFFFL
+            val endCp = bb.getInt(base + 4).toLong() and 0xFFFFFFFFL
+            val startGid = bb.getInt(base + 8).toLong() and 0xFFFFFFFFL
+            if (endCp < startCp || endCp > 0x10FFFFL) return emptyMap()
+            val span = (endCp - startCp) + 1L
+            if (span > MAX_CMAP_ENTRIES.toLong() || totalMapped + span > MAX_CMAP_ENTRIES.toLong()) {
+                return emptyMap()
             }
+            for (offset in 0L until span) {
+                val gidLong = startGid + offset
+                if (gidLong in 1L..65_535L) {
+                    if (out.size >= MAX_CMAP_ENTRIES) return emptyMap()
+                    out[(startCp + offset).toInt()] = gidLong.toInt()
+                }
+            }
+            totalMapped += span
         }
         return out
     }
 
     private fun parseGdefMarkGlyphs(gdefBytes: ByteArray, numGlyphs: Int): BooleanArray {
         val marks = BooleanArray(numGlyphs)
-        if (gdefBytes.size < 12) return marks
+        val totalLen = gdefBytes.size.toLong()
+        if (totalLen < 12L) return marks
         val bb = ByteBuffer.wrap(gdefBytes).order(ByteOrder.BIG_ENDIAN)
         val gcdOffset = bb.getShort(4).toInt() and 0xFFFF
-        if (gcdOffset == 0 || gcdOffset + 4 > gdefBytes.size) return marks
+        val gcdOffL = gcdOffset.toLong()
+        if (gcdOffset == 0 || gcdOffL + 4L > totalLen) return marks
         when (bb.getShort(gcdOffset).toInt() and 0xFFFF) {
             1 -> {
-                if (gcdOffset + 6 > gdefBytes.size) return marks
+                if (gcdOffL + 6L > totalLen) return marks
                 val startGlyphId = bb.getShort(gcdOffset + 2).toInt() and 0xFFFF
                 val glyphCount = bb.getShort(gcdOffset + 4).toInt() and 0xFFFF
-                if (gcdOffset + 6 + glyphCount * 2 > gdefBytes.size) return marks
+                if (gcdOffL + 6L + glyphCount.toLong() * 2L > totalLen) return marks
                 for (i in 0 until glyphCount) {
                     val cls = bb.getShort(gcdOffset + 6 + i * 2).toInt() and 0xFFFF
                     val gid = startGlyphId + i
@@ -1052,13 +1196,13 @@ object TashkeelKitabPreDiacritizer {
 
             2 -> {
                 val rangeCount = bb.getShort(gcdOffset + 2).toInt() and 0xFFFF
-                if (gcdOffset + 4 + rangeCount * 6 > gdefBytes.size) return marks
+                if (gcdOffL + 4L + rangeCount.toLong() * 6L > totalLen) return marks
                 for (r in 0 until rangeCount) {
                     val rec = gcdOffset + 4 + r * 6
                     val startGid = bb.getShort(rec).toInt() and 0xFFFF
                     val endGid = bb.getShort(rec + 2).toInt() and 0xFFFF
                     val cls = bb.getShort(rec + 4).toInt() and 0xFFFF
-                    if (cls == 3 && startGid <= endGid) {
+                    if (cls == 3 && startGid <= endGid && startGid < numGlyphs) {
                         val clampedEnd = endGid.coerceAtMost(numGlyphs - 1)
                         for (gid in startGid..clampedEnd) {
                             marks[gid] = true

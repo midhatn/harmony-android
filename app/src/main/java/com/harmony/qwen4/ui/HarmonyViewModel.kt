@@ -1800,15 +1800,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 runCatching { SideloadCuaController.refreshDeveloperOptionsState(appContext) }
             }
             val hydrateSeq = tashkeelRefreshSeq.incrementAndGet()
-            val hydratedTashkeel = resolveTashkeelRenderStateIo(
+            val (hydratedTashkeel, hydratedPrewarmed) = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
             if (tashkeelRefreshSeq.get() == hydrateSeq) {
                 _tashkeelRenderState.value = hydratedTashkeel
                 TashkeelKitabPreDiacritizer.configureRuntime(
-                    hydratedTashkeel.mode,
-                    hydratedTashkeel.verifiedTtfFile,
+                    mode = hydratedTashkeel.mode,
+                    verifiedTtfFile = hydratedTashkeel.verifiedTtfFile,
+                    prewarmed = hydratedPrewarmed,
                 )
             }
 
@@ -2596,13 +2597,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val seq = tashkeelRefreshSeq.incrementAndGet()
         tashkeelRefreshJob?.cancel()
         tashkeelRefreshJob = viewModelScope.launch(Dispatchers.IO) {
-            val resolved = resolveTashkeelRenderStateIo(
+            val (resolved, prewarmed) = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
             if (tashkeelRefreshSeq.get() != seq) return@launch
             _tashkeelRenderState.value = resolved
-            TashkeelKitabPreDiacritizer.configureRuntime(resolved.mode, resolved.verifiedTtfFile)
+            TashkeelKitabPreDiacritizer.configureRuntime(
+                mode = resolved.mode,
+                verifiedTtfFile = resolved.verifiedTtfFile,
+                prewarmed = prewarmed,
+            )
             _ui.update {
                 it.copy(
                     tashkeelTtfInstalled = resolved.ttfInstalled,
@@ -2643,13 +2648,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 TashkeelKitabPreDiacritizer.clearCaches()
             }
             val importSeq = tashkeelRefreshSeq.incrementAndGet()
-            val resolved = resolveTashkeelRenderStateIo(
+            val (resolved, prewarmed) = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
             if (tashkeelRefreshSeq.get() == importSeq) {
                 _tashkeelRenderState.value = resolved
-                TashkeelKitabPreDiacritizer.configureRuntime(resolved.mode, resolved.verifiedTtfFile)
+                TashkeelKitabPreDiacritizer.configureRuntime(
+                    mode = resolved.mode,
+                    verifiedTtfFile = resolved.verifiedTtfFile,
+                    prewarmed = prewarmed,
+                )
             }
             val msg = if (result.valid) {
                 "Verified & installed ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
@@ -2685,13 +2694,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             TashkeelKitabEngine.clearVerificationCache()
             TashkeelKitabPreDiacritizer.clearCaches()
             val removeSeq = tashkeelRefreshSeq.incrementAndGet()
-            val resolved = resolveTashkeelRenderStateIo(
+            val (resolved, prewarmed) = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
                 paletteChoice = _ui.value.autoTashkeelPalette,
             )
             if (tashkeelRefreshSeq.get() == removeSeq) {
                 _tashkeelRenderState.value = resolved
-                TashkeelKitabPreDiacritizer.configureRuntime(resolved.mode, resolved.verifiedTtfFile)
+                TashkeelKitabPreDiacritizer.configureRuntime(
+                    mode = resolved.mode,
+                    verifiedTtfFile = resolved.verifiedTtfFile,
+                    prewarmed = prewarmed,
+                )
             }
             _ui.update {
                 it.copy(
@@ -2709,7 +2722,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private fun resolveTashkeelRenderStateIo(
         mode: AutoTashkeelMode,
         paletteChoice: TashkeelPaletteChoice,
-    ): TashkeelRenderState {
+    ): Pair<TashkeelRenderState, TashkeelKitabPreDiacritizer.PrewarmedRuntime?> {
         val fontsDir = TashkeelKitabEngine.fontsDir(appContext)
         val modelsDir = repo.modelsDir
         val verifiedTtf = TashkeelKitabEngine.resolveVerifiedFont(
@@ -2726,7 +2739,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             isDarkTheme = effectiveDarkThemeForTashkeel,
             choice = paletteChoice,
         )
-        // Lazy Compose Typeface + CPAL palette materialization: ZERO Typeface or disk copy while OFF!
+        // Lazy Compose Typeface + CPAL palette materialization & off-thread pre-diacritizer warm:
+        // ZERO Typeface, SFNT parse, or disk copy while OFF!
         val composeFamily = if (mode.isEnabled && verifiedTtf != null) {
             val targetTtf = TashkeelKitabEngine.materializePaletteTtf(
                 sourceTtf = verifiedTtf,
@@ -2737,6 +2751,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             tashkeelComposeFontCache[cacheKey] ?: TashkeelKitabEngine.loadComposeFontFamily(targetTtf)?.also { loaded ->
                 tashkeelComposeFontCache[cacheKey] = loaded
             }
+        } else {
+            null
+        }
+        val prewarmedTts = if (mode.isEnabled && verifiedTtf != null) {
+            TashkeelKitabPreDiacritizer.warmRuntimeCachesIo(verifiedTtf)
         } else {
             null
         }
@@ -2755,7 +2774,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             verifiedTtfFile = verifiedTtf,
             webViewFontFormat = webFormat,
             webViewFontFile = webFile,
-        )
+        ) to prewarmedTts
     }
 
     fun downloadOptionalCatalogPack(filename: String): Boolean {

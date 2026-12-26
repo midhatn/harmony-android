@@ -62,6 +62,7 @@ class V41TashkeelTtsFluxContribUnitTest {
 
     @After
     fun tearDown() {
+        TashkeelKitabPreDiacritizer.resetMainThreadChecker()
         TashkeelKitabPreDiacritizer.configureRuntime(AutoTashkeelMode.OFF, null)
         TashkeelKitabPreDiacritizer.clearCaches()
     }
@@ -788,7 +789,322 @@ class V41TashkeelTtsFluxContribUnitTest {
         // 6. Verify HarmonyViewModel wires runtime pre-diacritizer and ArabicTypographyHarmonizer
         val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
         assertTrue(vmSrc.contains("TashkeelKitabPreDiacritizer.configureRuntime("))
+        assertTrue(vmSrc.contains("TashkeelKitabPreDiacritizer.warmRuntimeCachesIo("))
         assertTrue(vmSrc.contains("verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile"))
+    }
+
+    // =========================================================================
+    // 6. Round-1 Audit Regression Tests: Main-Thread I/O Guard, Malformed SFNT DoS & P2 Edge Cases
+    // =========================================================================
+
+    @Test
+    fun mainThreadColdCacheFailsClosedAndIoPrewarmedHotPathExecutesWithZeroDiskIo() {
+        val dir = Files.createTempDirectory("tashkeel_mainthread_test").toFile()
+        try {
+            val ttf = File(dir, TashkeelFontFormat.TTF.filename)
+            val fixture = buildSyntheticTashkeelTtfBytes()
+            ttf.writeBytes(fixture.bytes)
+            val sha = sha256Hex(fixture.bytes)
+            val map = TashkeelKitabPreDiacritizer.parseGlyphMap(ttf)!!
+
+            fun gid(name: String): Int = fixture.glyphIds.getValue(name)
+            fun charGid(ch: Char): Int = map.glyphIdForCodepoint(ch.code)
+
+            var shaperCalls = 0
+            val fakeShaper = ArabicRunGlyphShaper { runText, features ->
+                shaperCalls++
+                if (runText == "كتب") {
+                    intArrayOf(
+                        charGid('ك'), gid("uni064E"),
+                        charGid('ت'), gid("uni064E"),
+                        charGid('ب'), if (features?.contains("ss01") == true) gid("tashkeel.blank") else gid("uni064E"),
+                    ).reversedArray()
+                } else {
+                    null
+                }
+            }
+
+            // 1. Cold cache on Android Main thread -> MUST fail closed with ZERO disk I/O or shaper calls
+            TashkeelKitabPreDiacritizer.mainThreadChecker = { true }
+            TashkeelKitabPreDiacritizer.configureRuntime(AutoTashkeelMode.FULL, ttf)
+            assertFalse("Cold runtime must not report prewarmed", TashkeelKitabPreDiacritizer.isRuntimePrewarmed())
+            assertNull(
+                "warmRuntimeCachesIo must refuse running on Android Main thread",
+                TashkeelKitabPreDiacritizer.warmRuntimeCachesIo(ttf, sha, fixture.bytes.size.toLong(), fakeShaper),
+            )
+            assertEquals("كتب", TashkeelKitabPreDiacritizer.preDiacritizeForSpeech("كتب"))
+            assertEquals(
+                "كتب",
+                TashkeelKitabPreDiacritizer.preDiacritize(
+                    text = "كتب",
+                    mode = AutoTashkeelMode.FULL,
+                    ttfFile = ttf,
+                    expectedSha256 = sha,
+                    expectedSizeBytes = fixture.bytes.size.toLong(),
+                    shaperOverride = fakeShaper,
+                ),
+            )
+            assertEquals(0, shaperCalls)
+
+            // 2. Pre-warm strictly on IO thread, then DELETE the file on disk and switch to Main thread:
+            //    preDiacritizeForSpeech MUST succeed with ZERO disk syscalls!
+            TashkeelKitabPreDiacritizer.mainThreadChecker = { false }
+            val prewarmed = TashkeelKitabPreDiacritizer.warmRuntimeCachesIo(
+                verifiedTtfFile = ttf,
+                expectedSha256 = sha,
+                expectedSizeBytes = fixture.bytes.size.toLong(),
+                shaperOverride = fakeShaper,
+            )
+            assertNotNull("IO pre-warm must succeed", prewarmed)
+            TashkeelKitabPreDiacritizer.configureRuntime(AutoTashkeelMode.FULL, ttf, prewarmed)
+            assertTrue(TashkeelKitabPreDiacritizer.isRuntimePrewarmed())
+
+            assertTrue("Deleting TTF proves Main-thread hot path performs zero disk I/O", ttf.delete())
+            TashkeelKitabPreDiacritizer.mainThreadChecker = { true }
+            assertEquals("كَتَبَ", TashkeelKitabPreDiacritizer.preDiacritizeForSpeech("كتب"))
+            assertEquals(1, shaperCalls)
+
+            // Switching FULL -> INTERNAL_SS01 on Main thread preserves prewarmed snapshot with 0 disk I/O
+            TashkeelKitabPreDiacritizer.configureRuntime(AutoTashkeelMode.INTERNAL_SS01, ttf)
+            assertTrue(TashkeelKitabPreDiacritizer.isRuntimePrewarmed())
+            assertEquals("كَتَب", TashkeelKitabPreDiacritizer.preDiacritizeForSpeech("كتب"))
+            assertEquals(2, shaperCalls)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun malformedSfntTablesOverflowAndCmapDosBombsFailClosedSafely() {
+        val dir = Files.createTempDirectory("tashkeel_malformed_sfnt").toFile()
+        try {
+            // (a) cmap record with subOffset = Int.MAX_VALUE (signed 32-bit overflow hazard) + valid Format 4 record -> skips bad, parses valid!
+            val validSubtable = buildMinimalCmapFormat4Subtable(mapOf('ب'.code to 4, '\u064E'.code to 5))
+            val cmapOverflowOut = ByteArrayOutputStream()
+            val cmapOverflowDos = DataOutputStream(cmapOverflowOut)
+            cmapOverflowDos.writeShort(0) // version
+            cmapOverflowDos.writeShort(2) // numTables = 2
+            // Record 0: hostile subOffset = Int.MAX_VALUE (0x7FFFFFFF)
+            cmapOverflowDos.writeShort(3)
+            cmapOverflowDos.writeShort(10)
+            cmapOverflowDos.writeInt(Int.MAX_VALUE)
+            // Record 1: valid Windows BMP Format 4 starting at offset 4 + 2*8 = 20
+            cmapOverflowDos.writeShort(3)
+            cmapOverflowDos.writeShort(1)
+            cmapOverflowDos.writeInt(20)
+            cmapOverflowDos.write(validSubtable)
+            val overflowTtf = File(dir, "cmap_overflow.ttf").apply {
+                writeBytes(packSfntTables(listOf("cmap" to cmapOverflowOut.toByteArray(), "maxp" to buildMaxp(16))))
+            }
+            val parsedOverflow = TashkeelKitabPreDiacritizer.parseGlyphMap(overflowTtf)
+            assertNotNull("Bad subOffset=Int.MAX_VALUE record must be skipped cleanly", parsedOverflow)
+            assertEquals(4, parsedOverflow!!.glyphIdForCodepoint('ب'.code))
+            assertEquals("\u064E", parsedOverflow.diacriticForGlyphId(5))
+
+            // (b) cmap Format 4 with odd segCountX2 -> rejected fail-closed
+            val oddSegOut = ByteArrayOutputStream()
+            val oddSegDos = DataOutputStream(oddSegOut)
+            oddSegDos.writeShort(0); oddSegDos.writeShort(1)
+            oddSegDos.writeShort(3); oddSegDos.writeShort(1); oddSegDos.writeInt(12)
+            oddSegDos.writeShort(4); oddSegDos.writeShort(32); oddSegDos.writeShort(0)
+            oddSegDos.writeShort(3) // odd segCountX2!
+            oddSegDos.write(ByteArray(32))
+            val oddSegTtf = File(dir, "odd_seg.ttf").apply {
+                writeBytes(packSfntTables(listOf("cmap" to oddSegOut.toByteArray(), "maxp" to buildMaxp(16))))
+            }
+            assertNull("Odd segCountX2 cmap without post table must fail closed", TashkeelKitabPreDiacritizer.parseGlyphMap(oddSegTtf))
+
+            // (c) cmap Format 4 overlapping-segment CPU DoS bomb (20 segments x 8,192 chars = 163,840 > MAX_CMAP_ENTRIES)
+            val dosF4Segs = 20
+            val dosF4Out = ByteArrayOutputStream()
+            val dosF4Dos = DataOutputStream(dosF4Out)
+            dosF4Dos.writeShort(0); dosF4Dos.writeShort(1)
+            dosF4Dos.writeShort(3); dosF4Dos.writeShort(1); dosF4Dos.writeInt(12)
+            dosF4Dos.writeShort(4)
+            dosF4Dos.writeShort(14 + dosF4Segs * 8 + 2)
+            dosF4Dos.writeShort(0)
+            dosF4Dos.writeShort(dosF4Segs * 2)
+            dosF4Dos.writeShort(2); dosF4Dos.writeShort(0); dosF4Dos.writeShort(0)
+            repeat(dosF4Segs) { dosF4Dos.writeShort(0x1FFF) } // endCode = 8191
+            dosF4Dos.writeShort(0) // reservedPad
+            repeat(dosF4Segs) { dosF4Dos.writeShort(0x0000) } // startCode = 0 -> 8192 per seg
+            repeat(dosF4Segs) { dosF4Dos.writeShort(1) } // idDelta
+            repeat(dosF4Segs) { dosF4Dos.writeShort(0) } // idRangeOffset
+            val dosF4Ttf = File(dir, "dos_f4.ttf").apply {
+                writeBytes(packSfntTables(listOf("cmap" to dosF4Out.toByteArray(), "maxp" to buildMaxp(16))))
+            }
+            assertNull("Overlapping Format 4 DoS bomb must be rejected fail-closed", TashkeelKitabPreDiacritizer.parseGlyphMap(dosF4Ttf))
+
+            // (d) cmap Format 12 multi-group OOM bomb (32 groups x 65,536 entries = 2,097,152 > MAX_CMAP_ENTRIES)
+            val dosF12Groups = 32
+            val dosF12Out = ByteArrayOutputStream()
+            val dosF12Dos = DataOutputStream(dosF12Out)
+            dosF12Dos.writeShort(0); dosF12Dos.writeShort(1)
+            dosF12Dos.writeShort(3); dosF12Dos.writeShort(10); dosF12Dos.writeInt(12)
+            dosF12Dos.writeShort(12); dosF12Dos.writeShort(0) // format 12 + reserved
+            dosF12Dos.writeInt(16 + dosF12Groups * 12) // length
+            dosF12Dos.writeInt(0) // language
+            dosF12Dos.writeInt(dosF12Groups) // numGroups
+            for (g in 0 until dosF12Groups) {
+                dosF12Dos.writeInt(0x0000)
+                dosF12Dos.writeInt(0xFFFF) // 65,536 chars per group
+                dosF12Dos.writeInt(1)
+            }
+            val dosF12Ttf = File(dir, "dos_f12.ttf").apply {
+                writeBytes(packSfntTables(listOf("cmap" to dosF12Out.toByteArray(), "maxp" to buildMaxp(16))))
+            }
+            assertNull("Multi-group Format 12 OOM bomb must be rejected in O(1)", TashkeelKitabPreDiacritizer.parseGlyphMap(dosF12Ttf))
+
+            // (e) Truncated post Format 2.0 + truncated GDEF table -> no exceptions, graceful fail-closed
+            val truncPost = ByteBuffer.allocate(36).order(ByteOrder.BIG_ENDIAN)
+                .putInt(0x00020000)
+                .apply { position(32); putShort(500) } // claims 500 glyphs in 36 bytes
+                .array()
+            val truncGdef = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+                .putInt(0x00010002)
+                .putShort(12) // gcdOffset = 12
+                .putShort(0).putShort(0).putShort(0)
+                .putShort(2) // Format 2
+                .putShort(999) // claims 999 ranges in 4 remaining bytes
+                .array()
+            val truncTtf = File(dir, "trunc_post_gdef.ttf").apply {
+                writeBytes(packSfntTables(listOf("GDEF" to truncGdef, "maxp" to buildMaxp(16), "post" to truncPost)))
+            }
+            assertNull("Truncated post + GDEF without cmap must fail closed without throwing", TashkeelKitabPreDiacritizer.parseGlyphMap(truncTtf))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2EdgeCasesPartialQuranDelimitersStandaloneAllahLigatureAndMaxRunCombiningMarkBoundary() {
+        val dir = Files.createTempDirectory("tashkeel_p2_edges").toFile()
+        try {
+            val ttf = File(dir, TashkeelFontFormat.TTF.filename)
+            val fixture = buildSyntheticTashkeelTtfBytes()
+            ttf.writeBytes(fixture.bytes)
+            val map = TashkeelKitabPreDiacritizer.parseGlyphMap(ttf)!!
+            fun gid(name: String): Int = fixture.glyphIds.getValue(name)
+            fun charGid(ch: Char): Int = map.glyphIdForCodepoint(ch.code)
+
+            // 1. Partial streamed Quran clause containing ONLY opening `﴿` or ONLY closing `﴾` MUST bypass!
+            assertFalse(
+                "Partial streamed clause with opening ﴿ must bypass",
+                TashkeelKitabPreDiacritizer.isEligibleForPreDiacritization("قال تعالى: \uFD3Fقل هو الله", AutoTashkeelMode.FULL),
+            )
+            assertFalse(
+                "Partial streamed clause with closing ﴾ must bypass",
+                TashkeelKitabPreDiacritizer.isEligibleForPreDiacritization("الله الصمد\uFD3E صدق الله", AutoTashkeelMode.FULL),
+            )
+
+            // 2. Standalone Allah ligature at i == 0 (`لله` -> `لِلَّٰهِ`), while `الله` & `ٱلله` keep first lam bare!
+            val standaloneAllahLogical = intArrayOf(
+                gid("uni064406440647"), gid("uni0650"), gid("uni0651064E"), gid("uni0670"), gid("uni0650"),
+            )
+            assertEquals(
+                "لِلَّٰهِ",
+                TashkeelKitabPreDiacritizer.reconstructArabicRunFromVisualGlyphs(
+                    "لله",
+                    standaloneAllahLogical.reversedArray(),
+                    map,
+                ),
+            )
+            val waslaAllahLogical = intArrayOf(
+                charGid('\u0671'),
+                gid("uni064406440647"), gid("uni0650"), gid("uni0651064E"), gid("uni0670"), gid("uni0650"),
+            )
+            assertEquals(
+                "\u0671للَّٰهِ",
+                TashkeelKitabPreDiacritizer.reconstructArabicRunFromVisualGlyphs(
+                    "\u0671لله",
+                    waslaAllahLogical.reversedArray(),
+                    map,
+                ),
+            )
+
+            // 3. MAX_RUN_CHARS boundary right before a combining mark (`\u064E`) or tatweel (`\u0640`)
+            //    MUST back up to the preceding space instead of splitting base letter from its combining mark!
+            val word = "كتب " // 4 chars
+            val prefix = word.repeat(298) // 1192 chars
+            val pad = "اب " // 3 chars -> 1195 chars
+            val longWithMarkAt1200 = prefix + pad + "كتابك\u064E درس" // 1195 + 5 ('كتابك') = 1200, so text[1200] == '\u064E'!
+            assertEquals('\u064E', longWithMarkAt1200[TashkeelKitabPreDiacritizer.MAX_RUN_CHARS])
+            val runsMark = TashkeelKitabPreDiacritizer.extractArabicRuns(longWithMarkAt1200, map)
+            assertTrue("Long text must split into >= 2 runs", runsMark.size >= 2)
+            assertFalse(
+                "First run must NOT end right before combining mark at index 1200",
+                runsMark.first().last == TashkeelKitabPreDiacritizer.MAX_RUN_CHARS - 1,
+            )
+            assertTrue(
+                "Second run must keep full word+mark intact",
+                longWithMarkAt1200.substring(runsMark[1].first, runsMark[1].last + 1).startsWith("كتابك\u064E"),
+            )
+
+            val longWithTatweelAt1200 = prefix + pad + "كتابك\u0640 درس"
+            assertEquals('\u0640', longWithTatweelAt1200[TashkeelKitabPreDiacritizer.MAX_RUN_CHARS])
+            val runsTatweel = TashkeelKitabPreDiacritizer.extractArabicRuns(longWithTatweelAt1200, map)
+            assertTrue(runsTatweel.size >= 2)
+            assertTrue(
+                "Second run must keep full word+tatweel intact",
+                longWithTatweelAt1200.substring(runsTatweel[1].first, runsTatweel[1].last + 1).startsWith("كتابك\u0640"),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun buildMaxp(numGlyphs: Int): ByteArray =
+        ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN)
+            .putInt(0x00010000)
+            .putShort(numGlyphs.toShort())
+            .array()
+
+    private fun buildMinimalCmapFormat4Subtable(entries: Map<Int, Int>): ByteArray {
+        val segs = entries.toSortedMap().map { (cp, gid) -> Triple(cp, cp, (gid - cp) and 0xFFFF) } +
+            Triple(0xFFFF, 0xFFFF, 1)
+        val segCountX2 = segs.size * 2
+        val out = ByteArrayOutputStream()
+        val dos = DataOutputStream(out)
+        dos.writeShort(4)
+        dos.writeShort(14 + segCountX2 * 4 + 2)
+        dos.writeShort(0)
+        dos.writeShort(segCountX2)
+        dos.writeShort(2); dos.writeShort(0); dos.writeShort(0)
+        for (s in segs) dos.writeShort(s.second)
+        dos.writeShort(0)
+        for (s in segs) dos.writeShort(s.first)
+        for (s in segs) dos.writeShort(s.third)
+        for (s in segs) dos.writeShort(0)
+        return out.toByteArray()
+    }
+
+    private fun packSfntTables(rawTables: List<Pair<String, ByteArray>>): ByteArray {
+        val tables = rawTables.sortedBy { it.first }
+        var offset = 12 + tables.size * 16
+        val padded = tables.map { (tag, data) ->
+            val padLen = (data.size + 3) and 3.inv()
+            val copy = data.copyOf(padLen)
+            val rec = Triple(tag, offset, data.size) to copy
+            offset += padLen
+            rec
+        }
+        val out = ByteArrayOutputStream()
+        val dos = DataOutputStream(out)
+        dos.writeInt(0x00010000)
+        dos.writeShort(tables.size)
+        dos.writeShort(64)
+        dos.writeShort(2)
+        dos.writeShort(0)
+        for ((meta, copy) in padded) {
+            dos.write(meta.first.toByteArray(Charsets.US_ASCII))
+            dos.writeInt(computeChecksum(copy))
+            dos.writeInt(meta.second)
+            dos.writeInt(meta.third)
+        }
+        for ((_, copy) in padded) {
+            dos.write(copy)
+        }
+        return out.toByteArray()
     }
 
     // =========================================================================
