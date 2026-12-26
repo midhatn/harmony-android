@@ -49,6 +49,24 @@ object RuntimePermissionPolicy {
         shouldShowRationale: Boolean,
     ): Boolean = !granted && !shouldShowRationale
 
+    /**
+     * Determines whether `LiveVoiceDialog`'s `ON_RESUME` lifecycle observer should auto-upgrade
+     * into Full-Duplex live voice after returning to foreground (e.g., once the user enables
+     * `RECORD_AUDIO` in Android App Settings).
+     */
+    fun shouldAutoUpgradeFullDuplexOnResume(
+        hasRecordAudioPermission: Boolean,
+        usingFullDuplex: Boolean,
+        fullDuplexPaused: Boolean,
+        pendingMicSettingsReturn: Boolean,
+        showMicPermanentDenialDialog: Boolean,
+        permissionDeclinedFallback: Boolean,
+    ): Boolean =
+        hasRecordAudioPermission &&
+            !usingFullDuplex &&
+            !fullDuplexPaused &&
+            (pendingMicSettingsReturn || showMicPermanentDenialDialog || permissionDeclinedFallback)
+
     fun buildAppSettingsUriString(packageName: String): String =
         "package:${packageName.trim()}"
 

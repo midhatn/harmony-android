@@ -198,6 +198,101 @@ class V41A11yArabicBidiPermsUnitTest {
         assertTrue(appSrc.contains("strings.openAppSettingsBtn"))
     }
 
+    @Test
+    fun p1_1_onResumeAutoUpgradesFullDuplexAfterAppSettingsGrant() {
+        // Permanent denial recovery: tapping "Open App Settings" dismisses the dialog
+        // (showMicPermanentDenialDialog = false) and sets pendingMicSettingsReturn = true.
+        // Even if permissionDeclinedFallback was false, returning on ON_RESUME with RECORD_AUDIO
+        // granted MUST auto-upgrade into Full-Duplex!
+        assertTrue(
+            RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                hasRecordAudioPermission = true,
+                usingFullDuplex = false,
+                fullDuplexPaused = false,
+                pendingMicSettingsReturn = true,
+                showMicPermanentDenialDialog = false,
+                permissionDeclinedFallback = false,
+            ),
+        )
+
+        // Manual grant in Android Settings while in declined fallback mode also upgrades
+        assertTrue(
+            RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                hasRecordAudioPermission = true,
+                usingFullDuplex = false,
+                fullDuplexPaused = false,
+                pendingMicSettingsReturn = false,
+                showMicPermanentDenialDialog = false,
+                permissionDeclinedFallback = true,
+            ),
+        )
+
+        // Returning from Settings WITHOUT granting RECORD_AUDIO must NOT upgrade
+        assertFalse(
+            RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                hasRecordAudioPermission = false,
+                usingFullDuplex = false,
+                fullDuplexPaused = false,
+                pendingMicSettingsReturn = true,
+                showMicPermanentDenialDialog = false,
+                permissionDeclinedFallback = true,
+            ),
+        )
+
+        // User explicitly paused Full-Duplex -> must NOT auto-resume on ON_RESUME
+        assertFalse(
+            RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                hasRecordAudioPermission = true,
+                usingFullDuplex = false,
+                fullDuplexPaused = true,
+                pendingMicSettingsReturn = true,
+                showMicPermanentDenialDialog = false,
+                permissionDeclinedFallback = true,
+            ),
+        )
+
+        // Already running Full-Duplex -> no redundant restart
+        assertFalse(
+            RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                hasRecordAudioPermission = true,
+                usingFullDuplex = true,
+                fullDuplexPaused = false,
+                pendingMicSettingsReturn = true,
+                showMicPermanentDenialDialog = false,
+                permissionDeclinedFallback = false,
+            ),
+        )
+
+        // Ordinary ON_RESUME with no settings return / dialog / fallback must NOT surprise-start
+        assertFalse(
+            RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                hasRecordAudioPermission = true,
+                usingFullDuplex = false,
+                fullDuplexPaused = false,
+                pendingMicSettingsReturn = false,
+                showMicPermanentDenialDialog = false,
+                permissionDeclinedFallback = false,
+            ),
+        )
+
+        // Source-level regression guard: DisposableEffect(lifecycleOwner) must read live
+        // vm.ui.value.fullDuplexSnapshot (not stale `state.fullDuplexSnapshot`) and wire pendingMicSettingsReturn.
+        val liveVoiceSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/LiveVoiceScreen.kt").readText()
+        assertTrue(liveVoiceSrc.contains("var pendingMicSettingsReturn by rememberSaveable { mutableStateOf(false) }"))
+        assertTrue(liveVoiceSrc.contains("pendingMicSettingsReturn = true"))
+        assertTrue(liveVoiceSrc.contains("val liveSnap = vm.ui.value.fullDuplexSnapshot"))
+        assertTrue(liveVoiceSrc.contains("RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume("))
+        val dispStart = liveVoiceSrc.indexOf("DisposableEffect(lifecycleOwner)")
+        assertTrue("DisposableEffect(lifecycleOwner) missing", dispStart >= 0)
+        val dispEnd = liveVoiceSrc.indexOf("LaunchedEffect(fdSnap.captureErrorNonce)", dispStart)
+        assertTrue("LaunchedEffect boundary missing", dispEnd > dispStart)
+        val dispBlock = liveVoiceSrc.substring(dispStart, dispEnd)
+        assertFalse(
+            "DisposableEffect(lifecycleOwner) must never capture stale initial state.fullDuplexSnapshot",
+            dispBlock.contains("state.fullDuplexSnapshot"),
+        )
+    }
+
     // =========================================================================
     // [P1-2] Internal SnackbarHost Inside LiveVoiceDialog
     // =========================================================================

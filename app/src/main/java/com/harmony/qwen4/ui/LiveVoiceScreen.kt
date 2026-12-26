@@ -153,6 +153,7 @@ fun LiveVoiceDialog(
     var showCameraConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showFullDuplexMicConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showMicPermanentDenialDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingMicSettingsReturn by rememberSaveable { mutableStateOf(false) }
     var lastHandledSpeechNonce by remember { mutableIntStateOf(state.liveSpeechDoneNonce) }
     var lastHandledCaptureErrNonce by remember { mutableIntStateOf(state.fullDuplexSnapshot.captureErrorNonce) }
 
@@ -189,6 +190,7 @@ fun LiveVoiceDialog(
         vm.markRecordAudioPermissionRequested()
         if (granted) {
             showMicPermanentDenialDialog = false
+            pendingMicSettingsReturn = false
             vm.startFullDuplexLiveVoice()
         } else {
             // Zero-friction fallback to zero-permission RecognizerIntent + SAF audio import
@@ -214,9 +216,11 @@ fun LiveVoiceDialog(
         ) {
             PermissionRequestAction.ALREADY_GRANTED -> {
                 showMicPermanentDenialDialog = false
+                pendingMicSettingsReturn = false
                 vm.startFullDuplexLiveVoice()
             }
             PermissionRequestAction.SHOW_PERMANENT_DENIAL_SETTINGS_DIALOG -> {
+                vm.markFullDuplexPermissionDeclined()
                 showMicPermanentDenialDialog = true
             }
             PermissionRequestAction.REQUEST_SYSTEM_PROMPT -> {
@@ -230,6 +234,7 @@ fun LiveVoiceDialog(
         when {
             hasRecordAudioPermission() -> {
                 showMicPermanentDenialDialog = false
+                pendingMicSettingsReturn = false
                 vm.startFullDuplexLiveVoice()
             }
             state.fullDuplexMicConsentAccepted -> {
@@ -243,14 +248,26 @@ fun LiveVoiceDialog(
 
     // Strict Google Play foreground-only mic & 12 GB RAM coexistence boundary:
     // release AudioRecord + AEC + AudioTrack AND munmap audio .q4aud weights immediately on ON_STOP!
-    // On ON_RESUME, automatically upgrade into Full-Duplex if user just granted RECORD_AUDIO in App Settings.
+    // On ON_RESUME, read live ViewModel snapshot + pendingMicSettingsReturn (never stale initial `state`)
+    // so returning from Android App Settings after granting RECORD_AUDIO cleanly upgrades into Full-Duplex.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 vm.stopFullDuplexLiveVoice()
                 vm.releaseAudioNativeSession()
-            } else if (event == Lifecycle.Event.ON_RESUME && hasRecordAudioPermission()) {
-                if (showMicPermanentDenialDialog || state.fullDuplexSnapshot.permissionDeclinedFallback) {
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                val returningFromSettings = pendingMicSettingsReturn
+                pendingMicSettingsReturn = false
+                val liveSnap = vm.ui.value.fullDuplexSnapshot
+                if (RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                        hasRecordAudioPermission = hasRecordAudioPermission(),
+                        usingFullDuplex = liveSnap.usingFullDuplex,
+                        fullDuplexPaused = fullDuplexPaused,
+                        pendingMicSettingsReturn = returningFromSettings,
+                        showMicPermanentDenialDialog = showMicPermanentDenialDialog,
+                        permissionDeclinedFallback = liveSnap.permissionDeclinedFallback,
+                    )
+                ) {
                     showMicPermanentDenialDialog = false
                     vm.startFullDuplexLiveVoice()
                 }
@@ -1269,9 +1286,11 @@ fun LiveVoiceDialog(
                 TextButton(
                     onClick = {
                         showMicPermanentDenialDialog = false
+                        pendingMicSettingsReturn = true
                         runCatching {
                             context.startActivity(RuntimePermissionPolicy.createAppSettingsIntent(context))
                         }.onFailure {
+                            pendingMicSettingsReturn = false
                             showDialogNotice(strings.openAppSettingsFailedToast)
                         }
                     },
