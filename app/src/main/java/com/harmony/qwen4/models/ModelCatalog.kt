@@ -4,6 +4,8 @@ package com.harmony.qwen4.models
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.Locale
 
 enum class ModelRole(val wire: String, val label: String) {
     TRUNK("trunk", "Model Trunk (.q4rm)"),
@@ -79,9 +81,9 @@ enum class EngramChoice(
     val chipLabel: String,
 ) {
     Q4_FAST(
-        label = "Default · 10 GB Memory (~23.4 GiB Day-1 Setup)",
-        subtitle = "10.57 GB Q4 Engram · 99.81% intelligence retention · Fast, compact single default",
-        chipLabel = "10 GB (~23.4 GiB)",
+        label = "Default · 10 GB Memory (~${ModelCatalog.formatApproxGib(ModelCatalog.V8_CORE_TOTAL_BYTES)} Day-1 Setup)",
+        subtitle = "${ModelCatalog.formatApproxDecimalGb(ModelCatalog.ENGRAM_Q4_SIZE_BYTES)} Q4 Engram · 99.81% intelligence retention · Fast, compact single default",
+        chipLabel = "10 GB (~${ModelCatalog.formatApproxGib(ModelCatalog.V8_CORE_TOTAL_BYTES)})",
     ),
     I8_MAX(
         label = "Legacy · 20 GB Memory (Deprecated)",
@@ -90,7 +92,7 @@ enum class EngramChoice(
     ),
     NONE(
         label = "Skip Engram (Smallest Download)",
-        subtitle = "Trunk + Tokenizer only (~11 GB total)",
+        subtitle = "Trunk + Tokenizer only (~${ModelCatalog.formatApproxGib(ModelCatalog.V8_TRUNK_SIZE_BYTES + ModelCatalog.TOKENIZER_SIZE_BYTES)} total)",
         chipLabel = "No Engram",
     ),
 }
@@ -257,6 +259,80 @@ object ModelCatalog {
     const val V4_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm"
     const val V4_OVERLAY_FILENAME = "swift_attn_overlay_v4.q4sc"
     const val V4_DFLASH2_FILENAME = "dflash2_oceanz_hvx_w4q8.q4d"
+    const val LEGACY_DFLASH2_HVX_FILENAME = "dflash2_hvx_w4q8.q4d"
+
+    const val V8_CORE_TOTAL_BYTES: Long =
+        V8_TRUNK_SIZE_BYTES +
+            TOKENIZER_SIZE_BYTES +
+            ENGRAM_Q4_SIZE_BYTES +
+            V8_DFLASH2_SIZE_BYTES +
+            VISION_SIZE_BYTES +
+            V8_NUQTA_OCR_SIZE_BYTES +
+            V8_PLE_WARMSEED_SIZE_BYTES +
+            V8_QURAN_DB_SIZE_BYTES +
+            V8_FRSPEC_VOCAB_SIZE_BYTES
+
+    fun formatApproxGib(bytes: Long): String {
+        val gib = bytes.coerceAtLeast(0L) / (1024.0 * 1024.0 * 1024.0)
+        return String.format(Locale.US, "%.1f GiB", gib)
+    }
+
+    fun formatApproxDecimalGb(bytes: Long): String {
+        val gb = bytes.coerceAtLeast(0L) / 1_000_000_000.0
+        return String.format(Locale.US, "%.2f GB", gb)
+    }
+
+    data class DefaultLocalArtifactPaths(
+        val modelPath: String,
+        val tokenizerPath: String,
+        val engramPath: String,
+        val dflash2Path: String,
+        val visionPath: String,
+    )
+
+    /**
+     * Single source of truth for resolving default local engine artifact paths in [baseDir],
+     * preferring live V8 Core filenames with clean compatibility fallback to legacy generations.
+     */
+    fun resolveDefaultLocalPaths(baseDir: File): DefaultLocalArtifactPaths {
+        val trunkCandidates = listOf(
+            V8_TRUNK_FILENAME,
+            V6B_TRUNK_FILENAME,
+            V5A_TRUNK_FILENAME,
+            V4_TRUNK_FILENAME,
+        )
+        val modelPath = trunkCandidates
+            .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }
+            ?: File(baseDir, V8_TRUNK_FILENAME).absolutePath
+
+        val tokenizerPath = File(baseDir, TOKENIZER_FILENAME).absolutePath
+
+        val engramPath = listOf(ENGRAM_Q4_FILENAME, ENGRAM_I8_FILENAME)
+            .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }
+            ?: File(baseDir, ENGRAM_Q4_FILENAME).absolutePath
+
+        val dflashCandidates = listOf(
+            V8_DFLASH2_FILENAME,
+            V6B_DFLASH2_FILENAME,
+            V6B_DFLASH2_FITQ_T4_FILENAME,
+            V5A_DFLASH2_FILENAME,
+            V4_DFLASH2_FILENAME,
+            LEGACY_DFLASH2_HVX_FILENAME,
+        )
+        val dflash2Path = dflashCandidates
+            .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }
+            ?: File(baseDir, V8_DFLASH2_FILENAME).absolutePath
+
+        val visionPath = File(baseDir, VISION_FILENAME).absolutePath
+
+        return DefaultLocalArtifactPaths(
+            modelPath = modelPath,
+            tokenizerPath = tokenizerPath,
+            engramPath = engramPath,
+            dflash2Path = dflash2Path,
+            visionPath = visionPath,
+        )
+    }
 
     const val ENGRAM_I8_FILENAME = "engram_page4k_i8.q4e2"
     const val REFLEX_QWEN35_FILENAME = "qwen35_0.8b_reflex_v1.q4rf"

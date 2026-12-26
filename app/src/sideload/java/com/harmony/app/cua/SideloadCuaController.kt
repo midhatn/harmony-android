@@ -4,9 +4,11 @@ package com.harmony.app.cua
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Build
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.WindowManager
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -137,15 +139,71 @@ object SideloadCuaController {
 
     private val lock = Any()
     private val auditLog = CopyOnWriteArrayList<SideloadCuaAuditEntry>()
-    private val drivers = mutableMapOf<SideloadCuaBackend, SideloadCuaExecutionDriver>(
-        SideloadCuaBackend.ADB_TLS to SideloadAdbShizukuDriver(backend = SideloadCuaBackend.ADB_TLS),
-        SideloadCuaBackend.SHIZUKU to SideloadAdbShizukuDriver(backend = SideloadCuaBackend.SHIZUKU),
-        SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR to SideloadAdbShizukuDriver(backend = SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR),
-    )
+    private val drivers = createDefaultDrivers()
     val virtualDisplayHost: SideloadVirtualDisplayHost = SideloadVirtualDisplayHost()
 
     @Volatile
     private var appContextRef: Context? = null
+
+    @Volatile
+    internal var displaySizeOverrideForTesting: (() -> Pair<Int, Int>)? = null
+
+    private fun createDefaultDrivers(): MutableMap<SideloadCuaBackend, SideloadCuaExecutionDriver> {
+        val widthProvider: () -> Int = { resolveLiveDisplaySizePx().first }
+        val heightProvider: () -> Int = { resolveLiveDisplaySizePx().second }
+        return mutableMapOf(
+            SideloadCuaBackend.ADB_TLS to SideloadAdbShizukuDriver(
+                backend = SideloadCuaBackend.ADB_TLS,
+                screenWidthPxProvider = widthProvider,
+                screenHeightPxProvider = heightProvider,
+            ),
+            SideloadCuaBackend.SHIZUKU to SideloadAdbShizukuDriver(
+                backend = SideloadCuaBackend.SHIZUKU,
+                screenWidthPxProvider = widthProvider,
+                screenHeightPxProvider = heightProvider,
+            ),
+            SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR to SideloadAdbShizukuDriver(
+                backend = SideloadCuaBackend.VIRTUAL_DISPLAY_MIRROR,
+                screenWidthPxProvider = widthProvider,
+                screenHeightPxProvider = heightProvider,
+            ),
+        )
+    }
+
+    /**
+     * Resolves live physical display resolution (`widthPx to heightPx`) from Android `WindowMetrics`
+     * (API 30+) or `DisplayMetrics` on the active [context] (zero hardcoded `1080×2400` assumptions).
+     */
+    fun resolveLiveDisplaySizePx(context: Context? = appContextRef): Pair<Int, Int> {
+        displaySizeOverrideForTesting?.let { override ->
+            val dims = runCatching { override() }.getOrNull()
+            if (dims != null && dims.first > 0 && dims.second > 0) return dims
+        }
+        val ctx = context ?: return 0 to 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = runCatching {
+                (ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.currentWindowMetrics?.bounds
+            }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val dm = runCatching { ctx.resources?.displayMetrics }.getOrNull()
+        if (dm != null && dm.widthPixels > 0 && dm.heightPixels > 0) {
+            return dm.widthPixels to dm.heightPixels
+        }
+        return 0 to 0
+    }
+
+    internal fun defaultDriverForTesting(backend: SideloadCuaBackend): SideloadCuaExecutionDriver? =
+        synchronized(lock) { drivers[backend] }
+
+    internal fun restoreDefaultDriversForTesting() {
+        synchronized(lock) {
+            drivers.clear()
+            drivers.putAll(createDefaultDrivers())
+        }
+    }
 
     @Volatile
     private var pearlCursorOverlay: SideloadPearlCursorOverlay? = null
@@ -511,6 +569,8 @@ object SideloadCuaController {
         synchronized(lock) {
             activeStepCancelCallback = null
             devOptionsProbeOverride = null
+            displaySizeOverrideForTesting = null
+            appContextRef = null
             drivers.clear()
             auditLog.clear()
             virtualDisplayHost.release()

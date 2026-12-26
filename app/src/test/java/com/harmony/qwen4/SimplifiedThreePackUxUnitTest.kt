@@ -146,13 +146,20 @@ class SimplifiedThreePackUxUnitTest {
         assertEquals(HarmonyPackCatalog.MANDATORY_CORE_TIER, HarmonyPackCatalog.CORE_PACK.packTier)
         assertEquals(ModelCatalog.HF_REPO_ID, HarmonyPackCatalog.CORE_PACK.hfRepo)
 
-        // V7 placeholder stays dormant until real manifest publishes
-        assertFalse(HarmonyPackCatalog.V7_TARGET_PLACEHOLDER.isLiveDownloadable)
+        // A non-ready manifest override fails closed and preserves live CORE_PACK
+        val unreadySpec = HarmonyPackCatalog.CORE_PACK.copy(
+            packId = "core_ai_unready",
+            totalBytes = 0L,
+            missingRequiredRoles = HarmonyPackCatalog.REQUIRED_CORE_MANIFEST_ROLES.sorted(),
+            readyFor1ClickDownload = false,
+            artifacts = emptyList(),
+        )
+        assertFalse(unreadySpec.isLiveDownloadable)
         assertEquals(
             HarmonyPackCatalog.CORE_PACK.artifacts.map { it.filename },
             HarmonyPackCatalog.resolvePackArtifacts(
                 packId = HarmonyPackId.CORE_AI,
-                v7CorePackOverride = HarmonyPackCatalog.V7_TARGET_PLACEHOLDER,
+                v7CorePackOverride = unreadySpec,
             ).map { it.filename },
         )
 

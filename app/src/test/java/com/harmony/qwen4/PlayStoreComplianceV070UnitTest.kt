@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
@@ -198,18 +199,23 @@ class PlayStoreComplianceV070UnitTest {
         )
     }
 
-    // ---- 6. Preview Demo Mode Includes Live HTML Artifact for Play Reviewers ----
+    // ---- 6. Guided Preview Emits Honest Setup Notice (No Canned HTML) & Artifact Sandbox CSP Works ----
 
     @Test
-    fun demoPreviewReturnsWorkingHtmlArtifactWhenPromptMentionsPreviewOrWebsite(): Unit = runBlocking {
+    fun demoPreviewReturnsHonestSetupNoticeAndSandboxEnforcesStrictCsp(): Unit = runBlocking {
         val events = HarmonyApiClient().streamDemoPreview(
             messages = listOf(WireChatMessage("user", "Build a quick HTML preview demo")),
             reasoningEffort = "medium",
             delayMs = 0L,
         ).toList()
         val content = events.filterIsInstance<ChatStreamEvent.ContentDelta>().joinToString("") { it.text }
-        val artifact = ArtifactExtractor.extractFromMarkdown(content)
-        assertNotNull("Preview demo must emit a runnable HTML artifact for Play reviewers", artifact)
+        assertTrue("Guided preview must inform the user no local model is loaded", content.contains("No local AI model is loaded"))
+        assertNull("Guided preview must NOT emit canned HTML artifacts", ArtifactExtractor.extractFromMarkdown(content))
+
+        // Verify ArtifactExtractor sandbox CSP independently on a model-generated HTML fence
+        val sampleModelMarkdown = "```html\n<!DOCTYPE html><html><body><h1>Sandbox</h1></body></html>\n```"
+        val artifact = ArtifactExtractor.extractFromMarkdown(sampleModelMarkdown)
+        assertNotNull("ArtifactExtractor must parse valid HTML code fences", artifact)
         assertTrue(ArtifactExtractor.buildSandboxedHtml(artifact!!).contains("default-src 'none'"))
     }
 

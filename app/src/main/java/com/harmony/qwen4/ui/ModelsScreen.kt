@@ -134,7 +134,9 @@ fun ModelsScreen(
 ) {
     var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataPackWire by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingMobileDataSizeLabel by rememberSaveable { mutableStateOf("~22.4 GiB") }
+    var pendingMobileDataSizeLabel by rememberSaveable {
+        mutableStateOf("~${HarmonyPackCatalog.formatPackGib(HarmonyPackCatalog.CORE_AI_DESCRIPTOR.defaultSizeBytes)}")
+    }
     var pendingDeletion by remember { mutableStateOf<PendingModelDeletion?>(null) }
 
     val strings = LocalAppStrings.current

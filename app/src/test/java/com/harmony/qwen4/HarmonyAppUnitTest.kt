@@ -797,13 +797,18 @@ class HarmonyAppUnitTest {
                 delayMs = 0L,
             ).toList()
         }
-        assertTrue(events.any { it is ChatStreamEvent.ReasoningDelta })
-        assertTrue(events.any { it is ChatStreamEvent.ToolCallDelta && it.name == "harmony_preview_check" })
+        assertFalse("Guided preview must NOT emit fake tool_calls", events.any { it is ChatStreamEvent.ToolCallDelta })
         val fullText = events.filterIsInstance<ChatStreamEvent.ContentDelta>().joinToString("") { it.text }
-        assertTrue(fullText.contains("391"))
+        assertFalse("Guided preview must NEVER emit canned 17x23=391 math answers", fullText.contains("391"))
+        assertTrue(fullText.contains("No local AI model is loaded"))
         assertTrue(fullText.contains("Test photo"))
-        assertTrue(events.any { it is ChatStreamEvent.TelemetryUpdate && it.telemetry.backend == "preview-demo" })
-        assertTrue(events.any { it is ChatStreamEvent.UsageUpdate && it.totalTokens > 24 })
+        val telemetry = events.filterIsInstance<ChatStreamEvent.TelemetryUpdate>().single().telemetry
+        assertFalse(telemetry.running)
+        assertFalse(telemetry.modelLoaded)
+        assertEquals(0.0, telemetry.lastWriteTps, 0.0001)
+        assertEquals(0.0, telemetry.lastReadTps, 0.0001)
+        val usage = events.filterIsInstance<ChatStreamEvent.UsageUpdate>().single()
+        assertEquals(0, usage.totalTokens)
         assertEquals(ChatStreamEvent.Done, events.last())
     }
 

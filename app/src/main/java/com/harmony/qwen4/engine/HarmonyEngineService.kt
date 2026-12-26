@@ -1475,21 +1475,12 @@ class HarmonyEngineService : Service() {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
                 val baseDir = File(context.noBackupFilesDir, "models")
-                val defaultModel = File(baseDir, ModelCatalog.V8_TRUNK_FILENAME).takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, ModelCatalog.V8_TRUNK_FILENAME).absolutePath
-                val defaultTok = File(baseDir, "tokenizer.q4t").absolutePath
-                val defaultEngram = File(baseDir, "engram_page4k_q4.q4e2").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "engram_page4k_i8.q4e2").absolutePath
-                val defaultDflash = File(baseDir, ModelCatalog.V8_DFLASH2_FILENAME).takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, ModelCatalog.V6B_DFLASH2_FILENAME).takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME).takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "dflash2_harmony_v5_ac_swift_w4q8.q4d").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "dflash2_oceanz_hvx_w4q8.q4d").takeIf { it.isFile }?.absolutePath
-                    ?: File(baseDir, "dflash2_hvx_w4q8.q4d").absolutePath
-                val defaultVision = File(baseDir, "qwen4_vision_q8.q4v").absolutePath
+                val defaultPaths = ModelCatalog.resolveDefaultLocalPaths(baseDir)
+                val defaultModel = defaultPaths.modelPath
+                val defaultTok = defaultPaths.tokenizerPath
+                val defaultEngram = defaultPaths.engramPath
+                val defaultDflash = defaultPaths.dflash2Path
+                val defaultVision = defaultPaths.visionPath
                 val defaultLmHeadW2 = File(baseDir, ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME)
                     .takeIf { ModelRepository.isOverlayReady(it) }
                     ?.absolutePath
