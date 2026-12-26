@@ -263,6 +263,201 @@ object StreamingTableSplitter {
 }
 
 /**
+ * Stateful O(|new chars|) streaming GFM table splitter that tracks [openFenceCount],
+ * active GFM table state, and prior pipe line incrementally across monotonically growing
+ * streaming prefixes — eliminating O(N) `0..N` scans in [StreamingTableSplitter.hasUnclosedCodeFence]
+ * on every 41.6 Hz streaming flush (`[P0-7]`).
+ */
+class IncrementalStreamingTableSplitter {
+    private var lastRaw: String = ""
+    private var processedOffset: Int = 0
+    private var _openFenceCount: Int = 0
+    private var inGfmTable: Boolean = false
+    private var prevLineHadPipe: Boolean = false
+
+    val openFenceCount: Int
+        get() = _openFenceCount
+
+    val processedPrefixLength: Int
+        get() = processedOffset
+
+    fun reset() {
+        lastRaw = ""
+        processedOffset = 0
+        _openFenceCount = 0
+        inGfmTable = false
+        prevLineHadPipe = false
+    }
+
+    fun splitForStreaming(raw: String, isStreaming: Boolean): StreamingMarkdownSplit {
+        if (!isStreaming || raw.isEmpty()) {
+            reset()
+            return StreamingTableSplitter.splitForStreaming(raw, isStreaming)
+        }
+        if (processedOffset > 0 && !isMonotonicPrefixExtension(raw)) {
+            reset()
+        }
+
+        val lastNl = raw.lastIndexOf('\n')
+        if (lastNl < 0) {
+            lastRaw = raw
+            return StreamingMarkdownSplit(
+                committedMarkdown = raw,
+                trailingTableLine = "",
+                hasActiveTable = false,
+            )
+        }
+
+        val committedEnd = lastNl + 1
+        if (committedEnd > processedOffset) {
+            advanceLines(raw, processedOffset, committedEnd)
+            processedOffset = committedEnd
+        }
+        lastRaw = raw
+
+        val activeTable = _openFenceCount == 0 && inGfmTable
+        if (committedEnd == raw.length) {
+            return StreamingMarkdownSplit(
+                committedMarkdown = raw,
+                trailingTableLine = "",
+                hasActiveTable = activeTable,
+            )
+        }
+
+        val tail = raw.substring(committedEnd)
+        val tailTrim = tail.trim()
+        val looksLikeStreamingTableRow = activeTable && (
+            tailTrim.startsWith('|') || tailTrim.contains('|')
+            )
+        return if (looksLikeStreamingTableRow) {
+            StreamingMarkdownSplit(
+                committedMarkdown = raw.substring(0, committedEnd),
+                trailingTableLine = tail,
+                hasActiveTable = true,
+            )
+        } else {
+            StreamingMarkdownSplit(
+                committedMarkdown = raw,
+                trailingTableLine = "",
+                hasActiveTable = activeTable,
+            )
+        }
+    }
+
+    private fun isMonotonicPrefixExtension(raw: String): Boolean {
+        val prefixLen = processedOffset
+        if (raw.length < prefixLen || lastRaw.length < prefixLen) return false
+        if (raw.length <= lastRaw.length) {
+            return raw.regionMatches(0, lastRaw, 0, prefixLen)
+        }
+        // O(1) 8-point anchor check for monotonically growing streaming strings
+        if (raw[0] != lastRaw[0] || raw[prefixLen - 1] != lastRaw[prefixLen - 1]) return false
+        val step = (prefixLen / 8).coerceAtLeast(1)
+        var idx = step
+        while (idx < prefixLen) {
+            if (raw[idx] != lastRaw[idx]) return false
+            idx += step
+        }
+        return true
+    }
+
+    private fun advanceLines(text: String, fromOffset: Int, endOffsetExclusive: Int) {
+        var pos = fromOffset
+        while (pos < endOffsetExclusive) {
+            val nl = text.indexOf('\n', pos)
+            val rawEnd = if (nl < 0 || nl >= endOffsetExclusive) endOffsetExclusive else nl
+            var lineEnd = rawEnd
+            if (lineEnd > pos && text[lineEnd - 1] == '\r') lineEnd--
+            var start = pos
+            while (start < lineEnd && text[start].isWhitespace()) start++
+            var trimEnd = lineEnd
+            while (trimEnd > start && text[trimEnd - 1].isWhitespace()) trimEnd--
+            val isBlank = start >= trimEnd
+            val startsWithFence = !isBlank &&
+                (trimEnd - start) >= 3 &&
+                text[start] == '`' &&
+                text[start + 1] == '`' &&
+                text[start + 2] == '`'
+
+            if (_openFenceCount > 0) {
+                if (startsWithFence) {
+                    _openFenceCount = 0
+                    prevLineHadPipe = false
+                }
+            } else {
+                var hasPipe = false
+                if (!isBlank) {
+                    for (k in start until trimEnd) {
+                        if (text[k] == '|') {
+                            hasPipe = true
+                            break
+                        }
+                    }
+                }
+                if (inGfmTable) {
+                    if (isBlank) {
+                        inGfmTable = false
+                        prevLineHadPipe = false
+                        if (nl < 0 || nl >= endOffsetExclusive) break
+                        pos = nl + 1
+                        continue
+                    } else if (hasPipe) {
+                        if (nl < 0 || nl >= endOffsetExclusive) break
+                        pos = nl + 1
+                        continue
+                    } else {
+                        inGfmTable = false
+                    }
+                }
+                if (startsWithFence) {
+                    _openFenceCount = 1
+                    prevLineHadPipe = false
+                } else if (isBlank) {
+                    prevLineHadPipe = false
+                } else if (prevLineHadPipe && hasPipe && TABLE_SEP_RE.matches(text.substring(start, trimEnd))) {
+                    inGfmTable = true
+                    prevLineHadPipe = false
+                } else {
+                    prevLineHadPipe = hasPipe
+                }
+            }
+            if (nl < 0 || nl >= endOffsetExclusive) break
+            pos = nl + 1
+        }
+    }
+
+    companion object {
+        private val TABLE_SEP_RE = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
+    }
+}
+
+/**
+ * Compose-stable immutable table row & data holders so [ZeroTwitchMarkdownTable] carries zero
+ * `unstable List<...>` parameters and participates cleanly in Compose structural skipping (`[P0-7]`).
+ */
+@Immutable
+data class ImmutableTableRow(
+    val cells: List<String>,
+)
+
+@Immutable
+data class ImmutableMarkdownTableData(
+    val headers: List<String>,
+    val rows: List<ImmutableTableRow>,
+) {
+    val colCount: Int
+        get() = maxOf(headers.size, rows.maxOfOrNull { it.cells.size } ?: 0).coerceAtLeast(1)
+
+    companion object {
+        fun from(headers: List<String>, rows: List<List<String>>): ImmutableMarkdownTableData =
+            ImmutableMarkdownTableData(
+                headers = headers,
+                rows = rows.map { ImmutableTableRow(it) },
+            )
+    }
+}
+
+/**
  * Pure JVM-testable dynamic column-width solver so narrow columns (like 1-digit line numbers)
  * don't waste `120.dp` and clip trailing Arabic/code columns off-screen on phone viewports.
  */
@@ -293,25 +488,26 @@ internal fun computeTableColumnWidthsDp(
 }
 
 /**
- * Stable, zero-twitch GFM table renderer with parsed inline Markdown (`**bold**`, `*italic*`,
- * `` `code` ``), dynamic column widths, explicit-width header & row dividers, and horizontal
- * scroll edge affordance for wide tables.
+ * Stable, zero-twitch GFM table renderer with `@Immutable` [ImmutableMarkdownTableData] parameters
+ * (fully Compose-skippable!), parsed inline Markdown (`**bold**`, `*italic*`, `` `code` ``),
+ * dynamic column widths, explicit-width header & row dividers, and horizontal scroll edge affordance.
  */
 @Composable
 fun ZeroTwitchMarkdownTable(
-    headers: List<String>,
-    rows: List<List<String>>,
+    tableData: ImmutableMarkdownTableData,
     tableBg: Color,
     trailingLine: String = "",
     modifier: Modifier = Modifier,
     inlineCodeBg: Color = MaterialTheme.colorScheme.surfaceVariant,
     inlineCodeFg: Color = MaterialTheme.colorScheme.primary,
 ) {
-    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val headers = tableData.headers
+    val rows = tableData.rows
+    val colCount = tableData.colCount
     val fontScale = LocalDensity.current.fontScale
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val colWidthsDp = remember(headers, rows, colCount, fontScale) {
-        computeTableColumnWidthsDp(headers, rows, colCount, fontScale)
+    val colWidthsDp = remember(tableData, colCount, fontScale) {
+        computeTableColumnWidthsDp(headers, rows.map { it.cells }, colCount, fontScale)
     }
     val colSpacingDp = 12
     val totalTableWidth: Dp = remember(colWidthsDp, colCount) {
@@ -358,8 +554,9 @@ fun ZeroTwitchMarkdownTable(
                         .height(1.dp)
                         .background(MaterialTheme.colorScheme.outline),
                 )
-                rows.forEachIndexed { rowIdx, row ->
+                rows.forEachIndexed { rowIdx, rowHolder ->
                     key(rowIdx) {
+                        val row = rowHolder.cells
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
                             modifier = Modifier.heightIn(min = 22.dp),
@@ -439,4 +636,30 @@ fun ZeroTwitchMarkdownTable(
             }
         }
     }
+}
+
+/**
+ * Compatibility overload forwarding into the `@Immutable`-parameter [ZeroTwitchMarkdownTable].
+ */
+@Composable
+fun ZeroTwitchMarkdownTable(
+    headers: List<String>,
+    rows: List<List<String>>,
+    tableBg: Color,
+    trailingLine: String = "",
+    modifier: Modifier = Modifier,
+    inlineCodeBg: Color = MaterialTheme.colorScheme.surfaceVariant,
+    inlineCodeFg: Color = MaterialTheme.colorScheme.primary,
+) {
+    val stableData = remember(headers, rows) {
+        ImmutableMarkdownTableData.from(headers, rows)
+    }
+    ZeroTwitchMarkdownTable(
+        tableData = stableData,
+        tableBg = tableBg,
+        trailingLine = trailingLine,
+        modifier = modifier,
+        inlineCodeBg = inlineCodeBg,
+        inlineCodeFg = inlineCodeFg,
+    )
 }

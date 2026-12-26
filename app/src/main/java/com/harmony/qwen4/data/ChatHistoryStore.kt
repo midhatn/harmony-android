@@ -4,15 +4,24 @@ package com.harmony.qwen4.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
+import android.database.sqlite.SQLiteBlobTooBigException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.database.sqlite.SQLiteStatement
 import android.os.Build
+import android.system.Os
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 @Immutable
 data class ConversationSummary(
@@ -53,20 +62,29 @@ data class StoredMessage(
     val flagCategory: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
     val recalledContext: String = "",
+    val generatedImageRefs: List<String> = emptyList(),
+    val generatedImageAspect: String = "1:1",
+    val harmonizedArabicText: String = "",
+    val harmonizedArabicPresetWire: String = "",
+    val officeArtifactPaths: List<String> = emptyList(),
 )
 
 /**
- * Pro-grade zero-bloat local Android `SQLiteOpenHelper` chat history store (`DB_VERSION = 2`):
+ * Pro-grade zero-bloat local Android `SQLiteOpenHelper` chat history store (`DB_VERSION = 7`):
  * - WAL mode + `PRAGMA synchronous=NORMAL`, `temp_store=MEMORY`, `cache_size=-8192`
- * - FTS5 (with safe FTS4 / LIKE fallback) full-text search across titles & message bodies
+ * - FTS5 (when compiled in) or external-content FTS4 (`content="messages"`, O(log N) `docid` deletes,
+ *   zero `*_fts_content` text duplication) + safe LIKE fallback
+ * - `> 512 KiB` app-private gzip overflow files (`files/overflow/<msg_id>_<col>.txt.gz`, `0600`) +
+ *   `SQLiteBlobTooBigException` `SUBSTR` chunk recovery so no row can ever brick a conversation
+ * - Full persistence of generated image refs, Arabic typography metadata, and office artifact paths
  * - O(1) incremental message upserts + windowed pagination (`loadRecentMessages` / `loadMessagesBefore`)
- * - Pinning, renaming, per-conversation draft persistence, content-addressed media refs,
- *   and lossless in-place compaction metadata (`compacted_summary`, `compacted_up_to_seq`).
  */
 class ChatHistoryStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION),
     MemoryStoreBackend,
     DocumentChunkStoreBackend {
+
+    private val overflowDir: File = File(context.applicationContext.filesDir, OVERFLOW_DIR_NAME)
 
     @Volatile
     private var fts5SupportedCached: Boolean? = null
@@ -75,10 +93,19 @@ class ChatHistoryStore(context: Context) :
     private var ftsReady: Boolean = true
 
     @Volatile
+    private var messagesFtsExternal: Boolean = false
+
+    @Volatile
     private var memoryFtsMode: Int = MEM_FTS_5 // 5 = FTS5, 4 = FTS4, 0 = LIKE fallback
 
     @Volatile
+    private var memoriesFtsExternal: Boolean = false
+
+    @Volatile
     private var docChunksFtsMode: Int = MEM_FTS_5 // 5 = FTS5, 4 = FTS4, 0 = LIKE fallback
+
+    @Volatile
+    private var docChunksFtsExternal: Boolean = false
 
     @Volatile
     var onConversationDeleted: ((String) -> Unit)? = null
@@ -136,13 +163,15 @@ class ChatHistoryStore(context: Context) :
                 redacted INTEGER NOT NULL DEFAULT 0,
                 flag_category TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
-                recalled_context TEXT NOT NULL DEFAULT ''
+                recalled_context TEXT NOT NULL DEFAULT '',
+                generated_media_json TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
         )
         db.execSQL(IDX_MESSAGES_CONV_SEQ)
         db.execSQL(IDX_MESSAGES_CONV_CREATED)
         db.execSQL(IDX_MESSAGES_MEDIA_REFS)
+        db.execSQL(IDX_MESSAGES_GENERATED_MEDIA)
         db.execSQL(IDX_CONV_UPDATED)
         db.execSQL(IDX_CONV_PINNED_UPDATED)
         ftsReady = ensureFtsTable(db)
@@ -167,9 +196,15 @@ class ChatHistoryStore(context: Context) :
             true
         }.getOrDefault(false)
         if (inspected) {
-            ftsReady = detectFtsModeFromTableSql(tableSqlByName["messages_fts"]) != MEM_FTS_NONE
-            memoryFtsMode = detectFtsModeFromTableSql(tableSqlByName["memories_fts"])
-            docChunksFtsMode = detectFtsModeFromTableSql(tableSqlByName["doc_chunks_fts"])
+            val msgSql = tableSqlByName["messages_fts"]
+            val memSql = tableSqlByName["memories_fts"]
+            val docSql = tableSqlByName["doc_chunks_fts"]
+            ftsReady = detectFtsModeFromTableSql(msgSql) != MEM_FTS_NONE
+            messagesFtsExternal = isExternalContentFtsSql(msgSql)
+            memoryFtsMode = detectFtsModeFromTableSql(memSql)
+            memoriesFtsExternal = isExternalContentFtsSql(memSql)
+            docChunksFtsMode = detectFtsModeFromTableSql(docSql)
+            docChunksFtsExternal = isExternalContentFtsSql(docSql)
         }
     }
 
@@ -183,14 +218,7 @@ class ChatHistoryStore(context: Context) :
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_conv_pinned_updated ON conversations(pinned DESC, updated_at DESC)")
             ftsReady = ensureFtsTable(db)
             if (ftsReady) {
-                runCatching {
-                    db.execSQL("DELETE FROM messages_fts")
-                    db.execSQL(
-                        "INSERT INTO messages_fts(msg_id, conv_id, content) SELECT id, conv_id, content FROM messages WHERE redacted = 0",
-                    )
-                }.onFailure {
-                    ftsReady = false
-                }
+                repopulateMessagesFts(db)
             }
         }
         if (oldVersion < 3) {
@@ -209,6 +237,99 @@ class ChatHistoryStore(context: Context) :
             db.execSQL(IDX_MESSAGES_CONV_CREATED)
             db.execSQL(IDX_MESSAGES_MEDIA_REFS)
             db.execSQL(IDX_DOC_CHUNKS_CONV_CREATED)
+        }
+        if (oldVersion < 7) {
+            addColumnIfMissing(db, "messages", "generated_media_json", "TEXT NOT NULL DEFAULT ''")
+            // Upgrade idx_messages_media_refs to a covering partial index + add covering idx_messages_generated_media
+            runCatching { db.execSQL("DROP INDEX IF EXISTS idx_messages_media_refs") }
+            db.execSQL(IDX_MESSAGES_MEDIA_REFS)
+            db.execSQL(IDX_MESSAGES_GENERATED_MEDIA)
+            // Migrate legacy content-duplicating FTS4 tables to zero-bloat external-content FTS4
+            upgradeLegacyFts4TablesToExternalContent(db)
+        }
+    }
+
+    private fun repopulateMessagesFts(db: SQLiteDatabase) {
+        runCatching {
+            if (messagesFtsExternal) {
+                db.execSQL("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                // Remove redacted or overflow-sentinel rows so external-content FTS matches active searchable messages
+                db.execSQL(
+                    "DELETE FROM messages_fts WHERE docid IN (" +
+                        "SELECT rowid FROM messages WHERE redacted != 0 OR content = '' OR content LIKE '$OVERFLOW_SENTINEL_PREFIX%'" +
+                        ")",
+                )
+            } else {
+                db.execSQL("DELETE FROM messages_fts")
+                db.execSQL(
+                    "INSERT INTO messages_fts(msg_id, conv_id, content) " +
+                        "SELECT id, conv_id, content FROM messages " +
+                        "WHERE redacted = 0 AND content != '' AND content NOT LIKE '$OVERFLOW_SENTINEL_PREFIX%'",
+                )
+            }
+        }.onFailure {
+            ftsReady = false
+        }
+    }
+
+    private fun upgradeLegacyFts4TablesToExternalContent(db: SQLiteDatabase) {
+        val sqlByName = HashMap<String, String>()
+        runCatching {
+            db.rawQuery(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('messages_fts', 'memories_fts', 'doc_chunks_fts')",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0) ?: continue
+                    sqlByName[name] = c.getString(1) ?: ""
+                }
+            }
+        }
+        val msgSql = sqlByName["messages_fts"]
+        if (detectFtsModeFromTableSql(msgSql) == MEM_FTS_4 && !isExternalContentFtsSql(msgSql)) {
+            runCatching {
+                db.execSQL("DROP TABLE IF EXISTS messages_fts")
+                ftsReady = ensureFtsTable(db)
+                if (ftsReady && messagesFtsExternal) {
+                    db.execSQL(
+                        "INSERT INTO messages_fts(docid, content) " +
+                            "SELECT rowid, content FROM messages " +
+                            "WHERE redacted = 0 AND content != '' AND content NOT LIKE '$OVERFLOW_SENTINEL_PREFIX%'",
+                    )
+                }
+            }.onFailure {
+                ftsReady = false
+            }
+        }
+        val memSql = sqlByName["memories_fts"]
+        if (detectFtsModeFromTableSql(memSql) == MEM_FTS_4 && !isExternalContentFtsSql(memSql)) {
+            runCatching {
+                db.execSQL("DROP TABLE IF EXISTS memories_fts")
+                memoryFtsMode = ensureMemoriesFtsTable(db)
+                if (memoryFtsMode == MEM_FTS_4 && memoriesFtsExternal) {
+                    db.execSQL(
+                        "INSERT INTO memories_fts(docid, normalized_text) " +
+                            "SELECT rowid, normalized_text FROM memories WHERE active = 1 AND normalized_text != ''",
+                    )
+                }
+            }.onFailure {
+                memoryFtsMode = MEM_FTS_NONE
+            }
+        }
+        val docSql = sqlByName["doc_chunks_fts"]
+        if (detectFtsModeFromTableSql(docSql) == MEM_FTS_4 && !isExternalContentFtsSql(docSql)) {
+            runCatching {
+                db.execSQL("DROP TABLE IF EXISTS doc_chunks_fts")
+                docChunksFtsMode = ensureDocChunksFtsTable(db)
+                if (docChunksFtsMode == MEM_FTS_4 && docChunksFtsExternal) {
+                    db.execSQL(
+                        "INSERT INTO doc_chunks_fts(docid, normalized_text) " +
+                            "SELECT rowid, normalized_text FROM doc_chunks WHERE normalized_text != ''",
+                    )
+                }
+            }.onFailure {
+                docChunksFtsMode = MEM_FTS_NONE
+            }
         }
     }
 
@@ -346,14 +467,31 @@ class ChatHistoryStore(context: Context) :
      */
     fun deleteMessagesFromSeq(convId: String, fromSeq: Int) {
         val db = writableDatabase
+        val removedIds = ArrayList<String>()
         db.beginTransaction()
         try {
+            db.rawQuery(
+                "SELECT id FROM messages WHERE conv_id = ? AND seq >= ?",
+                arrayOf(convId, fromSeq.toString()),
+            ).use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { removedIds += it }
+            }
             if (ftsReady) {
                 runCatching {
-                    db.execSQL(
-                        "DELETE FROM messages_fts WHERE msg_id IN (SELECT id FROM messages WHERE conv_id = ? AND seq >= ?)",
-                        arrayOf<Any>(convId, fromSeq),
-                    )
+                    if (messagesFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM messages_fts WHERE docid IN (" +
+                                "SELECT rowid FROM messages WHERE conv_id = ? AND seq >= ? " +
+                                "AND redacted = 0 AND content != '' AND content NOT LIKE '$OVERFLOW_SENTINEL_PREFIX%'" +
+                                ")",
+                            arrayOf<Any>(convId, fromSeq),
+                        )
+                    } else {
+                        db.execSQL(
+                            "DELETE FROM messages_fts WHERE msg_id IN (SELECT id FROM messages WHERE conv_id = ? AND seq >= ?)",
+                            arrayOf<Any>(convId, fromSeq),
+                        )
+                    }
                 }.onFailure { ftsReady = false }
             }
             db.delete("messages", "conv_id = ? AND seq >= ?", arrayOf(convId, fromSeq.toString()))
@@ -361,26 +499,49 @@ class ChatHistoryStore(context: Context) :
         } finally {
             db.endTransaction()
         }
+        for (id in removedIds) {
+            deleteOverflowFilesForMessage(overflowDir, id)
+        }
     }
 
     fun replaceConversationMessages(convId: String, messages: List<StoredMessage>) {
         val db = writableDatabase
+        val oldIds = HashSet<String>()
+        val normalized = messages.mapIndexed { idx, m ->
+            val seq = if (m.seq >= 0) m.seq else idx
+            m.copy(convId = convId, seq = seq)
+        }
+        val keptIds = normalized.mapTo(HashSet(normalized.size)) { it.id }
         db.beginTransaction()
         try {
+            db.rawQuery("SELECT id FROM messages WHERE conv_id = ?", arrayOf(convId)).use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { oldIds += it }
+            }
             if (ftsReady) {
                 runCatching {
-                    db.delete("messages_fts", "conv_id = ?", arrayOf(convId))
+                    if (messagesFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM messages_fts WHERE docid IN (" +
+                                "SELECT rowid FROM messages WHERE conv_id = ? " +
+                                "AND redacted = 0 AND content != '' AND content NOT LIKE '$OVERFLOW_SENTINEL_PREFIX%'" +
+                                ")",
+                            arrayOf<Any>(convId),
+                        )
+                    } else {
+                        db.delete("messages_fts", "conv_id = ?", arrayOf(convId))
+                    }
                 }.onFailure { ftsReady = false }
             }
             db.delete("messages", "conv_id = ?", arrayOf(convId))
-            val normalized = messages.mapIndexed { idx, m ->
-                val seq = if (m.seq >= 0) m.seq else idx
-                m.copy(convId = convId, seq = seq)
-            }
             upsertMessageBatchInTx(db, normalized)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+        for (id in oldIds) {
+            if (id !in keptIds) {
+                deleteOverflowFilesForMessage(overflowDir, id)
+            }
         }
     }
 
@@ -391,9 +552,19 @@ class ChatHistoryStore(context: Context) :
         val recentMessages: List<StoredMessage>,
     )
 
+    @Immutable
+    data class GeneratedMediaMeta(
+        val generatedImageRefs: List<String> = emptyList(),
+        val generatedImageAspect: String = "1:1",
+        val harmonizedArabicText: String = "",
+        val harmonizedArabicPresetWire: String = "",
+        val officeArtifactPaths: List<String> = emptyList(),
+    )
+
     /**
      * Loads conversation metadata, exact message count, and the latest `limit` messages inside a
      * single read-only WAL snapshot transaction for fast instant chat-history switching.
+     * Catches [SQLiteBlobTooBigException] and recovers oversized legacy rows via `SUBSTR` slicing.
      */
     fun loadConversationWindow(convId: String, limit: Int = DEFAULT_PAGE_SIZE): ConversationWindow {
         val db = readableDatabase
@@ -409,22 +580,26 @@ class ChatHistoryStore(context: Context) :
                 arrayOf(convId),
             ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
-            val recent = ArrayList<StoredMessage>(minOf(bounded, total.coerceAtLeast(1)))
-            db.rawQuery(
-                """
-                SELECT $MSG_COLUMNS
-                FROM messages
-                WHERE conv_id = ?
-                ORDER BY seq DESC
-                LIMIT ?
+            val recent = loadMessagesWithBlobRecovery(
+                db = db,
+                fullQuerySql = """
+                    SELECT $MSG_COLUMNS
+                    FROM messages
+                    WHERE conv_id = ?
+                    ORDER BY seq DESC
+                    LIMIT ?
                 """.trimIndent(),
-                arrayOf(convId, bounded.toString()),
-            ).use { c ->
-                while (c.moveToNext()) {
-                    recent += readMessageRow(c)
-                }
-            }
-            recent.reverse()
+                idFallbackSql = """
+                    SELECT id
+                    FROM messages
+                    WHERE conv_id = ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                """.trimIndent(),
+                args = arrayOf(convId, bounded.toString()),
+                reverseOrder = true,
+                initialCapacity = minOf(bounded, total.coerceAtLeast(1)),
+            )
             return ConversationWindow(
                 summary = summary,
                 totalMessages = total,
@@ -462,24 +637,26 @@ class ChatHistoryStore(context: Context) :
     fun loadRecentMessages(convId: String, limit: Int = DEFAULT_PAGE_SIZE): List<StoredMessage> {
         val db = readableDatabase
         val bounded = limit.coerceIn(1, 500)
-        val cursor = db.rawQuery(
-            """
-            SELECT $MSG_COLUMNS
-            FROM messages
-            WHERE conv_id = ?
-            ORDER BY seq DESC
-            LIMIT ?
+        return loadMessagesWithBlobRecovery(
+            db = db,
+            fullQuerySql = """
+                SELECT $MSG_COLUMNS
+                FROM messages
+                WHERE conv_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
             """.trimIndent(),
-            arrayOf(convId, bounded.toString()),
+            idFallbackSql = """
+                SELECT id
+                FROM messages
+                WHERE conv_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
+            """.trimIndent(),
+            args = arrayOf(convId, bounded.toString()),
+            reverseOrder = true,
+            initialCapacity = bounded,
         )
-        val out = ArrayList<StoredMessage>(bounded)
-        cursor.use { c ->
-            while (c.moveToNext()) {
-                out += readMessageRow(c)
-            }
-        }
-        out.reverse()
-        return out
     }
 
     /**
@@ -488,24 +665,26 @@ class ChatHistoryStore(context: Context) :
     fun loadMessagesBefore(convId: String, beforeSeq: Int, limit: Int = DEFAULT_PAGE_SIZE): List<StoredMessage> {
         val db = readableDatabase
         val bounded = limit.coerceIn(1, 500)
-        val cursor = db.rawQuery(
-            """
-            SELECT $MSG_COLUMNS
-            FROM messages
-            WHERE conv_id = ? AND seq < ?
-            ORDER BY seq DESC
-            LIMIT ?
+        return loadMessagesWithBlobRecovery(
+            db = db,
+            fullQuerySql = """
+                SELECT $MSG_COLUMNS
+                FROM messages
+                WHERE conv_id = ? AND seq < ?
+                ORDER BY seq DESC
+                LIMIT ?
             """.trimIndent(),
-            arrayOf(convId, beforeSeq.toString(), bounded.toString()),
+            idFallbackSql = """
+                SELECT id
+                FROM messages
+                WHERE conv_id = ? AND seq < ?
+                ORDER BY seq DESC
+                LIMIT ?
+            """.trimIndent(),
+            args = arrayOf(convId, beforeSeq.toString(), bounded.toString()),
+            reverseOrder = true,
+            initialCapacity = bounded,
         )
-        val out = ArrayList<StoredMessage>(bounded)
-        cursor.use { c ->
-            while (c.moveToNext()) {
-                out += readMessageRow(c)
-            }
-        }
-        out.reverse()
-        return out
     }
 
     fun listConversations(searchQuery: String = ""): List<ConversationSummary> {
@@ -521,12 +700,17 @@ class ChatHistoryStore(context: Context) :
             val like = "%$q%"
             if (ftsReady && ftsQuery.isNotEmpty()) {
                 runCatching {
+                    val ftsSubquery = if (messagesFtsExternal) {
+                        "SELECT DISTINCT m.conv_id FROM messages_fts f JOIN messages m ON m.rowid = f.docid WHERE messages_fts MATCH ? AND m.redacted = 0"
+                    } else {
+                        "SELECT DISTINCT conv_id FROM messages_fts WHERE messages_fts MATCH ?"
+                    }
                     db.rawQuery(
                         """
                         SELECT $CONV_COLUMNS
                         FROM conversations c
                         WHERE c.title LIKE ?
-                           OR c.id IN (SELECT DISTINCT conv_id FROM messages_fts WHERE messages_fts MATCH ?)
+                           OR c.id IN ($ftsSubquery)
                         ORDER BY c.pinned DESC, c.updated_at DESC
                         LIMIT 200
                         """.trimIndent(),
@@ -550,31 +734,231 @@ class ChatHistoryStore(context: Context) :
 
     fun loadMessages(convId: String): List<StoredMessage> {
         val db = readableDatabase
-        val cursor = db.rawQuery(
-            """
-            SELECT $MSG_COLUMNS
-            FROM messages WHERE conv_id = ? ORDER BY seq ASC
-            """.trimIndent(),
-            arrayOf(convId),
+        return loadMessagesWithBlobRecovery(
+            db = db,
+            fullQuerySql = "SELECT $MSG_COLUMNS FROM messages WHERE conv_id = ? ORDER BY seq ASC",
+            idFallbackSql = "SELECT id FROM messages WHERE conv_id = ? ORDER BY seq ASC",
+            args = arrayOf(convId),
+            reverseOrder = false,
+            initialCapacity = 32,
         )
-        val out = mutableListOf<StoredMessage>()
-        cursor.use { c ->
+    }
+
+    private fun loadMessagesWithBlobRecovery(
+        db: SQLiteDatabase,
+        fullQuerySql: String,
+        idFallbackSql: String,
+        args: Array<String>,
+        reverseOrder: Boolean,
+        initialCapacity: Int,
+    ): List<StoredMessage> {
+        try {
+            val out = ArrayList<StoredMessage>(initialCapacity.coerceAtLeast(1))
+            db.rawQuery(fullQuerySql, args).use { c ->
+                while (c.moveToNext()) {
+                    out += readMessageRow(c)
+                }
+            }
+            if (reverseOrder) out.reverse()
+            return out
+        } catch (t: Throwable) {
+            if (!isBlobTooBigError(t)) throw t
+            return loadMessagesByIdWithSubstrRecovery(db, idFallbackSql, args, reverseOrder)
+        }
+    }
+
+    private fun loadMessagesByIdWithSubstrRecovery(
+        db: SQLiteDatabase,
+        idQuerySql: String,
+        args: Array<String>,
+        reverseOrder: Boolean,
+    ): List<StoredMessage> {
+        val ids = ArrayList<String>()
+        db.rawQuery(idQuerySql, args).use { c ->
             while (c.moveToNext()) {
-                out += readMessageRow(c)
+                c.getString(0)?.let { ids += it }
             }
         }
+        val out = ArrayList<StoredMessage>(ids.size)
+        for (id in ids) {
+            val single = try {
+                db.rawQuery("SELECT $MSG_COLUMNS FROM messages WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
+                    if (c.moveToFirst()) readMessageRow(c) else null
+                }
+            } catch (t: Throwable) {
+                if (!isBlobTooBigError(t)) throw t
+                readOversizedMessageRowBySubstr(db, id)
+            }
+            if (single != null) {
+                out += single
+            }
+        }
+        if (reverseOrder) out.reverse()
         return out
+    }
+
+    /**
+     * Column-sliced `SUBSTR` recovery for legacy `>= 2 MiB` SQLite rows that exceed Android's
+     * `CursorWindow` ceiling (`[P0-2]`), guaranteeing no conversation can ever be permanently bricked.
+     */
+    private fun readOversizedMessageRowBySubstr(db: SQLiteDatabase, msgId: String): StoredMessage? {
+        var convId = ""
+        var seq = 0
+        var role = "assistant"
+        var thinkingMs = 0L
+        var attachmentLabelsRaw = "[]"
+        var mediaRefsRaw = "[]"
+        var agentSummary = ""
+        var ttftMs: Long? = null
+        var tokPerSec: Double? = null
+        var promptTokens = 0
+        var completionTokens = 0
+        var flagged = false
+        var redacted = false
+        var flagCategory = ""
+        var createdAtMs = 0L
+        var recalledContext = ""
+        var generatedMediaRaw = ""
+        var contentLen = 0
+        var reasoningLen = 0
+        var toolCallsLen = 0
+        var sourcesLen = 0
+
+        val found = db.rawQuery(
+            """
+            SELECT conv_id, seq, role, thinking_ms, attachment_labels, media_refs_json,
+                   agent_summary, ttft_ms, tok_per_sec, prompt_tokens, completion_tokens,
+                   flagged, redacted, flag_category, created_at, recalled_context, generated_media_json,
+                   LENGTH(content), LENGTH(reasoning), LENGTH(tool_calls_json), LENGTH(sources_json)
+            FROM messages
+            WHERE id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(msgId),
+        ).use { c ->
+            if (!c.moveToFirst()) return@use false
+            convId = c.getString(0) ?: ""
+            seq = c.getInt(1)
+            role = c.getString(2) ?: "assistant"
+            thinkingMs = c.getLong(3)
+            attachmentLabelsRaw = c.getString(4) ?: "[]"
+            mediaRefsRaw = c.getString(5) ?: "[]"
+            agentSummary = c.getString(6) ?: ""
+            ttftMs = if (c.isNull(7)) null else c.getLong(7)
+            tokPerSec = if (c.isNull(8)) null else c.getDouble(8)
+            promptTokens = c.getInt(9)
+            completionTokens = c.getInt(10)
+            flagged = c.getInt(11) != 0
+            redacted = c.getInt(12) != 0
+            flagCategory = c.getString(13) ?: ""
+            createdAtMs = c.getLong(14)
+            recalledContext = c.getString(15) ?: ""
+            generatedMediaRaw = c.getString(16) ?: ""
+            contentLen = c.getInt(17)
+            reasoningLen = c.getInt(18)
+            toolCallsLen = c.getInt(19)
+            sourcesLen = c.getInt(20)
+            true
+        }
+        if (!found) return null
+
+        val contentRaw = readColumnBySubstrChunks(db, msgId, "content", contentLen)
+        val reasoningRaw = readColumnBySubstrChunks(db, msgId, "reasoning", reasoningLen)
+        val toolCallsRaw = readColumnBySubstrChunks(db, msgId, "tool_calls_json", toolCallsLen)
+        val sourcesRaw = readColumnBySubstrChunks(db, msgId, "sources_json", sourcesLen)
+
+        val genMeta = decodeGeneratedMediaJson(generatedMediaRaw)
+        return StoredMessage(
+            id = msgId,
+            convId = convId,
+            seq = seq,
+            role = role,
+            content = resolveOverflowColumn(overflowDir, contentRaw, ""),
+            reasoning = resolveOverflowColumn(overflowDir, reasoningRaw, ""),
+            thinkingMs = thinkingMs,
+            toolCalls = decodeToolCallsJson(resolveOverflowColumn(overflowDir, toolCallsRaw, "[]")),
+            attachmentLabels = decodeStringListJson(attachmentLabelsRaw),
+            mediaRefs = decodeStringListJson(mediaRefsRaw),
+            sources = decodeSourcesJson(resolveOverflowColumn(overflowDir, sourcesRaw, "[]")),
+            agentSummary = agentSummary,
+            ttftMs = ttftMs,
+            tokPerSec = tokPerSec,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            flagged = flagged,
+            redacted = redacted,
+            flagCategory = flagCategory,
+            createdAtMs = createdAtMs,
+            recalledContext = recalledContext,
+            generatedImageRefs = genMeta.generatedImageRefs,
+            generatedImageAspect = genMeta.generatedImageAspect,
+            harmonizedArabicText = genMeta.harmonizedArabicText,
+            harmonizedArabicPresetWire = genMeta.harmonizedArabicPresetWire,
+            officeArtifactPaths = genMeta.officeArtifactPaths,
+        )
+    }
+
+    private fun readColumnBySubstrChunks(
+        db: SQLiteDatabase,
+        msgId: String,
+        columnName: String,
+        totalChars: Int,
+    ): String {
+        if (totalChars <= 0) return ""
+        val capped = totalChars.coerceAtMost(MAX_RECOVERY_COLUMN_CHARS)
+        val sb = StringBuilder(minOf(capped, 1024 * 1024))
+        var offset = 1 // SQLite SUBSTR is 1-indexed
+        while (offset <= capped) {
+            val chunkLen = minOf(SUBSTR_RECOVERY_CHUNK_CHARS, capped - offset + 1)
+            val piece = runCatching {
+                db.rawQuery(
+                    "SELECT SUBSTR($columnName, ?, ?) FROM messages WHERE id = ? LIMIT 1",
+                    arrayOf(offset.toString(), chunkLen.toString(), msgId),
+                ).use { c -> if (c.moveToFirst()) c.getString(0) ?: "" else "" }
+            }.getOrDefault("")
+            if (piece.isEmpty()) break
+            sb.append(piece)
+            offset += chunkLen
+        }
+        return sb.toString()
     }
 
     fun deleteConversation(convId: String) {
         val db = writableDatabase
+        val removedMsgIds = ArrayList<String>()
         db.beginTransaction()
         try {
+            db.rawQuery("SELECT id FROM messages WHERE conv_id = ?", arrayOf(convId)).use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { removedMsgIds += it }
+            }
             if (ftsReady) {
-                runCatching { db.delete("messages_fts", "conv_id = ?", arrayOf(convId)) }
+                runCatching {
+                    if (messagesFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM messages_fts WHERE docid IN (" +
+                                "SELECT rowid FROM messages WHERE conv_id = ? " +
+                                "AND redacted = 0 AND content != '' AND content NOT LIKE '$OVERFLOW_SENTINEL_PREFIX%'" +
+                                ")",
+                            arrayOf<Any>(convId),
+                        )
+                    } else {
+                        db.delete("messages_fts", "conv_id = ?", arrayOf(convId))
+                    }
+                }
             }
             if (docChunksFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("doc_chunks_fts", "conv_id = ?", arrayOf(convId)) }
+                runCatching {
+                    if (docChunksFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM doc_chunks_fts WHERE docid IN (" +
+                                "SELECT rowid FROM doc_chunks WHERE conv_id = ? AND normalized_text != ''" +
+                                ")",
+                            arrayOf<Any>(convId),
+                        )
+                    } else {
+                        db.delete("doc_chunks_fts", "conv_id = ?", arrayOf(convId))
+                    }
+                }
             }
             runCatching { db.delete("doc_chunks", "conv_id = ?", arrayOf(convId)) }
             db.delete("messages", "conv_id = ?", arrayOf(convId))
@@ -583,30 +967,46 @@ class ChatHistoryStore(context: Context) :
         } finally {
             db.endTransaction()
         }
+        for (id in removedMsgIds) {
+            deleteOverflowFilesForMessage(overflowDir, id)
+        }
         runCatching { onConversationDeleted?.invoke(convId) }
     }
 
     /**
-     * Permanently deletes all local conversations, messages, and FTS search entries
+     * Permanently deletes all local conversations, messages, overflow files, and FTS search entries
      * (in-app user data deletion control for Play Data Safety compliance).
      */
     fun clearAllConversations() {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            if (ftsReady) {
-                runCatching { db.delete("messages_fts", null, null) }
-            }
-            if (docChunksFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("doc_chunks_fts", null, null) }
-            }
             runCatching { db.delete("doc_chunks", null, null) }
             db.delete("messages", null, null)
             db.delete("conversations", null, null)
+            if (ftsReady) {
+                runCatching {
+                    if (messagesFtsExternal) {
+                        db.execSQL("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                    } else {
+                        db.delete("messages_fts", null, null)
+                    }
+                }
+            }
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                runCatching {
+                    if (docChunksFtsExternal) {
+                        db.execSQL("INSERT INTO doc_chunks_fts(doc_chunks_fts) VALUES('rebuild')")
+                    } else {
+                        db.delete("doc_chunks_fts", null, null)
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        clearAllOverflowFiles(overflowDir)
         runCatching { onAllConversationsCleared?.invoke() }
     }
 
@@ -641,31 +1041,7 @@ class ChatHistoryStore(context: Context) :
                 upsertMessageInTx(db, m.copy(convId = summary.id))
             }
             for (c in docChunks) {
-                val chunkCv = ContentValues().apply {
-                    put("id", c.id)
-                    put("conv_id", summary.id)
-                    put("doc_id", c.docId)
-                    put("doc_name", c.docName)
-                    put("chunk_index", c.chunkIndex)
-                    put("section_label", c.sectionLabel)
-                    put("text", c.text)
-                    put("normalized_text", c.normalizedText)
-                    put("created_at", c.createdAtMs)
-                }
-                db.insertWithOnConflict("doc_chunks", null, chunkCv, SQLiteDatabase.CONFLICT_REPLACE)
-                if (docChunksFtsMode != MEM_FTS_NONE) {
-                    runCatching {
-                        db.delete("doc_chunks_fts", "chunk_id = ?", arrayOf(c.id))
-                        val ftsCv = ContentValues().apply {
-                            put("chunk_id", c.id)
-                            put("conv_id", summary.id)
-                            put("normalized_text", c.normalizedText)
-                        }
-                        db.insert("doc_chunks_fts", null, ftsCv)
-                    }.onFailure {
-                        docChunksFtsMode = MEM_FTS_NONE
-                    }
-                }
+                upsertDocChunkInTx(db, c.copy(convId = summary.id))
             }
             db.setTransactionSuccessful()
         } finally {
@@ -674,8 +1050,9 @@ class ChatHistoryStore(context: Context) :
     }
 
     /**
-     * Collects every persisted disk media filename currently referenced by any stored message
-     * so `MediaCache.pruneUnusedMedia` can safely garbage-collect orphaned images.
+     * Collects every persisted disk media filename (both user attachments AND generated images)
+     * currently referenced by any stored message so `MediaCache.pruneUnusedMedia` NEVER deletes
+     * generated PNGs (`[P0-1]`).
      */
     fun listAllReferencedMediaRefs(): Set<String> {
         val db = readableDatabase
@@ -686,6 +1063,12 @@ class ChatHistoryStore(context: Context) :
                 refs += decodeStringListJson(raw)
             }
         }
+        db.rawQuery("SELECT generated_media_json FROM messages WHERE generated_media_json != ''", null).use { c ->
+            while (c.moveToNext()) {
+                val raw = c.getString(0) ?: continue
+                refs += decodeGeneratedMediaJson(raw).generatedImageRefs
+            }
+        }
         return refs
     }
 
@@ -693,30 +1076,71 @@ class ChatHistoryStore(context: Context) :
         if (messages.isEmpty()) return
         val msgStmt: SQLiteStatement = db.compileStatement(SQL_UPSERT_MESSAGE)
         val ftsDelStmt: SQLiteStatement? = if (ftsReady) {
-            runCatching { db.compileStatement("DELETE FROM messages_fts WHERE msg_id = ?") }.getOrNull()
+            runCatching {
+                db.compileStatement(
+                    if (messagesFtsExternal) {
+                        "DELETE FROM messages_fts WHERE docid = ?"
+                    } else {
+                        "DELETE FROM messages_fts WHERE msg_id = ?"
+                    },
+                )
+            }.getOrNull()
         } else {
             null
         }
         val ftsInsStmt: SQLiteStatement? = if (ftsReady && ftsDelStmt != null) {
             runCatching {
-                db.compileStatement("INSERT INTO messages_fts(msg_id, conv_id, content) VALUES(?, ?, ?)")
+                db.compileStatement(
+                    if (messagesFtsExternal) {
+                        "INSERT INTO messages_fts(docid, content) VALUES(?, ?)"
+                    } else {
+                        "INSERT INTO messages_fts(msg_id, conv_id, content) VALUES(?, ?, ?)"
+                    },
+                )
             }.getOrNull()
         } else {
             null
         }
         try {
             for (m in messages) {
-                bindAndExecuteMessageUpsert(msgStmt, m)
+                val prepared = prepareMessageColumnsForStorage(
+                    overflowDir = overflowDir,
+                    msgId = m.id,
+                    content = m.content,
+                    reasoning = m.reasoning,
+                    toolCallsJson = encodeToolCallsJson(m.toolCalls),
+                    sourcesJson = encodeSourcesJson(m.sources),
+                )
+                if (ftsReady && ftsDelStmt != null && messagesFtsExternal) {
+                    val oldRowId = findIndexedMessageRowId(db, m.id)
+                    if (oldRowId != null) {
+                        runCatching {
+                            ftsDelStmt.clearBindings()
+                            ftsDelStmt.bindLong(1, oldRowId)
+                            ftsDelStmt.executeUpdateDelete()
+                        }.onFailure {
+                            ftsReady = false
+                        }
+                    }
+                }
+                val newRowId = bindAndExecuteMessageUpsert(msgStmt, m, prepared)
                 if (ftsReady && ftsDelStmt != null && ftsInsStmt != null) {
                     runCatching {
-                        ftsDelStmt.clearBindings()
-                        ftsDelStmt.bindString(1, m.id)
-                        ftsDelStmt.executeUpdateDelete()
-                        if (!m.redacted && m.content.isNotBlank()) {
+                        if (!messagesFtsExternal) {
+                            ftsDelStmt.clearBindings()
+                            ftsDelStmt.bindString(1, m.id)
+                            ftsDelStmt.executeUpdateDelete()
+                        }
+                        if (!m.redacted && prepared.content.isNotBlank() && !isOverflowSentinel(prepared.content)) {
                             ftsInsStmt.clearBindings()
-                            ftsInsStmt.bindString(1, m.id)
-                            ftsInsStmt.bindString(2, m.convId)
-                            ftsInsStmt.bindString(3, m.content)
+                            if (messagesFtsExternal) {
+                                ftsInsStmt.bindLong(1, newRowId)
+                                ftsInsStmt.bindString(2, prepared.content)
+                            } else {
+                                ftsInsStmt.bindString(1, m.id)
+                                ftsInsStmt.bindString(2, m.convId)
+                                ftsInsStmt.bindString(3, prepared.content)
+                            }
                             ftsInsStmt.executeInsert()
                         }
                     }.onFailure {
@@ -731,19 +1155,38 @@ class ChatHistoryStore(context: Context) :
         }
     }
 
-    private fun bindAndExecuteMessageUpsert(stmt: SQLiteStatement, m: StoredMessage) {
+    private fun findIndexedMessageRowId(db: SQLiteDatabase, msgId: String): Long? {
+        return runCatching {
+            db.rawQuery(
+                "SELECT rowid, redacted, content FROM messages WHERE id = ? LIMIT 1",
+                arrayOf(msgId),
+            ).use { c ->
+                if (!c.moveToFirst()) return@use null
+                val rowId = c.getLong(0)
+                val redacted = c.getInt(1) != 0
+                val content = c.getString(2) ?: ""
+                if (!redacted && content.isNotBlank() && !isOverflowSentinel(content)) rowId else null
+            }
+        }.getOrNull()
+    }
+
+    private fun bindAndExecuteMessageUpsert(
+        stmt: SQLiteStatement,
+        m: StoredMessage,
+        prepared: PreparedMessageColumns,
+    ): Long {
         stmt.clearBindings()
         stmt.bindString(1, m.id)
         stmt.bindString(2, m.convId)
         stmt.bindLong(3, m.seq.toLong())
         stmt.bindString(4, m.role)
-        stmt.bindString(5, m.content)
-        stmt.bindString(6, m.reasoning)
+        stmt.bindString(5, prepared.content)
+        stmt.bindString(6, prepared.reasoning)
         stmt.bindLong(7, m.thinkingMs)
-        stmt.bindString(8, encodeToolCallsJson(m.toolCalls))
+        stmt.bindString(8, prepared.toolCallsJson)
         stmt.bindString(9, encodeStringListJson(m.attachmentLabels))
         stmt.bindString(10, encodeStringListJson(m.mediaRefs))
-        stmt.bindString(11, encodeSourcesJson(m.sources))
+        stmt.bindString(11, prepared.sourcesJson)
         stmt.bindString(12, m.agentSummary)
         if (m.ttftMs != null) stmt.bindLong(13, m.ttftMs) else stmt.bindNull(13)
         if (m.tokPerSec != null) stmt.bindDouble(14, m.tokPerSec) else stmt.bindNull(14)
@@ -754,22 +1197,52 @@ class ChatHistoryStore(context: Context) :
         stmt.bindString(19, m.flagCategory)
         stmt.bindLong(20, m.createdAtMs)
         stmt.bindString(21, m.recalledContext)
-        stmt.executeInsert()
+        stmt.bindString(
+            22,
+            encodeGeneratedMediaJson(
+                GeneratedMediaMeta(
+                    generatedImageRefs = m.generatedImageRefs,
+                    generatedImageAspect = m.generatedImageAspect,
+                    harmonizedArabicText = m.harmonizedArabicText,
+                    harmonizedArabicPresetWire = m.harmonizedArabicPresetWire,
+                    officeArtifactPaths = m.officeArtifactPaths,
+                ),
+            ),
+        )
+        return stmt.executeInsert()
     }
 
     private fun upsertMessageInTx(db: SQLiteDatabase, m: StoredMessage) {
+        val prepared = prepareMessageColumnsForStorage(
+            overflowDir = overflowDir,
+            msgId = m.id,
+            content = m.content,
+            reasoning = m.reasoning,
+            toolCallsJson = encodeToolCallsJson(m.toolCalls),
+            sourcesJson = encodeSourcesJson(m.sources),
+        )
+        if (ftsReady && messagesFtsExternal) {
+            val oldRowId = findIndexedMessageRowId(db, m.id)
+            if (oldRowId != null) {
+                runCatching {
+                    db.execSQL("DELETE FROM messages_fts WHERE docid = ?", arrayOf<Any>(oldRowId))
+                }.onFailure {
+                    ftsReady = false
+                }
+            }
+        }
         val cv = ContentValues().apply {
             put("id", m.id)
             put("conv_id", m.convId)
             put("seq", m.seq)
             put("role", m.role)
-            put("content", m.content)
-            put("reasoning", m.reasoning)
+            put("content", prepared.content)
+            put("reasoning", prepared.reasoning)
             put("thinking_ms", m.thinkingMs)
-            put("tool_calls_json", encodeToolCallsJson(m.toolCalls))
+            put("tool_calls_json", prepared.toolCallsJson)
             put("attachment_labels", encodeStringListJson(m.attachmentLabels))
             put("media_refs_json", encodeStringListJson(m.mediaRefs))
-            put("sources_json", encodeSourcesJson(m.sources))
+            put("sources_json", prepared.sourcesJson)
             put("agent_summary", m.agentSummary)
             if (m.ttftMs != null) put("ttft_ms", m.ttftMs) else putNull("ttft_ms")
             if (m.tokPerSec != null) put("tok_per_sec", m.tokPerSec) else putNull("tok_per_sec")
@@ -780,18 +1253,39 @@ class ChatHistoryStore(context: Context) :
             put("flag_category", m.flagCategory)
             put("created_at", m.createdAtMs)
             put("recalled_context", m.recalledContext)
+            put(
+                "generated_media_json",
+                encodeGeneratedMediaJson(
+                    GeneratedMediaMeta(
+                        generatedImageRefs = m.generatedImageRefs,
+                        generatedImageAspect = m.generatedImageAspect,
+                        harmonizedArabicText = m.harmonizedArabicText,
+                        harmonizedArabicPresetWire = m.harmonizedArabicPresetWire,
+                        officeArtifactPaths = m.officeArtifactPaths,
+                    ),
+                ),
+            )
         }
-        db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        val newRowId = db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         if (ftsReady) {
             runCatching {
-                db.delete("messages_fts", "msg_id = ?", arrayOf(m.id))
-                if (!m.redacted && m.content.isNotBlank()) {
-                    val ftsCv = ContentValues().apply {
-                        put("msg_id", m.id)
-                        put("conv_id", m.convId)
-                        put("content", m.content)
+                if (!messagesFtsExternal) {
+                    db.delete("messages_fts", "msg_id = ?", arrayOf(m.id))
+                }
+                if (!m.redacted && prepared.content.isNotBlank() && !isOverflowSentinel(prepared.content)) {
+                    if (messagesFtsExternal) {
+                        db.execSQL(
+                            "INSERT INTO messages_fts(docid, content) VALUES(?, ?)",
+                            arrayOf<Any>(newRowId, prepared.content),
+                        )
+                    } else {
+                        val ftsCv = ContentValues().apply {
+                            put("msg_id", m.id)
+                            put("conv_id", m.convId)
+                            put("content", prepared.content)
+                        }
+                        db.insert("messages_fts", null, ftsCv)
                     }
-                    db.insert("messages_fts", null, ftsCv)
                 }
             }.onFailure {
                 ftsReady = false
@@ -829,29 +1323,41 @@ class ChatHistoryStore(context: Context) :
         memorySnapshot = c.getString(11) ?: "",
     )
 
-    private fun readMessageRow(c: Cursor): StoredMessage = StoredMessage(
-        id = c.getString(0),
-        convId = c.getString(1),
-        seq = c.getInt(2),
-        role = c.getString(3),
-        content = c.getString(4) ?: "",
-        reasoning = c.getString(5) ?: "",
-        thinkingMs = c.getLong(6),
-        toolCalls = decodeToolCallsJson(c.getString(7) ?: "[]"),
-        attachmentLabels = decodeStringListJson(c.getString(8) ?: "[]"),
-        mediaRefs = decodeStringListJson(c.getString(9) ?: "[]"),
-        sources = decodeSourcesJson(c.getString(10) ?: "[]"),
-        agentSummary = c.getString(11) ?: "",
-        ttftMs = if (c.isNull(12)) null else c.getLong(12),
-        tokPerSec = if (c.isNull(13)) null else c.getDouble(13),
-        promptTokens = c.getInt(14),
-        completionTokens = c.getInt(15),
-        flagged = c.getInt(16) != 0,
-        redacted = c.getInt(17) != 0,
-        flagCategory = c.getString(18) ?: "",
-        createdAtMs = c.getLong(19),
-        recalledContext = c.getString(20) ?: "",
-    )
+    private fun readMessageRow(c: Cursor): StoredMessage {
+        val contentRaw = c.getString(4) ?: ""
+        val reasoningRaw = c.getString(5) ?: ""
+        val toolCallsRaw = c.getString(7) ?: "[]"
+        val sourcesRaw = c.getString(10) ?: "[]"
+        val generatedMeta = decodeGeneratedMediaJson(if (c.columnCount > 21) c.getString(21) ?: "" else "")
+        return StoredMessage(
+            id = c.getString(0),
+            convId = c.getString(1),
+            seq = c.getInt(2),
+            role = c.getString(3),
+            content = resolveOverflowColumn(overflowDir, contentRaw, ""),
+            reasoning = resolveOverflowColumn(overflowDir, reasoningRaw, ""),
+            thinkingMs = c.getLong(6),
+            toolCalls = decodeToolCallsJson(resolveOverflowColumn(overflowDir, toolCallsRaw, "[]")),
+            attachmentLabels = decodeStringListJson(c.getString(8) ?: "[]"),
+            mediaRefs = decodeStringListJson(c.getString(9) ?: "[]"),
+            sources = decodeSourcesJson(resolveOverflowColumn(overflowDir, sourcesRaw, "[]")),
+            agentSummary = c.getString(11) ?: "",
+            ttftMs = if (c.isNull(12)) null else c.getLong(12),
+            tokPerSec = if (c.isNull(13)) null else c.getDouble(13),
+            promptTokens = c.getInt(14),
+            completionTokens = c.getInt(15),
+            flagged = c.getInt(16) != 0,
+            redacted = c.getInt(17) != 0,
+            flagCategory = c.getString(18) ?: "",
+            createdAtMs = c.getLong(19),
+            recalledContext = c.getString(20) ?: "",
+            generatedImageRefs = generatedMeta.generatedImageRefs,
+            generatedImageAspect = generatedMeta.generatedImageAspect,
+            harmonizedArabicText = generatedMeta.harmonizedArabicText,
+            harmonizedArabicPresetWire = generatedMeta.harmonizedArabicPresetWire,
+            officeArtifactPaths = generatedMeta.officeArtifactPaths,
+        )
+    }
 
     // ---- On-Device Memory & Rules SQLite FTS5/FTS4 Store (`MemoryStoreBackend`) ----
 
@@ -906,7 +1412,10 @@ class ChatHistoryStore(context: Context) :
                 )
                 true
             }.getOrDefault(false)
-            if (fts5Diag) return MEM_FTS_5
+            if (fts5Diag) {
+                memoriesFtsExternal = false
+                return MEM_FTS_5
+            }
 
             val fts5Plain = runCatching {
                 db.execSQL(
@@ -914,25 +1423,31 @@ class ChatHistoryStore(context: Context) :
                 )
                 true
             }.getOrDefault(false)
-            if (fts5Plain) return MEM_FTS_5
+            if (fts5Plain) {
+                memoriesFtsExternal = false
+                return MEM_FTS_5
+            }
         }
 
         val fts4Uni = runCatching {
             db.execSQL(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts4(" +
-                    "mem_id, category, normalized_text, notindexed=mem_id, notindexed=category, tokenize=unicode61)",
+                    "content=\"memories\", normalized_text, tokenize=unicode61)",
             )
             true
         }.getOrDefault(false)
-        if (fts4Uni) return MEM_FTS_4
+        if (fts4Uni) {
+            memoriesFtsExternal = true
+            return MEM_FTS_4
+        }
 
         val fts4Ok = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts4(" +
-                    "mem_id, category, normalized_text, notindexed=mem_id, notindexed=category)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts4(content=\"memories\", normalized_text)",
             )
             true
         }.getOrDefault(false)
+        memoriesFtsExternal = fts4Ok
         return if (fts4Ok) MEM_FTS_4 else MEM_FTS_NONE
     }
 
@@ -943,14 +1458,32 @@ class ChatHistoryStore(context: Context) :
             // If an active row with a different ID shares this content_hash, clean its FTS row
             // before CONFLICT_REPLACE removes it on the unique partial index idx_memories_active_hash.
             if (item.active && memoryFtsMode != MEM_FTS_NONE) {
-                db.rawQuery(
-                    "SELECT id FROM memories WHERE active = 1 AND content_hash = ? AND id != ?",
-                    arrayOf(item.contentHash, item.id),
-                ).use { c ->
-                    while (c.moveToNext()) {
-                        val displacedId = c.getString(0) ?: continue
-                        runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(displacedId)) }
+                if (memoriesFtsExternal) {
+                    db.rawQuery(
+                        "SELECT rowid FROM memories WHERE active = 1 AND content_hash = ? AND id != ? AND normalized_text != ''",
+                        arrayOf(item.contentHash, item.id),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val displacedRowId = c.getLong(0)
+                            runCatching { db.execSQL("DELETE FROM memories_fts WHERE docid = ?", arrayOf<Any>(displacedRowId)) }
+                        }
                     }
+                } else {
+                    db.rawQuery(
+                        "SELECT id FROM memories WHERE active = 1 AND content_hash = ? AND id != ?",
+                        arrayOf(item.contentHash, item.id),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val displacedId = c.getString(0) ?: continue
+                            runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(displacedId)) }
+                        }
+                    }
+                }
+            }
+            if (memoryFtsMode != MEM_FTS_NONE && memoriesFtsExternal) {
+                val oldRowId = findIndexedMemoryRowId(db, item.id)
+                if (oldRowId != null) {
+                    runCatching { db.execSQL("DELETE FROM memories_fts WHERE docid = ?", arrayOf<Any>(oldRowId)) }
                 }
             }
             val cv = ContentValues().apply {
@@ -969,8 +1502,8 @@ class ChatHistoryStore(context: Context) :
                 put("active", if (item.active) 1 else 0)
                 put("superseded_by", item.supersededBy)
             }
-            db.insertWithOnConflict("memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            syncMemoryFtsInTx(db, item)
+            val newRowId = db.insertWithOnConflict("memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            syncMemoryFtsInTx(db, item, newRowId = newRowId, deleteExistingExternalFirst = false)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1044,11 +1577,16 @@ class ChatHistoryStore(context: Context) :
         if (memoryFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
             val fts4Hits = runCatching {
                 val out = ArrayList<FtsMemoryHit>(bounded)
+                val joinClause = if (memoriesFtsExternal) {
+                    "JOIN memories m ON m.rowid = f.docid"
+                } else {
+                    "JOIN memories m ON m.id = f.mem_id"
+                }
                 db.rawQuery(
                     """
                     SELECT $MEM_COLUMNS_PREFIXED
                     FROM memories_fts f
-                    JOIN memories m ON m.id = f.mem_id
+                    $joinClause
                     WHERE m.active = 1 AND memories_fts MATCH ?
                     ORDER BY m.pinned DESC, m.updated_at DESC
                     LIMIT ?
@@ -1089,15 +1627,26 @@ class ChatHistoryStore(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
+            if (memoryFtsMode != MEM_FTS_NONE) {
+                runCatching {
+                    if (memoriesFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM memories_fts WHERE docid IN (" +
+                                "SELECT rowid FROM memories WHERE id = ? AND active = 1 AND normalized_text != ''" +
+                                ")",
+                            arrayOf<Any>(id),
+                        )
+                    } else {
+                        db.delete("memories_fts", "mem_id = ?", arrayOf(id))
+                    }
+                }
+            }
             val cv = ContentValues().apply {
                 put("active", 0)
                 put("superseded_by", supersededBy)
                 put("updated_at", nowMs)
             }
             db.update("memories", cv, "id = ?", arrayOf(id))
-            if (memoryFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(id)) }
-            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1114,15 +1663,25 @@ class ChatHistoryStore(context: Context) :
                 if (activeConflict != null && activeConflict.id != existing.id) {
                     // Another active memory already holds this content_hash; avoid SQLiteConstraintException
                     // on idx_memories_active_hash while ensuring FTS stays synced with the active row.
-                    syncMemoryFtsInTx(db, activeConflict)
+                    syncMemoryFtsInTx(db, activeConflict, deleteExistingExternalFirst = true)
                 } else {
+                    val wasAlreadyActive = existing.active
+                    if (memoriesFtsExternal && wasAlreadyActive) {
+                        findIndexedMemoryRowId(db, id)?.let { oldRowId ->
+                            runCatching { db.execSQL("DELETE FROM memories_fts WHERE docid = ?", arrayOf<Any>(oldRowId)) }
+                        }
+                    }
                     val cv = ContentValues().apply {
                         put("active", 1)
                         put("superseded_by", "")
                         put("updated_at", nowMs)
                     }
                     db.update("memories", cv, "id = ?", arrayOf(id))
-                    syncMemoryFtsInTx(db, existing.copy(active = true, supersededBy = "", updatedAtMs = nowMs))
+                    syncMemoryFtsInTx(
+                        db,
+                        existing.copy(active = true, supersededBy = "", updatedAtMs = nowMs),
+                        deleteExistingExternalFirst = false,
+                    )
                 }
             }
             db.setTransactionSuccessful()
@@ -1160,7 +1719,18 @@ class ChatHistoryStore(context: Context) :
         db.beginTransaction()
         try {
             if (memoryFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("memories_fts", "mem_id = ?", arrayOf(id)) }
+                runCatching {
+                    if (memoriesFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM memories_fts WHERE docid IN (" +
+                                "SELECT rowid FROM memories WHERE id = ? AND active = 1 AND normalized_text != ''" +
+                                ")",
+                            arrayOf<Any>(id),
+                        )
+                    } else {
+                        db.delete("memories_fts", "mem_id = ?", arrayOf(id))
+                    }
+                }
             }
             db.delete("memories", "id = ?", arrayOf(id))
             db.setTransactionSuccessful()
@@ -1173,10 +1743,16 @@ class ChatHistoryStore(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
-            if (memoryFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("memories_fts", null, null) }
-            }
             db.delete("memories", null, null)
+            if (memoryFtsMode != MEM_FTS_NONE) {
+                runCatching {
+                    if (memoriesFtsExternal) {
+                        db.execSQL("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                    } else {
+                        db.delete("memories_fts", null, null)
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1190,12 +1766,12 @@ class ChatHistoryStore(context: Context) :
         }
         val overflow = count - maxActive
         if (overflow <= 0) return
-        val victims = ArrayList<String>(overflow)
+        val victims = ArrayList<Pair<String, Long>>(overflow)
         db.rawQuery(
-            "SELECT id FROM memories WHERE active = 1 AND pinned = 0 ORDER BY last_used_at ASC, use_count ASC, created_at ASC LIMIT ?",
+            "SELECT id, rowid FROM memories WHERE active = 1 AND pinned = 0 ORDER BY last_used_at ASC, use_count ASC, created_at ASC LIMIT ?",
             arrayOf(overflow.toString()),
         ).use { c ->
-            while (c.moveToNext()) victims += c.getString(0)
+            while (c.moveToNext()) victims += (c.getString(0) to c.getLong(1))
         }
         if (victims.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -1205,24 +1781,36 @@ class ChatHistoryStore(context: Context) :
                 "UPDATE memories SET active = 0, superseded_by = ?, updated_at = ? WHERE id = ?",
             )
             val ftsDelStmt = if (memoryFtsMode != MEM_FTS_NONE) {
-                runCatching { db.compileStatement("DELETE FROM memories_fts WHERE mem_id = ?") }.getOrNull()
+                runCatching {
+                    db.compileStatement(
+                        if (memoriesFtsExternal) {
+                            "DELETE FROM memories_fts WHERE docid = ?"
+                        } else {
+                            "DELETE FROM memories_fts WHERE mem_id = ?"
+                        },
+                    )
+                }.getOrNull()
             } else {
                 null
             }
             try {
-                for (vid in victims) {
+                for ((vid, vRowId) in victims) {
+                    if (ftsDelStmt != null) {
+                        runCatching {
+                            ftsDelStmt.clearBindings()
+                            if (memoriesFtsExternal) {
+                                ftsDelStmt.bindLong(1, vRowId)
+                            } else {
+                                ftsDelStmt.bindString(1, vid)
+                            }
+                            ftsDelStmt.executeUpdateDelete()
+                        }
+                    }
                     updateStmt.clearBindings()
                     updateStmt.bindString(1, "cap_prune")
                     updateStmt.bindLong(2, now)
                     updateStmt.bindString(3, vid)
                     updateStmt.executeUpdateDelete()
-                    if (ftsDelStmt != null) {
-                        runCatching {
-                            ftsDelStmt.clearBindings()
-                            ftsDelStmt.bindString(1, vid)
-                            ftsDelStmt.executeUpdateDelete()
-                        }
-                    }
                 }
             } finally {
                 runCatching { updateStmt.close() }
@@ -1234,17 +1822,54 @@ class ChatHistoryStore(context: Context) :
         }
     }
 
-    private fun syncMemoryFtsInTx(db: SQLiteDatabase, item: MemoryItem) {
+    private fun findIndexedMemoryRowId(db: SQLiteDatabase, memId: String): Long? {
+        return runCatching {
+            db.rawQuery(
+                "SELECT rowid, active, normalized_text FROM memories WHERE id = ? LIMIT 1",
+                arrayOf(memId),
+            ).use { c ->
+                if (!c.moveToFirst()) return@use null
+                val rowId = c.getLong(0)
+                val active = c.getInt(1) != 0
+                val norm = c.getString(2) ?: ""
+                if (active && norm.isNotBlank()) rowId else null
+            }
+        }.getOrNull()
+    }
+
+    private fun syncMemoryFtsInTx(
+        db: SQLiteDatabase,
+        item: MemoryItem,
+        newRowId: Long? = null,
+        deleteExistingExternalFirst: Boolean = true,
+    ) {
         if (memoryFtsMode == MEM_FTS_NONE) return
         runCatching {
-            db.delete("memories_fts", "mem_id = ?", arrayOf(item.id))
-            if (item.active && item.normalizedText.isNotBlank()) {
-                val ftsCv = ContentValues().apply {
-                    put("mem_id", item.id)
-                    put("category", item.category.wire)
-                    put("normalized_text", item.normalizedText)
+            if (memoriesFtsExternal) {
+                val resolvedRowId = newRowId ?: db.rawQuery(
+                    "SELECT rowid FROM memories WHERE id = ? LIMIT 1",
+                    arrayOf(item.id),
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
+                if (resolvedRowId < 0L) return@runCatching
+                if (deleteExistingExternalFirst) {
+                    db.execSQL("DELETE FROM memories_fts WHERE docid = ?", arrayOf<Any>(resolvedRowId))
                 }
-                db.insert("memories_fts", null, ftsCv)
+                if (item.active && item.normalizedText.isNotBlank()) {
+                    db.execSQL(
+                        "INSERT INTO memories_fts(docid, normalized_text) VALUES(?, ?)",
+                        arrayOf<Any>(resolvedRowId, item.normalizedText),
+                    )
+                }
+            } else {
+                db.delete("memories_fts", "mem_id = ?", arrayOf(item.id))
+                if (item.active && item.normalizedText.isNotBlank()) {
+                    val ftsCv = ContentValues().apply {
+                        put("mem_id", item.id)
+                        put("category", item.category.wire)
+                        put("normalized_text", item.normalizedText)
+                    }
+                    db.insert("memories_fts", null, ftsCv)
+                }
             }
         }.onFailure {
             memoryFtsMode = MEM_FTS_NONE
@@ -1300,7 +1925,10 @@ class ChatHistoryStore(context: Context) :
                 )
                 true
             }.getOrDefault(false)
-            if (fts5Diag) return MEM_FTS_5
+            if (fts5Diag) {
+                docChunksFtsExternal = false
+                return MEM_FTS_5
+            }
 
             val fts5Plain = runCatching {
                 db.execSQL(
@@ -1309,26 +1937,82 @@ class ChatHistoryStore(context: Context) :
                 )
                 true
             }.getOrDefault(false)
-            if (fts5Plain) return MEM_FTS_5
+            if (fts5Plain) {
+                docChunksFtsExternal = false
+                return MEM_FTS_5
+            }
         }
 
         val fts4Uni = runCatching {
             db.execSQL(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts4(" +
-                    "chunk_id, conv_id, normalized_text, notindexed=chunk_id, notindexed=conv_id, tokenize=unicode61)",
+                    "content=\"doc_chunks\", normalized_text, tokenize=unicode61)",
             )
             true
         }.getOrDefault(false)
-        if (fts4Uni) return MEM_FTS_4
+        if (fts4Uni) {
+            docChunksFtsExternal = true
+            return MEM_FTS_4
+        }
 
         val fts4Ok = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts4(" +
-                    "chunk_id, conv_id, normalized_text, notindexed=chunk_id, notindexed=conv_id)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts4(content=\"doc_chunks\", normalized_text)",
             )
             true
         }.getOrDefault(false)
+        docChunksFtsExternal = fts4Ok
         return if (fts4Ok) MEM_FTS_4 else MEM_FTS_NONE
+    }
+
+    private fun upsertDocChunkInTx(db: SQLiteDatabase, c: DocumentChunk) {
+        if (docChunksFtsMode != MEM_FTS_NONE && docChunksFtsExternal) {
+            val oldRowId = runCatching {
+                db.rawQuery(
+                    "SELECT rowid, normalized_text FROM doc_chunks WHERE id = ? LIMIT 1",
+                    arrayOf(c.id),
+                ).use { cur ->
+                    if (cur.moveToFirst() && !(cur.getString(1).isNullOrBlank())) cur.getLong(0) else null
+                }
+            }.getOrNull()
+            if (oldRowId != null) {
+                runCatching { db.execSQL("DELETE FROM doc_chunks_fts WHERE docid = ?", arrayOf<Any>(oldRowId)) }
+            }
+        }
+        val cv = ContentValues().apply {
+            put("id", c.id)
+            put("conv_id", c.convId)
+            put("doc_id", c.docId)
+            put("doc_name", c.docName)
+            put("chunk_index", c.chunkIndex)
+            put("section_label", c.sectionLabel)
+            put("text", c.text)
+            put("normalized_text", c.normalizedText)
+            put("created_at", c.createdAtMs)
+        }
+        val newRowId = db.insertWithOnConflict("doc_chunks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        if (docChunksFtsMode != MEM_FTS_NONE) {
+            runCatching {
+                if (docChunksFtsExternal) {
+                    if (c.normalizedText.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT INTO doc_chunks_fts(docid, normalized_text) VALUES(?, ?)",
+                            arrayOf<Any>(newRowId, c.normalizedText),
+                        )
+                    }
+                } else {
+                    db.delete("doc_chunks_fts", "chunk_id = ?", arrayOf(c.id))
+                    val ftsCv = ContentValues().apply {
+                        put("chunk_id", c.id)
+                        put("conv_id", c.convId)
+                        put("normalized_text", c.normalizedText)
+                    }
+                    db.insert("doc_chunks_fts", null, ftsCv)
+                }
+            }.onFailure {
+                docChunksFtsMode = MEM_FTS_NONE
+            }
+        }
     }
 
     override fun insertDocumentChunks(chunks: List<DocumentChunk>) {
@@ -1337,31 +2021,7 @@ class ChatHistoryStore(context: Context) :
         db.beginTransaction()
         try {
             for (c in chunks) {
-                val cv = ContentValues().apply {
-                    put("id", c.id)
-                    put("conv_id", c.convId)
-                    put("doc_id", c.docId)
-                    put("doc_name", c.docName)
-                    put("chunk_index", c.chunkIndex)
-                    put("section_label", c.sectionLabel)
-                    put("text", c.text)
-                    put("normalized_text", c.normalizedText)
-                    put("created_at", c.createdAtMs)
-                }
-                db.insertWithOnConflict("doc_chunks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                if (docChunksFtsMode != MEM_FTS_NONE) {
-                    runCatching {
-                        db.delete("doc_chunks_fts", "chunk_id = ?", arrayOf(c.id))
-                        val ftsCv = ContentValues().apply {
-                            put("chunk_id", c.id)
-                            put("conv_id", c.convId)
-                            put("normalized_text", c.normalizedText)
-                        }
-                        db.insert("doc_chunks_fts", null, ftsCv)
-                    }.onFailure {
-                        docChunksFtsMode = MEM_FTS_NONE
-                    }
-                }
+                upsertDocChunkInTx(db, c)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1436,11 +2096,16 @@ class ChatHistoryStore(context: Context) :
         if (docChunksFtsMode == MEM_FTS_4 && ftsQuery.isNotBlank()) {
             val hits = runCatching {
                 val out = ArrayList<ScoredDocumentChunk>(bounded)
+                val joinClause = if (docChunksFtsExternal) {
+                    "JOIN doc_chunks d ON d.rowid = f.docid"
+                } else {
+                    "JOIN doc_chunks d ON d.id = f.chunk_id"
+                }
                 db.rawQuery(
                     """
                     SELECT $DOC_CHUNK_COLUMNS_PREFIXED
                     FROM doc_chunks_fts f
-                    JOIN doc_chunks d ON d.id = f.chunk_id
+                    $joinClause
                     WHERE d.conv_id = ? AND doc_chunks_fts MATCH ?
                     ORDER BY d.chunk_index ASC
                     LIMIT ?
@@ -1474,7 +2139,18 @@ class ChatHistoryStore(context: Context) :
         db.beginTransaction()
         try {
             if (docChunksFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("doc_chunks_fts", "conv_id = ?", arrayOf(convId)) }
+                runCatching {
+                    if (docChunksFtsExternal) {
+                        db.execSQL(
+                            "DELETE FROM doc_chunks_fts WHERE docid IN (" +
+                                "SELECT rowid FROM doc_chunks WHERE conv_id = ? AND normalized_text != ''" +
+                                ")",
+                            arrayOf<Any>(convId),
+                        )
+                    } else {
+                        db.delete("doc_chunks_fts", "conv_id = ?", arrayOf(convId))
+                    }
+                }
             }
             db.delete("doc_chunks", "conv_id = ?", arrayOf(convId))
             db.setTransactionSuccessful()
@@ -1487,10 +2163,16 @@ class ChatHistoryStore(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
-            if (docChunksFtsMode != MEM_FTS_NONE) {
-                runCatching { db.delete("doc_chunks_fts", null, null) }
-            }
             db.delete("doc_chunks", null, null)
+            if (docChunksFtsMode != MEM_FTS_NONE) {
+                runCatching {
+                    if (docChunksFtsExternal) {
+                        db.execSQL("INSERT INTO doc_chunks_fts(doc_chunks_fts) VALUES('rebuild')")
+                    } else {
+                        db.delete("doc_chunks_fts", null, null)
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1517,7 +2199,10 @@ class ChatHistoryStore(context: Context) :
                 )
                 true
             }.getOrDefault(false)
-            if (fts5Diag) return true
+            if (fts5Diag) {
+                messagesFtsExternal = false
+                return true
+            }
 
             val fts5Ok = runCatching {
                 db.execSQL(
@@ -1525,21 +2210,29 @@ class ChatHistoryStore(context: Context) :
                 )
                 true
             }.getOrDefault(false)
-            if (fts5Ok) return true
+            if (fts5Ok) {
+                messagesFtsExternal = false
+                return true
+            }
         }
         val fts4Uni = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts4(msg_id, conv_id, content, notindexed=msg_id, notindexed=conv_id, tokenize=unicode61)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts4(content=\"messages\", content, tokenize=unicode61)",
             )
             true
         }.getOrDefault(false)
-        if (fts4Uni) return true
-        return runCatching {
+        if (fts4Uni) {
+            messagesFtsExternal = true
+            return true
+        }
+        val fts4Fallback = runCatching {
             db.execSQL(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts4(msg_id, conv_id, content, notindexed=msg_id, notindexed=conv_id)",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts4(content=\"messages\", content)",
             )
             true
         }.getOrDefault(false)
+        messagesFtsExternal = fts4Fallback
+        return fts4Fallback
     }
 
     private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, columnDef: String) {
@@ -1563,8 +2256,20 @@ class ChatHistoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "harmony_chat_history.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
         const val DEFAULT_PAGE_SIZE = 60
+
+        const val OVERFLOW_DIR_NAME = "overflow"
+        const val OVERFLOW_INLINE_BYTE_LIMIT = 512 * 1024
+        const val OVERFLOW_ROW_INLINE_BUDGET = 1024 * 1024
+        const val OVERFLOW_SENTINEL_PREFIX = "__HARMONY_OVERFLOW_V1__:"
+        internal const val SUBSTR_RECOVERY_CHUNK_CHARS = 262_144
+        internal const val MAX_RECOVERY_COLUMN_CHARS = 8 * 1024 * 1024
+        internal const val MAX_OVERFLOW_DECOMPRESS_BYTES = 32 * 1024 * 1024
+
+        private val OVERFLOW_COLUMNS = listOf("content", "reasoning", "tool_calls_json", "sources_json")
+        private val SAFE_OVERFLOW_FILENAME_RE = Regex("^[A-Za-z0-9._-]{1,120}\\.txt\\.gz$")
+        private val EXTERNAL_CONTENT_FTS_RE = Regex("""\bcontent\s*=\s*["']?[A-Za-z_][A-Za-z0-9_]*["']?""", RegexOption.IGNORE_CASE)
 
         /**
          * High-throughput local SQLite WAL PRAGMAs applied in [onConfigure] right after
@@ -1590,7 +2295,9 @@ class ChatHistoryStore(context: Context) :
         internal const val IDX_MESSAGES_CONV_CREATED =
             "CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conv_id, created_at DESC)"
         internal const val IDX_MESSAGES_MEDIA_REFS =
-            "CREATE INDEX IF NOT EXISTS idx_messages_media_refs ON messages(conv_id) WHERE media_refs_json != '[]'"
+            "CREATE INDEX IF NOT EXISTS idx_messages_media_refs ON messages(media_refs_json) WHERE media_refs_json != '[]'"
+        internal const val IDX_MESSAGES_GENERATED_MEDIA =
+            "CREATE INDEX IF NOT EXISTS idx_messages_generated_media ON messages(generated_media_json) WHERE generated_media_json != ''"
         internal const val IDX_CONV_UPDATED =
             "CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC)"
         internal const val IDX_CONV_PINNED_UPDATED =
@@ -1604,6 +2311,7 @@ class ChatHistoryStore(context: Context) :
             IDX_MESSAGES_CONV_SEQ,
             IDX_MESSAGES_CONV_CREATED,
             IDX_MESSAGES_MEDIA_REFS,
+            IDX_MESSAGES_GENERATED_MEDIA,
             IDX_CONV_UPDATED,
             IDX_CONV_PINNED_UPDATED,
             IDX_DOC_CHUNKS_CONV,
@@ -1615,8 +2323,8 @@ class ChatHistoryStore(context: Context) :
                 "id, conv_id, seq, role, content, reasoning, thinking_ms, " +
                 "tool_calls_json, attachment_labels, media_refs_json, sources_json, agent_summary, " +
                 "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, " +
-                "flag_category, created_at, recalled_context" +
-                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "flag_category, created_at, recalled_context, generated_media_json" +
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
         internal const val MEM_FTS_5 = 5
         internal const val MEM_FTS_4 = 4
@@ -1625,6 +2333,312 @@ class ChatHistoryStore(context: Context) :
         private val USING_FTS5_RE = Regex("\\busing\\s+fts5\\b", RegexOption.IGNORE_CASE)
         private val USING_FTS4_RE = Regex("\\busing\\s+fts4\\b", RegexOption.IGNORE_CASE)
         private val USING_FTS3_RE = Regex("\\busing\\s+fts3\\b", RegexOption.IGNORE_CASE)
+
+        internal data class PreparedMessageColumns(
+            val content: String,
+            val reasoning: String,
+            val toolCallsJson: String,
+            val sourcesJson: String,
+        )
+
+        internal fun isExternalContentFtsSql(tableSql: String?): Boolean {
+            if (tableSql.isNullOrBlank()) return false
+            return EXTERNAL_CONTENT_FTS_RE.containsMatchIn(tableSql)
+        }
+
+        internal fun isBlobTooBigError(err: Throwable): Boolean {
+            var cur: Throwable? = err
+            while (cur != null) {
+                if (cur is SQLiteBlobTooBigException) return true
+                val msg = cur.message.orEmpty()
+                if (msg.contains("CursorWindow", ignoreCase = true) || msg.contains("Row too big", ignoreCase = true)) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            return false
+        }
+
+        internal fun isOverflowSentinel(value: String): Boolean =
+            value.startsWith(OVERFLOW_SENTINEL_PREFIX)
+
+        internal fun sanitizeOverflowMsgId(msgId: String): String {
+            val cleaned = msgId.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_', '.').take(64)
+            return if (cleaned.isNotEmpty()) cleaned else sha256Hex16(msgId.toByteArray(Charsets.UTF_8))
+        }
+
+        internal fun overflowFilename(msgId: String, colName: String): String =
+            "${sanitizeOverflowMsgId(msgId)}_${colName}.txt.gz"
+
+        private fun utf8ByteLengthFast(value: String): Int {
+            // Fast path: 16-bit char can expand to at most 3 UTF-8 bytes; avoid allocation for short strings
+            var bytes = 0
+            var i = 0
+            val n = value.length
+            while (i < n) {
+                val c = value[i].code
+                when {
+                    c <= 0x7F -> bytes += 1
+                    c <= 0x7FF -> bytes += 2
+                    c in 0xD800..0xDBFF && i + 1 < n && value[i + 1].code in 0xDC00..0xDFFF -> {
+                        bytes += 4
+                        i++
+                    }
+                    else -> bytes += 3
+                }
+                i++
+            }
+            return bytes
+        }
+
+        internal fun spillColumnIfOversized(
+            overflowDir: File,
+            msgId: String,
+            colName: String,
+            value: String,
+            byteLimit: Int = OVERFLOW_INLINE_BYTE_LIMIT,
+        ): String {
+            if (isOverflowSentinel(value)) return value
+            val byteLen = if (value.length * 3 <= byteLimit) value.length else utf8ByteLengthFast(value)
+            if (byteLen <= byteLimit) {
+                val stale = File(overflowDir, overflowFilename(msgId, colName))
+                if (stale.isFile) runCatching { stale.delete() }
+                return value
+            }
+            return writeOverflowColumnFile(overflowDir, msgId, colName, value) ?: value
+        }
+
+        internal fun prepareMessageColumnsForStorage(
+            overflowDir: File,
+            msgId: String,
+            content: String,
+            reasoning: String,
+            toolCallsJson: String,
+            sourcesJson: String,
+            columnByteLimit: Int = OVERFLOW_INLINE_BYTE_LIMIT,
+            rowBudgetBytes: Int = OVERFLOW_ROW_INLINE_BUDGET,
+        ): PreparedMessageColumns {
+            var c = spillColumnIfOversized(overflowDir, msgId, "content", content, columnByteLimit)
+            var r = spillColumnIfOversized(overflowDir, msgId, "reasoning", reasoning, columnByteLimit)
+            var tc = spillColumnIfOversized(overflowDir, msgId, "tool_calls_json", toolCallsJson, columnByteLimit)
+            var src = spillColumnIfOversized(overflowDir, msgId, "sources_json", sourcesJson, columnByteLimit)
+
+            // Guard against 4 large-but-under-512KiB columns summing past CursorWindow's 2 MiB row limit
+            val approxCombined = (c.length + r.length + tc.length + src.length) * 3
+            if (approxCombined > rowBudgetBytes) {
+                val entries = arrayOf(
+                    "content" to c,
+                    "reasoning" to r,
+                    "tool_calls_json" to tc,
+                    "sources_json" to src,
+                )
+                val sizes = IntArray(4) { idx -> utf8ByteLengthFast(entries[idx].second) }
+                var total = sizes.sum()
+                while (total > rowBudgetBytes) {
+                    var maxIdx = -1
+                    var maxSize = 0
+                    for (i in 0 until 4) {
+                        if (!isOverflowSentinel(entries[i].second) && sizes[i] > maxSize) {
+                            maxSize = sizes[i]
+                            maxIdx = i
+                        }
+                    }
+                    if (maxIdx < 0 || maxSize <= 1024) break
+                    val (colName, rawVal) = entries[maxIdx]
+                    val sentinel = writeOverflowColumnFile(overflowDir, msgId, colName, rawVal) ?: break
+                    entries[maxIdx] = colName to sentinel
+                    total -= sizes[maxIdx]
+                    sizes[maxIdx] = sentinel.length
+                    total += sizes[maxIdx]
+                }
+                c = entries[0].second
+                r = entries[1].second
+                tc = entries[2].second
+                src = entries[3].second
+            }
+
+            return PreparedMessageColumns(
+                content = c,
+                reasoning = r,
+                toolCallsJson = tc,
+                sourcesJson = src,
+            )
+        }
+
+        private fun writeOverflowColumnFile(
+            overflowDir: File,
+            msgId: String,
+            colName: String,
+            value: String,
+        ): String? {
+            return runCatching {
+                if (!overflowDir.isDirectory) {
+                    overflowDir.mkdirs()
+                }
+                val rawBytes = value.toByteArray(Charsets.UTF_8)
+                val sha16 = sha256Hex16(rawBytes)
+                val filename = overflowFilename(msgId, colName)
+                val target = File(overflowDir, filename)
+                val tmp = File(overflowDir, "$filename.${UUID.randomUUID()}.tmp")
+                try {
+                    FileOutputStream(tmp).use { fos ->
+                        val gz = GZIPOutputStream(fos)
+                        gz.write(rawBytes)
+                        gz.finish()
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                    setFileMode0600(tmp)
+                    if (!tmp.renameTo(target)) {
+                        FileOutputStream(target).use { fos ->
+                            val gz = GZIPOutputStream(fos)
+                            gz.write(rawBytes)
+                            gz.finish()
+                            fos.flush()
+                            fos.fd.sync()
+                        }
+                        runCatching { tmp.delete() }
+                    }
+                    setFileMode0600(target)
+                } catch (t: Throwable) {
+                    runCatching { tmp.delete() }
+                    throw t
+                }
+                "$OVERFLOW_SENTINEL_PREFIX$filename:$sha16"
+            }.getOrNull()
+        }
+
+        internal fun resolveOverflowColumn(
+            overflowDir: File,
+            storedValue: String,
+            fallbackOnMissing: String = "",
+        ): String {
+            if (!isOverflowSentinel(storedValue)) return storedValue
+            val payload = storedValue.removePrefix(OVERFLOW_SENTINEL_PREFIX)
+            val colonIdx = payload.indexOf(':')
+            val filename = if (colonIdx >= 0) payload.substring(0, colonIdx) else payload
+            val expectedSha16 = if (colonIdx >= 0) payload.substring(colonIdx + 1).trim() else ""
+            if (!SAFE_OVERFLOW_FILENAME_RE.matches(filename)) return fallbackOnMissing
+            val file = File(overflowDir, filename)
+            if (!file.isFile || file.length() <= 0L) return fallbackOnMissing
+            return runCatching {
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var totalRead = 0
+                FileInputStream(file).use { fis ->
+                    GZIPInputStream(fis).use { gz ->
+                        while (true) {
+                            val n = gz.read(buf)
+                            if (n <= 0) break
+                            totalRead += n
+                            if (totalRead > MAX_OVERFLOW_DECOMPRESS_BYTES) {
+                                error("Overflow file exceeds safe decompressed cap")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                val bytes = out.toByteArray()
+                if (expectedSha16.isNotEmpty() && sha256Hex16(bytes) != expectedSha16) {
+                    return@runCatching fallbackOnMissing
+                }
+                String(bytes, Charsets.UTF_8)
+            }.getOrDefault(fallbackOnMissing)
+        }
+
+        internal fun deleteOverflowFilesForMessage(overflowDir: File, msgId: String): Int {
+            if (!overflowDir.isDirectory) return 0
+            var removed = 0
+            for (col in OVERFLOW_COLUMNS) {
+                val f = File(overflowDir, overflowFilename(msgId, col))
+                if (f.isFile && runCatching { f.delete() }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+            return removed
+        }
+
+        internal fun clearAllOverflowFiles(overflowDir: File): Int {
+            if (!overflowDir.isDirectory) return 0
+            var removed = 0
+            overflowDir.listFiles()?.forEach { f ->
+                if (f.isFile && runCatching { f.delete() }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+            return removed
+        }
+
+        private fun setFileMode0600(file: File) {
+            runCatching {
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
+                file.setExecutable(false, false)
+            }
+            runCatching {
+                Os.chmod(file.absolutePath, 384) // 0600 octal
+            }
+        }
+
+        private fun sha256Hex16(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            val hex = "0123456789abcdef"
+            val sb = StringBuilder(16)
+            for (i in 0 until 8) {
+                val b = digest[i].toInt() and 0xFF
+                sb.append(hex[b ushr 4])
+                sb.append(hex[b and 0x0F])
+            }
+            return sb.toString()
+        }
+
+        fun encodeGeneratedMediaJson(meta: GeneratedMediaMeta): String {
+            val cleanRefs = meta.generatedImageRefs.filter { it.isNotBlank() && !MediaCache.isIncognitoMediaRef(it) }
+            val cleanOffice = meta.officeArtifactPaths.filter { it.isNotBlank() }
+            val cleanAspect = meta.generatedImageAspect.trim().ifBlank { "1:1" }
+            val cleanArText = meta.harmonizedArabicText
+            val cleanArPreset = meta.harmonizedArabicPresetWire
+            if (
+                cleanRefs.isEmpty() &&
+                cleanOffice.isEmpty() &&
+                cleanArText.isBlank() &&
+                cleanArPreset.isBlank() &&
+                cleanAspect == "1:1"
+            ) {
+                return ""
+            }
+            return JSONObject().apply {
+                if (cleanRefs.isNotEmpty()) put("refs", JSONArray(cleanRefs))
+                if (cleanAspect != "1:1") put("aspect", cleanAspect)
+                if (cleanArText.isNotBlank()) put("ar_text", cleanArText)
+                if (cleanArPreset.isNotBlank()) put("ar_preset", cleanArPreset)
+                if (cleanOffice.isNotEmpty()) put("office_paths", JSONArray(cleanOffice))
+            }.toString()
+        }
+
+        fun decodeGeneratedMediaJson(raw: String): GeneratedMediaMeta {
+            if (raw.isBlank()) return GeneratedMediaMeta()
+            return try {
+                val obj = JSONObject(raw)
+                val refs = obj.optJSONArray("refs")?.let { arr ->
+                    List(arr.length()) { i -> arr.optString(i, "") }.filter { it.isNotBlank() }
+                }.orEmpty()
+                val officePaths = obj.optJSONArray("office_paths")?.let { arr ->
+                    List(arr.length()) { i -> arr.optString(i, "") }.filter { it.isNotBlank() }
+                }.orEmpty()
+                GeneratedMediaMeta(
+                    generatedImageRefs = refs,
+                    generatedImageAspect = obj.optString("aspect", "1:1").ifBlank { "1:1" },
+                    harmonizedArabicText = obj.optString("ar_text", ""),
+                    harmonizedArabicPresetWire = obj.optString("ar_preset", ""),
+                    officeArtifactPaths = officePaths,
+                )
+            } catch (_: Throwable) {
+                GeneratedMediaMeta()
+            }
+        }
 
         /**
          * Pure JVM-testable `PRAGMA compile_options` parser checking whether the active SQLite
@@ -1667,7 +2681,7 @@ class ChatHistoryStore(context: Context) :
             "id, conv_id, seq, role, content, reasoning, thinking_ms, " +
                 "tool_calls_json, attachment_labels, media_refs_json, sources_json, agent_summary, " +
                 "ttft_ms, tok_per_sec, prompt_tokens, completion_tokens, flagged, redacted, flag_category, " +
-                "created_at, recalled_context"
+                "created_at, recalled_context, generated_media_json"
 
         private const val MEM_COLUMNS =
             "id, category, content, normalized_text, content_hash, confidence, pinned, " +

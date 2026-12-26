@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -442,7 +441,7 @@ class IncrementalMarkdownParser {
         if (raw == lastRaw && lastResult.isNotEmpty()) {
             return lastResult
         }
-        if (stablePrefixEnd > 0 && (raw.length < stablePrefixEnd || !raw.regionMatches(0, lastRaw, 0, stablePrefixEnd))) {
+        if (stablePrefixEnd > 0 && !matchesStablePrefix(raw)) {
             stablePrefixEnd = 0
             stableBlocks.clear()
         }
@@ -473,6 +472,23 @@ class IncrementalMarkdownParser {
         lastRaw = raw
         lastResult = combined
         return combined
+    }
+
+    private fun matchesStablePrefix(raw: String): Boolean {
+        val prefixLen = stablePrefixEnd
+        if (raw.length < prefixLen || lastRaw.length < prefixLen) return false
+        if (raw.length <= lastRaw.length) {
+            return raw.regionMatches(0, lastRaw, 0, prefixLen)
+        }
+        // O(1) 8-point anchor validation for monotonically growing live streaming strings
+        if (raw[0] != lastRaw[0] || raw[prefixLen - 1] != lastRaw[prefixLen - 1]) return false
+        val step = (prefixLen / 8).coerceAtLeast(1)
+        var idx = step
+        while (idx < prefixLen) {
+            if (raw[idx] != lastRaw[idx]) return false
+            idx += step
+        }
+        return true
     }
 
     private fun findSafeCommitEnd(raw: String, fromOffset: Int): Int {
@@ -851,6 +867,41 @@ fun SlowBlinkCursorDot(
     )
 }
 
+/**
+ * Draw-phase 1 Hz calm streaming artifact indicator (replaces continuous 60/120 Hz indeterminate
+ * `LinearProgressIndicator` so streaming artifact cards never burn main-thread choreographer frames).
+ */
+@Composable
+private fun CalmStreamingArtifactBar(
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    modifier: Modifier = Modifier,
+) {
+    var pulseHigh by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            pulseHigh = !pulseHigh
+        }
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .clip(RoundedCornerShape(2.dp))
+            .background(trackColor),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.42f)
+                .fillMaxHeight()
+                .graphicsLayer { alpha = if (pulseHigh) 0.90f else 0.32f }
+                .clip(RoundedCornerShape(2.dp))
+                .background(color),
+        )
+    }
+}
+
 @Composable
 fun MarkdownMessageBody(
     text: String,
@@ -860,8 +911,9 @@ fun MarkdownMessageBody(
     onShareArtifact: ((WebArtifact) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val tableSplitter = remember { IncrementalStreamingTableSplitter() }
     val split = remember(text, isStreaming) {
-        StreamingTableSplitter.splitForStreaming(text, isStreaming)
+        tableSplitter.splitForStreaming(text, isStreaming)
     }
     val incrementalParser = remember { IncrementalMarkdownParser() }
     val blocks = remember(split.committedMarkdown, isStreaming) {
@@ -905,7 +957,9 @@ fun MarkdownMessageBody(
                         val isPreviewableBlock = onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)
                         val streamingArtifact = isPreviewableBlock && isTail && !block.closed
                         val resolvedArtifact = if (isPreviewableBlock && !streamingArtifact) {
-                            blockArtifacts[idx] ?: ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
+                            blockArtifacts[idx] ?: remember(block.lang, block.code) {
+                                ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
+                            }
                         } else {
                             null
                         }
@@ -961,12 +1015,7 @@ fun MarkdownMessageBody(
                                             )
                                         }
                                     }
-                                    LinearProgressIndicator(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(2.5.dp)
-                                            .clip(RoundedCornerShape(2.dp)),
-                                    )
+                                    CalmStreamingArtifactBar()
                                 }
                             }
                         } else if (resolvedArtifact != null && onPreviewArtifact != null) {
@@ -1339,9 +1388,11 @@ fun MarkdownMessageBody(
                     }
 
                     is MdBlock.Table -> {
+                        val stableTableData = remember(block) {
+                            ImmutableMarkdownTableData.from(block.headers, block.rows)
+                        }
                         ZeroTwitchMarkdownTable(
-                            headers = block.headers,
-                            rows = block.rows,
+                            tableData = stableTableData,
                             tableBg = tableBg,
                             inlineCodeBg = inlineBg,
                             inlineCodeFg = inlineFg,

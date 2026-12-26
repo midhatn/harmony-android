@@ -439,6 +439,41 @@ object ContextMeter {
         return ((weightedUnits + 99L) / 100L).toInt().coerceAtLeast(1)
     }
 
+    /**
+     * O(|delta|) incremental token estimator producing results bit-for-bit identical to
+     * [estimateTokens] on the full concatenated string without rescanning `0..N` on every
+     * streaming UI flush (`[P0-7]`).
+     */
+    class IncrementalEstimator {
+        private var weightedUnits: Long = 0L
+        private var hasNonBlank: Boolean = false
+
+        fun append(delta: CharSequence, startIndex: Int = 0, endIndex: Int = delta.length) {
+            val lo = startIndex.coerceIn(0, delta.length)
+            val hi = endIndex.coerceIn(lo, delta.length)
+            for (i in lo until hi) {
+                val ch = delta[i]
+                if (!hasNonBlank && !ch.isWhitespace()) {
+                    hasNonBlank = true
+                }
+                weightedUnits += if (ch.code >= 0x0600) 60L else 25L
+            }
+        }
+
+        fun reset(initial: CharSequence = "") {
+            weightedUnits = 0L
+            hasNonBlank = false
+            if (initial.isNotEmpty()) {
+                append(initial)
+            }
+        }
+
+        fun currentTokens(): Int {
+            if (!hasNonBlank) return 0
+            return ((weightedUnits + 99L) / 100L).toInt().coerceAtLeast(1)
+        }
+    }
+
     fun formatCompact(tokens: Int): String = when {
         tokens >= 1_048_576 && tokens % 1_048_576 == 0 -> "${tokens / 1_048_576}M"
         tokens >= 1_000_000 -> String.format(java.util.Locale.US, "%.1fM", tokens / 1_048_576.0)

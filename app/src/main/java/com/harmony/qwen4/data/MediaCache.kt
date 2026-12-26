@@ -122,7 +122,7 @@ object MediaCache {
         rawPngBytes: ByteArray,
         isIncognito: Boolean,
         modelLabel: String = "FLUX.2-klein-4B",
-        thumbMaxDim: Int = 384,
+        thumbMaxDim: Int = 512,
     ): String? = withContext(Dispatchers.IO) {
         try {
             if (rawPngBytes.isEmpty()) return@withContext null
@@ -306,9 +306,34 @@ object MediaCache {
 
     /**
      * Wipes all Incognito generated images (`<cacheDir>/incognito_gen/`) and shared image temp files
-     * (`<cacheDir>/shared_media/`). Invoked on Incognito exit, Clear All Data, AND cold app startup.
+     * (`<cacheDir>/shared_media/`) and evicts any cached incognito thumbnails from RAM.
+     * Invoked on Incognito exit, Clear All Data, AND cold app startup.
      */
-    fun clearIncognitoImageCache(context: Context): Int = clearIncognitoImageCacheInDir(context.cacheDir)
+    fun clearIncognitoImageCache(context: Context): Int {
+        evictMemoryCachePrefix("r:$INCOGNITO_REF_PREFIX")
+        return clearIncognitoImageCacheInDir(context.cacheDir)
+    }
+
+    /**
+     * Invalidates in-memory thumbnails AND any persisted disk thumbnail for [ref] so in-place
+     * edits (e.g., Arabic typography harmonization) immediately show the updated image.
+     */
+    fun invalidateMediaRef(context: Context, ref: String) {
+        if (ref.isBlank()) return
+        evictMemoryCachePrefix("r:$ref@")
+        resolveThumbFile(context, ref)?.let { f ->
+            if (f.isFile) runCatching { f.delete() }
+        }
+    }
+
+    private fun evictMemoryCachePrefix(prefix: String) {
+        val snap = runCatching { thumbCache.snapshot() }.getOrNull() ?: return
+        for (k in snap.keys) {
+            if (k.startsWith(prefix)) {
+                thumbCache.remove(k)
+            }
+        }
+    }
 
     /**
      * Persists a `data:image/...;base64,...` URI into content-addressed disk storage plus a

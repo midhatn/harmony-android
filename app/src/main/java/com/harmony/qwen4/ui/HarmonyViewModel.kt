@@ -312,6 +312,20 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
+data class ActiveStreamingMessageState(
+    val messageId: String = "",
+    val content: String = "",
+    val reasoning: String = "",
+    val thinkingMs: Long = 0L,
+    val hasAnswerStarted: Boolean = false,
+    val loopStopped: Boolean = false,
+    val toolCalls: List<ToolCallRecord> = emptyList(),
+    val ttftMs: Long? = null,
+) {
+    val isActive: Boolean get() = messageId.isNotEmpty()
+}
+
+@Immutable
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val seq: Int = 0,
@@ -486,6 +500,7 @@ data class HarmonyUiState(
     val pendingPhotoQaShortcut: Boolean = false,
     val isGenerating: Boolean = false,
     val lastTtftMs: Long? = null,
+    val lastCompletedImageGenNonce: Long = 0L,
     val catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts,
     val localFiles: List<LocalModelFile> = emptyList(),
     val storageSummary: StorageSummary = StorageSummary("", 0L, 0L, 0L),
@@ -1044,6 +1059,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     )
     val ui: StateFlow<HarmonyUiState> = _ui.asStateFlow()
 
+    // Dedicated hot streaming StateFlows collected ONLY inside the active streaming ChatMessageCard
+    // and opt-in perf HUD, eliminating 41.6 Hz full HarmonyApp / ChatScreen / LazyColumn recompositions ([P0-7]).
+    private val _activeStreamingMessage = MutableStateFlow(ActiveStreamingMessageState())
+    val activeStreamingMessage: StateFlow<ActiveStreamingMessageState> = _activeStreamingMessage.asStateFlow()
+
+    private val _activeStreamingContent = MutableStateFlow("")
+    val activeStreamingContent: StateFlow<String> = _activeStreamingContent.asStateFlow()
+
+    private val _activeStreamingReasoning = MutableStateFlow("")
+    val activeStreamingReasoning: StateFlow<String> = _activeStreamingReasoning.asStateFlow()
+
+    private val _streamingContextUsedTokens = MutableStateFlow<Int?>(null)
+    val streamingContextUsedTokens: StateFlow<Int?> = _streamingContextUsedTokens.asStateFlow()
+
+    private fun clearActiveStreamingState() {
+        _activeStreamingMessage.value = ActiveStreamingMessageState()
+        _activeStreamingContent.value = ""
+        _activeStreamingReasoning.value = ""
+        _streamingContextUsedTokens.value = null
+    }
+
     private val _tashkeelRenderState = MutableStateFlow(
         TashkeelRenderState(
             mode = AutoTashkeelMode.fromWire(prefs.autoTashkeelModeWire),
@@ -1232,8 +1268,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (st.endpointMode != EndpointMode.LOCAL_NPU || !st.telemetry.running) return false
             val key = effectiveLocalServiceApiKey(st)
             val shrinkRes = api.shrinkEngineElastic(port = st.port, apiKey = key)
-            val trimRes = api.trimEngineMemory(port = st.port, apiKey = key, level = "moderate")
-            return shrinkRes.ok || trimRes.ok
+            api.trimEngineMemory(port = st.port, apiKey = key, level = "moderate")
+            // Return honest shrinkRes.ok so mid-stream 409 engine_busy is never masked by trimRes.ok ([P0-5]).
+            return shrinkRes.ok
         }
 
         override suspend fun reclaimEngineAfterLease(reason: String): Boolean {
@@ -1407,7 +1444,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ditCacheMb = effectiveDitCacheMb,
                 profileRequiredMemMb = imgProfile.requiredMemMb,
             )
-            // Release hybrid HMX OCR session before handing off Hexagon VTCM to :image (#154 [APK-2]).
+            // Release hybrid HMX OCR and voice native sessions before handing off Hexagon VTCM / RAM to :image ([P1-6]).
+            runCatching { offlineAudioOrchestrator.releaseNativeSession() }
             runCatching { WaraqaOcrService.releaseHmxIfActive() }
             val intent = HarmonyEngineService.buildRunImageGenerationIntent(
                 context = appContext,
@@ -2044,7 +2082,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     @Suppress("DEPRECATION")
     private fun executeElasticTrim(level: ElasticTrimLevel) {
-        // Reclaim UI bitmap, parsed Markdown AST caches, speculative prewarm cache & lazy CPU Waraqa OCR handle
+        // Reclaim :app-local UI bitmap, parsed Markdown AST, prewarm, OCR & idle audio resources only.
+        // Loopback `/v1/harmony/shrink` + `/api/trim` are dispatched exclusively by `:engine`
+        // (`HarmonyEngineService.onTrimMemory`) to eliminate duplicate trim storms ([P0-5]).
         attachmentPrewarmer.onTrimMemory()
         MediaCache.clearMemoryCache()
         MarkdownParser.clearParsedCache()
@@ -2058,24 +2098,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { WaraqaOcrService.onTrimMemory(androidLevel) }
             if (!liveVoiceActive && !_ui.value.isLiveVoiceActive) {
                 runCatching { offlineAudioOrchestrator.releaseNativeSession() }
-            }
-            awaitDeferredStartupHydration()
-            val st = _ui.value
-            if (st.endpointMode == EndpointMode.LOCAL_NPU && st.telemetry.running) {
-                val port = st.port
-                val apiKey = effectiveLocalServiceApiKey(st)
-                val tier = DeviceMemoryTierPolicy.classifyRamTier(st.memTotalMb)
-                val shouldElasticShrink = level == ElasticTrimLevel.CRITICAL_RELEASE ||
-                    (level == ElasticTrimLevel.MODERATE_KV && tier != DeviceRamTier.TIER_16GB_PLUS)
-                val trimWire = when (level) {
-                    ElasticTrimLevel.CRITICAL_RELEASE -> "critical"
-                    ElasticTrimLevel.MODERATE_KV -> "moderate"
-                    else -> "moderate"
-                }
-                if (shouldElasticShrink) {
-                    api.shrinkEngineElastic(port = port, apiKey = apiKey)
-                }
-                api.trimEngineMemory(port = port, apiKey = apiKey, level = trimWire)
             }
         }
         _ui.update { it.copy(verifyBanner = null, importBanner = null) }
@@ -5222,6 +5244,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
+        clearActiveStreamingState()
         if (_ui.value.isIncognito) {
             incognitoDocIndex.clearAllDocumentChunks()
         }
@@ -5277,6 +5300,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
+        clearActiveStreamingState()
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
         val wasIncognito = _ui.value.isIncognito
@@ -5909,7 +5933,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        if (!needsAsyncDocChunkJoin) {
+        // [P1-4] Move SQLite FTS4 memory recall & document follow-up chunk retrieval strictly onto Dispatchers.IO
+        // so tapping Send NEVER executes synchronous SQLite queries on the UI Main thread.
+        val needsZoneBRecallIo = !state.isIncognito && state.memoryEnabled && prompt.isNotBlank() && state.memories.isNotEmpty()
+        val needsFollowUpDocIo = !state.isIncognito && prompt.isNotBlank() && largeDocs.isEmpty() && state.activeConversationId.isNotBlank()
+
+        if (!needsAsyncDocChunkJoin && !needsZoneBRecallIo && !needsFollowUpDocIo) {
             try {
                 completeSendMessageInternal(
                     state = state,
@@ -5927,11 +5956,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // Join any in-flight speculative document chunking (or chunk off-main-thread on Dispatchers.IO)
-        // so tapping Send early NEVER duplicates DocumentChunker.chunkDocument() on the Main thread!
+        // Join any in-flight speculative document chunking AND run SQLite FTS4 recall off-main-thread
+        // on Dispatchers.IO so tapping Send stays 100% jank-free on 120 Hz displays!
         val initialConvId = state.activeConversationId
         val launchEpoch = chatSessionEpoch.get()
         val launchIncognito = state.isIncognito
+        val initialSessionMemorySnapshot = when {
+            launchIncognito || !state.memoryEnabled -> ""
+            state.messages.isEmpty() && state.activeMemorySnapshot.isBlank() ->
+                MemoryPromptComposer.buildSessionCoreSnapshot(state.memories).text
+            else -> state.activeMemorySnapshot
+        }
+        val initialPriorRecalled = state.messages.map { it.recalledContext }
         pendingSendPrepJob?.cancel()
         pendingSendPrepJob = viewModelScope.launch {
             try {
@@ -5946,6 +5982,38 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     if (payload != null) {
                         prewarmedChunksByDocId[doc.id] = payload.chunks
                     }
+                }
+                val (preFetchedZoneB, preFetchedFollowUp) = withContext(Dispatchers.IO) {
+                    val zoneB = if (needsZoneBRecallIo) {
+                        val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
+                            memorySnapshot = initialSessionMemorySnapshot,
+                            priorRecalledContexts = initialPriorRecalled,
+                        )
+                        val hits = runCatching {
+                            memoryRepo.retrieveRelevant(
+                                query = prompt,
+                                excludeNormalizedContents = alreadyInjected,
+                                limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
+                            )
+                        }.getOrDefault(emptyList())
+                        MemoryPromptComposer.buildTurnRecalledContext(hits)
+                    } else {
+                        MemoryPromptComposer.ZoneBRecall("", emptyList(), 0)
+                    }
+                    val followUp = if (needsFollowUpDocIo) {
+                        val alreadyInjectedChunkIds = DocumentPromptComposer.collectAlreadyInjectedChunkIds(initialPriorRecalled)
+                        runCatching {
+                            DocumentPromptComposer.retrieveFollowUpChunksBlock(
+                                backend = historyStore,
+                                convId = targetConvId,
+                                userPrompt = prompt,
+                                alreadyInjectedIds = alreadyInjectedChunkIds,
+                            )
+                        }.getOrDefault("")
+                    } else {
+                        ""
+                    }
+                    zoneB to followUp
                 }
                 val freshState = _ui.value
                 if (
@@ -5966,6 +6034,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     explicitAttachments = explicitAttachments,
                     prewarmedChunksByDocId = prewarmedChunksByDocId,
                     overrideConvId = targetConvId,
+                    preFetchedZoneBRecall = preFetchedZoneB,
+                    preFetchedFollowUpDocBlock = preFetchedFollowUp,
                 )
             } finally {
                 preparingSendTurn.set(false)
@@ -5983,6 +6053,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         explicitAttachments: List<MediaAttachment>?,
         prewarmedChunksByDocId: Map<String, List<DocumentChunk>>,
         overrideConvId: String? = null,
+        preFetchedZoneBRecall: MemoryPromptComposer.ZoneBRecall? = null,
+        preFetchedFollowUpDocBlock: String? = null,
     ) {
         val incognito = state.isIncognito
         val convId = overrideConvId?.takeIf { it.isNotBlank() }
@@ -6010,20 +6082,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             else -> state.activeMemorySnapshot
         }
 
-        // Zone B — Session-Deduplicated Per-Turn FTS5 Recall (<= 200 tok, max 4 items; 0 for Incognito!)
+        // Zone B — Session-Deduplicated Per-Turn FTS Recall (pre-fetched strictly on Dispatchers.IO; 0 for Incognito!)
         val zoneBRecall = if (!incognito && state.memoryEnabled && prompt.isNotBlank() && state.memories.isNotEmpty()) {
-            val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
-                memorySnapshot = sessionMemorySnapshot,
-                priorRecalledContexts = state.messages.map { it.recalledContext },
-            )
-            val hits = runCatching {
-                memoryRepo.retrieveRelevant(
-                    query = prompt,
-                    excludeNormalizedContents = alreadyInjected,
-                    limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
-                )
-            }.getOrDefault(emptyList())
-            MemoryPromptComposer.buildTurnRecalledContext(hits)
+            preFetchedZoneBRecall ?: MemoryPromptComposer.ZoneBRecall("", emptyList(), 0)
         } else {
             MemoryPromptComposer.ZoneBRecall("", emptyList(), 0)
         }
@@ -6084,15 +6145,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         if (!attachedLargeDocThisTurn && prompt.isNotBlank()) {
-            val followUpBackend = if (incognito) incognitoDocIndex else historyStore
-            val followUpBlock = runCatching {
-                DocumentPromptComposer.retrieveFollowUpChunksBlock(
-                    backend = followUpBackend,
-                    convId = convId,
-                    userPrompt = prompt,
-                    alreadyInjectedIds = alreadyInjectedChunkIds,
-                )
-            }.getOrDefault("")
+            val followUpBlock = if (incognito) {
+                runCatching {
+                    DocumentPromptComposer.retrieveFollowUpChunksBlock(
+                        backend = incognitoDocIndex,
+                        convId = convId,
+                        userPrompt = prompt,
+                        alreadyInjectedIds = alreadyInjectedChunkIds,
+                    )
+                }.getOrDefault("")
+            } else {
+                preFetchedFollowUpDocBlock.orEmpty()
+            }
             if (followUpBlock.isNotBlank()) {
                 docContextParts += followUpBlock
             }
@@ -6571,6 +6635,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             compactedSummary = state.compactedSummary,
             compactedUpToSeq = state.compactedUpToSeq,
         )
+        var ttftPublishedToRootUi = false
+        var warningPublishedToRootUi = _ui.value.showContextWarning
+        var lastVoiceCaptionPushMs = 0L
+
+        _activeStreamingMessage.value = ActiveStreamingMessageState(messageId = assistantMsgId)
+        _activeStreamingContent.value = ""
+        _activeStreamingReasoning.value = ""
+        _streamingContextUsedTokens.value = null
 
         val coalescer = StreamingTokenCoalescer(
             scope = viewModelScope,
@@ -6583,7 +6655,53 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val ansStarted = thinkTracker.hasFirstAnswerToken
             val fTok = firstTokMs
             val lStopped = loopTriggered
-            val used = contextTracker.estimateTotal(snap.content, snap.reasoning)
+            val used = if (snap.contentEstimatedTokens >= 0 && snap.reasoningEstimatedTokens >= 0) {
+                contextTracker.estimateTotalFromCounts(snap.contentEstimatedTokens, snap.reasoningEstimatedTokens)
+            } else {
+                contextTracker.estimateTotal(snap.content, snap.reasoning)
+            }
+
+            if (!snap.isFinal) {
+                // Hot streaming path ([P0-7]): publish ONLY to dedicated active-card StateFlows
+                // (ZERO 41.6 Hz root HarmonyUiState mutations -> ZERO HarmonyApp / ChatScreen recompositions!).
+                _activeStreamingMessage.value = ActiveStreamingMessageState(
+                    messageId = assistantMsgId,
+                    content = snap.content,
+                    reasoning = snap.reasoning,
+                    thinkingMs = tMs,
+                    hasAnswerStarted = ansStarted,
+                    loopStopped = lStopped,
+                    toolCalls = tcSnap,
+                    ttftMs = fTok,
+                )
+                _activeStreamingContent.value = snap.content
+                _activeStreamingReasoning.value = snap.reasoning
+                _streamingContextUsedTokens.value = used
+
+                val curSnap = _ui.value
+                val shouldPublishTtft = fTok != null && !ttftPublishedToRootUi
+                val nowOverWarn = used >= (curSnap.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt()
+                val shouldPublishWarn = nowOverWarn && !warningPublishedToRootUi
+                val shouldPublishVoiceCaption = voiceMode &&
+                    snap.content != curSnap.liveVoiceCaptionAssistant &&
+                    (snap.timestampMs - lastVoiceCaptionPushMs) >= 120L
+                if (shouldPublishTtft || shouldPublishWarn || shouldPublishVoiceCaption) {
+                    if (shouldPublishTtft) ttftPublishedToRootUi = true
+                    if (shouldPublishWarn) warningPublishedToRootUi = true
+                    if (shouldPublishVoiceCaption) lastVoiceCaptionPushMs = snap.timestampMs
+                    _ui.update { cur ->
+                        cur.copy(
+                            lastTtftMs = if (shouldPublishTtft) fTok else cur.lastTtftMs,
+                            contextUsedTokens = if (shouldPublishWarn) used else cur.contextUsedTokens,
+                            showContextWarning = if (shouldPublishWarn) true else cur.showContextWarning,
+                            liveVoiceCaptionAssistant = if (shouldPublishVoiceCaption) snap.content else cur.liveVoiceCaptionAssistant,
+                        )
+                    }
+                }
+                return@StreamingTokenCoalescer
+            }
+
+            // Final turn commit: write exact accumulated message into root HarmonyUiState once and clear hot flows.
             _ui.update { cur ->
                 val list = cur.messages
                 val updated = if (list.isNotEmpty() && list[list.lastIndex].id == assistantMsgId) {
@@ -6628,6 +6746,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     liveVoiceCaptionAssistant = if (voiceMode) snap.content else cur.liveVoiceCaptionAssistant,
                 )
             }
+            clearActiveStreamingState()
         }
 
         streamJob?.cancel()
@@ -6734,12 +6853,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     }
                                     val w = bmp.width
                                     val h = bmp.height
-                                    val pixels = IntArray(w * h)
-                                    bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-                                    val rgba = WaraqaOcrSessionManager.argbPixelsToRgbaBytes(
-                                        pixels = pixels,
-                                        width = w,
-                                        height = h,
+                                    // [P2-4] Row-striped RGBA extraction eliminates the 16 MiB full-frame IntArray double copy!
+                                    val rgba = extractBitmapToRgbaBytesStriped(
+                                        bitmap = bmp,
                                         compositeAlphaOnWhite = true,
                                     )
                                     val localTajweedClient = if (state.telemetry.running) {
@@ -7585,6 +7701,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val finalContentBlank = coalescer.currentContentString().isBlank()
                 if (isCurrentTurn) {
                     coalescer.finish(emitIfClean = true)
+                    clearActiveStreamingState()
                 } else {
                     // Synchronously commit any buffered tokens before cancelling on abortGeneration()
                     // so Stop loses 0 ms of trailing text when staying on the same chat (#156 [PR153-4]).
@@ -7607,6 +7724,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     coalescer.cancel()
+                    if (_activeStreamingMessage.value.messageId == assistantMsgId) {
+                        clearActiveStreamingState()
+                    }
                 }
                 if (sameActiveChat) {
                     completedPreparedAgentTurn?.let { prep ->
@@ -7901,6 +8021,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         redacted = redacted,
         flagCategory = flagCategory,
         recalledContext = recalledContext,
+        generatedImageRefs = generatedImageRefs,
+        generatedImageAspect = generatedImageAspect,
+        harmonizedArabicText = harmonizedArabicText,
+        harmonizedArabicPresetWire = harmonizedArabicPresetWire,
+        officeArtifactPaths = officeArtifactPaths,
     )
 
     private fun StoredMessage.toChatMessage(): ChatMessage = ChatMessage(
@@ -7910,7 +8035,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         content = content,
         reasoning = reasoning,
         thinkingMs = thinkingMs,
-        hasAnswerStarted = content.isNotBlank(),
+        hasAnswerStarted = content.isNotBlank() || generatedImageRefs.isNotEmpty() || officeArtifactPaths.isNotEmpty(),
         toolCalls = toolCalls,
         attachmentLabels = attachmentLabels,
         mediaRefs = mediaRefs,
@@ -7924,12 +8049,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         redacted = redacted,
         flagCategory = flagCategory,
         recalledContext = recalledContext,
+        generatedImageRefs = generatedImageRefs,
+        generatedImageAspect = generatedImageAspect,
+        harmonizedArabicText = harmonizedArabicText,
+        harmonizedArabicPresetWire = harmonizedArabicPresetWire,
+        officeArtifactPaths = officeArtifactPaths,
     )
 
     fun abortGeneration() {
         activeTurnId.incrementAndGet()
         cancelTypingPrewarm(resetFingerprint = true)
         streamJob?.cancel()
+        clearActiveStreamingState()
         _ui.update { it.copy(isGenerating = false) }
         if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -8153,30 +8284,82 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        val installedPacks = ImageModelCatalog.findAllInstalledOfficialPacks(ImageModelCatalog.imageModelsDir(appContext))
-        val thermalSnap = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
-        val memAvailMb = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
+        val launchEpoch = chatSessionEpoch.get()
         val effectivePreferredPackId = preferredPackIdOverride?.takeIf { it.isNotBlank() } ?: prefs.selectedImagePackId
-        val (installedPack, _) = ImageModelCatalog.resolveEffectivePackForRun(
-            installedPacks = installedPacks,
-            preferredPackId = effectivePreferredPackId,
-            thermalStatus = thermalSnap.thermalStatus,
-            memAvailMb = memAvailMb,
-        )
-        if (installedPack == null) {
-            val packPromptMsg = ChatMessage(
+        val isMingRiggingRun = pendingMingRiggingMode
+        pendingMingRiggingMode = false
+
+        activeLeaseJob?.cancel()
+        activeLeaseJob = viewModelScope.launch {
+            // [P1-4] Run image pack directory scan, thermal probe, and /proc/meminfo strictly on Dispatchers.IO!
+            val (installedPacks, thermalSnap, memAvailMb) = withContext(Dispatchers.IO) {
+                val packs = ImageModelCatalog.findAllInstalledOfficialPacks(ImageModelCatalog.imageModelsDir(appContext))
+                val therm = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
+                val mem = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
+                Triple(packs, therm, mem)
+            }
+            if (!isActive || chatSessionEpoch.get() != launchEpoch) return@launch
+
+            val (installedPack, _) = ImageModelCatalog.resolveEffectivePackForRun(
+                installedPacks = installedPacks,
+                preferredPackId = effectivePreferredPackId,
+                thermalStatus = thermalSnap.thermalStatus,
+                memAvailMb = memAvailMb,
+            )
+            if (installedPack == null) {
+                val packPromptMsg = ChatMessage(
+                    id = assistantMsgId,
+                    seq = userMsg.seq + 1,
+                    role = "assistant",
+                    content = "",
+                    hasAnswerStarted = true,
+                    imageGenState = ImageGenerationUiState(
+                        jobId = jobId,
+                        phase = ImageGenPhase.NEEDS_PACK,
+                        aspectRatio = aspectRatio,
+                    ),
+                )
+                val updated = priorMessages + userMsg + packPromptMsg
+                _ui.update {
+                    it.copy(
+                        activeConversationId = convId,
+                        activeConversationTitle = convTitle,
+                        activeMemorySnapshot = sessionMemorySnapshot,
+                        messages = updated,
+                        totalMessagesCount = maxOf(it.totalMessagesCount + 2, updated.size),
+                        composerText = if (clearComposer) "" else it.composerText,
+                        composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
+                        pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
+                        isGenerating = false,
+                    )
+                }
+                if (clearPendingAttachments) {
+                    clearPendingAttachmentSourceTracking(clearAttachments = true, clearDocuments = false)
+                }
+                persistIncrementalTurn(convId, convTitle, listOf(userMsg, packPromptMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
+                return@launch
+            }
+
+            val effectiveSteps = stepsOverride?.coerceIn(1, 32) ?: installedPack.defaultSteps
+            val initialGenUi = ImageGenerationUiState(
+                jobId = jobId,
+                phase = if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running) {
+                    ImageGenPhase.DRAFTING_SCENE
+                } else {
+                    ImageGenPhase.PREPARING_ENGINE
+                },
+                step = 0,
+                totalSteps = effectiveSteps,
+                aspectRatio = aspectRatio,
+            )
+            val assistantMsg = ChatMessage(
                 id = assistantMsgId,
                 seq = userMsg.seq + 1,
                 role = "assistant",
-                content = "",
-                hasAnswerStarted = true,
-                imageGenState = ImageGenerationUiState(
-                    jobId = jobId,
-                    phase = ImageGenPhase.NEEDS_PACK,
-                    aspectRatio = aspectRatio,
-                ),
+                generatedImageAspect = aspectRatio,
+                imageGenState = initialGenUi,
             )
-            val updated = priorMessages + userMsg + packPromptMsg
+            val updated = priorMessages + userMsg + assistantMsg
             _ui.update {
                 it.copy(
                     activeConversationId = convId,
@@ -8187,273 +8370,249 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     composerText = if (clearComposer) "" else it.composerText,
                     composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
                     pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
-                    isGenerating = false,
+                    isGenerating = true,
                 )
             }
             if (clearPendingAttachments) {
                 clearPendingAttachmentSourceTracking(clearAttachments = true, clearDocuments = false)
             }
-            persistIncrementalTurn(convId, convTitle, listOf(userMsg, packPromptMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
-            return
-        }
+            persistIncrementalTurn(convId, convTitle, listOf(userMsg, assistantMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
 
-        val effectiveSteps = stepsOverride?.coerceIn(1, 32) ?: installedPack.defaultSteps
-        val initialGenUi = ImageGenerationUiState(
-            jobId = jobId,
-            phase = if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running) {
-                ImageGenPhase.DRAFTING_SCENE
-            } else {
-                ImageGenPhase.PREPARING_ENGINE
-            },
-            step = 0,
-            totalSteps = effectiveSteps,
-            aspectRatio = aspectRatio,
-        )
-        val assistantMsg = ChatMessage(
-            id = assistantMsgId,
-            seq = userMsg.seq + 1,
-            role = "assistant",
-            generatedImageAspect = aspectRatio,
-            imageGenState = initialGenUi,
-        )
-        val updated = priorMessages + userMsg + assistantMsg
-        _ui.update {
-            it.copy(
-                activeConversationId = convId,
-                activeConversationTitle = convTitle,
-                activeMemorySnapshot = sessionMemorySnapshot,
-                messages = updated,
-                totalMessagesCount = maxOf(it.totalMessagesCount + 2, updated.size),
-                composerText = if (clearComposer) "" else it.composerText,
-                composerExternalVersion = if (clearComposer) it.composerExternalVersion + 1L else it.composerExternalVersion,
-                pendingAttachments = if (clearPendingAttachments) emptyList() else it.pendingAttachments,
-                isGenerating = true,
-            )
-        }
-        if (clearPendingAttachments) {
-            clearPendingAttachmentSourceTracking(clearAttachments = true, clearDocuments = false)
-        }
-        persistIncrementalTurn(convId, convTitle, listOf(userMsg, assistantMsg), updated, clearDraft = clearComposer, memorySnapshotToSave = snapshotToPersist)
+            val refPath = referenceMediaRef?.let { MediaCache.resolveFullFile(appContext, it)?.absolutePath }.orEmpty()
+            val blackboard = PipelineBlackboard(
+                runId = runId,
+                userPrompt = rawPrompt,
+                isIncognito = isIncognito,
+                isArabicUi = isArUi,
+                aspectRatio = aspectRatio,
+                isPhotoEdit = isPhotoEdit,
+                referenceMediaRef = referenceMediaRef,
+                referenceImagePath = refPath,
+            ).apply {
+                expectedArabicText = ImageOrchestrator.extractRequestedArabicText(userPrompt).orEmpty()
+                extras["assistantMsgId"] = assistantMsgId
+                extras["activeModelId"] = installedPack.packId
+                extras["preferredImagePackId"] = installedPack.packId
+                if (!qualityMode.isNullOrBlank()) extras["qualityMode"] = qualityMode
+                if (isMingRiggingRun) extras["mingLayerRiggingMode"] = true
+            }
 
-        val isMingRiggingRun = pendingMingRiggingMode
-        pendingMingRiggingMode = false
-        val refPath = referenceMediaRef?.let { MediaCache.resolveFullFile(appContext, it)?.absolutePath }.orEmpty()
-        val blackboard = PipelineBlackboard(
-            runId = runId,
-            userPrompt = rawPrompt,
-            isIncognito = isIncognito,
-            isArabicUi = isArUi,
-            aspectRatio = aspectRatio,
-            isPhotoEdit = isPhotoEdit,
-            referenceMediaRef = referenceMediaRef,
-            referenceImagePath = refPath,
-        ).apply {
-            expectedArabicText = ImageOrchestrator.extractRequestedArabicText(userPrompt).orEmpty()
-            extras["assistantMsgId"] = assistantMsgId
-            extras["activeModelId"] = installedPack.packId
-            extras["preferredImagePackId"] = installedPack.packId
-            if (!qualityMode.isNullOrBlank()) extras["qualityMode"] = qualityMode
-            if (isMingRiggingRun) extras["mingLayerRiggingMode"] = true
-        }
-
-        val stages = ImageOrchestrator.buildImageStudioPipeline(
-            defaultSteps = effectiveSteps,
-            requiredMemMb = installedPack.requiredRamMb,
-            includePromptDrafting = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
-            enableArabicTypographyHarmonizer = shouldEnableArabicTypographyHarmonizer(
-                settingEnabled = _ui.value.arabicTypographyHarmonizerEnabled,
-                rawPrompt = rawPrompt,
-                expectedArabicText = blackboard.expectedArabicText,
-            ),
-            enableMingPromptEnhance = (enableMingPromptEnhanceOverride ?: _ui.value.mingPromptEnhanceEnabled) && !isPhotoEdit,
-            transparentRgba = _ui.value.imageTransparentRgbaEnabled,
-            readThermalPolicy = {
-                ImageOrchestrator.evaluateThermalAndBatteryPolicy(
-                    snapshot = ImageOrchestrator.readThermalAndBatterySnapshot(appContext),
-                    retriesUsed = blackboard.retriesUsed,
-                )
-            },
-            resolveCritiqueAttachment = { bb ->
-                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline emptyList()
-                val f = MediaCache.resolveFullFile(appContext, ref)
-                if (f != null && f.isFile) {
-                    val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
-                    listOf(MediaAttachment(MediaAttachment.Kind.IMAGE, "Generated image", listOf("data:image/png;base64,$b64")))
-                } else {
-                    emptyList()
-                }
-            },
-            compositeArabicText = { bb, targetArabic ->
-                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
-                val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
-                // Save clean blank-surface backup once so user position/preset adjustments re-render cleanly with 0 NPU cost
-                val cleanBackup = File(appContext.cacheDir, "ar_clean_${f.name}")
-                if (!cleanBackup.isFile && f.isFile) {
-                    runCatching { f.copyTo(cleanBackup, overwrite = true) }
-                }
-                val signQuad = bb.extras["signQuadNorm"] as? com.harmony.qwen4.data.SignQuad
-                val preset = (bb.extras["arabicTypographyPreset"] as? ArabicTypographyPreset)
-                    ?: ArabicPromptTypographyParser.inferPreset(bb.userPrompt)
-                val needsCleanPlateInpaint = (bb.extras["arabicNeedsCleanPlateInpaint"] as? Boolean) == true
-                bb.extras["arabicTypographyPreset"] = preset
-                val tashkeelState = _tashkeelRenderState.value
-                ArabicTypographyHarmonizer.harmonizeFileInPlace(
-                    context = appContext,
-                    pngFile = f,
-                    options = ArabicTypographyOptions(
-                        arabicText = targetArabic,
-                        preset = preset,
-                        customQuadNorm = signQuad,
-                        inpaintBeforeComposite = needsCleanPlateInpaint,
-                        tashkeelMode = tashkeelState.mode,
-                        tashkeelPaletteChoice = tashkeelState.paletteChoice,
-                        verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
-                    ),
-                    modelLabel = installedPack.displayName,
-                )
-            },
-            snapshotPath1Backup = { bb ->
-                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline null
-                val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline null
-                runCatching { if (f.isFile) f.readBytes() else null }.getOrNull()
-            },
-            restorePath1Backup = { bb, bytes ->
-                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
-                val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
-                runCatching {
-                    val tmp = File(f.parentFile, "${f.name}.p1revert.tmp")
-                    tmp.writeBytes(bytes)
-                    if (!tmp.renameTo(f)) {
-                        f.writeBytes(bytes)
-                        runCatching { tmp.delete() }
-                    }
-                    true
-                }.getOrDefault(false)
-            },
-            verifyRelitArabicWithOcr = { _, targetArabic, relitBytes, fallbackBytes ->
-                val tashkeelState = _tashkeelRenderState.value
-                val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
-                    tashkeelState.verifiedTtfFile?.isFile == true &&
-                    !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
-                kotlinx.coroutines.runBlocking {
-                    ArabicTypographyHarmonizer.verifyRenderedArabicWithOcr(
-                        context = appContext,
-                        expectedArabic = targetArabic,
-                        relightPngBytes = relitBytes,
-                        harfBuzzFallbackPngBytes = fallbackBytes,
-                        allowAutoTashkeelDiacritics = allowTashkeelMarks,
-                    ).accepted
-                }
-            },
-            canRunFlux2Blend = {
-                installedPacks.isNotEmpty()
-            },
-            renderArabicReferenceCard = { bb, plan, width, height ->
-                val outFile = File(appContext.cacheDir, "exports/arabic_ref_${bb.runId}.png")
-                val tashkeelState = _tashkeelRenderState.value
-                runCatching {
-                    ArabicTypographyHarmonizer.renderHarfBuzzReferenceCard(
-                        context = appContext,
-                        plan = plan,
-                        width = width,
-                        height = height,
-                        outFile = outFile,
-                        tashkeelMode = tashkeelState.mode,
-                        tashkeelPaletteChoice = tashkeelState.paletteChoice,
-                        verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
-                    ).absolutePath
-                }.getOrNull()
-            },
-            verifyF2ArabicWithOcr = { bb, targetArabic ->
-                val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
-                val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
-                val tashkeelState = _tashkeelRenderState.value
-                val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
-                    tashkeelState.verifiedTtfFile?.isFile == true &&
-                    !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
-                kotlinx.coroutines.runBlocking {
-                    ArabicTypographyHarmonizer.verifySinglePngArabicWithOcr(
-                        context = appContext,
-                        expectedArabic = targetArabic,
-                        pngFile = f,
-                        allowAutoTashkeelDiacritics = allowTashkeelMarks,
+            val stages = ImageOrchestrator.buildImageStudioPipeline(
+                defaultSteps = effectiveSteps,
+                requiredMemMb = installedPack.requiredRamMb,
+                includePromptDrafting = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
+                enableArabicTypographyHarmonizer = shouldEnableArabicTypographyHarmonizer(
+                    settingEnabled = _ui.value.arabicTypographyHarmonizerEnabled,
+                    rawPrompt = rawPrompt,
+                    expectedArabicText = blackboard.expectedArabicText,
+                ),
+                enableMingPromptEnhance = (enableMingPromptEnhanceOverride ?: _ui.value.mingPromptEnhanceEnabled) && !isPhotoEdit,
+                transparentRgba = _ui.value.imageTransparentRgbaEnabled,
+                readThermalPolicy = {
+                    ImageOrchestrator.evaluateThermalAndBatteryPolicy(
+                        snapshot = ImageOrchestrator.readThermalAndBatterySnapshot(appContext),
+                        retriesUsed = blackboard.retriesUsed,
                     )
-                }
-            },
-        )
-
-        activeLeaseJob?.cancel()
-        activeLeaseJob = viewModelScope.launch(Dispatchers.IO) {
-            try {
-                if (leaseScheduler.leaseMachine.isFaultLatched) {
-                    leaseScheduler.reconcileFault()
-                }
-                val runResult = leaseScheduler.run(
-                    stages = stages,
-                    blackboard = blackboard,
-                    totalBudgetMs = HardwareLeaseScheduler.recommendedImagePipelineBudgetMs(
-                        steps = effectiveSteps,
-                        memTotalMb = _ui.value.memTotalMb,
-                    ),
-                    onStepsUpdated = { stepList ->
-                        updateAssistantMessage(assistantMsgId) { m ->
-                            m.copy(agentSteps = stepList)
+                },
+                resolveCritiqueAttachment = { bb ->
+                    val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline emptyList()
+                    val f = MediaCache.resolveFullFile(appContext, ref)
+                    if (f != null && f.isFile) {
+                        val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
+                        listOf(MediaAttachment(MediaAttachment.Kind.IMAGE, "Generated image", listOf("data:image/png;base64,$b64")))
+                    } else {
+                        emptyList()
+                    }
+                },
+                compositeArabicText = { bb, targetArabic ->
+                    val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
+                    val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
+                    // Save clean blank-surface backup once so user position/preset adjustments re-render cleanly with 0 NPU cost
+                    val cleanBackup = File(appContext.cacheDir, "ar_clean_${f.name}")
+                    if (!cleanBackup.isFile && f.isFile) {
+                        runCatching { f.copyTo(cleanBackup, overwrite = true) }
+                    }
+                    val signQuad = bb.extras["signQuadNorm"] as? com.harmony.qwen4.data.SignQuad
+                    val preset = (bb.extras["arabicTypographyPreset"] as? ArabicTypographyPreset)
+                        ?: ArabicPromptTypographyParser.inferPreset(bb.userPrompt)
+                    val needsCleanPlateInpaint = (bb.extras["arabicNeedsCleanPlateInpaint"] as? Boolean) == true
+                    bb.extras["arabicTypographyPreset"] = preset
+                    val tashkeelState = _tashkeelRenderState.value
+                    val ok = ArabicTypographyHarmonizer.harmonizeFileInPlace(
+                        context = appContext,
+                        pngFile = f,
+                        options = ArabicTypographyOptions(
+                            arabicText = targetArabic,
+                            preset = preset,
+                            customQuadNorm = signQuad,
+                            inpaintBeforeComposite = needsCleanPlateInpaint,
+                            tashkeelMode = tashkeelState.mode,
+                            tashkeelPaletteChoice = tashkeelState.paletteChoice,
+                            verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
+                        ),
+                        modelLabel = installedPack.displayName,
+                    )
+                    if (ok) {
+                        MediaCache.invalidateMediaRef(appContext, ref)
+                    }
+                    ok
+                },
+                snapshotPath1Backup = { bb ->
+                    val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline null
+                    val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline null
+                    runCatching { if (f.isFile) f.readBytes() else null }.getOrNull()
+                },
+                restorePath1Backup = { bb, bytes ->
+                    val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
+                    val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
+                    runCatching {
+                        val tmp = File(f.parentFile, "${f.name}.p1revert.tmp")
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(f)) {
+                            f.writeBytes(bytes)
+                            runCatching { tmp.delete() }
                         }
-                    },
-                )
-
-                val finalRefs = blackboard.generatedImageRefs.toList()
-                if (runResult.success && finalRefs.isNotEmpty()) {
-                    val arText = blackboard.expectedArabicText.trim()
-                    val arPreset = (blackboard.extras["arabicTypographyPreset"] as? ArabicTypographyPreset)?.wire.orEmpty()
-                    updateAssistantMessage(assistantMsgId) { m ->
-                        m.copy(
-                            imageGenState = null,
-                            generatedImageRefs = finalRefs,
-                            generatedImageAspect = blackboard.aspectRatio,
-                            agentSteps = runResult.steps,
-                            hasAnswerStarted = true,
-                            harmonizedArabicText = arText,
-                            harmonizedArabicPresetWire = arPreset,
+                        MediaCache.invalidateMediaRef(appContext, ref)
+                        true
+                    }.getOrDefault(false)
+                },
+                verifyRelitArabicWithOcr = { _, targetArabic, relitBytes, fallbackBytes ->
+                    val tashkeelState = _tashkeelRenderState.value
+                    val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
+                        tashkeelState.verifiedTtfFile?.isFile == true &&
+                        !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
+                    kotlinx.coroutines.runBlocking {
+                        ArabicTypographyHarmonizer.verifyRenderedArabicWithOcr(
+                            context = appContext,
+                            expectedArabic = targetArabic,
+                            relightPngBytes = relitBytes,
+                            harfBuzzFallbackPngBytes = fallbackBytes,
+                            allowAutoTashkeelDiacritics = allowTashkeelMarks,
+                        ).accepted
+                    }
+                },
+                canRunFlux2Blend = {
+                    installedPacks.isNotEmpty()
+                },
+                renderArabicReferenceCard = { bb, plan, width, height ->
+                    val outFile = File(appContext.cacheDir, "exports/arabic_ref_${bb.runId}.png")
+                    val tashkeelState = _tashkeelRenderState.value
+                    runCatching {
+                        ArabicTypographyHarmonizer.renderHarfBuzzReferenceCard(
+                            context = appContext,
+                            plan = plan,
+                            width = width,
+                            height = height,
+                            outFile = outFile,
+                            tashkeelMode = tashkeelState.mode,
+                            tashkeelPaletteChoice = tashkeelState.paletteChoice,
+                            verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
+                        ).absolutePath
+                    }.getOrNull()
+                },
+                verifyF2ArabicWithOcr = { bb, targetArabic ->
+                    val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
+                    val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
+                    val tashkeelState = _tashkeelRenderState.value
+                    val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
+                        tashkeelState.verifiedTtfFile?.isFile == true &&
+                        !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
+                    kotlinx.coroutines.runBlocking {
+                        ArabicTypographyHarmonizer.verifySinglePngArabicWithOcr(
+                            context = appContext,
+                            expectedArabic = targetArabic,
+                            pngFile = f,
+                            allowAutoTashkeelDiacritics = allowTashkeelMarks,
                         )
                     }
-                    val finalMsg = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
-                    if (finalMsg != null && !isIncognito) {
-                        persistIncrementalTurn(convId, convTitle, listOf(finalMsg), _ui.value.messages)
+                },
+            )
+
+            withContext(Dispatchers.IO) {
+                try {
+                    // [P1-6] Release voice native arenas (Cohere 2.0 / Supertonic-3 / Smart Turn) and OCR
+                    // handles BEFORE :engine checks MemAvailable and binds :image!
+                    runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+                    runCatching { WaraqaOcrService.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE) }
+                    if (leaseScheduler.leaseMachine.isFaultLatched) {
+                        leaseScheduler.reconcileFault()
                     }
-                } else {
-                    // Belt-and-suspenders cleanup of all tracked PNGs / media refs on abort/BlockUnsafe/cancel
-                    blackboard.purgeTrackedFiles(
-                        deleteMediaRef = { ref ->
-                            MediaCache.resolveFullFile(appContext, ref)?.let { runCatching { it.delete() } }
+                    val runResult = leaseScheduler.run(
+                        stages = stages,
+                        blackboard = blackboard,
+                        totalBudgetMs = HardwareLeaseScheduler.recommendedImagePipelineBudgetMs(
+                            steps = effectiveSteps,
+                            memTotalMb = _ui.value.memTotalMb,
+                        ),
+                        onStepsUpdated = { stepList ->
+                            updateAssistantMessage(assistantMsgId) { m ->
+                                m.copy(agentSteps = stepList)
+                            }
                         },
                     )
-                    val messageText = when {
-                        runResult.cancelled ->
-                            if (isArUi) "تم إلغاء إنشاء الصورة." else "Image generation cancelled."
-                        runResult.deferredThermal -> strings.imageGen.thermalCooldownNotice
-                        runResult.abortedPhase == ImageGenPhase.BLOCKED_SAFETY ->
-                            runResult.errorMessage.ifBlank { strings.imageGen.safetyBlockedOutputNotice }
-                        runResult.errorMessage.isNotBlank() -> runResult.errorMessage
-                        else ->
-                            if (isArUi) "تعذّر إنشاء الصورة." else "Could not generate image."
-                    }
-                    updateAssistantMessage(assistantMsgId) { m ->
-                        m.copy(
-                            imageGenState = null,
-                            generatedImageRefs = emptyList(),
-                            agentSteps = runResult.steps,
-                            content = messageText,
-                            hasAnswerStarted = true,
+
+                    val finalRefs = blackboard.generatedImageRefs.toList()
+                    if (runResult.success && finalRefs.isNotEmpty()) {
+                        val arText = blackboard.expectedArabicText.trim()
+                        val arPreset = (blackboard.extras["arabicTypographyPreset"] as? ArabicTypographyPreset)?.wire.orEmpty()
+                        _ui.update { cur ->
+                            cur.copy(
+                                messages = cur.messages.map { m ->
+                                    if (m.id == assistantMsgId) {
+                                        m.copy(
+                                            imageGenState = null,
+                                            generatedImageRefs = finalRefs,
+                                            generatedImageAspect = blackboard.aspectRatio,
+                                            agentSteps = runResult.steps,
+                                            hasAnswerStarted = true,
+                                            harmonizedArabicText = arText,
+                                            harmonizedArabicPresetWire = arPreset,
+                                        )
+                                    } else {
+                                        m
+                                    }
+                                },
+                                lastCompletedImageGenNonce = cur.lastCompletedImageGenNonce + 1L,
+                            )
+                        }
+                        val finalMsg = _ui.value.messages.firstOrNull { it.id == assistantMsgId }
+                        if (finalMsg != null && !isIncognito) {
+                            persistIncrementalTurn(convId, convTitle, listOf(finalMsg), _ui.value.messages)
+                        }
+                    } else {
+                        // Belt-and-suspenders cleanup of all tracked PNGs / media refs on abort/BlockUnsafe/cancel
+                        blackboard.purgeTrackedFiles(
+                            deleteMediaRef = { ref ->
+                                MediaCache.resolveFullFile(appContext, ref)?.let { runCatching { it.delete() } }
+                            },
                         )
+                        val messageText = when {
+                            runResult.cancelled ->
+                                if (isArUi) "تم إلغاء إنشاء الصورة." else "Image generation cancelled."
+                            runResult.deferredThermal -> strings.imageGen.thermalCooldownNotice
+                            runResult.abortedPhase == ImageGenPhase.BLOCKED_SAFETY ->
+                                runResult.errorMessage.ifBlank { strings.imageGen.safetyBlockedOutputNotice }
+                            runResult.errorMessage.isNotBlank() -> runResult.errorMessage
+                            else ->
+                                if (isArUi) "تعذّر إنشاء الصورة." else "Could not generate image."
+                        }
+                        updateAssistantMessage(assistantMsgId) { m ->
+                            m.copy(
+                                imageGenState = null,
+                                generatedImageRefs = emptyList(),
+                                agentSteps = runResult.steps,
+                                content = messageText,
+                                hasAnswerStarted = true,
+                            )
+                        }
                     }
+                } finally {
+                    (blackboard.extras["arabicRefCardPath"] as? String)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { runCatching { File(it).delete() } }
+                    blackboard.clearSensitiveData()
+                    _ui.update { it.copy(isGenerating = false) }
                 }
-            } finally {
-                (blackboard.extras["arabicRefCardPath"] as? String)
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { runCatching { File(it).delete() } }
-                blackboard.clearSensitiveData()
-                _ui.update { it.copy(isGenerating = false) }
             }
         }
     }
@@ -11040,11 +11199,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 modelLabel = _ui.value.installedImagePackName ?: ImageModelCatalog.defaultOfficialPack().displayName,
             )
             if (ok) {
+                MediaCache.invalidateMediaRef(appContext, mediaRef)
                 updateAssistantMessage(messageId) { m ->
                     m.copy(
                         harmonizedArabicText = cleanText,
                         harmonizedArabicPresetWire = preset.wire,
                         harmonizedImageRevision = m.harmonizedImageRevision + 1,
+                    )
+                }
+                val curSnap = _ui.value
+                val updatedMsg = curSnap.messages.firstOrNull { it.id == messageId }
+                if (updatedMsg != null && !curSnap.isIncognito && curSnap.activeConversationId.isNotBlank()) {
+                    persistIncrementalTurn(
+                        convId = curSnap.activeConversationId,
+                        title = curSnap.activeConversationTitle,
+                        touchedMessages = listOf(updatedMsg),
+                        allLoadedMessages = curSnap.messages,
                     )
                 }
             }
@@ -11963,6 +12133,70 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         const val MAX_BASE64_IMAGE_CHARS = ((MAX_DECODED_IMAGE_BYTES + 2) / 3) * 4 + 16
         const val MAX_DECODED_IMAGE_DIM = 2048
         const val MAX_DECODED_IMAGE_PIXELS = 36_000_000L
+        internal const val OCR_RGBA_STRIPE_ROWS = 16
+
+        /**
+         * Pure-JVM row-striped ARGB -> RGBA converter used by [extractBitmapToRgbaBytesStriped]
+         * so `2048×2048` OCR avoids allocating a redundant `16 MiB` full-frame `IntArray` alongside
+         * the `16 MiB` RGBA output buffer (`[P2-4]`: `32 MiB -> 16.1 MiB` peak Java heap).
+         */
+        internal fun convertArgbStripeToRgbaBytes(
+            stripePixels: IntArray,
+            pixelCount: Int,
+            outRgba: ByteArray,
+            outByteOffset: Int,
+            compositeAlphaOnWhite: Boolean = true,
+        ) {
+            var dst = outByteOffset
+            for (i in 0 until pixelCount) {
+                val px = stripePixels[i]
+                val a = (px ushr 24) and 0xFF
+                var r = (px ushr 16) and 0xFF
+                var g = (px ushr 8) and 0xFF
+                var b = px and 0xFF
+                if (compositeAlphaOnWhite && a < 255) {
+                    val invA = 255 - a
+                    r = (r * a + 255 * invA + 127) / 255
+                    g = (g * a + 255 * invA + 127) / 255
+                    b = (b * a + 255 * invA + 127) / 255
+                }
+                outRgba[dst++] = r.toByte()
+                outRgba[dst++] = g.toByte()
+                outRgba[dst++] = b.toByte()
+                outRgba[dst++] = (if (compositeAlphaOnWhite) 255 else a).toByte()
+            }
+        }
+
+        internal fun extractBitmapToRgbaBytesStriped(
+            bitmap: Bitmap,
+            compositeAlphaOnWhite: Boolean = true,
+            stripeRows: Int = OCR_RGBA_STRIPE_ROWS,
+        ): ByteArray {
+            val w = bitmap.width
+            val h = bitmap.height
+            require(w > 0 && h > 0) { "Invalid image dimensions (${w}x$h)" }
+            val countLong = w.toLong() * h.toLong()
+            require(countLong in 1L..WaraqaOcrSessionManager.MAX_OCR_IMAGE_PIXELS && countLong * 4L <= Int.MAX_VALUE.toLong()) {
+                "Image dimensions exceed safe OCR bounds (${w}x$h)"
+            }
+            val out = ByteArray((countLong * 4L).toInt())
+            val rowsPerStripe = stripeRows.coerceIn(1, h)
+            val stripePixels = IntArray(w * rowsPerStripe)
+            var y = 0
+            while (y < h) {
+                val rowsNow = minOf(rowsPerStripe, h - y)
+                bitmap.getPixels(stripePixels, 0, w, 0, y, w, rowsNow)
+                convertArgbStripeToRgbaBytes(
+                    stripePixels = stripePixels,
+                    pixelCount = w * rowsNow,
+                    outRgba = out,
+                    outByteOffset = y * w * 4,
+                    compositeAlphaOnWhite = compositeAlphaOnWhite,
+                )
+                y += rowsNow
+            }
+            return out
+        }
 
         /**
          * Pure-JVM helper for 2-pass BitmapFactory bounds screening (`#163 [C5-AND-5]`):
