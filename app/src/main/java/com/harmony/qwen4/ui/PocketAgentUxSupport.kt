@@ -632,12 +632,132 @@ object DrawerStatusBadgeResolver {
         targetConversationId.isNotBlank() &&
         currentConversationId != targetConversationId
 
+    /**
+     * Preserves an active non-incognito background stream across ALL non-incognito drawer
+     * navigations (`A -> B`, `B -> A` reattach, or re-selecting active `A -> A`), while strictly
+     * aborting when leaving an Incognito chat or when no background stream is active.
+     */
+    fun shouldPreserveBackgroundStreamOnSelect(
+        isGenerating: Boolean,
+        generatingConversationId: String?,
+        isIncognito: Boolean,
+        currentConversationId: String,
+        targetConversationId: String,
+    ): Boolean {
+        if (isIncognito) return false
+        if (!generatingConversationId.isNullOrBlank()) return true
+        return isGenerating && currentConversationId.isNotBlank() && targetConversationId.isNotBlank()
+    }
+
+    /**
+     * Reconciles SQLite-loaded messages with an in-flight streaming assistant message when the user
+     * navigates back (`A -> B -> A`) before the first periodic checkpoint has landed.
+     */
+    fun reconcileReattachedStreamingMessage(
+        loadedMessages: List<ChatMessage>,
+        inFlightMessageId: String?,
+        inFlightSeq: Int,
+        liveContent: String,
+        liveReasoning: String,
+        liveThinkingMs: Long,
+        liveHasAnswerStarted: Boolean,
+        liveLoopStopped: Boolean,
+        liveToolCalls: List<ToolCallRecord>,
+        liveTtftMs: Long?,
+    ): List<ChatMessage> {
+        if (inFlightMessageId.isNullOrBlank()) return loadedMessages
+        val existingIdx = loadedMessages.indexOfFirst { it.id == inFlightMessageId }
+        if (existingIdx >= 0) {
+            val cur = loadedMessages[existingIdx]
+            val merged = cur.copy(
+                content = liveContent.ifEmpty { cur.content },
+                reasoning = liveReasoning.ifEmpty { cur.reasoning },
+                thinkingMs = maxOf(cur.thinkingMs, liveThinkingMs),
+                hasAnswerStarted = cur.hasAnswerStarted || liveHasAnswerStarted || liveContent.isNotBlank(),
+                loopStopped = cur.loopStopped || liveLoopStopped,
+                toolCalls = if (liveToolCalls.isNotEmpty()) liveToolCalls else cur.toolCalls,
+                ttftMs = cur.ttftMs ?: liveTtftMs,
+            )
+            return loadedMessages.toMutableList().apply { set(existingIdx, merged) }
+        }
+        val nextSeq = if (inFlightSeq >= 0) {
+            inFlightSeq
+        } else {
+            (loadedMessages.maxOfOrNull { it.seq } ?: -1) + 1
+        }
+        val synthetic = ChatMessage(
+            id = inFlightMessageId,
+            seq = nextSeq,
+            role = "assistant",
+            content = liveContent,
+            reasoning = liveReasoning,
+            thinkingMs = liveThinkingMs,
+            hasAnswerStarted = liveHasAnswerStarted || liveContent.isNotBlank(),
+            loopStopped = liveLoopStopped,
+            toolCalls = liveToolCalls,
+            ttftMs = liveTtftMs,
+            interrupted = true,
+        )
+        return loadedMessages + synthetic
+    }
+
+    /**
+     * Updates an assistant message in place if present, or appends it if missing so finalization
+     * never silently drops a completed reply.
+     */
+    fun upsertFinalizedAssistantMessage(
+        messages: List<ChatMessage>,
+        assistantMessage: ChatMessage,
+    ): List<ChatMessage> {
+        val idx = messages.indexOfFirst { it.id == assistantMessage.id }
+        return if (idx >= 0) {
+            messages.toMutableList().apply { set(idx, assistantMessage) }
+        } else {
+            messages + assistantMessage
+        }
+    }
+
     fun shouldPersistBackgroundCompletion(
         sameActiveChat: Boolean,
         isIncognitoTurn: Boolean,
         conversationId: String,
         isCurrentTurn: Boolean,
     ): Boolean = !sameActiveChat && !isIncognitoTurn && conversationId.isNotBlank() && isCurrentTurn
+}
+
+// =============================================================================
+// UX #6A — Refcounted Scoped Tapjacking Guard Controller (Restores Host View on Dispose)
+// =============================================================================
+
+/**
+ * Refcounted controller ensuring inline contextual approval cards enforce
+ * `filterTouchesWhenObscured = true` ONLY while at least one approval card is active, and restore
+ * the host Activity view's original value cleanly on the last `release` (`0 -> 1 -> 2 -> 1 -> 0`).
+ */
+class ScopedTapjackingGuardController {
+    private var activeCount: Int = 0
+    private var savedOriginalValue: Boolean = false
+
+    @Synchronized
+    fun acquire(readCurrent: () -> Boolean, writeValue: (Boolean) -> Unit) {
+        if (activeCount == 0) {
+            savedOriginalValue = readCurrent()
+        }
+        activeCount++
+        writeValue(true)
+    }
+
+    @Synchronized
+    fun release(writeValue: (Boolean) -> Unit) {
+        if (activeCount <= 0) return
+        activeCount--
+        if (activeCount == 0) {
+            writeValue(savedOriginalValue)
+        }
+    }
+
+    @Synchronized
+    fun currentActiveCount(): Int = activeCount
 }
 
 // =============================================================================

@@ -53,7 +53,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,7 +63,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -1462,10 +1460,7 @@ fun McpToolApprovalBottomCard(
     }
     var showRawJson by remember(request.requestId) { mutableStateOf(false) }
 
-    val hostView = LocalView.current
-    SideEffect {
-        hostView.filterTouchesWhenObscured = true
-    }
+    ScopedTapjackingGuard()
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1664,10 +1659,7 @@ fun McpElicitationBottomCard(
         val obj = runCatching { JSONObject(serializedDraft) }.getOrNull() ?: JSONObject()
         fieldKeys.associateWith { key -> obj.optString(key, "") }
     }
-    val hostView = LocalView.current
-    SideEffect {
-        hostView.filterTouchesWhenObscured = true
-    }
+    ScopedTapjackingGuard()
 
     Surface(
         color = MaterialTheme.colorScheme.surface,

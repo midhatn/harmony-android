@@ -11,6 +11,7 @@ import com.harmony.qwen4.ui.AmoledDarkPalette
 import com.harmony.qwen4.ui.ArabicStrings
 import com.harmony.qwen4.ui.BIDI_LRI
 import com.harmony.qwen4.ui.BIDI_PDI
+import com.harmony.qwen4.ui.ChatMessage
 import com.harmony.qwen4.ui.ComposerDraftMetrics
 import com.harmony.qwen4.ui.ComposerSubmitAction
 import com.harmony.qwen4.ui.ContextFillArcSpec
@@ -23,12 +24,14 @@ import com.harmony.qwen4.ui.DrawerConversationBadgeKind
 import com.harmony.qwen4.ui.DrawerFilterMode
 import com.harmony.qwen4.ui.DrawerStatusBadgeResolver
 import com.harmony.qwen4.ui.EnglishStrings
+import com.harmony.qwen4.ui.HarmonyViewModel
 import com.harmony.qwen4.ui.LightPalette
 import com.harmony.qwen4.ui.LiveActivityPhase
 import com.harmony.qwen4.ui.NormalSettingsSection
 import com.harmony.qwen4.ui.PromptQueueReducer
 import com.harmony.qwen4.ui.QueuedPromptMode
 import com.harmony.qwen4.ui.QuoteComposerFormatter
+import com.harmony.qwen4.ui.ScopedTapjackingGuardController
 import com.harmony.qwen4.ui.SessionAutoApproveReducer
 import com.harmony.qwen4.ui.SettingsSurfaceSpec
 import com.harmony.qwen4.ui.ThinkingViewportFormatter
@@ -539,16 +542,18 @@ class V41WaveD2PocketAgentUxUnitTest {
 
         assertTrue(SessionAutoApproveReducer.revokeAll().isEmpty())
 
-        // Source-level verification: non-blocking contextual cards + tapjacking defense + real revoke
+        // Source-level verification: non-blocking contextual cards + refcounted ScopedTapjackingGuard + real revoke
         val mcpSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/McpServersSection.kt").readText()
         assertTrue(mcpSrc.contains("fun McpToolApprovalBottomCard("))
         assertTrue(mcpSrc.contains("fun McpElicitationBottomCard("))
-        assertTrue(mcpSrc.contains("hostView.filterTouchesWhenObscured = true"))
+        assertTrue(mcpSrc.contains("ScopedTapjackingGuard()"))
+        assertFalse("McpServersSection must not permanently leak filterTouchesWhenObscured via SideEffect", mcpSrc.contains("hostView.filterTouchesWhenObscured = true"))
         assertTrue(mcpSrc.contains("rememberSaveable(request.requestId)"))
 
         val panelSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/MultiAgentPanel.kt").readText()
         assertTrue(panelSrc.contains("fun AgentWebActionApprovalBottomCard("))
-        assertTrue(panelSrc.contains("hostView.filterTouchesWhenObscured = true"))
+        assertTrue(panelSrc.contains("ScopedTapjackingGuard()"))
+        assertFalse("MultiAgentPanel bottom card must not permanently leak filterTouchesWhenObscured via SideEffect", panelSrc.contains("hostView.filterTouchesWhenObscured = true"))
 
         val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("McpToolApprovalBottomCard("))
@@ -559,6 +564,175 @@ class V41WaveD2PocketAgentUxUnitTest {
         val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
         assertTrue(vmSrc.contains("fun revokeSessionAutoApprove()"))
         assertTrue(vmSrc.contains("mcpServerStore.clearAlwaysAllowedTools("))
+    }
+
+    // =========================================================================
+    // Round-2 Regression Tests: [P1-1] A->B->A Reattach & WakeLock/Checkpoint Safety,
+    // [P1-2] Incognito/NewChat Background Stream Abort, [P1-3] Refcounted Tapjacking Guard
+    // =========================================================================
+
+    @Test
+    fun round2_p1_1_backgroundStreamReattachProtectsInFlightRowAndPreventsContextLeakage() {
+        // 1. A -> B -> A and A -> A preserve non-incognito background stream; leaving Incognito never preserves
+        assertTrue(
+            DrawerStatusBadgeResolver.shouldPreserveBackgroundStreamOnSelect(
+                isGenerating = true,
+                generatingConversationId = "A",
+                isIncognito = false,
+                currentConversationId = "A",
+                targetConversationId = "B",
+            ),
+        )
+        assertTrue(
+            "Re-entering generating Chat A from non-generating Chat B must preserve active stream state",
+            DrawerStatusBadgeResolver.shouldPreserveBackgroundStreamOnSelect(
+                isGenerating = false,
+                generatingConversationId = "A",
+                isIncognito = false,
+                currentConversationId = "B",
+                targetConversationId = "A",
+            ),
+        )
+        assertTrue(
+            "Re-tapping active generating Chat A must preserve stream state",
+            DrawerStatusBadgeResolver.shouldPreserveBackgroundStreamOnSelect(
+                isGenerating = true,
+                generatingConversationId = "A",
+                isIncognito = false,
+                currentConversationId = "A",
+                targetConversationId = "A",
+            ),
+        )
+        assertFalse(
+            "Leaving Incognito chat must strictly abort RAM-only stream",
+            DrawerStatusBadgeResolver.shouldPreserveBackgroundStreamOnSelect(
+                isGenerating = true,
+                generatingConversationId = "A",
+                isIncognito = true,
+                currentConversationId = "A",
+                targetConversationId = "B",
+            ),
+        )
+
+        // 2. sanitizeLoadedMessages protects in-flight empty assistant row from orphan deletion while deleting real stale orphans
+        val userMsg = ChatMessage(id = "u1", seq = 0, role = "user", content = "Hello")
+        val staleOrphan = ChatMessage(id = "stale_ghost", seq = 1, role = "assistant", content = "", interrupted = true)
+        val inFlightEmpty = ChatMessage(id = "live_a1", seq = 2, role = "assistant", content = "", interrupted = true)
+        val (kept, removed) = HarmonyViewModel.sanitizeLoadedMessages(
+            messages = listOf(userMsg, staleOrphan, inFlightEmpty),
+            protectedInFlightMessageId = "live_a1",
+        )
+        assertEquals(listOf("u1", "live_a1"), kept.map { it.id })
+        assertEquals(listOf("stale_ghost"), removed)
+
+        // 3. Reattach reconciles in-flight live tokens when SQLite row exists OR when not yet checkpointed
+        val reconciledMissing = DrawerStatusBadgeResolver.reconcileReattachedStreamingMessage(
+            loadedMessages = listOf(userMsg),
+            inFlightMessageId = "live_a1",
+            inFlightSeq = 1,
+            liveContent = "Streaming partial answer",
+            liveReasoning = "Checking details",
+            liveThinkingMs = 1_200L,
+            liveHasAnswerStarted = true,
+            liveLoopStopped = false,
+            liveToolCalls = emptyList(),
+            liveTtftMs = 340L,
+        )
+        assertEquals(2, reconciledMissing.size)
+        assertEquals("live_a1", reconciledMissing.last().id)
+        assertEquals("Streaming partial answer", reconciledMissing.last().content)
+        assertEquals(1, reconciledMissing.last().seq)
+
+        val reconciledExisting = DrawerStatusBadgeResolver.reconcileReattachedStreamingMessage(
+            loadedMessages = listOf(userMsg, inFlightEmpty),
+            inFlightMessageId = "live_a1",
+            inFlightSeq = 2,
+            liveContent = "Updated partial",
+            liveReasoning = "",
+            liveThinkingMs = 900L,
+            liveHasAnswerStarted = true,
+            liveLoopStopped = false,
+            liveToolCalls = emptyList(),
+            liveTtftMs = 200L,
+        )
+        assertEquals(2, reconciledExisting.size)
+        assertEquals("Updated partial", reconciledExisting.last().content)
+
+        // 4. upsertFinalizedAssistantMessage appends when missing and updates in place when present
+        val completed = ChatMessage(id = "live_a1", seq = 1, role = "assistant", content = "Final reply", interrupted = false)
+        assertEquals(
+            listOf("u1", "live_a1"),
+            DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(listOf(userMsg), completed).map { it.id },
+        )
+        val updatedInPlace = DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(reconciledMissing, completed)
+        assertEquals(2, updatedInPlace.size)
+        assertEquals("Final reply", updatedInPlace.last().content)
+
+        // 5. Source-level invariants for [P1-1] & [P1-2] in HarmonyViewModel
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("protectedInFlightMessageId = inFlightMsgIdForConv"))
+        assertTrue(vmSrc.contains("DrawerStatusBadgeResolver.reconcileReattachedStreamingMessage("))
+        assertTrue(vmSrc.contains("DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage("))
+        assertTrue(vmSrc.contains("if (isViewingThisTurn) {\n                    _streamingContextUsedTokens.value = used"))
+        assertTrue(vmSrc.contains("HarmonyStreamKeepAliveService.withTeardownWakeLockGrace(appContext) {\n                                checkpointCoordinator.runFinalWrite {"))
+
+        val toggleSection = vmSrc.substringAfter("fun toggleIncognitoChat()").substringBefore("fun addManualMemory(")
+        assertTrue(
+            "toggleIncognitoChat must abort any background generatingConversationId too",
+            toggleSection.contains("if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()"),
+        )
+        assertTrue(toggleSection.contains("clearActiveStreamingState()"))
+        assertTrue(toggleSection.contains("generatingConversationId = null"))
+
+        val newChatSection = vmSrc.substringAfter("fun newChat()").substringBefore("fun clearChat()")
+        assertTrue(
+            "newChat must abort any background generatingConversationId before clearing streaming state",
+            newChatSection.contains("if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()"),
+        )
+        assertTrue(newChatSection.contains("generatingConversationId = null"))
+    }
+
+    @Test
+    fun round2_p1_3_scopedTapjackingGuardRefcountsAndRestoresHostViewOnDispose() {
+        // Case 1: Host view initially false -> single card acquire/release restores false
+        var hostFlag = false
+        val ctrl = ScopedTapjackingGuardController()
+        ctrl.acquire(readCurrent = { hostFlag }, writeValue = { hostFlag = it })
+        assertTrue(hostFlag)
+        assertEquals(1, ctrl.currentActiveCount())
+        ctrl.release { hostFlag = it }
+        assertFalse("Host view filterTouchesWhenObscured must restore to false on dispose", hostFlag)
+        assertEquals(0, ctrl.currentActiveCount())
+
+        // Case 2: Overlapping approval cards (0 -> 1 -> 2 -> 1 -> 0) keep true until last card disposes
+        ctrl.acquire(readCurrent = { hostFlag }, writeValue = { hostFlag = it })
+        ctrl.acquire(readCurrent = { hostFlag }, writeValue = { hostFlag = it })
+        assertTrue(hostFlag)
+        assertEquals(2, ctrl.currentActiveCount())
+        ctrl.release { hostFlag = it }
+        assertTrue("Guard must remain active while second card is still visible", hostFlag)
+        assertEquals(1, ctrl.currentActiveCount())
+        ctrl.release { hostFlag = it }
+        assertFalse("Guard must restore original false once last card disposes", hostFlag)
+        assertEquals(0, ctrl.currentActiveCount())
+
+        // Case 3: Redundant extra release is a safe no-op
+        ctrl.release { hostFlag = it }
+        assertFalse(hostFlag)
+        assertEquals(0, ctrl.currentActiveCount())
+
+        // Case 4: Host view already true before card appeared stays true after dispose
+        hostFlag = true
+        ctrl.acquire(readCurrent = { hostFlag }, writeValue = { hostFlag = it })
+        assertTrue(hostFlag)
+        ctrl.release { hostFlag = it }
+        assertTrue("Host view originally true must remain true after dispose", hostFlag)
+
+        // Source-level verification: PocketAgentUxComponents uses DisposableEffect + WeakHashMap
+        val compSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/PocketAgentUxComponents.kt").readText()
+        assertTrue(compSrc.contains("internal fun ScopedTapjackingGuard("))
+        assertTrue(compSrc.contains("DisposableEffect(hostView)"))
+        assertTrue(compSrc.contains("WeakHashMap<View, ScopedTapjackingGuardController>"))
     }
 
     // =========================================================================

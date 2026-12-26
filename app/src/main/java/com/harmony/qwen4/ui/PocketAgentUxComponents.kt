@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -62,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +81,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -105,6 +108,30 @@ import com.harmony.qwen4.data.ToolCallRecord
 import com.harmony.qwen4.data.ToolCallFormatter
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
+import java.util.WeakHashMap
+
+private val hostTapjackingControllers = WeakHashMap<View, ScopedTapjackingGuardController>()
+
+/**
+ * Refcounted lifecycle-scoped tapjacking guard for non-blocking contextual approval cards.
+ * Enables `filterTouchesWhenObscured = true` while visible and restores the host view's original
+ * flag cleanly once the last active approval card leaves composition.
+ */
+@Composable
+internal fun ScopedTapjackingGuard(hostView: View = LocalView.current) {
+    DisposableEffect(hostView) {
+        val controller = synchronized(hostTapjackingControllers) {
+            hostTapjackingControllers.getOrPut(hostView) { ScopedTapjackingGuardController() }
+        }
+        controller.acquire(
+            readCurrent = { hostView.filterTouchesWhenObscured },
+            writeValue = { hostView.filterTouchesWhenObscured = it },
+        )
+        onDispose {
+            controller.release { hostView.filterTouchesWhenObscured = it }
+        }
+    }
+}
 
 // =============================================================================
 // UX #1 — Fixed 3-Line Rolling Thinking Viewport + 1-Line Collapsible Summary

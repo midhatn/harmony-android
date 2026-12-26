@@ -682,10 +682,7 @@ fun AgentWebActionApprovalBottomCard(
     }
     var showTechnical by remember(approval.approvalId) { mutableStateOf(false) }
 
-    val hostView = LocalView.current
-    SideEffect {
-        hostView.filterTouchesWhenObscured = true
-    }
+    ScopedTapjackingGuard()
 
     Surface(
         color = MaterialTheme.colorScheme.surface,

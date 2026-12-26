@@ -1104,11 +1104,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val _streamingContextUsedTokens = MutableStateFlow<Int?>(null)
     val streamingContextUsedTokens: StateFlow<Int?> = _streamingContextUsedTokens.asStateFlow()
 
+    private val activeStreamingAssistantSeq = java.util.concurrent.atomic.AtomicInteger(-1)
+
     private fun clearActiveStreamingState() {
         _activeStreamingMessage.value = ActiveStreamingMessageState()
         _activeStreamingContent.value = ""
         _activeStreamingReasoning.value = ""
         _streamingContextUsedTokens.value = null
+        activeStreamingAssistantSeq.set(-1)
     }
 
     private val _tashkeelRenderState = MutableStateFlow(
@@ -4480,7 +4483,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         pendingSelectConversationId = null
         cancelLoadEarlierMessages()
         ttsController.stop()
-        if (_ui.value.isGenerating) abortGeneration()
+        if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()
+        clearActiveStreamingState()
         incognitoDocIndex.clearAllDocumentChunks()
         pinnedEditImageRef = null
         viewModelScope.launch(Dispatchers.IO) {
@@ -4493,6 +4497,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update {
             it.copy(
                 isIncognito = next,
+                isGenerating = false,
+                generatingConversationId = null,
                 agentMode = AgentMode.OFF,
                 singleLinkUrlToRead = null,
                 engineStatusBanner = "",
@@ -5537,7 +5543,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         pendingSelectConversationId = null
         cancelLoadEarlierMessages()
         ttsController.stop()
-        if (_ui.value.isGenerating) abortGeneration()
+        if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()
         clearActiveStreamingState()
         if (_ui.value.isIncognito) {
             incognitoDocIndex.clearAllDocumentChunks()
@@ -5555,6 +5561,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update {
             it.copy(
                 isIncognito = false,
+                isGenerating = false,
+                generatingConversationId = null,
                 engineStatusBanner = "",
                 historyLoadErrorBanner = "",
                 trimmedOlderTurnsCount = 0,
@@ -5599,14 +5607,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
         val wasIncognito = _ui.value.isIncognito
-        val keepBackgroundStream = DrawerStatusBadgeResolver.shouldKeepBackgroundStreamOnSwitch(
+        val keepBackgroundStream = DrawerStatusBadgeResolver.shouldPreserveBackgroundStreamOnSelect(
             isGenerating = _ui.value.isGenerating,
+            generatingConversationId = _ui.value.generatingConversationId,
             isIncognito = wasIncognito,
             currentConversationId = prevId,
             targetConversationId = convId,
         )
         if (!keepBackgroundStream) {
-            if (_ui.value.isGenerating) abortGeneration()
+            if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()
             clearActiveStreamingState()
         }
         pendingSelectConversationId = convId
@@ -5626,9 +5635,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val rawStored = window?.recentMessages.orEmpty()
             if (!isActive || pendingSelectConversationId != convId) return@launch
             val rawLoaded = rawStored.map { it.toChatMessage() }.distinctBy { it.id }
-            val (loaded, orphanIds) = sanitizeLoadedMessages(rawLoaded)
+            val liveStreamSnap = _activeStreamingMessage.value
+            val inFlightMsgIdForConv = if (_ui.value.generatingConversationId == convId && liveStreamSnap.isActive) {
+                liveStreamSnap.messageId
+            } else {
+                null
+            }
+            val (sanitizedLoaded, orphanIds) = sanitizeLoadedMessages(
+                messages = rawLoaded,
+                protectedInFlightMessageId = inFlightMsgIdForConv,
+            )
             for (orphanId in orphanIds) {
                 runCatching { historyStore.deleteMessageById(orphanId) }
+            }
+            val loaded = if (inFlightMsgIdForConv != null) {
+                DrawerStatusBadgeResolver.reconcileReattachedStreamingMessage(
+                    loadedMessages = sanitizedLoaded,
+                    inFlightMessageId = inFlightMsgIdForConv,
+                    inFlightSeq = activeStreamingAssistantSeq.get(),
+                    liveContent = liveStreamSnap.content,
+                    liveReasoning = liveStreamSnap.reasoning,
+                    liveThinkingMs = liveStreamSnap.thinkingMs,
+                    liveHasAnswerStarted = liveStreamSnap.hasAnswerStarted,
+                    liveLoopStopped = liveStreamSnap.loopStopped,
+                    liveToolCalls = liveStreamSnap.toolCalls,
+                    liveTtftMs = liveStreamSnap.ttftMs,
+                )
+            } else {
+                sanitizedLoaded
             }
             val totalCount = ((window?.totalMessages ?: 0) - orphanIds.size).coerceAtLeast(loaded.size)
             // [P1-1] Pre-parse newest completed assistant replies off-Main so Frame 1 renders cleanly!
@@ -5655,6 +5689,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update {
                 if (pendingSelectConversationId != convId) return@update it
                 val isConvGenerating = it.generatingConversationId == convId
+                if (!isConvGenerating) {
+                    _streamingContextUsedTokens.value = null
+                }
                 it.copy(
                     isIncognito = false,
                     isGenerating = isConvGenerating,
@@ -7188,6 +7225,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _activeStreamingContent.value = ""
         _activeStreamingReasoning.value = ""
         _streamingContextUsedTokens.value = null
+        activeStreamingAssistantSeq.set(assistantSeq)
         _ui.update { cur ->
             cur.copy(
                 generatingConversationId = convId.ifBlank { cur.activeConversationId.ifBlank { null } },
@@ -7228,7 +7266,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
                 _activeStreamingContent.value = snap.content
                 _activeStreamingReasoning.value = snap.reasoning
-                _streamingContextUsedTokens.value = used
+                val curSnap = _ui.value
+                val isViewingThisTurn = curSnap.activeConversationId == convId && curSnap.isIncognito == isIncognitoTurn
+                if (isViewingThisTurn) {
+                    _streamingContextUsedTokens.value = used
+                }
 
                 // [P1-3] Periodic off-Main SQLite checkpointing (~1.5 s or >= 256 chars) so force-stop /
                 // kill -9 :app mid-stream preserves partial assistant text cleanly instead of 100% loss!
@@ -7269,24 +7311,28 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                val curSnap = _ui.value
-                val shouldPublishTtft = fTok != null && !ttftPublishedToRootUi
-                val nowOverWarn = used >= (curSnap.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt()
-                val shouldPublishWarn = nowOverWarn && !warningPublishedToRootUi
-                val shouldPublishVoiceCaption = voiceMode &&
-                    snap.content != curSnap.liveVoiceCaptionAssistant &&
-                    (snap.timestampMs - lastVoiceCaptionPushMs) >= 120L
-                if (shouldPublishTtft || shouldPublishWarn || shouldPublishVoiceCaption) {
-                    if (shouldPublishTtft) ttftPublishedToRootUi = true
-                    if (shouldPublishWarn) warningPublishedToRootUi = true
-                    if (shouldPublishVoiceCaption) lastVoiceCaptionPushMs = snap.timestampMs
-                    _ui.update { cur ->
-                        cur.copy(
-                            lastTtftMs = if (shouldPublishTtft) fTok else cur.lastTtftMs,
-                            contextUsedTokens = if (shouldPublishWarn) used else cur.contextUsedTokens,
-                            showContextWarning = if (shouldPublishWarn) true else cur.showContextWarning,
-                            liveVoiceCaptionAssistant = if (shouldPublishVoiceCaption) snap.content else cur.liveVoiceCaptionAssistant,
-                        )
+                if (isViewingThisTurn) {
+                    val shouldPublishTtft = fTok != null && !ttftPublishedToRootUi
+                    val nowOverWarn = used >= (curSnap.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt()
+                    val shouldPublishWarn = nowOverWarn && !warningPublishedToRootUi
+                    val shouldPublishVoiceCaption = voiceMode &&
+                        snap.content != curSnap.liveVoiceCaptionAssistant &&
+                        (snap.timestampMs - lastVoiceCaptionPushMs) >= 120L
+                    if (shouldPublishTtft || shouldPublishWarn || shouldPublishVoiceCaption) {
+                        if (shouldPublishTtft) ttftPublishedToRootUi = true
+                        if (shouldPublishWarn) warningPublishedToRootUi = true
+                        if (shouldPublishVoiceCaption) lastVoiceCaptionPushMs = snap.timestampMs
+                        _ui.update { cur ->
+                            if (cur.activeConversationId != convId || cur.isIncognito != isIncognitoTurn) {
+                                return@update cur
+                            }
+                            cur.copy(
+                                lastTtftMs = if (shouldPublishTtft) fTok else cur.lastTtftMs,
+                                contextUsedTokens = if (shouldPublishWarn) used else cur.contextUsedTokens,
+                                showContextWarning = if (shouldPublishWarn) true else cur.showContextWarning,
+                                liveVoiceCaptionAssistant = if (shouldPublishVoiceCaption) snap.content else cur.liveVoiceCaptionAssistant,
+                            )
+                        }
                     }
                 }
                 return@StreamingTokenCoalescer
@@ -7296,41 +7342,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { cur ->
                 val matchesActiveUi = (cur.activeConversationId == convId && cur.isIncognito == isIncognitoTurn)
                 if (!matchesActiveUi) return@update cur
-                val list = cur.messages
-                val updated = if (list.isNotEmpty() && list[list.lastIndex].id == assistantMsgId) {
-                    val last = list[list.lastIndex]
-                    ArrayList<ChatMessage>(list.size).apply {
-                        addAll(list)
-                        set(
-                            list.lastIndex,
-                            last.copy(
-                                reasoning = snap.reasoning,
-                                content = snap.content,
-                                thinkingMs = tMs,
-                                hasAnswerStarted = ansStarted,
-                                loopStopped = lStopped,
-                                toolCalls = tcSnap,
-                                ttftMs = last.ttftMs ?: fTok,
-                            ),
-                        )
-                    }
-                } else {
-                    list.map { m ->
-                        if (m.id == assistantMsgId) {
-                            m.copy(
-                                reasoning = snap.reasoning,
-                                content = snap.content,
-                                thinkingMs = tMs,
-                                hasAnswerStarted = ansStarted,
-                                loopStopped = lStopped,
-                                toolCalls = tcSnap,
-                                ttftMs = m.ttftMs ?: fTok,
-                            )
-                        } else {
-                            m
-                        }
-                    }
-                }
+                val existing = cur.messages.firstOrNull { it.id == assistantMsgId }
+                val finalizedMsg = (existing ?: ChatMessage(id = assistantMsgId, seq = assistantSeq, role = "assistant")).copy(
+                    reasoning = snap.reasoning,
+                    content = snap.content,
+                    thinkingMs = tMs,
+                    hasAnswerStarted = ansStarted,
+                    loopStopped = lStopped,
+                    toolCalls = tcSnap,
+                    ttftMs = existing?.ttftMs ?: fTok,
+                )
+                val updated = DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(
+                    messages = cur.messages,
+                    assistantMessage = finalizedMsg,
+                )
                 cur.copy(
                     messages = updated,
                     lastTtftMs = fTok ?: cur.lastTtftMs,
@@ -8054,6 +8079,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                             if (reported > 0) {
                                 _ui.update { cur ->
+                                    if (cur.activeConversationId != convId || cur.isIncognito != isIncognitoTurn) {
+                                        return@update cur
+                                    }
                                     cur.copy(
                                         contextUsedTokens = reported,
                                         showContextWarning = reported >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -8126,7 +8154,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         if (parsedCalls.isEmpty()) break
                         round++
                         executedAnyToolRound = true
-                        _ui.update { it.copy(isGenerating = true) }
+                        _ui.update { cur ->
+                            if (cur.activeConversationId == convId && cur.isIncognito == isIncognitoTurn) {
+                                cur.copy(isGenerating = true)
+                            } else {
+                                cur
+                            }
+                        }
 
                         val cappedCalls = parsedCalls.take(McpToolBridge.MAX_TOOL_CALLS_PER_ROUND)
                         val droppedFanoutCount = (parsedCalls.size - cappedCalls.size).coerceAtLeast(0)
@@ -8293,6 +8327,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         }
                                         if (reported > 0) {
                                             _ui.update { cur ->
+                                                if (cur.activeConversationId != convId || cur.isIncognito != isIncognitoTurn) {
+                                                    return@update cur
+                                                }
                                                 cur.copy(
                                                     contextUsedTokens = reported,
                                                     showContextWarning = reported >= (cur.contextMaxTokens * ContextMeter.SOFT_WARNING_THRESHOLD).toInt(),
@@ -8531,8 +8568,41 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 if (viewingTurnChatNow) {
-                    val curSnap = _ui.value
-                    val finalAssistant = curSnap.messages.firstOrNull { it.id == assistantMsgId }
+                    var curSnap = _ui.value
+                    var finalAssistant = curSnap.messages.firstOrNull { it.id == assistantMsgId }
+                    if (finalAssistant == null && (snapFinalContent.isNotBlank() || snapFinalReasoning.isNotBlank() || snapFinalTools.isNotEmpty())) {
+                        val recovered = ChatMessage(
+                            id = assistantMsgId,
+                            seq = assistantSeq,
+                            role = "assistant",
+                            content = snapFinalContent,
+                            reasoning = snapFinalReasoning,
+                            thinkingMs = snapFinalThinkMs,
+                            hasAnswerStarted = snapFinalContent.isNotBlank(),
+                            loopStopped = loopTriggered,
+                            toolCalls = snapFinalTools,
+                            agentSummaryLabel = completedPreparedAgentTurn?.summaryLabel.orEmpty(),
+                            sources = completedPreparedAgentTurn?.sources.orEmpty(),
+                            ttftMs = firstTokMs,
+                            interrupted = markFinalInterrupted,
+                            failureDetail = streamFailureDetail,
+                            hitContextCompaction = hitCompactionTrim,
+                        )
+                        _ui.update { cur ->
+                            if (cur.activeConversationId == convId && cur.isIncognito == isIncognitoTurn) {
+                                cur.copy(
+                                    messages = DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(
+                                        messages = cur.messages,
+                                        assistantMessage = recovered,
+                                    ),
+                                )
+                            } else {
+                                cur
+                            }
+                        }
+                        curSnap = _ui.value
+                        finalAssistant = curSnap.messages.firstOrNull { it.id == assistantMsgId } ?: recovered
+                    }
                     if (finalAssistant != null) {
                         persistIncrementalTurn(
                             convId = convId,
@@ -8562,8 +8632,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                 } else if (bgFinishNeeded) {
-                    // Wave-D2 UX #5: user switched to another chat while this stream was running —
-                    // persist the completed reply cleanly into SQLite and light up the drawer badge!
+                    // Wave-D2 UX #5 + Wave-D1 Sys #5: serialize final write against periodic checkpoints
+                    // under bounded 6s teardown WakeLock grace and refresh conversation activity metadata!
                     val bgCompletedMsg = ChatMessage(
                         id = assistantMsgId,
                         seq = assistantSeq,
@@ -8581,9 +8651,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         failureDetail = streamFailureDetail,
                         hitContextCompaction = hitCompactionTrim,
                     )
+                    val bgNowMs = System.currentTimeMillis()
+                    val bgModelProfile = _ui.value.telemetry.modelProfile
+                    val bgCreatedAtMs = _ui.value.conversations.firstOrNull { it.id == convId }?.createdAtMs ?: bgNowMs
                     viewModelScope.launch(Dispatchers.IO) {
                         runCatching {
-                            historyStore.upsertMessage(bgCompletedMsg.toStoredMessage(convId, assistantSeq))
+                            HarmonyStreamKeepAliveService.withTeardownWakeLockGrace(appContext) {
+                                checkpointCoordinator.runFinalWrite {
+                                    historyStore.upsertConversationActivity(
+                                        id = convId,
+                                        title = convTitle,
+                                        createdAtMs = bgCreatedAtMs,
+                                        updatedAtMs = bgNowMs,
+                                        modelProfile = bgModelProfile,
+                                        promptTokens = bgCompletedMsg.promptTokens,
+                                        completionTokens = bgCompletedMsg.completionTokens,
+                                    )
+                                    historyStore.upsertMessage(bgCompletedMsg.toStoredMessage(convId, assistantSeq))
+                                }
+                            }
                             if (snapFinalContent.isNotBlank()) {
                                 localLscSearch.append(
                                     id = bgCompletedMsg.id,
@@ -8596,6 +8682,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             _ui.update { cur ->
                                 cur.copy(
                                     conversations = refreshed,
+                                    messages = if (cur.activeConversationId == convId && !cur.isIncognito) {
+                                        DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(cur.messages, bgCompletedMsg)
+                                    } else {
+                                        cur.messages
+                                    },
                                     unreadConversationIds = if (snapFinalContent.isNotBlank() && cur.activeConversationId != convId) {
                                         cur.unreadConversationIds + convId
                                     } else {
@@ -13289,12 +13380,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
          * (`[P1-3]`), returning `(cleanedMessages, removedOrphanIds)` so floating action icons
          * never hang under an empty gap.
          */
-        internal fun sanitizeLoadedMessages(messages: List<ChatMessage>): Pair<List<ChatMessage>, List<String>> {
+        internal fun sanitizeLoadedMessages(
+            messages: List<ChatMessage>,
+            protectedInFlightMessageId: String? = null,
+        ): Pair<List<ChatMessage>, List<String>> {
             if (messages.isEmpty()) return emptyList<ChatMessage>() to emptyList()
             val kept = ArrayList<ChatMessage>(messages.size)
             val removedIds = ArrayList<String>()
             for (m in messages) {
-                if (isOrphanEmptyAssistantRow(m)) {
+                if (isOrphanEmptyAssistantRow(m) && (protectedInFlightMessageId == null || m.id != protectedInFlightMessageId)) {
                     removedIds += m.id
                 } else {
                     kept += m
