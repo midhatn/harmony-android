@@ -3,11 +3,19 @@ package com.harmony.qwen4.mcp
 
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -24,6 +32,10 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
@@ -32,12 +44,17 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 enum class McpTransportEra(val wire: String) {
     DISCOVER_2026("2026-07-28"),
@@ -539,7 +556,7 @@ data class McpInitializeResult(
     val transportEra: McpTransportEra = McpTransportEra.STREAMABLE_HTTP_2025,
 )
 
-class McpProtocolException(
+open class McpProtocolException(
     message: String,
     val rpcErrorCode: Int = 0,
     val httpStatus: Int = 0,
@@ -742,13 +759,561 @@ class StaticBearerMcpProvider(private val tokenProvider: () -> String) : McpAuth
 }
 
 /**
+ * Multi-path routing metadata for a paired MCP server (primary LAN endpoint, validated
+ * Tailscale/fallback URLs, last reachable winner, and cached mDNS service name for stale-DHCP recovery).
+ */
+data class McpEndpointRouteConfig(
+    val serverId: String = "",
+    val primaryEndpointUrl: String,
+    val fallbackEndpointUrls: List<String> = emptyList(),
+    val lastReachableEndpointUrl: String = "",
+    val discoveredServiceName: String = "",
+)
+
+data class McpRoamedEndpointResult<T>(
+    val endpointUrl: String,
+    val value: T,
+    val usedFallback: Boolean,
+    val refreshedViaMdns: Boolean = false,
+)
+
+fun interface McpMdnsServiceReResolver {
+    /**
+     * Opportunistically re-resolves a cached `_mcp._tcp` service name on local Wi-Fi within
+     * [timeoutMs] and returns a validated [DiscoveredMcpLanService] (or null if unreachable).
+     */
+    suspend fun resolveByServiceName(serviceName: String, timeoutMs: Long): DiscoveredMcpLanService?
+}
+
+/**
+ * Clean-room Happy-Eyeballs multi-path endpoint roamer (`LAN -> Tailscale` failover +
+ * stale-DHCP mDNS re-resolution):
+ * - On normal calls when [McpEndpointRouteConfig.fallbackEndpointUrls] is non-empty, gives the
+ *   primary LAN endpoint an [lanHeadStartMs] (`800 ms`) head start (or launches fallbacks
+ *   immediately if primary fails early with a connect/unreachable error), races fallback URLs
+ *   in parallel, atomically commits the first winning reachable endpoint, and cancels losing jobs.
+ * - On single-use 6-digit PIN pairing ([executePairingSequentially]), NEVER races in parallel:
+ *   tries primary LAN strictly first, then optional mDNS re-resolve, then fallbacks sequentially,
+ *   aborting immediately on definitive host errors (`401`/`403`/`429` or TOFU mismatch) so a
+ *   single-use PIN is never burned twice.
+ * - Passes EVERY candidate URL through [McpPolicyFirewall.validateEndpointUrl] and guards
+ *   mDNS re-resolution against TLS pin downgrade/hijacking.
+ */
+class McpEndpointRoamer(
+    private val routeConfigProvider: (primaryOrActiveUrl: String) -> McpEndpointRouteConfig? = { null },
+    private val mdnsReResolver: McpMdnsServiceReResolver? = null,
+    private val tofuPinStore: McpTofuTlsPinStore? = null,
+    private val lanHeadStartMs: Long = DEFAULT_LAN_HEAD_START_MS,
+    private val mdnsResolveTimeoutMs: Long = DEFAULT_MDNS_RESOLVE_TIMEOUT_MS,
+    private val onRoutePromoted: (
+        serverId: String,
+        winnerUrl: String,
+        usedFallback: Boolean,
+        refreshedViaMdns: Boolean,
+        discoveredServiceName: String,
+    ) -> Unit = { _, _, _, _, _ -> },
+) {
+    fun routeConfigFor(endpointUrl: String): McpEndpointRouteConfig? = routeConfigProvider(endpointUrl)
+
+    suspend fun <T> executeWithHappyEyeballs(
+        route: McpEndpointRouteConfig,
+        lanHeadStartMs: Long = this.lanHeadStartMs,
+        mdnsTimeoutMs: Long = this.mdnsResolveTimeoutMs,
+        onEndpointPromoted: (winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) -> Unit = { _, _, _ -> },
+        onDiscardLoser: (T) -> Unit = {},
+        operation: suspend (endpointUrl: String) -> T,
+    ): McpRoamedEndpointResult<T> = executeWithHappyEyeballs(
+        primaryUrl = route.primaryEndpointUrl,
+        fallbackUrls = route.fallbackEndpointUrls,
+        discoveredServiceName = route.discoveredServiceName,
+        serverId = route.serverId,
+        lanHeadStartMs = lanHeadStartMs,
+        mdnsTimeoutMs = mdnsTimeoutMs,
+        onEndpointPromoted = onEndpointPromoted,
+        onDiscardLoser = onDiscardLoser,
+        operation = operation,
+    )
+
+    suspend fun <T> executeWithHappyEyeballs(
+        primaryUrl: String,
+        fallbackUrls: List<String>,
+        discoveredServiceName: String = "",
+        serverId: String = "",
+        lanHeadStartMs: Long = this.lanHeadStartMs,
+        mdnsTimeoutMs: Long = this.mdnsResolveTimeoutMs,
+        onEndpointPromoted: (winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) -> Unit = { _, _, _ -> },
+        onDiscardLoser: (T) -> Unit = {},
+        operation: suspend (endpointUrl: String) -> T,
+    ): McpRoamedEndpointResult<T> {
+        val cleanPrimary = primaryUrl.trim()
+        McpPolicyFirewall.validateEndpointUrl(cleanPrimary)?.let { err ->
+            throw IllegalArgumentException(err)
+        }
+        val validFallbacks = McpServerConfig.sanitizeFallbackUrls(cleanPrimary, fallbackUrls)
+        val cleanService = McpServerConfig.sanitizeDiscoveredServiceName(discoveredServiceName)
+        val canReResolveMdns = cleanService.isNotEmpty() && mdnsReResolver != null
+
+        fun notifyPromoted(winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) {
+            onRoutePromoted(serverId, winnerUrl, usedFallback, refreshedViaMdns, cleanService)
+            onEndpointPromoted(winnerUrl, usedFallback, refreshedViaMdns)
+        }
+
+        if (validFallbacks.isEmpty() && !canReResolveMdns) {
+            val value = operation(cleanPrimary)
+            notifyPromoted(cleanPrimary, false, false)
+            return McpRoamedEndpointResult(
+                endpointUrl = cleanPrimary,
+                value = value,
+                usedFallback = false,
+                refreshedViaMdns = false,
+            )
+        }
+
+        if (validFallbacks.isEmpty()) {
+            try {
+                val value = operation(cleanPrimary)
+                notifyPromoted(cleanPrimary, false, false)
+                return McpRoamedEndpointResult(
+                    endpointUrl = cleanPrimary,
+                    value = value,
+                    usedFallback = false,
+                    refreshedViaMdns = false,
+                )
+            } catch (primaryErr: Throwable) {
+                if (primaryErr is CancellationException || isDefinitiveAbortError(primaryErr)) {
+                    throw primaryErr
+                }
+                val refreshedUrl = resolveSafeMdnsEndpoint(
+                    primaryUrl = cleanPrimary,
+                    existingUrls = setOf(cleanPrimary.trimEnd('/').lowercase(Locale.ROOT)),
+                    serviceName = cleanService,
+                    timeoutMs = mdnsTimeoutMs,
+                ) ?: throw primaryErr
+                val value = operation(refreshedUrl)
+                notifyPromoted(refreshedUrl, false, true)
+                return McpRoamedEndpointResult(
+                    endpointUrl = refreshedUrl,
+                    value = value,
+                    usedFallback = false,
+                    refreshedViaMdns = true,
+                )
+            }
+        }
+
+        val headStart = lanHeadStartMs.coerceAtLeast(0L)
+        return supervisorScope {
+            val winnerClaimed = AtomicBoolean(false)
+            val committedValueRef = AtomicReference<T?>(null)
+            val returnedToCaller = AtomicBoolean(false)
+            val winnerDeferred = CompletableDeferred<McpRoamedEndpointResult<T>>()
+            val primaryFailedEarly = CompletableDeferred<Unit>()
+            val primaryErrorRef = AtomicReference<Throwable?>(null)
+            val errors = ConcurrentLinkedQueue<Throwable>()
+            val activeJobs = CopyOnWriteArrayList<Job>()
+            val existingKeys = buildSet {
+                add(cleanPrimary.trimEnd('/').lowercase(Locale.ROOT))
+                for (fb in validFallbacks) add(fb.trimEnd('/').lowercase(Locale.ROOT))
+            }
+
+            fun cancelAllJobs() {
+                for (j in activeJobs) j.cancel()
+            }
+
+            fun tryCommitWinner(
+                winnerUrl: String,
+                value: T,
+                usedFallback: Boolean,
+                refreshedViaMdns: Boolean,
+            ) {
+                if (winnerClaimed.compareAndSet(false, true)) {
+                    committedValueRef.set(value)
+                    runCatching { notifyPromoted(winnerUrl, usedFallback, refreshedViaMdns) }
+                    winnerDeferred.complete(
+                        McpRoamedEndpointResult(
+                            endpointUrl = winnerUrl,
+                            value = value,
+                            usedFallback = usedFallback,
+                            refreshedViaMdns = refreshedViaMdns,
+                        ),
+                    )
+                    cancelAllJobs()
+                } else {
+                    runCatching { onDiscardLoser(value) }
+                }
+            }
+
+            fun recordFailure(err: Throwable, isPrimary: Boolean) {
+                if (err is CancellationException) return
+                if (isPrimary) {
+                    primaryErrorRef.compareAndSet(null, err)
+                    primaryFailedEarly.complete(Unit)
+                }
+                errors.add(err)
+                if (isDefinitiveAbortError(err) && winnerClaimed.compareAndSet(false, true)) {
+                    winnerDeferred.completeExceptionally(err)
+                    cancelAllJobs()
+                }
+            }
+
+            val primaryJob = launch {
+                try {
+                    val value = operation(cleanPrimary)
+                    tryCommitWinner(cleanPrimary, value, usedFallback = false, refreshedViaMdns = false)
+                } catch (t: Throwable) {
+                    if (t is CancellationException && !currentCoroutineContext().isActive) throw t
+                    recordFailure(t, isPrimary = true)
+                }
+            }
+            activeJobs += primaryJob
+
+            val fallbackCoordinatorJob = launch {
+                if (headStart > 0L) {
+                    withTimeoutOrNull(headStart) {
+                        primaryFailedEarly.await()
+                    }
+                }
+                if (winnerClaimed.get() || !currentCoroutineContext().isActive) return@launch
+
+                val fallbackJobs = mutableListOf<Job>()
+                for (fbUrl in validFallbacks) {
+                    val job = launch {
+                        try {
+                            val value = operation(fbUrl)
+                            tryCommitWinner(fbUrl, value, usedFallback = true, refreshedViaMdns = false)
+                        } catch (t: Throwable) {
+                            if (t is CancellationException && !currentCoroutineContext().isActive) throw t
+                            recordFailure(t, isPrimary = false)
+                        }
+                    }
+                    activeJobs += job
+                    fallbackJobs += job
+                }
+                if (canReResolveMdns) {
+                    val mdnsJob = launch {
+                        try {
+                            val refreshedUrl = resolveSafeMdnsEndpoint(
+                                primaryUrl = cleanPrimary,
+                                existingUrls = existingKeys,
+                                serviceName = cleanService,
+                                timeoutMs = mdnsTimeoutMs,
+                            ) ?: return@launch
+                            if (winnerClaimed.get() || !currentCoroutineContext().isActive) return@launch
+                            val value = operation(refreshedUrl)
+                            tryCommitWinner(refreshedUrl, value, usedFallback = false, refreshedViaMdns = true)
+                        } catch (t: Throwable) {
+                            if (t is CancellationException && !currentCoroutineContext().isActive) throw t
+                            recordFailure(t, isPrimary = false)
+                        }
+                    }
+                    activeJobs += mdnsJob
+                    fallbackJobs += mdnsJob
+                }
+                for (j in fallbackJobs) j.join()
+            }
+            activeJobs += fallbackCoordinatorJob
+
+            val completionWatcher = launch {
+                primaryJob.join()
+                fallbackCoordinatorJob.join()
+                if (winnerClaimed.compareAndSet(false, true)) {
+                    val chosen = selectBestFailure(primaryErrorRef.get(), errors)
+                    winnerDeferred.completeExceptionally(chosen)
+                }
+            }
+
+            try {
+                val res = winnerDeferred.await()
+                returnedToCaller.set(true)
+                res
+            } finally {
+                completionWatcher.cancel()
+                cancelAllJobs()
+                if (!returnedToCaller.get()) {
+                    committedValueRef.getAndSet(null)?.let { unreturned ->
+                        runCatching { onDiscardLoser(unreturned) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Strictly sequential single-use 6-digit PIN pairing resolver:
+     * NEVER races LAN and Tailscale concurrently (preventing double-submission of a single-use PIN).
+     * Tries primary LAN first, then optional stale-DHCP mDNS re-resolve, then fallbacks one-by-one,
+     * aborting immediately on definitive host errors (`400`/`401`/`403`/`429` or TLS TOFU mismatch).
+     */
+    suspend fun <T> executePairingSequentially(
+        route: McpEndpointRouteConfig,
+        mdnsTimeoutMs: Long = this.mdnsResolveTimeoutMs,
+        onEndpointPromoted: (winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) -> Unit = { _, _, _ -> },
+        pairOperation: suspend (endpointUrl: String) -> T,
+    ): McpRoamedEndpointResult<T> = executePairingSequentially(
+        primaryUrl = route.primaryEndpointUrl,
+        fallbackUrls = route.fallbackEndpointUrls,
+        discoveredServiceName = route.discoveredServiceName,
+        serverId = route.serverId,
+        mdnsTimeoutMs = mdnsTimeoutMs,
+        onEndpointPromoted = onEndpointPromoted,
+        pairOperation = pairOperation,
+    )
+
+    suspend fun <T> executePairingSequentially(
+        primaryUrl: String,
+        fallbackUrls: List<String>,
+        discoveredServiceName: String = "",
+        serverId: String = "",
+        mdnsTimeoutMs: Long = this.mdnsResolveTimeoutMs,
+        onEndpointPromoted: (winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) -> Unit = { _, _, _ -> },
+        pairOperation: suspend (endpointUrl: String) -> T,
+    ): McpRoamedEndpointResult<T> {
+        val cleanPrimary = primaryUrl.trim()
+        McpPolicyFirewall.validateEndpointUrl(cleanPrimary)?.let { err ->
+            throw IllegalArgumentException(err)
+        }
+        val validFallbacks = McpServerConfig.sanitizeFallbackUrls(cleanPrimary, fallbackUrls)
+        val cleanService = McpServerConfig.sanitizeDiscoveredServiceName(discoveredServiceName)
+
+        fun notifyPromoted(winnerUrl: String, usedFallback: Boolean, refreshedViaMdns: Boolean) {
+            onRoutePromoted(serverId, winnerUrl, usedFallback, refreshedViaMdns, cleanService)
+            onEndpointPromoted(winnerUrl, usedFallback, refreshedViaMdns)
+        }
+
+        // 1. Primary LAN endpoint strictly first
+        val firstError: Throwable = try {
+            val value = pairOperation(cleanPrimary)
+            notifyPromoted(cleanPrimary, false, false)
+            return McpRoamedEndpointResult(
+                endpointUrl = cleanPrimary,
+                value = value,
+                usedFallback = false,
+                refreshedViaMdns = false,
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException || isDefinitivePairingHostError(t)) throw t
+            t
+        }
+
+        // 2. Opportunistic stale-DHCP mDNS re-resolve (sequential, never parallel)
+        if (cleanService.isNotEmpty() && mdnsReResolver != null) {
+            val existingKeys = buildSet {
+                add(cleanPrimary.trimEnd('/').lowercase(Locale.ROOT))
+                for (fb in validFallbacks) add(fb.trimEnd('/').lowercase(Locale.ROOT))
+            }
+            val refreshedUrl = resolveSafeMdnsEndpoint(
+                primaryUrl = cleanPrimary,
+                existingUrls = existingKeys,
+                serviceName = cleanService,
+                timeoutMs = mdnsTimeoutMs,
+            )
+            if (refreshedUrl != null) {
+                try {
+                    val value = pairOperation(refreshedUrl)
+                    notifyPromoted(refreshedUrl, false, true)
+                    return McpRoamedEndpointResult(
+                        endpointUrl = refreshedUrl,
+                        value = value,
+                        usedFallback = false,
+                        refreshedViaMdns = true,
+                    )
+                } catch (t: Throwable) {
+                    if (t is CancellationException || isDefinitivePairingHostError(t)) throw t
+                }
+            }
+        }
+
+        // 3. Validated Tailscale / fallback endpoints strictly sequentially
+        for (fbUrl in validFallbacks) {
+            try {
+                val value = pairOperation(fbUrl)
+                notifyPromoted(fbUrl, true, false)
+                return McpRoamedEndpointResult(
+                    endpointUrl = fbUrl,
+                    value = value,
+                    usedFallback = true,
+                    refreshedViaMdns = false,
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException || isDefinitivePairingHostError(t)) throw t
+            }
+        }
+
+        throw firstError
+    }
+
+    private suspend fun resolveSafeMdnsEndpoint(
+        primaryUrl: String,
+        existingUrls: Set<String>,
+        serviceName: String,
+        timeoutMs: Long,
+    ): String? {
+        val resolver = mdnsReResolver ?: return null
+        val resolved = runCatching {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(100L)) {
+                resolver.resolveByServiceName(serviceName, timeoutMs.coerceAtLeast(100L))
+            }
+        }.getOrNull() ?: return null
+
+        val candidateUrl = resolved.endpointUrl.trim()
+        if (candidateUrl.isEmpty()) return null
+        if (McpPolicyFirewall.validateEndpointUrl(candidateUrl) != null) return null
+        if (McpNetworkSecurityGuard.inferNetworkTierForEndpoint(candidateUrl) == McpNetworkTier.PUBLIC_HTTPS) {
+            return null
+        }
+        val key = candidateUrl.trimEnd('/').lowercase(Locale.ROOT)
+        if (key in existingUrls) return null
+
+        // Anti-hijack guard: if primaryUrl had a pinned TOFU cert fingerprint, NEVER downgrade
+        // to HTTP and NEVER accept a different advertised fingerprint from unauthenticated mDNS!
+        val pinStore = tofuPinStore
+        if (pinStore != null) {
+            val existingPrimaryPin = pinStore.getPinnedSha256(primaryUrl)
+            if (existingPrimaryPin != null) {
+                val parsedCand = candidateUrl.toHttpUrlOrNull() ?: return null
+                if (!parsedCand.isHttps) return null
+                val advertisedFp = resolved.tlsFingerprintSha256.trim()
+                if (advertisedFp.isNotEmpty()) {
+                    val normAdv = McpTofuTlsPinStore.normalizeSha256Hex(advertisedFp) ?: return null
+                    if (normAdv != existingPrimaryPin) return null
+                }
+                if (pinStore.getPinnedSha256(candidateUrl) == null) {
+                    pinStore.prePinFromPairing(candidateUrl, existingPrimaryPin)
+                }
+            }
+        }
+        return candidateUrl
+    }
+
+    private fun selectBestFailure(primaryError: Throwable?, allErrors: Collection<Throwable>): Throwable {
+        allErrors.firstOrNull { findCause<McpTofuTlsMismatchException>(it) != null }?.let { return it }
+        primaryError?.let { return it }
+        return allErrors.firstOrNull() ?: IOException("All MCP endpoints failed")
+    }
+
+    companion object {
+        const val DEFAULT_LAN_HEAD_START_MS = 800L
+        const val DEFAULT_MDNS_RESOLVE_TIMEOUT_MS = 2_000L
+        private val DEFINITIVE_PAIR_HTTP_RE = Regex("\\bHTTP\\s+(400|401|403|429)\\b", RegexOption.IGNORE_CASE)
+
+        internal inline fun <reified E : Throwable> findCause(t: Throwable?): E? {
+            var cur = t
+            var depth = 0
+            while (cur != null && depth < 10) {
+                if (cur is E) return cur
+                cur = cur.cause
+                depth++
+            }
+            return null
+        }
+
+        /**
+         * Errors that prove the host definitively rejected the request or failed security policy
+         * (never silently fail over to another endpoint).
+         */
+        fun isDefinitiveAbortError(t: Throwable): Boolean {
+            if (findCause<McpTofuTlsMismatchException>(t) != null) return true
+            if (findCause<SSLPeerUnverifiedException>(t) != null) return true
+            if (t is IllegalArgumentException) return true
+            val mpe = findCause<McpProtocolException>(t)
+            if (mpe != null) {
+                if (mpe.httpStatus in setOf(401, 403, 429)) return true
+                if (mpe.rpcErrorCode != 0) return true
+            }
+            return false
+        }
+
+        /**
+         * Definitive pairing host rejection (wrong/expired PIN, rate limit, state mismatch, TOFU
+         * mismatch) where retrying a fallback URL would burn or replay against an explicit rejection.
+         */
+        fun isDefinitivePairingHostError(t: Throwable): Boolean {
+            if (isDefinitiveAbortError(t)) return true
+            val mpe = findCause<McpProtocolException>(t)
+            if (mpe != null && mpe.httpStatus in setOf(400, 401, 403, 429)) return true
+            val msg = t.message.orEmpty()
+            if (DEFINITIVE_PAIR_HTTP_RE.containsMatchIn(msg)) return true
+            if (msg.contains("Pairing PIN rejected", ignoreCase = true)) return true
+            if (msg.contains("PIN authorization rejected", ignoreCase = true)) return true
+            if (msg.contains("OAuth state mismatch", ignoreCase = true)) return true
+            return false
+        }
+
+        /**
+         * Strictly pre-execution connect/DNS failures proving no HTTP request bytes reached the
+         * server (safe for single failover re-election even on mutating `tools/call`).
+         */
+        fun isPreSendConnectFailure(t: Throwable): Boolean =
+            findCause<ConnectException>(t) != null ||
+                findCause<UnknownHostException>(t) != null ||
+                findCause<NoRouteToHostException>(t) != null
+
+        /**
+         * Transient transport/reachability failures safe to fail over on idempotent read-only calls.
+         */
+        fun isTransientReachabilityFailure(t: Throwable): Boolean {
+            if (isDefinitiveAbortError(t)) return false
+            if (isPreSendConnectFailure(t)) return true
+            if (findCause<SocketTimeoutException>(t) != null) return true
+            if (findCause<InterruptedIOException>(t) != null) return true
+            val mpe = findCause<McpProtocolException>(t)
+            if (mpe != null && mpe.httpStatus in setOf(502, 503, 504)) return true
+            return false
+        }
+
+        /**
+         * Returns true strictly for LAN-only hosts (RFC1918 private IPv4 and `*.local` mDNS names),
+         * and false for loopback (`127.0.0.1`/`::1`/`localhost`) and Tailscale (`*.ts.net`, CGNAT
+         * `100.64.0.0/10`, Tailscale IPv6 ULA `fd7a:115c:a1e0::/48`) which survive cellular roaming.
+         */
+        fun isPrivateLanOnlyHost(endpointUrl: String): Boolean {
+            val host = endpointUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]")
+                ?: return false
+            if (host.isEmpty()) return false
+            if (McpNetworkSecurityGuard.isLoopbackHostname(host)) return false
+            if (host.endsWith(".ts.net")) return false
+            if (host.endsWith(".local")) return true
+            val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host)
+            val isLiteralIpv6 = host.contains(':') && Regex("^[0-9a-f:.]+$").matches(host)
+            if (!isLiteralIpv4 && !isLiteralIpv6) return false
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            if (addr.isLoopbackAddress) return false
+            if (addr is Inet4Address) {
+                val b = addr.address
+                val o0 = b[0].toInt() and 0xFF
+                val o1 = b[1].toInt() and 0xFF
+                // Exclude Tailscale CGNAT 100.64.0.0/10
+                if (o0 == 100 && o1 in 64..127) return false
+                return o0 == 10 || (o0 == 172 && o1 in 16..31) || (o0 == 192 && o1 == 168)
+            }
+            if (addr is Inet6Address) {
+                val b = addr.address
+                // Exclude Tailscale ULA fd7a:115c:a1e0::/48
+                if (b.size == 16 &&
+                    (b[0].toInt() and 0xFF) == 0xFD &&
+                    (b[1].toInt() and 0xFF) == 0x7A &&
+                    (b[2].toInt() and 0xFF) == 0x11 &&
+                    (b[3].toInt() and 0xFF) == 0x5C &&
+                    (b[4].toInt() and 0xFF) == 0xA1 &&
+                    (b[5].toInt() and 0xFF) == 0xE0
+                ) {
+                    return false
+                }
+                return ((b[0].toInt() and 0xFF) and 0xFE) == 0xFC
+            }
+            return false
+        }
+    }
+}
+
+/**
  * Thread-safe 3-era MCP HTTP client supporting:
  * 1. `2026-07-28` `server/discover` -> Streamable HTTP
  * 2. `2025-11-25` / `2025-06-18` / `2025-03-26` Streamable HTTP (`POST initialize`, `Mcp-Session-Id`, JSON & SSE)
  * 3. `2024-11-05` Legacy HTTP+SSE (`GET /sse` -> `event: endpoint` -> `POST <messageUrl>` + async SSE reply)
  *
  * Uses [McpNetworkSecurityGuard] (`followRedirects(false)`, 3-tier DNS & cleartext guard) by default
- * and supports per-server encrypted custom HTTP headers (`X-API-Key`, etc.).
+ * and supports per-server encrypted custom HTTP headers (`X-API-Key`, etc.) plus optional
+ * [McpEndpointRoamer] Happy-Eyeballs LAN↔Tailscale failover.
  */
 class McpStreamableHttpClient(
     httpClient: OkHttpClient? = null,
@@ -758,7 +1323,17 @@ class McpStreamableHttpClient(
     private val discoverProbeTimeoutSec: Long = 3L,
     private val unaryCallTimeoutSec: Long = 25L,
     private val toolCallTimeoutSec: Long = 60L,
+    endpointRoamer: McpEndpointRoamer? = null,
 ) {
+    private val roamerRef = AtomicReference<McpEndpointRoamer?>(endpointRoamer)
+    private val promotedEndpoints = ConcurrentHashMap<String, String>()
+
+    fun attachEndpointRoamer(roamer: McpEndpointRoamer?) {
+        roamerRef.set(roamer)
+    }
+
+    fun resolveActiveEndpointUrl(endpointUrl: String): String =
+        promotedEndpoints[normalizeKey(endpointUrl)] ?: endpointUrl.trim()
     private val baseHttpClient: OkHttpClient by lazy {
         httpClient ?: McpNetworkSecurityGuard.buildSecureOkHttpClient(
             tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
@@ -812,21 +1387,49 @@ class McpStreamableHttpClient(
             .build()
     }
 
-    private suspend inline fun <T> executeCallCancellable(call: Call, crossinline block: (Response) -> T): T {
-        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
+    private suspend fun awaitOkHttpResponse(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
                 runCatching { call.cancel() }
             }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response) { _, discardedResp, _ ->
+                                runCatching { discardedResp.close() }
+                                runCatching { call.cancel() }
+                            }
+                        } else {
+                            runCatching { response.close() }
+                            runCatching { call.cancel() }
+                        }
+                    }
+                },
+            )
         }
-        return try {
-            call.execute().use(block)
-        } catch (t: Throwable) {
+
+    private suspend inline fun <T> executeCallCancellable(call: Call, crossinline block: (Response) -> T): T {
+        val resp = awaitOkHttpResponse(call)
+        return resp.use { response ->
             if (!coroutineContext.isActive) {
-                throw CancellationException("MCP request cancelled", t)
+                runCatching { call.cancel() }
+                throw CancellationException("MCP request cancelled")
             }
-            throw t
-        } finally {
-            handle?.dispose()
+            try {
+                block(response)
+            } catch (t: Throwable) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("MCP request cancelled", t)
+                }
+                throw t
+            }
         }
     }
 
@@ -885,12 +1488,23 @@ class McpStreamableHttpClient(
     private val requestIdSeq = AtomicLong(1L)
     private val sessions = ConcurrentHashMap<String, SessionState>()
 
-    fun currentSessionId(endpointUrl: String): String? = sessions[normalizeKey(endpointUrl)]?.sessionId
+    fun currentSessionId(endpointUrl: String): String? {
+        val activeKey = normalizeKey(resolveActiveEndpointUrl(endpointUrl))
+        return sessions[activeKey]?.sessionId ?: sessions[normalizeKey(endpointUrl)]?.sessionId
+    }
 
-    fun currentTransportEra(endpointUrl: String): McpTransportEra? = sessions[normalizeKey(endpointUrl)]?.transportEra
+    fun currentTransportEra(endpointUrl: String): McpTransportEra? {
+        val activeKey = normalizeKey(resolveActiveEndpointUrl(endpointUrl))
+        return sessions[activeKey]?.transportEra ?: sessions[normalizeKey(endpointUrl)]?.transportEra
+    }
 
     fun clearSession(endpointUrl: String) {
-        sessions.remove(normalizeKey(endpointUrl))?.legacySse?.close()
+        val primaryKey = normalizeKey(endpointUrl)
+        val promoted = promotedEndpoints.remove(primaryKey)
+        sessions.remove(primaryKey)?.legacySse?.close()
+        if (!promoted.isNullOrBlank()) {
+            sessions.remove(normalizeKey(promoted))?.legacySse?.close()
+        }
     }
 
     suspend fun initialize(
@@ -898,13 +1512,49 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): McpInitializeResult = withContext(Dispatchers.IO) {
+        val primaryKey = normalizeKey(endpointUrl)
+        val roamer = roamerRef.get()
+        val route = roamer?.routeConfigFor(endpointUrl)
+        if (roamer != null && route != null && (route.fallbackEndpointUrls.isNotEmpty() || route.discoveredServiceName.isNotBlank())) {
+            val outcome = roamer.executeWithHappyEyeballs(
+                route = route,
+                onDiscardLoser = { loser -> clearSingleEndpointSession(loser.first) },
+            ) { candidateUrl ->
+                try {
+                    candidateUrl to initializeSingleEndpoint(candidateUrl, auth, customHeaders)
+                } catch (ce: CancellationException) {
+                    clearSingleEndpointSession(candidateUrl)
+                    throw ce
+                }
+            }
+            promotedEndpoints[primaryKey] = outcome.endpointUrl
+            return@withContext outcome.value.second
+        }
+        promotedEndpoints.remove(primaryKey)
+        try {
+            initializeSingleEndpoint(endpointUrl, auth, customHeaders)
+        } catch (ce: CancellationException) {
+            clearSingleEndpointSession(endpointUrl)
+            throw ce
+        }
+    }
+
+    private fun clearSingleEndpointSession(endpointUrl: String) {
+        sessions.remove(normalizeKey(endpointUrl))?.legacySse?.close()
+    }
+
+    private suspend fun initializeSingleEndpoint(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpInitializeResult {
         val key = normalizeKey(endpointUrl)
         sessions.remove(key)?.legacySse?.close()
 
         // Explicit legacy /sse endpoint -> jump straight to 2024-11-05 Legacy GET /sse handshake
         val cleanPath = endpointUrl.toHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
         if (cleanPath.endsWith("/sse")) {
-            return@withContext initializeLegacySse(endpointUrl, key, auth, customHeaders)
+            return initializeLegacySse(endpointUrl, key, auth, customHeaders)
         }
 
         // Era 1 (2026-07-28): opportunistic server/discover probe (fail-open to Streamable HTTP)
@@ -936,7 +1586,7 @@ class McpStreamableHttpClient(
         } catch (e: McpProtocolException) {
             // Era 3 (2024-11-05): fallback to legacy GET /sse when POST returns 404 or 405
             if (e.httpStatus == 404 || e.httpStatus == 405) {
-                return@withContext initializeLegacySse(endpointUrl, key, auth, customHeaders)
+                return initializeLegacySse(endpointUrl, key, auth, customHeaders)
             }
             throw e
         }
@@ -966,7 +1616,7 @@ class McpStreamableHttpClient(
             customHeaders = customHeaders,
         )
 
-        McpInitializeResult(
+        return McpInitializeResult(
             protocolVersion = negotiatedVersion,
             serverName = serverInfo?.optString("name", "MCP Server").orEmpty().ifBlank { "MCP Server" },
             serverVersion = serverInfo?.optString("version", "").orEmpty(),
@@ -1186,10 +1836,37 @@ class McpStreamableHttpClient(
         readerThread.start()
 
         val postUrl = try {
-            endpointFuture.get(10, TimeUnit.SECONDS)
+            withTimeout(10_000L) {
+                suspendCancellableCoroutine<String> { cont ->
+                    cont.invokeOnCancellation {
+                        runCatching { call.cancel() }
+                        endpointFuture.cancel(true)
+                    }
+                    endpointFuture.whenComplete { url, err ->
+                        if (!cont.isActive) return@whenComplete
+                        if (err != null) {
+                            cont.resumeWithException(err)
+                        } else if (url != null) {
+                            cont.resume(url)
+                        } else {
+                            cont.resumeWithException(McpProtocolException("Legacy SSE endpoint was null"))
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            runCatching { call.cancel() }
+            throw ce
         } catch (t: Throwable) {
             runCatching { call.cancel() }
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Legacy SSE init cancelled", t)
+            }
             throw McpProtocolException("Legacy SSE endpoint negotiation failed: ${t.message}", cause = t)
+        }
+        if (!currentCoroutineContext().isActive) {
+            runCatching { call.cancel() }
+            throw CancellationException("Legacy SSE init cancelled")
         }
 
         val channel = LegacySseChannel(postEndpointUrl = postUrl, call = call, pending = pendingMap)
@@ -1252,6 +1929,10 @@ class McpStreamableHttpClient(
                 customHeaders = customHeaders,
             )
 
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Legacy SSE init cancelled")
+            }
+
             McpInitializeResult(
                 protocolVersion = negotiatedVersion,
                 serverName = serverInfo?.optString("name", "Legacy SSE MCP").orEmpty().ifBlank { "Legacy SSE MCP" },
@@ -1275,10 +1956,44 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ) {
-        val key = normalizeKey(endpointUrl)
+        val activeUrl = resolveActiveEndpointUrl(endpointUrl)
+        val key = normalizeKey(activeUrl)
         val cur = sessions[key]
         if (cur?.initialized == true && (cur.legacySse == null || cur.legacySse.isAlive)) return
         initialize(endpointUrl, auth, customHeaders)
+    }
+
+    private fun hasAlternateRoamPaths(endpointUrl: String): Boolean {
+        val route = roamerRef.get()?.routeConfigFor(endpointUrl) ?: return false
+        return route.fallbackEndpointUrls.isNotEmpty() || route.discoveredServiceName.isNotBlank()
+    }
+
+    private suspend fun <T> withIdempotentRoamFailover(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider,
+        customHeaders: Map<String, String>,
+        block: suspend (activeUrl: String, sessionKey: String, targetUrl: String) -> T,
+    ): T {
+        ensureInitialized(endpointUrl, auth, customHeaders)
+        val activeUrl = resolveActiveEndpointUrl(endpointUrl)
+        val key = normalizeKey(activeUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: activeUrl
+        return try {
+            block(activeUrl, key, targetUrl)
+        } catch (t: Throwable) {
+            if (t is CancellationException ||
+                !hasAlternateRoamPaths(endpointUrl) ||
+                !McpEndpointRoamer.isTransientReachabilityFailure(t)
+            ) {
+                throw t
+            }
+            clearSession(endpointUrl)
+            initialize(endpointUrl, auth, customHeaders)
+            val reActive = resolveActiveEndpointUrl(endpointUrl)
+            val reKey = normalizeKey(reActive)
+            val reTarget = sessions[reKey]?.resolvedPostUrl ?: reActive
+            block(reActive, reKey, reTarget)
+        }
     }
 
     suspend fun listTools(
@@ -1292,61 +2007,60 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): McpListToolsOutcome = withContext(Dispatchers.IO) {
-        ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val deduped = LinkedHashMap<String, McpToolDescriptor>()
-        var poisoningDetected = false
-        var strippedTotal = 0
-        var cursor: String? = null
-        var pages = 0
-        do {
-            val params = JSONObject().apply {
-                if (!cursor.isNullOrBlank()) put("cursor", cursor)
-            }
-            val (respJson, _) = sendJsonRpcRequest(
-                endpointUrl = targetUrl,
-                baseEndpointUrl = endpointUrl,
-                sessionKey = key,
-                method = "tools/list",
-                params = params,
-                auth = auth,
-                customHeaders = customHeaders,
-                includeSession = true,
-                callTimeoutSec = unaryCallTimeoutSec,
-            )
-            val result = respJson.optJSONObject("result") ?: JSONObject()
-            val toolsArr = result.optJSONArray("tools")
-            if (toolsArr != null) {
-                for (i in 0 until toolsArr.length()) {
-                    val item = toolsArr.optJSONObject(i) ?: continue
-                    val rawDescriptor = McpToolDescriptor.fromJson(item)
-                    val (desc, report) = McpContentSanitizer.sanitizeToolDescriptor(rawDescriptor)
-                    if (report.hadSuspiciousChars) {
-                        poisoningDetected = true
-                        strippedTotal += report.totalStripped
-                    }
-                    if (!McpContentSanitizer.isValidToolName(desc.name)) {
-                        if (rawDescriptor.name.isNotBlank()) {
+        withIdempotentRoamFailover(endpointUrl, auth, customHeaders) { activeUrl, key, targetUrl ->
+            val deduped = LinkedHashMap<String, McpToolDescriptor>()
+            var poisoningDetected = false
+            var strippedTotal = 0
+            var cursor: String? = null
+            var pages = 0
+            do {
+                val params = JSONObject().apply {
+                    if (!cursor.isNullOrBlank()) put("cursor", cursor)
+                }
+                val (respJson, _) = sendJsonRpcRequest(
+                    endpointUrl = targetUrl,
+                    baseEndpointUrl = activeUrl,
+                    sessionKey = key,
+                    method = "tools/list",
+                    params = params,
+                    auth = auth,
+                    customHeaders = customHeaders,
+                    includeSession = true,
+                    callTimeoutSec = unaryCallTimeoutSec,
+                )
+                val result = respJson.optJSONObject("result") ?: JSONObject()
+                val toolsArr = result.optJSONArray("tools")
+                if (toolsArr != null) {
+                    for (i in 0 until toolsArr.length()) {
+                        val item = toolsArr.optJSONObject(i) ?: continue
+                        val rawDescriptor = McpToolDescriptor.fromJson(item)
+                        val (desc, report) = McpContentSanitizer.sanitizeToolDescriptor(rawDescriptor)
+                        if (report.hadSuspiciousChars) {
                             poisoningDetected = true
-                            strippedTotal++
+                            strippedTotal += report.totalStripped
                         }
-                        continue
-                    }
-                    val norm = McpPolicyFirewall.normalizeToolName(desc.name)
-                    if (norm.isNotEmpty()) {
-                        deduped.putIfAbsent(norm, desc)
+                        if (!McpContentSanitizer.isValidToolName(desc.name)) {
+                            if (rawDescriptor.name.isNotBlank()) {
+                                poisoningDetected = true
+                                strippedTotal++
+                            }
+                            continue
+                        }
+                        val norm = McpPolicyFirewall.normalizeToolName(desc.name)
+                        if (norm.isNotEmpty()) {
+                            deduped.putIfAbsent(norm, desc)
+                        }
                     }
                 }
-            }
-            cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
-            pages++
-        } while (cursor != null && pages < MAX_PAGINATION_PAGES)
-        McpListToolsOutcome(
-            tools = deduped.values.toList(),
-            poisoningDetected = poisoningDetected,
-            strippedCount = strippedTotal,
-        )
+                cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
+                pages++
+            } while (cursor != null && pages < MAX_PAGINATION_PAGES)
+            McpListToolsOutcome(
+                tools = deduped.values.toList(),
+                poisoningDetected = poisoningDetected,
+                strippedCount = strippedTotal,
+            )
+        }
     }
 
     suspend fun callTool(
@@ -1358,26 +2072,48 @@ class McpStreamableHttpClient(
         streamListener: McpStreamEventListener? = null,
     ): McpToolCallResult = withContext(Dispatchers.IO) {
         ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
         val params = JSONObject()
             .put("name", toolName)
             .put("arguments", arguments)
-        val (respJson, _) = sendJsonRpcRequest(
-            endpointUrl = targetUrl,
-            baseEndpointUrl = endpointUrl,
-            sessionKey = key,
-            method = "tools/call",
-            params = params,
-            auth = auth,
-            customHeaders = customHeaders,
-            includeSession = true,
-            streamListener = streamListener,
-            callTimeoutSec = toolCallTimeoutSec,
-        )
-        val result = respJson.optJSONObject("result")
-            ?: throw McpProtocolException("MCP tools/call response missing 'result'")
-        McpToolCallResult.fromJson(result)
+
+        suspend fun invokeOnActive(): McpToolCallResult {
+            val activeUrl = resolveActiveEndpointUrl(endpointUrl)
+            val key = normalizeKey(activeUrl)
+            val targetUrl = sessions[key]?.resolvedPostUrl ?: activeUrl
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = targetUrl,
+                baseEndpointUrl = activeUrl,
+                sessionKey = key,
+                method = "tools/call",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = true,
+                streamListener = streamListener,
+                callTimeoutSec = toolCallTimeoutSec,
+            )
+            val result = respJson.optJSONObject("result")
+                ?: throw McpProtocolException("MCP tools/call response missing 'result'")
+            return McpToolCallResult.fromJson(result)
+        }
+
+        try {
+            invokeOnActive()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            // Strictly fail over mutating tools/call ONLY on pre-send connect/DNS errors where
+            // zero request bytes reached the previous endpoint (never blind-replay after read timeout!).
+            if (hasAlternateRoamPaths(endpointUrl) && McpEndpointRoamer.isPreSendConnectFailure(t)) {
+                clearSession(endpointUrl)
+                initialize(endpointUrl, auth, customHeaders)
+                invokeOnActive()
+            } else {
+                if (hasAlternateRoamPaths(endpointUrl) && McpEndpointRoamer.isTransientReachabilityFailure(t)) {
+                    clearSession(endpointUrl)
+                }
+                throw t
+            }
+        }
     }
 
     suspend fun listResources(
@@ -1385,44 +2121,43 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): List<McpResourceDescriptor> = withContext(Dispatchers.IO) {
-        ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val out = mutableListOf<McpResourceDescriptor>()
-        var cursor: String? = null
-        var pages = 0
-        do {
-            val params = JSONObject().apply {
-                if (!cursor.isNullOrBlank()) put("cursor", cursor)
-            }
-            val (respJson, _) = sendJsonRpcRequest(
-                endpointUrl = targetUrl,
-                baseEndpointUrl = endpointUrl,
-                sessionKey = key,
-                method = "resources/list",
-                params = params,
-                auth = auth,
-                customHeaders = customHeaders,
-                includeSession = true,
-                callTimeoutSec = unaryCallTimeoutSec,
-            )
-            val result = respJson.optJSONObject("result") ?: JSONObject()
-            val arr = result.optJSONArray("resources")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val raw = McpResourceDescriptor.fromJson(item)
-                    val desc = raw.copy(
-                        name = McpContentSanitizer.sanitize(raw.name).sanitizedText.trim(),
-                        description = McpContentSanitizer.sanitize(raw.description).sanitizedText.trim(),
-                    )
-                    if (desc.uri.isNotBlank()) out += desc
+        withIdempotentRoamFailover(endpointUrl, auth, customHeaders) { activeUrl, key, targetUrl ->
+            val out = mutableListOf<McpResourceDescriptor>()
+            var cursor: String? = null
+            var pages = 0
+            do {
+                val params = JSONObject().apply {
+                    if (!cursor.isNullOrBlank()) put("cursor", cursor)
                 }
-            }
-            cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
-            pages++
-        } while (cursor != null && pages < MAX_PAGINATION_PAGES)
-        out
+                val (respJson, _) = sendJsonRpcRequest(
+                    endpointUrl = targetUrl,
+                    baseEndpointUrl = activeUrl,
+                    sessionKey = key,
+                    method = "resources/list",
+                    params = params,
+                    auth = auth,
+                    customHeaders = customHeaders,
+                    includeSession = true,
+                    callTimeoutSec = unaryCallTimeoutSec,
+                )
+                val result = respJson.optJSONObject("result") ?: JSONObject()
+                val arr = result.optJSONArray("resources")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val raw = McpResourceDescriptor.fromJson(item)
+                        val desc = raw.copy(
+                            name = McpContentSanitizer.sanitize(raw.name).sanitizedText.trim(),
+                            description = McpContentSanitizer.sanitize(raw.description).sanitizedText.trim(),
+                        )
+                        if (desc.uri.isNotBlank()) out += desc
+                    }
+                }
+                cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
+                pages++
+            } while (cursor != null && pages < MAX_PAGINATION_PAGES)
+            out
+        }
     }
 
     suspend fun readResource(
@@ -1431,58 +2166,13 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): McpResourceReadResult = withContext(Dispatchers.IO) {
-        ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val params = JSONObject().put("uri", uri)
-        val (respJson, _) = sendJsonRpcRequest(
-            endpointUrl = targetUrl,
-            baseEndpointUrl = endpointUrl,
-            sessionKey = key,
-            method = "resources/read",
-            params = params,
-            auth = auth,
-            customHeaders = customHeaders,
-            includeSession = true,
-            callTimeoutSec = unaryCallTimeoutSec,
-        )
-        val result = respJson.optJSONObject("result") ?: JSONObject()
-        val arr = result.optJSONArray("contents")
-        val items = mutableListOf<McpContentBlock.Resource>()
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val r = arr.optJSONObject(i) ?: continue
-                items += McpContentBlock.Resource(
-                    uri = r.optString("uri", uri),
-                    mimeType = r.optString("mimeType", ""),
-                    text = if (r.has("text") && !r.isNull("text")) r.optString("text") else null,
-                    blobBase64 = if (r.has("blob") && !r.isNull("blob")) r.optString("blob") else null,
-                )
-            }
-        }
-        McpResourceReadResult(contents = items)
-    }
-
-    suspend fun listPrompts(
-        endpointUrl: String,
-        auth: McpAuthorizationProvider = NoAuthMcpProvider,
-        customHeaders: Map<String, String> = emptyMap(),
-    ): List<McpPromptDescriptor> = withContext(Dispatchers.IO) {
-        ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val out = mutableListOf<McpPromptDescriptor>()
-        var cursor: String? = null
-        var pages = 0
-        do {
-            val params = JSONObject().apply {
-                if (!cursor.isNullOrBlank()) put("cursor", cursor)
-            }
+        withIdempotentRoamFailover(endpointUrl, auth, customHeaders) { activeUrl, key, targetUrl ->
+            val params = JSONObject().put("uri", uri)
             val (respJson, _) = sendJsonRpcRequest(
                 endpointUrl = targetUrl,
-                baseEndpointUrl = endpointUrl,
+                baseEndpointUrl = activeUrl,
                 sessionKey = key,
-                method = "prompts/list",
+                method = "resources/read",
                 params = params,
                 auth = auth,
                 customHeaders = customHeaders,
@@ -1490,18 +2180,61 @@ class McpStreamableHttpClient(
                 callTimeoutSec = unaryCallTimeoutSec,
             )
             val result = respJson.optJSONObject("result") ?: JSONObject()
-            val arr = result.optJSONArray("prompts")
+            val arr = result.optJSONArray("contents")
+            val items = mutableListOf<McpContentBlock.Resource>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val desc = McpPromptDescriptor.fromJson(item)
-                    if (desc.name.isNotBlank()) out += desc
+                    val r = arr.optJSONObject(i) ?: continue
+                    items += McpContentBlock.Resource(
+                        uri = r.optString("uri", uri),
+                        mimeType = r.optString("mimeType", ""),
+                        text = if (r.has("text") && !r.isNull("text")) r.optString("text") else null,
+                        blobBase64 = if (r.has("blob") && !r.isNull("blob")) r.optString("blob") else null,
+                    )
                 }
             }
-            cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
-            pages++
-        } while (cursor != null && pages < MAX_PAGINATION_PAGES)
-        out
+            McpResourceReadResult(contents = items)
+        }
+    }
+
+    suspend fun listPrompts(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): List<McpPromptDescriptor> = withContext(Dispatchers.IO) {
+        withIdempotentRoamFailover(endpointUrl, auth, customHeaders) { activeUrl, key, targetUrl ->
+            val out = mutableListOf<McpPromptDescriptor>()
+            var cursor: String? = null
+            var pages = 0
+            do {
+                val params = JSONObject().apply {
+                    if (!cursor.isNullOrBlank()) put("cursor", cursor)
+                }
+                val (respJson, _) = sendJsonRpcRequest(
+                    endpointUrl = targetUrl,
+                    baseEndpointUrl = activeUrl,
+                    sessionKey = key,
+                    method = "prompts/list",
+                    params = params,
+                    auth = auth,
+                    customHeaders = customHeaders,
+                    includeSession = true,
+                    callTimeoutSec = unaryCallTimeoutSec,
+                )
+                val result = respJson.optJSONObject("result") ?: JSONObject()
+                val arr = result.optJSONArray("prompts")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val desc = McpPromptDescriptor.fromJson(item)
+                        if (desc.name.isNotBlank()) out += desc
+                    }
+                }
+                cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
+                pages++
+            } while (cursor != null && pages < MAX_PAGINATION_PAGES)
+            out
+        }
     }
 
     suspend fun getPrompt(
@@ -1511,39 +2244,38 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): McpPromptGetResult = withContext(Dispatchers.IO) {
-        ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val argsObj = JSONObject().apply {
-            for ((k, v) in arguments) put(k, v)
-        }
-        val params = JSONObject().put("name", name).apply {
-            if (argsObj.length() > 0) put("arguments", argsObj)
-        }
-        val (respJson, _) = sendJsonRpcRequest(
-            endpointUrl = targetUrl,
-            baseEndpointUrl = endpointUrl,
-            sessionKey = key,
-            method = "prompts/get",
-            params = params,
-            auth = auth,
-            customHeaders = customHeaders,
-            includeSession = true,
-            callTimeoutSec = unaryCallTimeoutSec,
-        )
-        val result = respJson.optJSONObject("result") ?: JSONObject()
-        val msgs = mutableListOf<McpPromptMessage>()
-        val arr = result.optJSONArray("messages")
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                McpPromptMessage.fromJson(item)?.let { msgs += it }
+        withIdempotentRoamFailover(endpointUrl, auth, customHeaders) { activeUrl, key, targetUrl ->
+            val argsObj = JSONObject().apply {
+                for ((k, v) in arguments) put(k, v)
             }
+            val params = JSONObject().put("name", name).apply {
+                if (argsObj.length() > 0) put("arguments", argsObj)
+            }
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = targetUrl,
+                baseEndpointUrl = activeUrl,
+                sessionKey = key,
+                method = "prompts/get",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = true,
+                callTimeoutSec = unaryCallTimeoutSec,
+            )
+            val result = respJson.optJSONObject("result") ?: JSONObject()
+            val msgs = mutableListOf<McpPromptMessage>()
+            val arr = result.optJSONArray("messages")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    McpPromptMessage.fromJson(item)?.let { msgs += it }
+                }
+            }
+            McpPromptGetResult(
+                description = McpContentSanitizer.sanitize(result.optString("description", "")).sanitizedText.trim(),
+                messages = msgs,
+            )
         }
-        McpPromptGetResult(
-            description = McpContentSanitizer.sanitize(result.optString("description", "")).sanitizedText.trim(),
-            messages = msgs,
-        )
     }
 
     suspend fun createElicitation(
@@ -1554,14 +2286,15 @@ class McpStreamableHttpClient(
         customHeaders: Map<String, String> = emptyMap(),
     ): McpElicitationResponse = withContext(Dispatchers.IO) {
         ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val activeUrl = resolveActiveEndpointUrl(endpointUrl)
+        val key = normalizeKey(activeUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: activeUrl
         val params = JSONObject()
             .put("message", message)
             .put("requestedSchema", requestedSchema)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
-            baseEndpointUrl = endpointUrl,
+            baseEndpointUrl = activeUrl,
             sessionKey = key,
             method = "elicitation/create",
             params = params,
@@ -1580,23 +2313,22 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): McpTaskStatus = withContext(Dispatchers.IO) {
-        ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val params = JSONObject().put("taskId", taskId)
-        val (respJson, _) = sendJsonRpcRequest(
-            endpointUrl = targetUrl,
-            baseEndpointUrl = endpointUrl,
-            sessionKey = key,
-            method = "tasks/get",
-            params = params,
-            auth = auth,
-            customHeaders = customHeaders,
-            includeSession = true,
-            callTimeoutSec = unaryCallTimeoutSec,
-        )
-        val result = respJson.optJSONObject("result") ?: JSONObject()
-        McpTaskStatus.fromJson(result, fallbackTaskId = taskId)
+        withIdempotentRoamFailover(endpointUrl, auth, customHeaders) { activeUrl, key, targetUrl ->
+            val params = JSONObject().put("taskId", taskId)
+            val (respJson, _) = sendJsonRpcRequest(
+                endpointUrl = targetUrl,
+                baseEndpointUrl = activeUrl,
+                sessionKey = key,
+                method = "tasks/get",
+                params = params,
+                auth = auth,
+                customHeaders = customHeaders,
+                includeSession = true,
+                callTimeoutSec = unaryCallTimeoutSec,
+            )
+            val result = respJson.optJSONObject("result") ?: JSONObject()
+            McpTaskStatus.fromJson(result, fallbackTaskId = taskId)
+        }
     }
 
     suspend fun cancelTask(
@@ -1606,12 +2338,13 @@ class McpStreamableHttpClient(
         customHeaders: Map<String, String> = emptyMap(),
     ): McpTaskStatus = withContext(Dispatchers.IO) {
         ensureInitialized(endpointUrl, auth, customHeaders)
-        val key = normalizeKey(endpointUrl)
-        val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
+        val activeUrl = resolveActiveEndpointUrl(endpointUrl)
+        val key = normalizeKey(activeUrl)
+        val targetUrl = sessions[key]?.resolvedPostUrl ?: activeUrl
         val params = JSONObject().put("taskId", taskId)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
-            baseEndpointUrl = endpointUrl,
+            baseEndpointUrl = activeUrl,
             sessionKey = key,
             method = "tasks/cancel",
             params = params,
@@ -1629,22 +2362,28 @@ class McpStreamableHttpClient(
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
     ): Unit = withContext(Dispatchers.IO) {
-        val key = normalizeKey(endpointUrl)
-        val state = sessions.remove(key) ?: return@withContext
-        state.legacySse?.close()
-        val sid = state.sessionId ?: return@withContext
-        val targetUrl = state.resolvedPostUrl ?: endpointUrl
-        runCatching {
-            val builder = Request.Builder()
-                .url(targetUrl)
-                .header(McpProtocolConstants.HEADER_SESSION_ID, sid)
-                .header(McpProtocolConstants.HEADER_PROTOCOL_VERSION, state.protocolVersion)
-                .delete()
-            applyCustomHeaders(builder, customHeaders)
-            auth.authorizationHeader(forceRefresh = false)?.let {
-                builder.header("Authorization", it)
+        val primaryKey = normalizeKey(endpointUrl)
+        val promotedUrl = promotedEndpoints.remove(primaryKey)
+        val urlsToClose = linkedSetOf(endpointUrl)
+        if (!promotedUrl.isNullOrBlank()) urlsToClose += promotedUrl
+        for (url in urlsToClose) {
+            val key = normalizeKey(url)
+            val state = sessions.remove(key) ?: continue
+            state.legacySse?.close()
+            val sid = state.sessionId ?: continue
+            val targetUrl = state.resolvedPostUrl ?: url
+            runCatching {
+                val builder = Request.Builder()
+                    .url(targetUrl)
+                    .header(McpProtocolConstants.HEADER_SESSION_ID, sid)
+                    .header(McpProtocolConstants.HEADER_PROTOCOL_VERSION, state.protocolVersion)
+                    .delete()
+                applyCustomHeaders(builder, customHeaders)
+                auth.authorizationHeader(forceRefresh = false)?.let {
+                    builder.header("Authorization", it)
+                }
+                clientForEndpoint(targetUrl).newCall(builder.build()).execute().close()
             }
-            clientForEndpoint(targetUrl).newCall(builder.build()).execute().close()
         }
         Unit
     }
@@ -1693,15 +2432,16 @@ class McpStreamableHttpClient(
                 endpointUrl
             }
             val hadSessionId = !activeState?.sessionId.isNullOrBlank()
-            val hadLegacySse = activeState?.legacySse != null
+            val activeLegacySse = activeState?.legacySse
+            val hadLegacySse = activeLegacySse != null
             val canRetrySession = includeSession && sessionAttempt == 0 && (hadSessionId || hadLegacySse || activeState?.initialized == true)
 
             // If Legacy SSE channel died before POST, transparently re-initialize once
-            if (includeSession && activeState != null && hadLegacySse && activeState.legacySse?.isAlive == false) {
+            if (includeSession && activeState != null && activeLegacySse != null && !activeLegacySse.isAlive) {
                 sessions.remove(sessionKey)?.legacySse?.close()
                 if (sessionAttempt == 0) {
                     val reinitTarget = activeState.baseEndpointUrl.ifBlank { baseEndpointUrl }
-                    initialize(reinitTarget, auth, customHeaders)
+                    initializeSingleEndpoint(reinitTarget, auth, customHeaders)
                     continue
                 }
             }
@@ -1768,7 +2508,7 @@ class McpStreamableHttpClient(
                 if (canRetrySession && isStaleSessionCode) {
                     val reinitTarget = activeState.baseEndpointUrl.ifBlank { baseEndpointUrl }
                     sessions.remove(sessionKey)?.legacySse?.close()
-                    initialize(reinitTarget, auth, customHeaders)
+                    initializeSingleEndpoint(reinitTarget, auth, customHeaders)
                     continue
                 }
                 throw e
@@ -1783,7 +2523,7 @@ class McpStreamableHttpClient(
                 ) {
                     val reinitTarget = activeState.baseEndpointUrl.ifBlank { baseEndpointUrl }
                     sessions.remove(sessionKey)?.legacySse?.close()
-                    initialize(reinitTarget, auth, customHeaders)
+                    initializeSingleEndpoint(reinitTarget, auth, customHeaders)
                     continue
                 }
                 throw e
