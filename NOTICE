@@ -250,3 +250,18 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
      Harmony's Kotlin/C11 verification, metadata, Tajweed rendering, and MCP
      guardrail code is 100% clean-room Apache-2.0 software with ZERO GPL-3.0,
      QFGPL-1.0, or CC BY-NC-ND code or databases bundled.
+
+================================================================================
+COMMUNITY CONTRIBUTORS
+================================================================================
+
+Harmony gratefully honors its founding community contributor:
+
+- Hashem Alamoudi (@abualhesh — https://github.com/abualhesh)
+  * Role:   Founding Community Security, Concurrency, DSP, JNI & Quantization Auditor
+  * Impact: 28 community issues across the Harmony ecosystem (16 in
+            midhatn/harmony-hexagon-v81, including the P0 Tier-2 FITQ live
+            correctness/performance fix #205, plus 12 in midhatn/harmony-android),
+            strengthening memory safety, lock ordering, JNI/CheckJNI stability,
+            SHA-256 verification, LAN MCP security, and Arabic RTL reliability.
+  * Ledger: See CONTRIBUTORS.md in the repository root for the full issue roll.

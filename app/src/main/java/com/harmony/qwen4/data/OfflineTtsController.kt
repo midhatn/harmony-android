@@ -9,6 +9,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.harmony.qwen4.arabic.ArabicProsodyEngine
 import com.harmony.qwen4.arabic.PoetryCouplet
+import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -176,6 +177,7 @@ class OfflineTtsController(
     context: Context,
     private val onStateChanged: (speakingMessageId: String?) -> Unit,
     private val onAllSpoken: () -> Unit = {},
+    private val arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
 ) {
     private val appContext = context.applicationContext
     private val audioManager: AudioManager? =
@@ -218,7 +220,7 @@ class OfflineTtsController(
     }
 
     fun speak(messageId: String, markdownText: String) {
-        val spoken = stripMarkdownForSpeech(markdownText)
+        val spoken = prepareTextForSpeech(markdownText, arabicPreDiacritizer)
         if (spoken.isBlank() || !hasSpokenText(spoken)) {
             stop()
             return
@@ -248,7 +250,7 @@ class OfflineTtsController(
      * Queues a single spoken sentence (`QUEUE_ADD`) for low-latency streaming playback.
      */
     fun enqueueSentence(sentence: String, messageId: String = LIVE_VOICE_MESSAGE_ID) {
-        val cleaned = stripMarkdownForSpeech(sentence)
+        val cleaned = prepareTextForSpeech(sentence, arabicPreDiacritizer)
         if (cleaned.isBlank() || !hasSpokenText(cleaned)) return
         if (activeMessageId == null) {
             activeMessageId = messageId
@@ -536,6 +538,20 @@ class OfflineTtsController(
                 i += step
             }
             return sb.toString()
+        }
+
+        /**
+         * Strips Markdown for spoken playback and optionally applies Harmony's `< 2 ms` zero-NPU
+         * `TashkeelKitab-Harmony` Arabic Unicode pre-diacritizer (fail-closed when disabled, missing
+         * font, Sacred Quran quoted, or already densely vocalized).
+         */
+        fun prepareTextForSpeech(
+            markdownText: String,
+            arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
+        ): String {
+            val stripped = stripMarkdownForSpeech(markdownText)
+            if (stripped.isBlank() || !hasSpokenText(stripped)) return stripped
+            return runCatching { arabicPreDiacritizer(stripped) }.getOrDefault(stripped)
         }
 
         /**

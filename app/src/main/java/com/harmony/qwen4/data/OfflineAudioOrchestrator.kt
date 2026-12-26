@@ -16,6 +16,7 @@ import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.VoiceTurnPhase
+import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.models.InstalledAudioPacksStatus
@@ -301,6 +302,7 @@ class OfflineAudioOrchestrator(
     private val pcmPlayer: (ParsedWavPcm16, ByteArray) -> Boolean = { _, _ -> false },
     private val nThreads: Int = defaultAdaptiveAudioThreads(),
     private val memTotalMbProvider: () -> Long = { 0L },
+    private val arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
 ) : AudioHandleLease {
     private class HandleEntry(
         val handle: Long,
@@ -973,10 +975,11 @@ class OfflineAudioOrchestrator(
         }
 
         val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
+        val preDiacritized = runCatching { arabicPreDiacritizer(cleaned) }.getOrDefault(cleaned)
         val ttsText = if (packs.isSupertonic3Tts) {
-            HarmonyAudioNative.sanitizeTextForSupertonic3(cleaned)
+            HarmonyAudioNative.sanitizeTextForSupertonic3(preDiacritized)
         } else {
-            cleaned
+            preDiacritized
         }
         val effectiveSt3Steps = HarmonyAudioNative.clampSupertonic3Steps(
             supertonic3StepsOverride ?: this.supertonic3Steps,

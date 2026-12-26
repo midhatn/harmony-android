@@ -98,6 +98,10 @@ Binary `.so` and `.q4*` blobs are **never committed to git** (`TRACKED_BINARIES 
 .\gradlew.bat :app:testPlayDebugUnitTest :app:testSideloadDebugUnitTest --no-daemon
 ```
 
+## Community Acknowledgments
+
+Harmony thanks [**Hashem Alamoudi (`@abualhesh`)**](https://github.com/abualhesh), Harmony's founding community security, concurrency, DSP, JNI, and quantization auditor, whose deep audits across **28 community issues** (**16** in `harmony-hexagon-v81`, including the P0 Tier-2 FITQ fix `#205`, plus **12** in `harmony-android`) dramatically strengthened the safety, correctness, and real-device reliability of the entire Harmony ecosystem. See [**`CONTRIBUTORS.md`**](CONTRIBUTORS.md) for the full contributor roll and issue ledger.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for connected repositories, open-weight model attributions (including Apache-2.0, MIT, BSD-2-Clause, CC BY 3.0, [BigScience Open RAIL-M 1.0](app/src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt), and legacy BYOM [AudarAI Open License v1.0](app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt)), and third-party libraries.

@@ -61,6 +61,7 @@ import com.harmony.qwen4.agent.WebViewCuaWorker
 import com.harmony.qwen4.arabic.AutoTashkeelMode
 import com.harmony.qwen4.arabic.TashkeelFontFormat
 import com.harmony.qwen4.arabic.TashkeelKitabEngine
+import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import com.harmony.qwen4.arabic.TashkeelPaletteChoice
 import com.harmony.qwen4.arabic.TashkeelRenderState
 import com.harmony.qwen4.data.AndroidFullDuplexAudioDriver
@@ -1805,6 +1806,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             if (tashkeelRefreshSeq.get() == hydrateSeq) {
                 _tashkeelRenderState.value = hydratedTashkeel
+                TashkeelKitabPreDiacritizer.configureRuntime(
+                    hydratedTashkeel.mode,
+                    hydratedTashkeel.verifiedTtfFile,
+                )
             }
 
             _ui.update { cur ->
@@ -2544,6 +2549,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         prefs.autoTashkeelModeWire = mode.wire
         _ui.update { it.copy(autoTashkeelMode = mode) }
         _tashkeelRenderState.update { it.copy(mode = mode) }
+        TashkeelKitabPreDiacritizer.configureRuntime(mode, _tashkeelRenderState.value.verifiedTtfFile)
         if (mode.isEnabled) {
             refreshTashkeelFontAvailability()
         }
@@ -2596,6 +2602,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             if (tashkeelRefreshSeq.get() != seq) return@launch
             _tashkeelRenderState.value = resolved
+            TashkeelKitabPreDiacritizer.configureRuntime(resolved.mode, resolved.verifiedTtfFile)
             _ui.update {
                 it.copy(
                     tashkeelTtfInstalled = resolved.ttfInstalled,
@@ -2633,6 +2640,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (result.valid) {
                 tashkeelComposeFontCache.clear()
                 TashkeelKitabEngine.clearDerivedPaletteCache(appContext.cacheDir)
+                TashkeelKitabPreDiacritizer.clearCaches()
             }
             val importSeq = tashkeelRefreshSeq.incrementAndGet()
             val resolved = resolveTashkeelRenderStateIo(
@@ -2641,6 +2649,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             if (tashkeelRefreshSeq.get() == importSeq) {
                 _tashkeelRenderState.value = resolved
+                TashkeelKitabPreDiacritizer.configureRuntime(resolved.mode, resolved.verifiedTtfFile)
             }
             val msg = if (result.valid) {
                 "Verified & installed ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
@@ -2674,6 +2683,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             tashkeelComposeFontCache.clear()
             TashkeelKitabEngine.clearDerivedPaletteCache(appContext.cacheDir)
             TashkeelKitabEngine.clearVerificationCache()
+            TashkeelKitabPreDiacritizer.clearCaches()
             val removeSeq = tashkeelRefreshSeq.incrementAndGet()
             val resolved = resolveTashkeelRenderStateIo(
                 mode = _ui.value.autoTashkeelMode,
@@ -2681,6 +2691,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
             if (tashkeelRefreshSeq.get() == removeSeq) {
                 _tashkeelRenderState.value = resolved
+                TashkeelKitabPreDiacritizer.configureRuntime(resolved.mode, resolved.verifiedTtfFile)
             }
             _ui.update {
                 it.copy(
@@ -8148,6 +8159,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     ?: ArabicPromptTypographyParser.inferPreset(bb.userPrompt)
                 val needsCleanPlateInpaint = (bb.extras["arabicNeedsCleanPlateInpaint"] as? Boolean) == true
                 bb.extras["arabicTypographyPreset"] = preset
+                val tashkeelState = _tashkeelRenderState.value
                 ArabicTypographyHarmonizer.harmonizeFileInPlace(
                     context = appContext,
                     pngFile = f,
@@ -8156,6 +8168,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         preset = preset,
                         customQuadNorm = signQuad,
                         inpaintBeforeComposite = needsCleanPlateInpaint,
+                        tashkeelMode = tashkeelState.mode,
+                        tashkeelPaletteChoice = tashkeelState.paletteChoice,
+                        verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
                     ),
                     modelLabel = installedPack.displayName,
                 )
@@ -8179,12 +8194,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }.getOrDefault(false)
             },
             verifyRelitArabicWithOcr = { _, targetArabic, relitBytes, fallbackBytes ->
+                val tashkeelState = _tashkeelRenderState.value
+                val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
+                    tashkeelState.verifiedTtfFile?.isFile == true &&
+                    !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
                 kotlinx.coroutines.runBlocking {
                     ArabicTypographyHarmonizer.verifyRenderedArabicWithOcr(
                         context = appContext,
                         expectedArabic = targetArabic,
                         relightPngBytes = relitBytes,
                         harfBuzzFallbackPngBytes = fallbackBytes,
+                        allowAutoTashkeelDiacritics = allowTashkeelMarks,
                     ).accepted
                 }
             },
@@ -8193,6 +8213,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             },
             renderArabicReferenceCard = { bb, plan, width, height ->
                 val outFile = File(appContext.cacheDir, "exports/arabic_ref_${bb.runId}.png")
+                val tashkeelState = _tashkeelRenderState.value
                 runCatching {
                     ArabicTypographyHarmonizer.renderHarfBuzzReferenceCard(
                         context = appContext,
@@ -8200,17 +8221,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         width = width,
                         height = height,
                         outFile = outFile,
+                        tashkeelMode = tashkeelState.mode,
+                        tashkeelPaletteChoice = tashkeelState.paletteChoice,
+                        verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
                     ).absolutePath
                 }.getOrNull()
             },
             verifyF2ArabicWithOcr = { bb, targetArabic ->
                 val ref = bb.generatedImageRefs.lastOrNull() ?: return@buildImageStudioPipeline false
                 val f = MediaCache.resolveFullFile(appContext, ref) ?: return@buildImageStudioPipeline false
+                val tashkeelState = _tashkeelRenderState.value
+                val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
+                    tashkeelState.verifiedTtfFile?.isFile == true &&
+                    !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
                 kotlinx.coroutines.runBlocking {
                     ArabicTypographyHarmonizer.verifySinglePngArabicWithOcr(
                         context = appContext,
                         expectedArabic = targetArabic,
                         pngFile = f,
+                        allowAutoTashkeelDiacritics = allowTashkeelMarks,
                     )
                 }
             },
@@ -10836,6 +10865,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (cleanBackup.isFile) {
                 runCatching { cleanBackup.copyTo(targetFile, overwrite = true) }
             }
+            val tashkeelState = _tashkeelRenderState.value
             val ok = ArabicTypographyHarmonizer.harmonizeFileInPlace(
                 context = appContext,
                 pngFile = targetFile,
@@ -10844,6 +10874,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     preset = preset,
                     offsetNormX = offsetNormX,
                     offsetNormY = offsetNormY,
+                    tashkeelMode = tashkeelState.mode,
+                    tashkeelPaletteChoice = tashkeelState.paletteChoice,
+                    verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile,
                 ),
                 modelLabel = _ui.value.installedImagePackName ?: ImageModelCatalog.defaultOfficialPack().displayName,
             )

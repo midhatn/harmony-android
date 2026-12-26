@@ -15,6 +15,10 @@ import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import androidx.core.content.res.ResourcesCompat
 import com.harmony.qwen4.R
+import com.harmony.qwen4.arabic.AutoTashkeelMode
+import com.harmony.qwen4.arabic.TashkeelCpalPalette
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
+import com.harmony.qwen4.arabic.TashkeelPaletteChoice
 import com.harmony.qwen4.data.ArabicTextOverlayCompositor
 import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.data.SignQuad
@@ -67,6 +71,27 @@ data class ArabicTypographyOptions(
     val scaleFactor: Float = 1.0f,
     val enableRelightOcrGuard: Boolean = true,
     val inpaintBeforeComposite: Boolean = false,
+    val tashkeelMode: AutoTashkeelMode = AutoTashkeelMode.OFF,
+    val tashkeelPaletteChoice: TashkeelPaletteChoice = TashkeelPaletteChoice.AUTO,
+    val verifiedTashkeelTtfFile: File? = null,
+)
+
+/**
+ * Pure JVM-testable resolved font & OpenType feature configuration for HarfBuzz Reference Cards
+ * and Arabic poster/card typography rendering (`#192` vocalized Arabic calligraphy).
+ *
+ * Uses verified `TashkeelKitab-Harmony.ttf` with exact `fontFeatureSettings` and WCAG `>= 4.5:1`
+ * `CPAL` haraka palette when Auto-Tashkeel is enabled and the Arabic text passes the Sacred Quran
+ * exclusion guardrail (`QuranQuoteGuard`); otherwise falls back cleanly to bundled `Fasila Sans`.
+ */
+data class ResolvedArabicCalligraphyFont(
+    val useTashkeelKitab: Boolean,
+    val verifiedTtfFile: File?,
+    val fontFeatureSettings: String?,
+    val fontVariationSettings: String?,
+    val lineHeightMultiplier: Float,
+    val effectiveMode: AutoTashkeelMode,
+    val cpalPalette: TashkeelCpalPalette?,
 )
 
 /**
@@ -665,11 +690,13 @@ object ArabicTypographyHarmonizer {
         relightPngBytes: ByteArray,
         harfBuzzFallbackPngBytes: ByteArray,
         maxAllowedCer: Float = DEFAULT_MAX_ALLOWED_CER,
+        allowAutoTashkeelDiacritics: Boolean = false,
     ): OcrVerificationDecision {
         val expNorm = normalizeArabicForOcrComparison(expectedArabic)
         val obsNorm = normalizeArabicForOcrComparison(ocrObservedText)
         val rawCer = computeNormalizedArabicCer(expectedArabic, ocrObservedText)
-        val spuriousDiacritic = hasSpuriousDiacriticHallucination(expectedArabic, ocrObservedText)
+        val spuriousDiacritic = !allowAutoTashkeelDiacritics &&
+            hasSpuriousDiacriticHallucination(expectedArabic, ocrObservedText)
         val cer = if (spuriousDiacritic && rawCer == 0f) 0.05f else rawCer
         val ok = obsNorm.isNotEmpty() && !spuriousDiacritic && cer <= maxAllowedCer.coerceAtLeast(0f)
         return OcrVerificationDecision(
@@ -680,6 +707,117 @@ object ArabicTypographyHarmonizer {
             fellBackToHarfBuzz = !ok,
             finalPngBytes = if (ok) relightPngBytes else harfBuzzFallbackPngBytes,
         )
+    }
+
+    /**
+     * Selects a WCAG `>= 4.5:1` `COLR/CPAL` palette for `TashkeelKitab-Harmony.ttf` rendered over
+     * [panelBgArgb] so auto-generated harakat stay crisp on all 7 poster/card/sign presets.
+     */
+    fun selectCalligraphyCpalPalette(
+        panelBgArgb: Int,
+        preferredChoice: TashkeelPaletteChoice = TashkeelPaletteChoice.AUTO,
+    ): TashkeelCpalPalette {
+        fun argbFor(palette: TashkeelCpalPalette): Int = when (palette) {
+            TashkeelCpalPalette.BLUE -> 0xFF2563EB.toInt()
+            TashkeelCpalPalette.BLACK -> 0xFF111827.toInt()
+            TashkeelCpalPalette.WHITE -> 0xFFF3F4F6.toInt()
+            TashkeelCpalPalette.AMBER -> 0xFFD97706.toInt()
+            TashkeelCpalPalette.EMERALD -> 0xFF059669.toInt()
+        }
+        val fixed = preferredChoice.fixedPalette
+        if (fixed != null && ArabicTextOverlayCompositor.contrastRatio(argbFor(fixed), panelBgArgb) >= 4.5f) {
+            return fixed
+        }
+        val isDarkPanel = ArabicTextOverlayCompositor.relativeLuminance(panelBgArgb) < 0.35f
+        val preferred = if (isDarkPanel) TashkeelCpalPalette.WHITE else TashkeelCpalPalette.BLUE
+        if (ArabicTextOverlayCompositor.contrastRatio(argbFor(preferred), panelBgArgb) >= 4.5f) {
+            return preferred
+        }
+        return TashkeelCpalPalette.entries.maxByOrNull { palette ->
+            ArabicTextOverlayCompositor.contrastRatio(argbFor(palette), panelBgArgb)
+        } ?: TashkeelCpalPalette.WHITE
+    }
+
+    /**
+     * Pure JVM-testable font & OpenType feature selector for HarfBuzz Reference Cards and Arabic
+     * poster/card rendering:
+     * - Enables verified `TashkeelKitab-Harmony.ttf` with exact `fontFeatureSettings` (`"ss01" 1`
+     *   or `"ccmp" 1`) when [tashkeelMode] is enabled, [verifiedTashkeelTtfFile] exists on disk,
+     *   and [arabicText] passes the Sacred Quran exclusion guardrail (`QuranQuoteGuard`).
+     * - Preserves sacred Quranic text (`﴿...﴾`, Mushaf waqf marks, `hqur_v1.q4qr`) strictly on
+     *   `Fasila Sans` without OpenType auto-vocalization.
+     * - Falls back cleanly to `Fasila Sans` + preset `'wght'` whenever disabled or unavailable.
+     */
+    fun resolveCalligraphyFontSpec(
+        arabicText: String,
+        preset: ArabicTypographyPreset,
+        panelBgArgb: Int,
+        tashkeelMode: AutoTashkeelMode = AutoTashkeelMode.OFF,
+        tashkeelPaletteChoice: TashkeelPaletteChoice = TashkeelPaletteChoice.AUTO,
+        verifiedTashkeelTtfFile: File? = null,
+        isSacredQuranOrTajweed: Boolean = false,
+        forReferenceCard: Boolean = true,
+    ): ResolvedArabicCalligraphyFont {
+        val fasilaWght = when (preset) {
+            ArabicTypographyPreset.HIGHWAY_SIGN -> "'wght' 750"
+            ArabicTypographyPreset.WOOD_CAFE -> "'wght' 680"
+            ArabicTypographyPreset.ENAMEL_STREET -> "'wght' 700"
+            ArabicTypographyPreset.MODERN_POSTER -> "'wght' 720"
+            ArabicTypographyPreset.BOOK_COVER -> "'wght' 650"
+            ArabicTypographyPreset.NEON_SIGN -> "'wght' 760"
+            ArabicTypographyPreset.CLASSIC_NASKH -> if (forReferenceCard) "'wght' 560" else "'wght' 540"
+        }
+        val defaultLineMult = if (forReferenceCard) 1.16f else 1.14f
+        val fontAvailable = verifiedTashkeelTtfFile != null &&
+            verifiedTashkeelTtfFile.isFile &&
+            verifiedTashkeelTtfFile.canRead()
+        val eligible = fontAvailable && TashkeelKitabEngine.shouldApplyAutoTashkeel(
+            text = arabicText,
+            mode = tashkeelMode,
+            isSacredQuranOrTajweed = isSacredQuranOrTajweed,
+            fontReady = true,
+        )
+        if (!eligible) {
+            return ResolvedArabicCalligraphyFont(
+                useTashkeelKitab = false,
+                verifiedTtfFile = null,
+                fontFeatureSettings = null,
+                fontVariationSettings = fasilaWght,
+                lineHeightMultiplier = defaultLineMult,
+                effectiveMode = AutoTashkeelMode.OFF,
+                cpalPalette = null,
+            )
+        }
+        val cpalPalette = selectCalligraphyCpalPalette(panelBgArgb, tashkeelPaletteChoice)
+        return ResolvedArabicCalligraphyFont(
+            useTashkeelKitab = true,
+            verifiedTtfFile = verifiedTashkeelTtfFile,
+            fontFeatureSettings = tashkeelMode.fontFeatureSettings,
+            fontVariationSettings = null,
+            lineHeightMultiplier = 1.38f,
+            effectiveMode = tashkeelMode,
+            cpalPalette = cpalPalette,
+        )
+    }
+
+    private fun loadCalligraphyTypeface(
+        context: Context,
+        spec: ResolvedArabicCalligraphyFont,
+        fallbackTypeface: Typeface,
+    ): Pair<Typeface, Boolean> {
+        val srcFile = spec.verifiedTtfFile
+        if (!spec.useTashkeelKitab || srcFile == null || !srcFile.isFile) {
+            return fallbackTypeface to false
+        }
+        val targetFile = spec.cpalPalette?.let { palette ->
+            TashkeelKitabEngine.materializePaletteTtf(
+                sourceTtf = srcFile,
+                targetPalette = palette,
+                cacheDir = context.cacheDir,
+            )
+        } ?: srcFile
+        val loaded = runCatching { Typeface.createFromFile(targetFile) }.getOrNull()
+        return if (loaded != null) loaded to true else fallbackTypeface to false
     }
 
     /**
@@ -830,6 +968,9 @@ object ArabicTypographyHarmonizer {
         width: Int = 512,
         height: Int = 512,
         outFile: File,
+        tashkeelMode: AutoTashkeelMode = AutoTashkeelMode.OFF,
+        tashkeelPaletteChoice: TashkeelPaletteChoice = TashkeelPaletteChoice.AUTO,
+        verifiedTashkeelTtfFile: File? = null,
     ): File {
         val layout = computeReferenceCardLayout(plan, width, height)
         val bmp = Bitmap.createBitmap(layout.width, layout.height, Bitmap.Config.ARGB_8888)
@@ -866,15 +1007,20 @@ object ArabicTypographyHarmonizer {
                 ArabicTypographyPreset.CLASSIC_NASKH -> fasila
                 else -> runCatching { Typeface.create(fasila, Typeface.BOLD) }.getOrDefault(fasila)
             }
-            val wghtSetting = when (layout.preset) {
-                ArabicTypographyPreset.HIGHWAY_SIGN -> "'wght' 750"
-                ArabicTypographyPreset.WOOD_CAFE -> "'wght' 680"
-                ArabicTypographyPreset.ENAMEL_STREET -> "'wght' 700"
-                ArabicTypographyPreset.MODERN_POSTER -> "'wght' 720"
-                ArabicTypographyPreset.BOOK_COVER -> "'wght' 650"
-                ArabicTypographyPreset.NEON_SIGN -> "'wght' 760"
-                ArabicTypographyPreset.CLASSIC_NASKH -> "'wght' 560"
-            }
+            val calligraphySpec = resolveCalligraphyFontSpec(
+                arabicText = layout.arabicText,
+                preset = layout.preset,
+                panelBgArgb = layout.palette.panelBgArgb,
+                tashkeelMode = tashkeelMode,
+                tashkeelPaletteChoice = tashkeelPaletteChoice,
+                verifiedTashkeelTtfFile = verifiedTashkeelTtfFile,
+                forReferenceCard = true,
+            )
+            val (arabicTypeface, usingTashkeelTypeface) = loadCalligraphyTypeface(
+                context = context,
+                spec = calligraphySpec,
+                fallbackTypeface = styledTypeface,
+            )
 
             val padX = ((borderRect.width()) * 0.08f).roundToInt().coerceAtLeast(12)
             val padY = ((borderRect.height()) * 0.10f).roundToInt().coerceAtLeast(12)
@@ -885,9 +1031,14 @@ object ArabicTypographyHarmonizer {
                 val wrapped = ArabicTextOverlayCompositor.wrapRtlIsolate(layout.arabicText)
                 val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                     color = layout.palette.primaryInkArgb
-                    typeface = styledTypeface
-                    fontVariationSettings = wghtSetting
+                    typeface = arabicTypeface
+                    if (usingTashkeelTypeface) {
+                        fontFeatureSettings = calligraphySpec.fontFeatureSettings
+                    } else {
+                        fontVariationSettings = calligraphySpec.fontVariationSettings
+                    }
                 }
+                val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.16f
                 var fontSize = layout.arabicFontSizePx
                 var staticLayout: StaticLayout
                 while (true) {
@@ -902,7 +1053,7 @@ object ArabicTypographyHarmonizer {
                         .setAlignment(Layout.Alignment.ALIGN_CENTER)
                         .setTextDirection(TextDirectionHeuristics.RTL)
                         .setIncludePad(false)
-                        .setLineSpacing(0f, 1.16f)
+                        .setLineSpacing(0f, lineMult)
                         .build()
                     val subH = if (layout.englishSubtitle.isNotEmpty()) {
                         (fontSize * 0.44f).coerceAtLeast(14f) * 1.65f
@@ -981,6 +1132,7 @@ object ArabicTypographyHarmonizer {
         context: Context,
         expectedArabic: String,
         pngFile: File,
+        allowAutoTashkeelDiacritics: Boolean = false,
     ): Boolean? {
         if (!pngFile.isFile || expectedArabic.isBlank()) return false
         if (!WaraqaOcrService.isAvailable(context)) return null
@@ -994,7 +1146,8 @@ object ArabicTypographyHarmonizer {
         }
         val obsNorm = normalizeArabicForOcrComparison(recognized)
         val cer = computeNormalizedArabicCer(expectedArabic, recognized)
-        val spuriousDiacritic = hasSpuriousDiacriticHallucination(expectedArabic, recognized)
+        val spuriousDiacritic = !allowAutoTashkeelDiacritics &&
+            hasSpuriousDiacriticHallucination(expectedArabic, recognized)
         return obsNorm.isNotEmpty() && !spuriousDiacritic && cer <= DEFAULT_MAX_ALLOWED_CER
     }
 
@@ -1008,6 +1161,7 @@ object ArabicTypographyHarmonizer {
         expectedArabic: String,
         relightPngBytes: ByteArray,
         harfBuzzFallbackPngBytes: ByteArray,
+        allowAutoTashkeelDiacritics: Boolean = false,
     ): OcrVerificationDecision {
         if (!WaraqaOcrService.isAvailable(context) || relightPngBytes.isEmpty()) {
             return evaluateOcrRelightGuard(
@@ -1015,6 +1169,7 @@ object ArabicTypographyHarmonizer {
                 ocrObservedText = "",
                 relightPngBytes = relightPngBytes,
                 harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
+                allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
             )
         }
         val bmp = BitmapFactory.decodeByteArray(relightPngBytes, 0, relightPngBytes.size)
@@ -1023,6 +1178,7 @@ object ArabicTypographyHarmonizer {
                 ocrObservedText = "",
                 relightPngBytes = relightPngBytes,
                 harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
+                allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
             )
         val recognized = try {
             WaraqaOcrService.recognizeBitmap(context, bmp, autoOrient = false).text
@@ -1036,6 +1192,7 @@ object ArabicTypographyHarmonizer {
             ocrObservedText = recognized,
             relightPngBytes = relightPngBytes,
             harfBuzzFallbackPngBytes = harfBuzzFallbackPngBytes,
+            allowAutoTashkeelDiacritics = allowAutoTashkeelDiacritics,
         )
     }
 
@@ -1094,15 +1251,20 @@ object ArabicTypographyHarmonizer {
                 ArabicTypographyPreset.CLASSIC_NASKH -> fasila
                 else -> runCatching { Typeface.create(fasila, Typeface.BOLD) }.getOrDefault(fasila)
             }
-            val wghtSetting = when (options.preset) {
-                ArabicTypographyPreset.HIGHWAY_SIGN -> "'wght' 750"
-                ArabicTypographyPreset.WOOD_CAFE -> "'wght' 680"
-                ArabicTypographyPreset.ENAMEL_STREET -> "'wght' 700"
-                ArabicTypographyPreset.MODERN_POSTER -> "'wght' 720"
-                ArabicTypographyPreset.BOOK_COVER -> "'wght' 650"
-                ArabicTypographyPreset.NEON_SIGN -> "'wght' 760"
-                ArabicTypographyPreset.CLASSIC_NASKH -> "'wght' 540"
-            }
+            val calligraphySpec = resolveCalligraphyFontSpec(
+                arabicText = cleanText,
+                preset = options.preset,
+                panelBgArgb = lighting.meanArgb,
+                tashkeelMode = options.tashkeelMode,
+                tashkeelPaletteChoice = options.tashkeelPaletteChoice,
+                verifiedTashkeelTtfFile = options.verifiedTashkeelTtfFile,
+                forReferenceCard = false,
+            )
+            val (arabicTypeface, usingTashkeelTypeface) = loadCalligraphyTypeface(
+                context = context,
+                spec = calligraphySpec,
+                fallbackTypeface = styledTypeface,
+            )
 
             val wrapped = ArabicTextOverlayCompositor.wrapRtlIsolate(cleanText)
             val padX = (plateW * 0.08f).roundToInt().coerceAtLeast(10)
@@ -1112,8 +1274,12 @@ object ArabicTypographyHarmonizer {
 
             val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = ink.inkArgb
-                typeface = styledTypeface
-                fontVariationSettings = wghtSetting
+                typeface = arabicTypeface
+                if (usingTashkeelTypeface) {
+                    fontFeatureSettings = calligraphySpec.fontFeatureSettings
+                } else {
+                    fontVariationSettings = calligraphySpec.fontVariationSettings
+                }
                 setShadowLayer(
                     max(2f, plateH * 0.022f),
                     0f,
@@ -1122,6 +1288,7 @@ object ArabicTypographyHarmonizer {
                 )
             }
 
+            val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.14f
             val userScale = options.scaleFactor.coerceIn(0.65f, 1.35f)
             var fontSize = (availH * 0.62f * userScale).coerceIn(18f, 220f)
             var layout: StaticLayout
@@ -1137,7 +1304,7 @@ object ArabicTypographyHarmonizer {
                     .setAlignment(Layout.Alignment.ALIGN_CENTER)
                     .setTextDirection(TextDirectionHeuristics.RTL)
                     .setIncludePad(false)
-                    .setLineSpacing(0f, 1.14f)
+                    .setLineSpacing(0f, lineMult)
                     .build()
                 val subExtra = if (options.subtitleEn.isNotBlank()) fontSize * 0.68f else 0f
                 if (layout.height + subExtra <= availH || fontSize <= 18f) break
