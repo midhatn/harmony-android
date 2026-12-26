@@ -331,7 +331,52 @@ data class LmkdExitEvent(
     val status: Int,
     val timestampMs: Long,
     val stateSummary: String,
+    val description: String = "",
+    val pssKb: Long = 0L,
+    val rssKb: Long = 0L,
 )
+
+/**
+ * Pure bounded auto-rebind state machine for unexpected `:engine` process death while `:app`
+ * is active (`[P1-4]`). Caps retries inside a rolling window so persistent startup errors never
+ * spin-loop the device.
+ */
+class EngineRebindPolicy(
+    private val maxAttemptsInWindow: Int = MAX_AUTO_REBIND_ATTEMPTS,
+    private val windowMs: Long = REBIND_WINDOW_MS,
+) {
+    private val attemptTimestamps = ArrayDeque<Long>()
+
+    data class Decision(
+        val shouldRebind: Boolean,
+        val attemptNumber: Int,
+        val backoffMs: Long,
+    )
+
+    @Synchronized
+    fun evaluateUnexpectedDeath(nowMs: Long): Decision {
+        while (attemptTimestamps.isNotEmpty() && (nowMs - attemptTimestamps.first()) > windowMs) {
+            attemptTimestamps.removeFirst()
+        }
+        if (attemptTimestamps.size >= maxAttemptsInWindow) {
+            return Decision(shouldRebind = false, attemptNumber = attemptTimestamps.size, backoffMs = 0L)
+        }
+        attemptTimestamps.addLast(nowMs)
+        val attempt = attemptTimestamps.size
+        val backoff = (1_000L shl (attempt - 1).coerceAtMost(3)).coerceAtMost(5_000L)
+        return Decision(shouldRebind = true, attemptNumber = attempt, backoffMs = backoff)
+    }
+
+    @Synchronized
+    fun reset() {
+        attemptTimestamps.clear()
+    }
+
+    companion object {
+        const val MAX_AUTO_REBIND_ATTEMPTS = 2
+        const val REBIND_WINDOW_MS = 60_000L
+    }
+}
 
 data class SelfHealDecision(
     val detectedCrash: Boolean,
@@ -511,8 +556,14 @@ object MemoryGuard {
             .maxByOrNull { it.timestampMs }
             ?: return SelfHealDecision(false, lastHandledTs, currentBudgetMb, false, "")
 
-        val isLmkd = relevant.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
-            (relevant.reason == ApplicationExitInfo.REASON_SIGNALED && relevant.status == 9)
+        // [P1-4] Only confirmed OS low-memory kills (REASON_LOW_MEMORY, or REASON_SIGNALED with
+        // explicit OS lmkd/oom description) should slash the user's RAM budget. Generic SIGKILL
+        // (REASON_SIGNALED status=9 with unknown/empty description) must NOT falsely downgrade RAM.
+        val descLower = relevant.description.lowercase()
+        val signaledWithExplicitLmkProof = relevant.reason == ApplicationExitInfo.REASON_SIGNALED &&
+            relevant.status == 9 &&
+            (descLower.contains("lmk") || descLower.contains("low memory") || descLower.contains("oom"))
+        val isLmkd = relevant.reason == ApplicationExitInfo.REASON_LOW_MEMORY || signaledWithExplicitLmkProof
         val isNativeCrash = relevant.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
 
         if (isNativeCrash && relevant.stateSummary.contains("phase=PROBE", ignoreCase = true)) {
@@ -561,6 +612,9 @@ object MemoryGuard {
                     status = info.status,
                     timestampMs = info.timestamp,
                     stateSummary = summary,
+                    description = info.description.orEmpty(),
+                    pssKb = info.pss,
+                    rssKb = info.rss,
                 )
             }
         } catch (_: Throwable) {

@@ -64,9 +64,14 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -137,6 +142,13 @@ object MarkdownParser {
             size > PARSED_CACHE_MAX_SIZE
     }
 
+    fun getCachedOrNull(raw: String): List<MdBlock>? {
+        if (raw.isEmpty()) return emptyList()
+        synchronized(parsedCacheLock) {
+            return parsedCache[raw]
+        }
+    }
+
     fun parseCached(raw: String): List<MdBlock> {
         if (raw.isEmpty()) return emptyList()
         synchronized(parsedCacheLock) {
@@ -147,6 +159,21 @@ object MarkdownParser {
             parsedCache[raw] = parsed
         }
         return parsed
+    }
+
+    /**
+     * Pre-parses a batch of completed message texts off the Main thread (e.g. on `Dispatchers.Default`
+     * during conversation load `[P1-1]`) so Frame 1 hits [getCachedOrNull] in O(1) with 0 ms Main stall.
+     */
+    fun preparseBatch(texts: List<String>, maxItems: Int = 8) {
+        if (texts.isEmpty()) return
+        val slice = if (texts.size <= maxItems) texts else texts.takeLast(maxItems)
+        for (raw in slice) {
+            if (raw.isBlank()) continue
+            if (getCachedOrNull(raw) == null) {
+                parseCached(raw)
+            }
+        }
     }
 
     fun clearParsedCache() {
@@ -400,6 +427,51 @@ object MarkdownParser {
             }
         }
         return count
+    }
+}
+
+/**
+ * Pure block-windowing & lazy slicing helpers (`[P1-1]`) preventing `128K` multi-block turns from
+ * stalling Compose's Main thread for seconds during initial cold render.
+ */
+object MarkdownBlockWindowing {
+    const val LARGE_MESSAGE_ASYNC_PARSE_CHARS = 2_048
+    const val INITIAL_SYNC_BLOCKS_CAP = 12
+    const val INCREMENTAL_BLOCKS_PER_FRAME = 8
+    const val LAZY_FEED_FLATTEN_CHARS = 2_048
+    const val LAZY_FEED_BLOCKS_PER_SLICE = 4
+
+    fun shouldDeferParseOffMain(text: String, isStreaming: Boolean): Boolean =
+        !isStreaming && text.length >= LARGE_MESSAGE_ASYNC_PARSE_CHARS && MarkdownParser.getCachedOrNull(text) == null
+
+    fun shouldFlattenInLazyFeed(text: String, isStreaming: Boolean): Boolean =
+        !isStreaming && text.length >= LAZY_FEED_FLATTEN_CHARS
+
+    fun computeVisibleBlockCount(
+        totalBlocks: Int,
+        revealedBlocks: Int,
+        isStreaming: Boolean,
+    ): Int {
+        if (totalBlocks <= 0) return 0
+        if (isStreaming || totalBlocks <= INITIAL_SYNC_BLOCKS_CAP) return totalBlocks
+        return revealedBlocks.coerceIn(INITIAL_SYNC_BLOCKS_CAP, totalBlocks)
+    }
+
+    fun sliceBlocks(
+        blocks: List<MdBlock>,
+        maxBlocksPerSlice: Int = LAZY_FEED_BLOCKS_PER_SLICE,
+    ): List<List<MdBlock>> {
+        if (blocks.isEmpty()) return emptyList()
+        val cap = maxBlocksPerSlice.coerceAtLeast(1)
+        if (blocks.size <= cap) return listOf(blocks)
+        val out = ArrayList<List<MdBlock>>((blocks.size + cap - 1) / cap)
+        var i = 0
+        while (i < blocks.size) {
+            val end = minOf(i + cap, blocks.size)
+            out += blocks.subList(i, end)
+            i = end
+        }
+        return out
     }
 }
 
@@ -916,17 +988,107 @@ fun MarkdownMessageBody(
         tableSplitter.splitForStreaming(text, isStreaming)
     }
     val incrementalParser = remember { IncrementalMarkdownParser() }
-    val blocks = remember(split.committedMarkdown, isStreaming) {
+    val committed = split.committedMarkdown
+    val deferParse = !isStreaming &&
+        committed.length >= MarkdownBlockWindowing.LARGE_MESSAGE_ASYNC_PARSE_CHARS &&
+        MarkdownParser.getCachedOrNull(committed) == null
+    val asyncParsedBlocks by produceState<List<MdBlock>?>(
+        initialValue = if (deferParse) null else MarkdownParser.getCachedOrNull(committed),
+        key1 = committed,
+        key2 = isStreaming,
+    ) {
+        if (!isStreaming && value == null) {
+            value = withContext(Dispatchers.Default) {
+                MarkdownParser.parseCached(committed)
+            }
+        }
+    }
+    val blocks: List<MdBlock>? = remember(committed, isStreaming, asyncParsedBlocks) {
         if (isStreaming) {
-            incrementalParser.parseIncremental(split.committedMarkdown)
+            incrementalParser.parseIncremental(committed)
         } else {
             incrementalParser.reset()
-            MarkdownParser.parseCached(split.committedMarkdown)
+            asyncParsedBlocks ?: if (!deferParse) MarkdownParser.parseCached(committed) else null
         }
+    }
+    if (blocks == null) {
+        // 1-frame lightweight preview while Dispatchers.Default parses a huge uncached message ([P1-1])
+        val previewSnippet = remember(committed) { committed.take(600) }
+        val previewDir = remember(previewSnippet) {
+            if (isRtlContent(previewSnippet)) LayoutDirection.Rtl else LayoutDirection.Ltr
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides previewDir) {
+            Text(
+                text = previewSnippet,
+                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                modifier = modifier.fillMaxWidth(),
+            )
+        }
+        return
     }
     val blockArtifacts = remember(blocks, isStreaming) {
         if (isStreaming) emptyMap() else ArtifactExtractor.mapBlocksToArtifacts(blocks)
     }
+    // Frame-paced progressive reveal for huge unflattened completed messages so Frame 1 never
+    // measures dozens of Markdown blocks synchronously on the Main thread ([P1-1]).
+    var revealedBlocks by remember(committed, isStreaming) {
+        mutableIntStateOf(
+            if (isStreaming || blocks.size <= MarkdownBlockWindowing.INITIAL_SYNC_BLOCKS_CAP) {
+                blocks.size
+            } else {
+                MarkdownBlockWindowing.INITIAL_SYNC_BLOCKS_CAP
+            },
+        )
+    }
+    LaunchedEffect(committed, isStreaming, blocks.size) {
+        if (!isStreaming && revealedBlocks < blocks.size) {
+            var cur = revealedBlocks
+            while (cur < blocks.size) {
+                withFrameNanos { }
+                cur = (cur + MarkdownBlockWindowing.INCREMENTAL_BLOCKS_PER_FRAME).coerceAtMost(blocks.size)
+                revealedBlocks = cur
+            }
+        }
+    }
+    val visibleCount = MarkdownBlockWindowing.computeVisibleBlockCount(
+        totalBlocks = blocks.size,
+        revealedBlocks = revealedBlocks,
+        isStreaming = isStreaming,
+    )
+    val visibleSlice = if (visibleCount >= blocks.size) blocks else blocks.subList(0, visibleCount)
+
+    MarkdownBlocksSliceBody(
+        blocks = visibleSlice,
+        blockIndexOffset = 0,
+        totalBlockCount = blocks.size,
+        blockArtifacts = blockArtifacts,
+        isStreaming = isStreaming,
+        trailingTableLine = split.trailingTableLine,
+        onCopyCode = onCopyCode,
+        onPreviewArtifact = onPreviewArtifact,
+        onShareArtifact = onShareArtifact,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Renders a pre-parsed slice of [MdBlock]s (`[P1-1]`), shared by both [MarkdownMessageBody] and
+ * `ChatScreen`'s flattened `LazyColumn` block-slice items so `128K` multi-block turns only compose
+ * the blocks visible inside the viewport!
+ */
+@Composable
+fun MarkdownBlocksSliceBody(
+    blocks: List<MdBlock>,
+    blockIndexOffset: Int = 0,
+    totalBlockCount: Int = blocks.size,
+    blockArtifacts: Map<Int, WebArtifact> = emptyMap(),
+    isStreaming: Boolean = false,
+    trailingTableLine: String = "",
+    onCopyCode: (String) -> Unit,
+    onPreviewArtifact: ((WebArtifact) -> Unit)? = null,
+    onShareArtifact: ((WebArtifact) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
     val inlineBg = MaterialTheme.colorScheme.surfaceVariant
@@ -940,8 +1102,9 @@ fun MarkdownMessageBody(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        blocks.forEachIndexed { idx, block ->
-            val isTail = isStreaming && idx == blocks.lastIndex
+        blocks.forEachIndexed { localIdx, block ->
+            val idx = blockIndexOffset + localIdx
+            val isTail = isStreaming && idx == totalBlockCount - 1
             key(idx) {
                 when (block) {
                     is MdBlock.Heading -> {
@@ -1396,7 +1559,7 @@ fun MarkdownMessageBody(
                             tableBg = tableBg,
                             inlineCodeBg = inlineBg,
                             inlineCodeFg = inlineFg,
-                            trailingLine = if (isTail) split.trailingTableLine else "",
+                            trailingLine = if (isTail) trailingTableLine else "",
                         )
                     }
 

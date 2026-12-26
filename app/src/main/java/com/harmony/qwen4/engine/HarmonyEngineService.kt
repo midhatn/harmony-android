@@ -16,6 +16,7 @@ import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
+import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -155,7 +156,11 @@ class HarmonyEngineService : Service() {
         },
     )
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    // Live Binder handle exposed to :app so HarmonyViewModel receives immediate IBinder.DeathRecipient /
+    // onServiceDisconnected / onBindingDied callbacks if :engine crashes or is killed live ([P1-4]).
+    private val clientMonitorBinder: IBinder = Binder()
+
+    override fun onBind(intent: Intent?): IBinder = clientMonitorBinder
 
     override fun onCreate() {
         super.onCreate()
@@ -1625,6 +1630,7 @@ class HarmonyEngineService : Service() {
 
         const val ACTION_START = "com.harmony.qwen4.action.START_ENGINE"
         const val ACTION_STOP = "com.harmony.qwen4.action.STOP_ENGINE"
+        const val ACTION_BIND_CLIENT = "com.harmony.qwen4.action.BIND_ENGINE_CLIENT"
         const val ACTION_PROBE = "com.harmony.qwen4.action.PROBE_NPU"
         const val ACTION_RUN_IMAGE_GENERATION = "com.harmony.qwen4.action.RUN_IMAGE_GENERATION"
         const val ACTION_CANCEL_IMAGE_GENERATION = "com.harmony.qwen4.action.CANCEL_IMAGE_GENERATION"

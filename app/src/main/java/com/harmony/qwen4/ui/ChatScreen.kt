@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -143,6 +144,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
@@ -249,6 +251,7 @@ import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.office.OfficeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
@@ -458,10 +461,20 @@ fun ChatScreen(
         vm.closeArtifact()
     }
 
+    // [P1-1] Flatten huge pre-parsed completed assistant messages (>= 2 KB) into 4-block LazyColumn
+    // items so opening a 128K 48-turn thread only measures the 1-2 slices visible at the bottom!
+    val feedItems = remember(state.messages, state.isGenerating) {
+        buildChatFeedItems(
+            messages = state.messages,
+            isGenerating = state.isGenerating,
+        )
+    }
+
     // Intent-aware auto-scroll: yields immediately if user scrolls upward during streaming
     val canScrollForward by remember { derivedStateOf { listState.canScrollForward } }
     val currentStickToBottom by rememberUpdatedState(stickToBottom)
-    val currentLastMessageIndex by rememberUpdatedState(state.messages.lastIndex)
+    val lastMessageId = state.messages.lastOrNull()?.id
+    val hasMessages = state.messages.isNotEmpty()
     LaunchedEffect(listState.isScrollInProgress, canScrollForward) {
         if (listState.isScrollInProgress && canScrollForward) {
             stickToBottom = false
@@ -469,10 +482,29 @@ fun ChatScreen(
             stickToBottom = true
         }
     }
-    // 1. Structural message additions (new user/assistant turn) -> scroll immediately
-    LaunchedEffect(state.messages.size) {
-        if (stickToBottom && state.messages.isNotEmpty()) {
-            listState.scrollToItem(state.messages.lastIndex, scrollOffset = Int.MAX_VALUE)
+    // 1a. Cold launch / conversation open or switch ([P1-1]): ALWAYS anchor cleanly at the bottom
+    //     (latest turn) once LazyColumn attaches and measures its items instead of landing on Section 0!
+    LaunchedEffect(state.activeConversationId, hasMessages) {
+        if (!hasMessages) return@LaunchedEffect
+        stickToBottom = true
+        val measuredCount = listState.layoutInfo.totalItemsCount.takeIf { it > 0 }
+            ?: snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
+        val targetIdx = (measuredCount - 1).coerceAtLeast(0)
+        listState.scrollToItem(targetIdx, scrollOffset = Int.MAX_VALUE)
+        // Confirm once after layout settles in case tall bottom slices expanded on Frame 1
+        kotlinx.coroutines.yield()
+        val settledCount = listState.layoutInfo.totalItemsCount
+        if (stickToBottom && settledCount > 0 && listState.canScrollForward) {
+            listState.scrollToItem((settledCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+        }
+    }
+    // 1b. Structural message additions at the bottom (new user/assistant turn) -> scroll immediately
+    //     (keyed on lastMessageId so prepending older pages via loadEarlierMessages never yanks scroll!).
+    LaunchedEffect(lastMessageId) {
+        if (stickToBottom && lastMessageId != null) {
+            val measuredCount = listState.layoutInfo.totalItemsCount.takeIf { it > 0 }
+                ?: snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
+            listState.scrollToItem((measuredCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
         }
     }
     // 2. Live streaming auto-scroll ([P0-7]): collects hot stream INSIDE coroutine (ZERO ChatScreen
@@ -485,7 +517,7 @@ fun ChatScreen(
             if (!live.isActive) return@collect
             val totalLen = live.content.length + live.reasoning.length
             if (totalLen == lastScrollLen) return@collect
-            if (!currentStickToBottom || currentLastMessageIndex < 0) return@collect
+            if (!currentStickToBottom) return@collect
             val now = SystemClock.elapsedRealtime()
             val waitMs = STREAMING_SCROLL_THROTTLE_MS - (now - lastScrollMs)
             if (waitMs > 0L) {
@@ -493,11 +525,11 @@ fun ChatScreen(
             }
             val latest = vm.activeStreamingMessage.value
             val latestLen = latest.content.length + latest.reasoning.length
-            val idx = currentLastMessageIndex
-            if (currentStickToBottom && idx >= 0) {
+            val totalItems = listState.layoutInfo.totalItemsCount
+            if (currentStickToBottom && totalItems > 0) {
                 lastScrollLen = latestLen
                 lastScrollMs = SystemClock.elapsedRealtime()
-                listState.scrollToItem(idx, scrollOffset = Int.MAX_VALUE)
+                listState.scrollToItem((totalItems - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
             }
         }
     }
@@ -649,11 +681,19 @@ fun ChatScreen(
                 )
             }
 
-            // Friendly context window reminder (>= 85%) — Light & Dark contrast verified
-            if (state.showContextWarning) {
+            // Friendly context window reminder (>= 85%) or automatic prompt-window trim pill ([P0-1])
+            if (state.showContextWarning || state.trimmedOlderTurnsCount > 0) {
                 val warnBg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
                 val warnFg = if (isDark) Color(0xFFFDE68A) else Color(0xFF78350F)
                 val warnBorder = if (isDark) Color(0xFFF59E0B).copy(alpha = 0.35f) else Color(0xFFD97706).copy(alpha = 0.45f)
+                val bannerText = if (state.trimmedOlderTurnsCount > 0) {
+                    strings.contextWindowTrimmedBanner(
+                        maxCtxLabel = ContextMeter.formatCompact(state.contextMaxTokens),
+                        droppedTurns = state.trimmedOlderTurnsCount,
+                    )
+                } else {
+                    strings.longChatWarning
+                }
                 Surface(
                     color = warnBg,
                     shape = RoundedCornerShape(16.dp),
@@ -671,7 +711,7 @@ fun ChatScreen(
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text(
-                            text = strings.longChatWarning,
+                            text = bannerText,
                             style = MaterialTheme.typography.labelMedium,
                             color = warnFg,
                             modifier = Modifier
@@ -686,12 +726,52 @@ fun ChatScreen(
                             ) {
                                 Text(if (state.isCompacting) strings.compactingLabel else strings.compactMemoryAction, fontSize = 12.sp)
                             }
-                            TextButton(
-                                onClick = { vm.newChat() },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) {
-                                Text(strings.newChatShort, fontSize = 12.sp)
+                            if (state.trimmedOlderTurnsCount > 0 && !state.showContextWarning) {
+                                TextButton(
+                                    onClick = { vm.dismissContextTrimmedNotice() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(strings.gotItLabel, fontSize = 12.sp)
+                                }
+                            } else {
+                                TextButton(
+                                    onClick = { vm.newChat() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(strings.newChatShort, fontSize = 12.sp)
+                                }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Non-silent database / corrupt-row load recovery notice ([P0-3])
+            if (state.historyLoadErrorBanner.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (adaptive.isCompactHeight) 3.dp else 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp,
+                            vertical = if (adaptive.isCompactHeight) 4.dp else 6.dp,
+                        ),
+                    ) {
+                        Text(
+                            text = state.historyLoadErrorBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { vm.dismissHistoryLoadErrorBanner() }) {
+                            Text(strings.gotItLabel, color = MaterialTheme.colorScheme.onErrorContainer)
                         }
                     }
                 }
@@ -844,165 +924,199 @@ fun ChatScreen(
                             }
                         }
 
-                        itemsIndexed(
-                            items = state.messages,
-                            key = { _, m -> m.id },
-                            contentType = { _, m -> m.role },
-                        ) { idx, msg ->
-                            val isLast = idx == state.messages.lastIndex
-                            val isStreamingMsg = state.isGenerating && isLast && msg.role == "assistant"
-                            val prevUserHadMedia = idx > 0 && state.messages[idx - 1].let { prev ->
-                                prev.role == "user" && (prev.attachments.isNotEmpty() || prev.mediaRefs.isNotEmpty() || prev.attachmentLabels.isNotEmpty())
-                            }
-                            val showCompactedDividerAfter = state.compactedSummary.isNotBlank() &&
-                                state.compactedUpToSeq >= 0 &&
-                                msg.seq == state.compactedUpToSeq
-
-                            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                ChatMessageCard(
-                                    msg = msg,
-                                    isStreaming = isStreamingMsg,
-                                    activeStreamingFlow = if (isStreamingMsg) vm.activeStreamingMessage else null,
-                                    isGeneratingAny = state.isGenerating,
-                                    isLatestAssistant = isLast && msg.role == "assistant",
-                                    prevUserHadMedia = prevUserHadMedia,
-                                    isSpeaking = state.speakingMessageId == msg.id,
-                                    showPerformanceStats = state.showPerformanceStats,
-                                    onCopy = { text ->
-                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
-                                        onToast(if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard")
-                                    },
-                                    onRegenerate = { vm.regenerateFrom(msg.id) },
-                                    onFork = {
-                                        vm.forkConversationFrom(msg.id)
-                                        onToast(if (isArabic) "تم تفريع المحادثة" else "Branched conversation")
-                                    },
-                                    onEditUser = { editingMessage = msg },
-                                    onShare = { text -> sharePlainText("Harmony Reply", text) },
-                                    onFlag = { flaggingMessage = msg },
-                                    onToggleSpeak = { vm.toggleSpeakMessage(msg.id, msg.content) },
-                                    onOpenPhoto = { ref ->
-                                        lightboxMediaRef = ref
-                                        lightboxMessageId = msg.id
-                                        lightboxIsGenerated = false
-                                    },
-                                    onOpenGeneratedImage = { ref ->
-                                        lightboxMediaRef = ref
-                                        lightboxMessageId = msg.id
-                                        lightboxIsGenerated = true
-                                    },
-                                    onCancelImageGen = { vm.cancelImageGeneration() },
-                                    onOpenModelsForImagePack = onOpenModels,
-                                    imageGenLowRamNotice = if (
-                                        HarmonyPackCatalog.isImageGenerationSupportedForRam(
-                                            state.hardwareCompatibility.totalRamBytes,
+                        items(
+                            items = feedItems,
+                            key = { item -> item.key },
+                            contentType = { item -> item.contentType },
+                        ) { feedItem ->
+                            when (feedItem) {
+                                is ChatFeedItem.AssistantMarkdownSlice -> {
+                                    SelectionContainer {
+                                        MarkdownBlocksSliceBody(
+                                            blocks = feedItem.blocks,
+                                            blockIndexOffset = feedItem.blockOffset,
+                                            totalBlockCount = feedItem.totalBlocks,
+                                            blockArtifacts = feedItem.blockArtifacts,
+                                            isStreaming = false,
+                                            onCopyCode = { text ->
+                                                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
+                                                onToast(if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard")
+                                            },
+                                            onPreviewArtifact = { art -> vm.openArtifact(art) },
+                                            onShareArtifact = { art ->
+                                                shareArtifactExternally(
+                                                    context = context,
+                                                    artifact = art,
+                                                    isIncognito = state.isIncognito,
+                                                    onToast = onToast,
+                                                )
+                                            },
+                                            modifier = Modifier.padding(horizontal = 2.dp),
                                         )
-                                    ) {
-                                        null
-                                    } else {
-                                        strings.packImageLowRamNotice(state.hardwareCompatibility.detectedRamGbLabel)
-                                    },
-                                    onSaveGeneratedImage = { ref ->
-                                        scope.launch {
-                                            val ok = MediaCache.saveImageToGallery(context, ref, isAiGenerated = true)
-                                            onToast(
-                                                if (ok) strings.imageGen.savedToGalleryToast else strings.imageGen.saveGalleryFailedToast,
+                                    }
+                                }
+                                is ChatFeedItem.MessagePart -> {
+                                    val msg = feedItem.msg
+                                    val idx = feedItem.msgIndex
+                                    val isLast = idx == state.messages.lastIndex
+                                    val isStreamingMsg = state.isGenerating && isLast && msg.role == "assistant"
+                                    val prevUserHadMedia = idx > 0 && state.messages.getOrNull(idx - 1)?.let { prev ->
+                                        prev.role == "user" && (prev.attachments.isNotEmpty() || prev.mediaRefs.isNotEmpty() || prev.attachmentLabels.isNotEmpty())
+                                    } == true
+                                    val showCompactedDividerAfter = feedItem.renderMode != AssistantRenderMode.HEADER_ONLY &&
+                                        state.compactedSummary.isNotBlank() &&
+                                        state.compactedUpToSeq >= 0 &&
+                                        msg.seq == state.compactedUpToSeq
+
+                                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                        ChatMessageCard(
+                                            msg = msg,
+                                            isStreaming = isStreamingMsg,
+                                            assistantRenderMode = feedItem.renderMode,
+                                            activeStreamingFlow = if (isStreamingMsg) vm.activeStreamingMessage else null,
+                                            isGeneratingAny = state.isGenerating,
+                                            isLatestAssistant = isLast && msg.role == "assistant",
+                                            prevUserHadMedia = prevUserHadMedia,
+                                            isSpeaking = state.speakingMessageId == msg.id,
+                                            showPerformanceStats = state.showPerformanceStats,
+                                            onCopy = { text ->
+                                                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
+                                                onToast(if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard")
+                                            },
+                                            onRegenerate = { vm.regenerateFrom(msg.id) },
+                                            onContinueInterrupted = { vm.continueInterruptedMessage(msg.id) },
+                                            onFork = {
+                                                vm.forkConversationFrom(msg.id)
+                                                onToast(if (isArabic) "تم تفريع المحادثة" else "Branched conversation")
+                                            },
+                                            onEditUser = { editingMessage = msg },
+                                            onShare = { text -> sharePlainText("Harmony Reply", text) },
+                                            onFlag = { flaggingMessage = msg },
+                                            onToggleSpeak = { vm.toggleSpeakMessage(msg.id, msg.content) },
+                                            onOpenPhoto = { ref ->
+                                                lightboxMediaRef = ref
+                                                lightboxMessageId = msg.id
+                                                lightboxIsGenerated = false
+                                            },
+                                            onOpenGeneratedImage = { ref ->
+                                                lightboxMediaRef = ref
+                                                lightboxMessageId = msg.id
+                                                lightboxIsGenerated = true
+                                            },
+                                            onCancelImageGen = { vm.cancelImageGeneration() },
+                                            onOpenModelsForImagePack = onOpenModels,
+                                            imageGenLowRamNotice = if (
+                                                HarmonyPackCatalog.isImageGenerationSupportedForRam(
+                                                    state.hardwareCompatibility.totalRamBytes,
+                                                )
+                                            ) {
+                                                null
+                                            } else {
+                                                strings.packImageLowRamNotice(state.hardwareCompatibility.detectedRamGbLabel)
+                                            },
+                                            onSaveGeneratedImage = { ref ->
+                                                scope.launch {
+                                                    val ok = MediaCache.saveImageToGallery(context, ref, isAiGenerated = true)
+                                                    onToast(
+                                                        if (ok) strings.imageGen.savedToGalleryToast else strings.imageGen.saveGalleryFailedToast,
+                                                    )
+                                                }
+                                            },
+                                            onShareGeneratedImage = { ref ->
+                                                scope.launch {
+                                                    val file = MediaCache.copyToShareableTempFile(context, ref)
+                                                    if (file != null) {
+                                                        runCatching {
+                                                            val authority = "${context.packageName}.fileprovider"
+                                                            val uri = FileProvider.getUriForFile(context, authority, file)
+                                                            val share = Intent(Intent.ACTION_SEND).apply {
+                                                                type = MediaCache.mimeTypeForFile(file)
+                                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                            }
+                                                            context.startActivity(Intent.createChooser(share, strings.artifactShareLabel))
+                                                        }.onFailure { onToast("Unable to share image") }
+                                                    } else {
+                                                        onToast("Image unavailable to share")
+                                                    }
+                                                }
+                                            },
+                                            onEditGeneratedImage = { ref ->
+                                                vm.pinGeneratedImageForEdit(ref)
+                                                onToast(strings.imageGen.editPinnedToast)
+                                                runCatching { composerFocusRequester.requestFocus() }
+                                            },
+                                            onAdjustArabicTypography = { ref, arText, preset, dx, dy ->
+                                                vm.reharmonizeArabicImage(
+                                                    messageId = msg.id,
+                                                    mediaRef = ref,
+                                                    arabicText = arText,
+                                                    preset = preset,
+                                                    offsetNormX = dx,
+                                                    offsetNormY = dy,
+                                                )
+                                                onToast(strings.imageGen.arabicTypographyAppliedToast)
+                                            },
+                                            onPreviewArtifact = { art -> vm.openArtifact(art) },
+                                            onShareArtifact = { art ->
+                                                shareArtifactExternally(
+                                                    context = context,
+                                                    artifact = art,
+                                                    isIncognito = state.isIncognito,
+                                                    onToast = onToast,
+                                                )
+                                            },
+                                            hasSafWorkspace = state.safWorkspace.isConfigured,
+                                            onShareOfficeFile = { path ->
+                                                val file = File(path)
+                                                val fmt = OfficeFormat.fromFileName(file.name)
+                                                if (file.isFile && fmt != null) {
+                                                    runCatching {
+                                                        val uri = FileProvider.getUriForFile(
+                                                            context,
+                                                            "${context.packageName}.fileprovider",
+                                                            file,
+                                                        )
+                                                        val send = Intent(Intent.ACTION_SEND).apply {
+                                                            type = fmt.mimeType
+                                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        }
+                                                        context.startActivity(Intent.createChooser(send, file.name))
+                                                    }.onFailure {
+                                                        onToast(strings.files.officeDocShareFailedToast)
+                                                    }
+                                                } else {
+                                                    onToast(strings.files.officeDocShareFailedToast)
+                                                }
+                                            },
+                                            onSaveOfficeFileToWorkspace = { path ->
+                                                val file = File(path)
+                                                val fmt = OfficeFormat.fromFileName(file.name)
+                                                if (file.isFile && fmt != null) {
+                                                    vm.saveStudioFileToSafWorkspace(file, fmt.mimeType) { _, message ->
+                                                        onToast(message)
+                                                    }
+                                                } else {
+                                                    onToast(strings.files.officeDocShareFailedToast)
+                                                }
+                                            },
+                                            onOpenSource = { src -> previewSource = src },
+                                            onCycleAutoTashkeel = {
+                                                val next = vm.cycleAutoTashkeelMode()
+                                                onToast(strings.autoTashkeelModeLabel(next))
+                                            },
+                                            onFollowUpClick = { prompt ->
+                                                stickToBottom = true
+                                                vm.sendMessageWithPrompt(prompt)
+                                            },
+                                        )
+                                        if (showCompactedDividerAfter) {
+                                            CompactedMemoryDividerPill(
+                                                onClick = { showCompactedSummaryDialog = true },
                                             )
                                         }
-                                    },
-                                    onShareGeneratedImage = { ref ->
-                                        scope.launch {
-                                            val file = MediaCache.copyToShareableTempFile(context, ref)
-                                            if (file != null) {
-                                                runCatching {
-                                                    val authority = "${context.packageName}.fileprovider"
-                                                    val uri = FileProvider.getUriForFile(context, authority, file)
-                                                    val share = Intent(Intent.ACTION_SEND).apply {
-                                                        type = MediaCache.mimeTypeForFile(file)
-                                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                    context.startActivity(Intent.createChooser(share, strings.artifactShareLabel))
-                                                }.onFailure { onToast("Unable to share image") }
-                                            } else {
-                                                onToast("Image unavailable to share")
-                                            }
-                                        }
-                                    },
-                                    onEditGeneratedImage = { ref ->
-                                        vm.pinGeneratedImageForEdit(ref)
-                                        onToast(strings.imageGen.editPinnedToast)
-                                        runCatching { composerFocusRequester.requestFocus() }
-                                    },
-                                    onAdjustArabicTypography = { ref, arText, preset, dx, dy ->
-                                        vm.reharmonizeArabicImage(
-                                            messageId = msg.id,
-                                            mediaRef = ref,
-                                            arabicText = arText,
-                                            preset = preset,
-                                            offsetNormX = dx,
-                                            offsetNormY = dy,
-                                        )
-                                        onToast(strings.imageGen.arabicTypographyAppliedToast)
-                                    },
-                                    onPreviewArtifact = { art -> vm.openArtifact(art) },
-                                    onShareArtifact = { art ->
-                                        shareArtifactExternally(
-                                            context = context,
-                                            artifact = art,
-                                            isIncognito = state.isIncognito,
-                                            onToast = onToast,
-                                        )
-                                    },
-                                    hasSafWorkspace = state.safWorkspace.isConfigured,
-                                    onShareOfficeFile = { path ->
-                                        val file = File(path)
-                                        val fmt = OfficeFormat.fromFileName(file.name)
-                                        if (file.isFile && fmt != null) {
-                                            runCatching {
-                                                val uri = FileProvider.getUriForFile(
-                                                    context,
-                                                    "${context.packageName}.fileprovider",
-                                                    file,
-                                                )
-                                                val send = Intent(Intent.ACTION_SEND).apply {
-                                                    type = fmt.mimeType
-                                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                }
-                                                context.startActivity(Intent.createChooser(send, file.name))
-                                            }.onFailure {
-                                                onToast(strings.files.officeDocShareFailedToast)
-                                            }
-                                        } else {
-                                            onToast(strings.files.officeDocShareFailedToast)
-                                        }
-                                    },
-                                    onSaveOfficeFileToWorkspace = { path ->
-                                        val file = File(path)
-                                        val fmt = OfficeFormat.fromFileName(file.name)
-                                        if (file.isFile && fmt != null) {
-                                            vm.saveStudioFileToSafWorkspace(file, fmt.mimeType) { _, message ->
-                                                onToast(message)
-                                            }
-                                        } else {
-                                            onToast(strings.files.officeDocShareFailedToast)
-                                        }
-                                    },
-                                    onOpenSource = { src -> previewSource = src },
-                                    onCycleAutoTashkeel = {
-                                        val next = vm.cycleAutoTashkeelMode()
-                                        onToast(strings.autoTashkeelModeLabel(next))
-                                    },
-                                    onFollowUpClick = { prompt ->
-                                        stickToBottom = true
-                                        vm.sendMessageWithPrompt(prompt)
-                                    },
-                                )
-                                if (showCompactedDividerAfter) {
-                                    CompactedMemoryDividerPill(
-                                        onClick = { showCompactedSummaryDialog = true },
-                                    )
+                                    }
                                 }
                             }
                         }
@@ -4189,11 +4303,112 @@ private fun DrawerFooterNavRow(
 
 private const val STREAMING_SCROLL_THROTTLE_MS: Long = 72L
 
+internal enum class AssistantRenderMode {
+    FULL,
+    HEADER_ONLY,
+    FOOTER_ONLY,
+}
+
+@Immutable
+internal sealed interface ChatFeedItem {
+    val key: String
+    val contentType: String
+
+    @Immutable
+    data class MessagePart(
+        val msg: ChatMessage,
+        val msgIndex: Int,
+        val renderMode: AssistantRenderMode,
+    ) : ChatFeedItem {
+        override val key: String = when (renderMode) {
+            AssistantRenderMode.FULL -> msg.id
+            AssistantRenderMode.HEADER_ONLY -> "${msg.id}_hdr"
+            AssistantRenderMode.FOOTER_ONLY -> "${msg.id}_ftr"
+        }
+        override val contentType: String = when (renderMode) {
+            AssistantRenderMode.FULL -> msg.role
+            AssistantRenderMode.HEADER_ONLY -> "assistant_hdr"
+            AssistantRenderMode.FOOTER_ONLY -> "assistant_ftr"
+        }
+    }
+
+    @Immutable
+    data class AssistantMarkdownSlice(
+        val msgId: String,
+        val sliceIndex: Int,
+        val blockOffset: Int,
+        val totalBlocks: Int,
+        val blocks: List<MdBlock>,
+        val blockArtifacts: Map<Int, WebArtifact>,
+    ) : ChatFeedItem {
+        override val key: String = "${msgId}_md_$sliceIndex"
+        override val contentType: String = "assistant_md_slice"
+    }
+}
+
+/**
+ * Pure JVM-testable feed flattener (`[P1-1]`): splits large completed pre-parsed assistant replies
+ * (`>= 2 KB`) into `4`-block `LazyColumn` items so cold-launching a `128K` 48-turn thread only
+ * composes and lays out the bottommost visible blocks instead of stalling Main thread for seconds.
+ */
+internal fun buildChatFeedItems(
+    messages: List<ChatMessage>,
+    isGenerating: Boolean,
+): List<ChatFeedItem> {
+    if (messages.isEmpty()) return emptyList()
+    val out = ArrayList<ChatFeedItem>(messages.size)
+    messages.forEachIndexed { idx, msg ->
+        val isStreamingMsg = isGenerating && idx == messages.lastIndex && msg.role == "assistant"
+        if (
+            !isStreamingMsg &&
+            msg.role == "assistant" &&
+            !msg.redacted &&
+            MarkdownBlockWindowing.shouldFlattenInLazyFeed(msg.content, isStreaming = false)
+        ) {
+            val cachedBlocks = MarkdownParser.getCachedOrNull(msg.content)
+            if (cachedBlocks != null && cachedBlocks.size > MarkdownBlockWindowing.LAZY_FEED_BLOCKS_PER_SLICE) {
+                val hasHeaderContent = msg.agentSteps.isNotEmpty() ||
+                    msg.agentSummaryLabel.isNotBlank() ||
+                    msg.reasoning.isNotBlank() ||
+                    msg.toolCalls.isNotEmpty() ||
+                    msg.imageGenState != null ||
+                    msg.generatedImageRefs.isNotEmpty() ||
+                    msg.officeArtifactPaths.isNotEmpty()
+                if (hasHeaderContent) {
+                    out += ChatFeedItem.MessagePart(msg, idx, AssistantRenderMode.HEADER_ONLY)
+                }
+                val artifacts = ArtifactExtractor.mapBlocksToArtifacts(cachedBlocks)
+                val slices = MarkdownBlockWindowing.sliceBlocks(
+                    cachedBlocks,
+                    MarkdownBlockWindowing.LAZY_FEED_BLOCKS_PER_SLICE,
+                )
+                var offset = 0
+                slices.forEachIndexed { sliceIdx, blockSlice ->
+                    out += ChatFeedItem.AssistantMarkdownSlice(
+                        msgId = msg.id,
+                        sliceIndex = sliceIdx,
+                        blockOffset = offset,
+                        totalBlocks = cachedBlocks.size,
+                        blocks = blockSlice,
+                        blockArtifacts = artifacts,
+                    )
+                    offset += blockSlice.size
+                }
+                out += ChatFeedItem.MessagePart(msg, idx, AssistantRenderMode.FOOTER_ONLY)
+                return@forEachIndexed
+            }
+        }
+        out += ChatFeedItem.MessagePart(msg, idx, AssistantRenderMode.FULL)
+    }
+    return out
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChatMessageCard(
     msg: ChatMessage,
     isStreaming: Boolean,
+    assistantRenderMode: AssistantRenderMode = AssistantRenderMode.FULL,
     activeStreamingFlow: StateFlow<ActiveStreamingMessageState>? = null,
     isGeneratingAny: Boolean,
     isLatestAssistant: Boolean,
@@ -4202,6 +4417,7 @@ private fun ChatMessageCard(
     showPerformanceStats: Boolean,
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
+    onContinueInterrupted: () -> Unit = {},
     onFork: () -> Unit,
     onEditUser: () -> Unit,
     onShare: (String) -> Unit,
@@ -4421,6 +4637,10 @@ private fun ChatMessageCard(
         return
     }
 
+    val renderHeader = assistantRenderMode != AssistantRenderMode.FOOTER_ONLY
+    val renderBody = assistantRenderMode == AssistantRenderMode.FULL
+    val renderFooter = assistantRenderMode != AssistantRenderMode.HEADER_ONLY
+
     // Assistant message: full-width clean editorial prose directly on background (no noisy outer card!)
     Column(
         modifier = Modifier
@@ -4428,8 +4648,9 @@ private fun ChatMessageCard(
             .padding(horizontal = 2.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Collapsible live Research / Serial Agent Steps accordion (auto-expands while running, auto-collapses when answer starts)
-        if ((msg.agentSteps.isNotEmpty() || msg.agentSummaryLabel.isNotBlank()) && !msg.redacted) {
+        if (renderHeader) {
+            // Collapsible live Research / Serial Agent Steps accordion (auto-expands while running, auto-collapses when answer starts)
+            if ((msg.agentSteps.isNotEmpty() || msg.agentSummaryLabel.isNotBlank()) && !msg.redacted) {
             ResearchStepsCard(
                 messageId = msg.id,
                 steps = msg.agentSteps,
@@ -4501,62 +4722,63 @@ private fun ChatMessageCard(
             }
         }
 
-        // Collapsible tool calls block
-        if (displayToolCalls.isNotEmpty() && !msg.redacted) {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .semantics {
-                        stateDescription = if (showTools) strings.expandedStateDesc else strings.collapsedStateDesc
-                    }
-                    .clickable { showTools = !showTools },
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Build,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "${strings.toolCallsTitle} (${displayToolCalls.size})",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(
-                            if (showTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    if (showTools) {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                displayToolCalls.forEach { tc ->
-                                    val formatted = remember(tc.arguments) { ToolCallFormatter.formatSafe(tc.arguments) }
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = if (formatted.isValidJson) tc.name else "${tc.name} (raw view)",
-                                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
-                                        color = MaterialTheme.colorScheme.secondary,
-                                    )
-                                    Text(
-                                        text = formatted.text,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        style = TextStyle(textDirection = TextDirection.Ltr),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    )
+            // Collapsible tool calls block
+            if (displayToolCalls.isNotEmpty() && !msg.redacted) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .semantics {
+                            stateDescription = if (showTools) strings.expandedStateDesc else strings.collapsedStateDesc
+                        }
+                        .clickable { showTools = !showTools },
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Build,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "${strings.toolCallsTitle} (${displayToolCalls.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                if (showTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        if (showTools) {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    displayToolCalls.forEach { tc ->
+                                        val formatted = remember(tc.arguments) { ToolCallFormatter.formatSafe(tc.arguments) }
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = if (formatted.isValidJson) tc.name else "${tc.name} (raw view)",
+                                            style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
+                                            color = MaterialTheme.colorScheme.secondary,
+                                        )
+                                        Text(
+                                            text = formatted.text,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            style = TextStyle(textDirection = TextDirection.Ltr),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -4566,94 +4788,114 @@ private fun ChatMessageCard(
         }
 
         if (msg.redacted) {
-            Text(
-                text = "[${strings.responseHiddenPrefix}: ${strings.localizeFlagCategory(msg.flagCategory)}]",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
+            if (renderBody) {
+                Text(
+                    text = "[${strings.responseHiddenPrefix}: ${strings.localizeFlagCategory(msg.flagCategory)}]",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         } else {
-            // Inline local image generation states (Shimmer progress card / Just-in-Time Pack prompt / Result cards)
-            val imgGen = msg.imageGenState
-            if (imgGen != null) {
-                if (imgGen.phase == ImageGenPhase.NEEDS_PACK) {
-                    ImagePackInstallPromptCard(
-                        onOpenModels = onOpenModelsForImagePack,
-                        lowRamNotice = imageGenLowRamNotice,
-                    )
-                } else {
-                    ImageGeneratingShimmerCard(
-                        genState = imgGen,
-                        onCancel = onCancelImageGen,
-                    )
+            if (renderHeader) {
+                // Inline local image generation states (Shimmer progress card / Just-in-Time Pack prompt / Result cards)
+                val imgGen = msg.imageGenState
+                if (imgGen != null) {
+                    if (imgGen.phase == ImageGenPhase.NEEDS_PACK) {
+                        ImagePackInstallPromptCard(
+                            onOpenModels = onOpenModelsForImagePack,
+                            lowRamNotice = imageGenLowRamNotice,
+                        )
+                    } else {
+                        ImageGeneratingShimmerCard(
+                            genState = imgGen,
+                            onCancel = onCancelImageGen,
+                        )
+                    }
+                }
+
+                if (msg.generatedImageRefs.isNotEmpty()) {
+                    msg.generatedImageRefs.forEach { ref ->
+                        GeneratedImageResultCard(
+                            mediaRef = ref,
+                            aspectRatio = msg.generatedImageAspect,
+                            harmonizedArabicText = msg.harmonizedArabicText,
+                            harmonizedArabicPresetWire = msg.harmonizedArabicPresetWire,
+                            revisionKey = msg.harmonizedImageRevision,
+                            onOpenLightbox = { onOpenGeneratedImage(ref) },
+                            onSaveToGallery = { onSaveGeneratedImage(ref) },
+                            onShareImage = { onShareGeneratedImage(ref) },
+                            onEditFix = { onEditGeneratedImage(ref) },
+                            onAdjustArabicTypography = { newText, newPreset, dx, dy ->
+                                onAdjustArabicTypography(ref, newText, newPreset, dx, dy)
+                            },
+                            onReportImage = onFlag,
+                        )
+                    }
+                }
+
+                if (msg.officeArtifactPaths.isNotEmpty()) {
+                    msg.officeArtifactPaths.forEach { filePath ->
+                        OfficeDocumentArtifactCard(
+                            filePath = filePath,
+                            hasSafWorkspace = hasSafWorkspace,
+                            onShare = { onShareOfficeFile(filePath) },
+                            onSaveToWorkspace = { onSaveOfficeFileToWorkspace(filePath) },
+                        )
+                    }
                 }
             }
 
-            if (msg.generatedImageRefs.isNotEmpty()) {
-                msg.generatedImageRefs.forEach { ref ->
-                    GeneratedImageResultCard(
-                        mediaRef = ref,
-                        aspectRatio = msg.generatedImageAspect,
-                        harmonizedArabicText = msg.harmonizedArabicText,
-                        harmonizedArabicPresetWire = msg.harmonizedArabicPresetWire,
-                        revisionKey = msg.harmonizedImageRevision,
-                        onOpenLightbox = { onOpenGeneratedImage(ref) },
-                        onSaveToGallery = { onSaveGeneratedImage(ref) },
-                        onShareImage = { onShareGeneratedImage(ref) },
-                        onEditFix = { onEditGeneratedImage(ref) },
-                        onAdjustArabicTypography = { newText, newPreset, dx, dy ->
-                            onAdjustArabicTypography(ref, newText, newPreset, dx, dy)
-                        },
-                        onReportImage = onFlag,
-                    )
-                }
-            }
-
-            if (msg.officeArtifactPaths.isNotEmpty()) {
-                msg.officeArtifactPaths.forEach { filePath ->
-                    OfficeDocumentArtifactCard(
-                        filePath = filePath,
-                        hasSafWorkspace = hasSafWorkspace,
-                        onShare = { onShareOfficeFile(filePath) },
-                        onSaveToWorkspace = { onSaveOfficeFileToWorkspace(filePath) },
-                    )
-                }
-            }
-
-            if (displayContent.isBlank() && isStreaming && displayReasoning.isBlank() && msg.agentSteps.isEmpty() && imgGen == null && msg.generatedImageRefs.isEmpty()) {
-                SlowBlinkCursorDot(modifier = Modifier.padding(vertical = 4.dp))
-            } else if (displayContent.isNotBlank()) {
-                if (isStreaming) {
-                    MarkdownMessageBody(
-                        text = displayContent,
-                        isStreaming = true,
-                        onCopyCode = onCopy,
-                        onPreviewArtifact = onPreviewArtifact,
-                        onShareArtifact = onShareArtifact,
-                    )
-                } else {
-                    // Partial text selection cleanly enabled for completed replies (disabled during live streaming so handles never jump)
-                    SelectionContainer {
+            if (renderBody) {
+                val imgGen = msg.imageGenState
+                if (displayContent.isBlank() && isStreaming && displayReasoning.isBlank() && msg.agentSteps.isEmpty() && imgGen == null && msg.generatedImageRefs.isEmpty()) {
+                    SlowBlinkCursorDot(modifier = Modifier.padding(vertical = 4.dp))
+                } else if (displayContent.isNotBlank()) {
+                    if (isStreaming) {
                         MarkdownMessageBody(
                             text = displayContent,
-                            isStreaming = false,
+                            isStreaming = true,
                             onCopyCode = onCopy,
                             onPreviewArtifact = onPreviewArtifact,
                             onShareArtifact = onShareArtifact,
                         )
+                    } else {
+                        // Partial text selection cleanly enabled for completed replies (disabled during live streaming so handles never jump)
+                        SelectionContainer {
+                            MarkdownMessageBody(
+                                text = displayContent,
+                                isStreaming = false,
+                                onCopyCode = onCopy,
+                                onPreviewArtifact = onPreviewArtifact,
+                                onShareArtifact = onShareArtifact,
+                            )
+                        }
                     }
                 }
-                if (!isStreaming && msg.sources.isNotEmpty()) {
-                    SourceCardsRow(
-                        sources = msg.sources,
-                        onOpenSource = onOpenSource,
-                    )
-                }
             }
+
+            if (renderFooter && !isStreaming && msg.sources.isNotEmpty() && displayContent.isNotBlank()) {
+                SourceCardsRow(
+                    sources = msg.sources,
+                    onOpenSource = onOpenSource,
+                )
+            }
+        }
+
+        // [P1-2] / [P1-3] Honest interrupted-stream recovery chip (Continue / Retry) & zero floating
+        // action buttons hanging beneath an empty ghost assistant row!
+        val isOrphanEmpty = !isStreaming && HarmonyViewModel.isOrphanEmptyAssistantRow(msg)
+        if (renderFooter && !isStreaming && !msg.redacted && (msg.interrupted || isOrphanEmpty)) {
+            InterruptedResponseRecoveryChip(
+                hasPartialContent = msg.content.isNotBlank(),
+                enabled = !isGeneratingAny,
+                onContinue = onContinueInterrupted,
+                onRetry = onRegenerate,
+            )
         }
 
         // Accessible high-contrast action row (Copy / Listen / Retry / Branch / Share / Flag + opt-in tok/s)
         // Each IconButton enforces >= 48dp touch target for WCAG 2.2 / Material 3 accessibility.
-        if (!isStreaming && !msg.redacted) {
+        if (renderFooter && !isStreaming && !msg.redacted && !isOrphanEmpty) {
             val actionTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.92f)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -4820,6 +5062,64 @@ private fun ChatMessageCard(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InterruptedResponseRecoveryChip(
+    hasPartialContent: Boolean,
+    enabled: Boolean,
+    onContinue: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val isDark = LocalHarmonyDarkTheme.current
+    val bg = if (isDark) Color(0xFF231A09) else Color(0xFFFEF3C7)
+    val fg = if (isDark) Color(0xFFFDE68A) else Color(0xFF78350F)
+    val border = if (isDark) Color(0xFFF59E0B).copy(alpha = 0.35f) else Color(0xFFD97706).copy(alpha = 0.45f)
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = if (hasPartialContent) strings.interruptedResponseLabel else strings.interruptedEmptyLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .align(Alignment.CenterVertically),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (hasPartialContent) {
+                    TextButton(
+                        onClick = onContinue,
+                        enabled = enabled,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(strings.continueActionLabel, color = fg, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                TextButton(
+                    onClick = onRetry,
+                    enabled = enabled,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(strings.retryDesc, color = fg, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

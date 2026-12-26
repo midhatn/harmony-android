@@ -136,6 +136,7 @@ sealed interface ChatStreamEvent {
         val dispatched: Boolean = true,
         val engineEpoch: Long = 0L,
         val safeResourceWaiting: Boolean = false,
+        val interrupted: Boolean = false,
     ) : ChatStreamEvent
 }
 
@@ -482,6 +483,7 @@ class HarmonyApiClient {
                     call.cancel()
                 }
             }
+            var sawAnyStreamEvent = false
             try {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -499,6 +501,7 @@ class HarmonyApiClient {
                                 dispatched = cls.dispatched,
                                 engineEpoch = cls.engineEpoch,
                                 safeResourceWaiting = cls.safeResourceWaiting,
+                                interrupted = false,
                             ),
                         )
                         return@flow
@@ -508,16 +511,13 @@ class HarmonyApiClient {
                         return@flow
                     }
                     BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            val events = parseSseLine(line, endpoint.localPort)
-                            for (ev in events) {
-                                emit(ev)
-                                if (ev is ChatStreamEvent.Done) return@flow
-                            }
-                        }
+                        readSseStream(
+                            reader = reader,
+                            port = endpoint.localPort,
+                            onEventObserved = { sawAnyStreamEvent = true },
+                            emitEvent = { ev -> emit(ev) },
+                        )
                     }
-                    emit(ChatStreamEvent.Done)
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -529,6 +529,7 @@ class HarmonyApiClient {
                         dispatched = true,
                         engineEpoch = 0L,
                         safeResourceWaiting = false,
+                        interrupted = sawAnyStreamEvent,
                     ),
                 )
             } finally {
@@ -947,6 +948,79 @@ class HarmonyApiClient {
 
         private fun JSONObject.optNonNullString(key: String): String =
             if (isNull(key)) "" else optString(key, "")
+
+        /**
+         * Returns `true` iff an SSE `data:` JSON line contains a non-null, non-blank
+         * `choices[0].finish_reason` (e.g. `"stop"`, `"length"`, `"tool_calls"`).
+         */
+        fun hasFinishReason(rawLine: String): Boolean {
+            val line = rawLine.trim()
+            if (!line.startsWith("data:")) return false
+            val payload = line.removePrefix("data:").trim()
+            if (payload.isEmpty() || payload == "[DONE]") return false
+            return try {
+                val obj = JSONObject(payload)
+                val choices = obj.optJSONArray("choices") ?: return false
+                if (choices.length() == 0) return false
+                val choice0 = choices.optJSONObject(0) ?: return false
+                choice0.optNonNullString("finish_reason").trim().isNotEmpty()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
+         * Honest SSE stream reader (`[P1-2]`): emits [ChatStreamEvent.Done] ONLY when the server
+         * explicitly terminated the stream with `data: [DONE]` or a valid `finish_reason`.
+         * Premature EOF / TCP RST emits an interrupted [ChatStreamEvent.Error] instead of silently
+         * persisting a truncated reply as finished.
+         */
+        internal suspend fun readSseStream(
+            reader: BufferedReader,
+            port: Int,
+            onEventObserved: () -> Unit = {},
+            emitEvent: suspend (ChatStreamEvent) -> Unit,
+        ) {
+            var sawDoneMarker = false
+            var sawFinishReason = false
+            var sawAnyChunk = false
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (hasFinishReason(line)) {
+                    sawFinishReason = true
+                }
+                val events = parseSseLine(line, port)
+                for (ev in events) {
+                    if (ev is ChatStreamEvent.Done) {
+                        sawDoneMarker = true
+                        emitEvent(ev)
+                        return
+                    }
+                    sawAnyChunk = true
+                    onEventObserved()
+                    emitEvent(ev)
+                }
+            }
+            if (sawDoneMarker || sawFinishReason) {
+                emitEvent(ChatStreamEvent.Done)
+            } else {
+                val msg = if (sawAnyChunk) {
+                    "Stream interrupted before completion — partial response saved"
+                } else {
+                    "Stream closed unexpectedly before receiving any tokens"
+                }
+                emitEvent(
+                    ChatStreamEvent.Error(
+                        message = msg,
+                        httpCode = 0,
+                        dispatched = true,
+                        engineEpoch = 0L,
+                        safeResourceWaiting = false,
+                        interrupted = true,
+                    ),
+                )
+            }
+        }
 
         fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> {
             val line = rawLine.trim()

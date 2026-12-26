@@ -385,7 +385,14 @@ class StreamingContextTokenTracker(
             streamingMessageId: String,
             compactedSummary: String,
             compactedUpToSeq: Int,
+            priorTokensOverride: Int? = null,
         ): StreamingContextTokenTracker {
+            if (priorTokensOverride != null && priorTokensOverride > 0) {
+                return StreamingContextTokenTracker(
+                    basePriorTokens = priorTokensOverride,
+                    includePerMessageOverhead = true,
+                )
+            }
             val hasCompaction = compactedSummary.isNotBlank() && compactedUpToSeq >= 0
             val activeWindow = if (hasCompaction) {
                 messages.filter { it.seq > compactedUpToSeq && it.id != streamingMessageId }

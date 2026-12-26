@@ -245,6 +245,17 @@ class ModelDownloadWorker(
                     ),
                 )
                 Result.retry()
+            } else if (isRetryableDownloadError(result.error) && runAttemptCount < MAX_TRANSIENT_WORK_RETRIES) {
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = filename,
+                        state = "ENQUEUED",
+                        error = result.error,
+                        backend = "workmanager",
+                        profileId = byomProfileId,
+                    ),
+                )
+                Result.retry()
             } else {
                 DownloadProgressBus.update(
                     DownloadTransferStatus(
@@ -280,7 +291,77 @@ class ModelDownloadWorker(
         const val CHANNEL_ID = "harmony_model_downloads"
         const val DOWNLOAD_DONE_CONTENT_TEXT = "Verified and ready offline"
         const val SMALL_COMPANION_MAX_BYTES: Long = 1L * 1024L * 1024L // 1 MiB
+        const val MAX_TRANSIENT_WORK_RETRIES: Int = 3
         val notificationRateLimiter = DownloadNotificationRateLimiter()
+
+        /**
+         * Pure transient-error classifier (`[P1-6]`): distinguishes recoverable socket / TCP RST /
+         * timeout / 5xx network drops from permanent failures (SHA-256 mismatch, HTTP 401/403/404,
+         * storage EACCES / ENOSPC, or binary-lock violations) so WorkManager & UIDT auto-retry
+         * transient network drops instead of terminating permanently in `FAILED`.
+         */
+        fun isRetryableDownloadError(error: String): Boolean {
+            val clean = error.trim()
+            if (clean.isEmpty()) return false
+            val lower = clean.lowercase()
+            val permanentMarkers = listOf(
+                "sha-256",
+                "sha256",
+                "checksum",
+                "malformed expected",
+                "corrupt",
+                "storage permission",
+                "storage i/o",
+                "insufficient free",
+                "disk space",
+                "permission denied",
+                "eacces",
+                "enospc",
+                "erofs",
+                "invalid target path",
+                "content-range",
+                "http 400",
+                "http 401",
+                "http 403",
+                "http 404",
+                "http 410",
+                "http 416",
+                "http 451",
+                "blocked",
+                "untrusted",
+                "disallowed",
+                "unsupported",
+                "license",
+            )
+            if (permanentMarkers.any { lower.contains(it) }) return false
+
+            val transientMarkers = listOf(
+                "network error",
+                "truncated download",
+                "incomplete download",
+                "incomplete parallel",
+                "unexpected end of stream",
+                "connection reset",
+                "connection closed",
+                "broken pipe",
+                "timed out",
+                "timeout",
+                "failed to connect",
+                "unable to resolve host",
+                "unknownhost",
+                "empty response body",
+                "chunk ",
+                "eof",
+                "http 408",
+                "http 429",
+                "http 500",
+                "http 502",
+                "http 503",
+                "http 504",
+                "short read",
+            )
+            return transientMarkers.any { lower.contains(it) }
+        }
 
         fun notifIdFor(filename: String, profileId: String = ""): Int {
             val key = if (profileId.isNotBlank()) "${profileId}_$filename" else filename
@@ -887,6 +968,7 @@ class ModelTransferJobService : JobService() {
                         ModelDownloadWorker.releaseWifiLock(wifiLock)
                     }
 
+                    var wantsReschedule = false
                     ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
                     if (res.success) {
                         var validationFailedMsg: String? = null
@@ -918,6 +1000,7 @@ class ModelTransferJobService : JobService() {
                             }
                         }
                         if (validationFailedMsg != null) {
+                            clearTransientRetryCount(params.jobId)
                             removeUidtNotificationOnError()
                             DownloadProgressBus.update(
                                 DownloadTransferStatus(
@@ -929,6 +1012,7 @@ class ModelTransferJobService : JobService() {
                                 ),
                             )
                         } else {
+                            clearTransientRetryCount(params.jobId)
                             val finalEndPolicy = ModelDownloadWorker.uidtEndNotificationPolicyFor(filename, destFile.length())
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !stoppedFlag.get()) {
                                 val doneNotif = ModelDownloadWorker.buildDownloadNotification(
@@ -958,37 +1042,79 @@ class ModelTransferJobService : JobService() {
                         }
                     } else {
                         val cancelled = stoppedFlag.get() || !coroutineContext.isActive
-                        removeUidtNotificationOnError()
-                        DownloadProgressBus.update(
-                            DownloadTransferStatus(
-                                filename = filename,
-                                state = if (cancelled) "CANCELLED" else "FAILED",
-                                error = if (cancelled) "" else res.error,
-                                backend = "uidt",
-                                profileId = byomProfileId,
-                            ),
-                        )
+                        val retryable = !cancelled &&
+                            ModelDownloadWorker.isRetryableDownloadError(res.error) &&
+                            consumeUidtTransientRetrySlot(params.jobId)
+                        if (retryable) {
+                            wantsReschedule = true
+                            removeUidtNotificationOnError()
+                            DownloadProgressBus.update(
+                                DownloadTransferStatus(
+                                    filename = filename,
+                                    state = "ENQUEUED",
+                                    error = res.error,
+                                    backend = "uidt",
+                                    profileId = byomProfileId,
+                                ),
+                            )
+                        } else {
+                            if (!cancelled) clearTransientRetryCount(params.jobId)
+                            removeUidtNotificationOnError()
+                            DownloadProgressBus.update(
+                                DownloadTransferStatus(
+                                    filename = filename,
+                                    state = if (cancelled) "CANCELLED" else "FAILED",
+                                    error = if (cancelled) "" else res.error,
+                                    backend = "uidt",
+                                    profileId = byomProfileId,
+                                ),
+                            )
+                        }
+                    }
+                    if (!stoppedFlag.get()) {
+                        pendingRescheduleFlags[params.jobId] = wantsReschedule
                     }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                removeUidtNotificationOnError()
-                DownloadProgressBus.update(
-                    DownloadTransferStatus(
-                        filename = filename,
-                        state = "FAILED",
-                        error = "Download error: ${t.message ?: t::class.java.simpleName}",
-                        backend = "uidt",
-                        profileId = byomProfileId,
-                    ),
-                )
+                val errMsg = "Download error: ${t.message ?: t::class.java.simpleName}"
+                val retryable = !stoppedFlag.get() &&
+                    ModelDownloadWorker.isRetryableDownloadError(errMsg) &&
+                    consumeUidtTransientRetrySlot(params.jobId)
+                if (retryable) {
+                    pendingRescheduleFlags[params.jobId] = true
+                    removeUidtNotificationOnError()
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "ENQUEUED",
+                            error = errMsg,
+                            backend = "uidt",
+                            profileId = byomProfileId,
+                        ),
+                    )
+                } else {
+                    clearTransientRetryCount(params.jobId)
+                    removeUidtNotificationOnError()
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "FAILED",
+                            error = errMsg,
+                            backend = "uidt",
+                            profileId = byomProfileId,
+                        ),
+                    )
+                }
             } finally {
                 ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
                 jobs.remove(params.jobId, currentJob)
                 stoppedByOsFlags.remove(params.jobId, stoppedFlag)
+                activeJobNetworks.remove(params.jobId)
+                val reschedule = pendingRescheduleFlags.remove(params.jobId) ?: false
                 if (!stoppedFlag.get()) {
-                    runCatching { jobFinished(params, false) }
+                    runCatching { jobFinished(params, reschedule) }
                 }
             }
         }
@@ -997,6 +1123,21 @@ class ModelTransferJobService : JobService() {
         jobs.put(params.jobId, job)?.cancel()
         job.start()
         return true
+    }
+
+    override fun onNetworkChanged(params: JobParameters) {
+        val updatedNet = runCatching { params.network }.getOrNull()
+        if (updatedNet != null) {
+            activeJobNetworks[params.jobId] = updatedNet
+        } else {
+            activeJobNetworks.remove(params.jobId)
+        }
+        runCatching {
+            android.util.Log.i(
+                "ModelTransferJobService",
+                "UIDT job ${params.jobId} network updated: ${updatedNet?.toString() ?: "none"}",
+            )
+        }
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
@@ -1009,9 +1150,14 @@ class ModelTransferJobService : JobService() {
         }
         stoppedByOsFlags.remove(params.jobId)?.set(true)
         jobs.remove(params.jobId)?.cancel()
+        activeJobNetworks.remove(params.jobId)
+        pendingRescheduleFlags.remove(params.jobId)
         val cancelledByApp = userCancelledJobIds.remove(params.jobId) ||
             (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 params.stopReason == JobParameters.STOP_REASON_CANCELLED_BY_APP)
+        if (cancelledByApp) {
+            clearTransientRetryCount(params.jobId)
+        }
         if (filename.isNotBlank()) {
             ModelDownloadWorker.notificationRateLimiter.clearJob(ModelDownloadWorker.notifIdFor(filename, byomProfileId))
             if (cancelledByApp) {
@@ -1038,9 +1184,22 @@ class ModelTransferJobService : JobService() {
 
     companion object {
         const val MAX_CONCURRENT_TRANSFERS: Int = 2
+        const val MAX_UIDT_TRANSIENT_RETRIES: Int = 3
         internal val transferSemaphore: Semaphore = Semaphore(MAX_CONCURRENT_TRANSFERS)
         internal val userCancelledJobIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         internal val activeByomProfilesByFilename = ConcurrentHashMap<String, MutableSet<String>>()
+        internal val transientRetryCounts = ConcurrentHashMap<Int, Int>()
+        internal val pendingRescheduleFlags = ConcurrentHashMap<Int, Boolean>()
+        internal val activeJobNetworks = ConcurrentHashMap<Int, android.net.Network>()
+
+        internal fun consumeUidtTransientRetrySlot(jobId: Int): Boolean {
+            val next = transientRetryCounts.compute(jobId) { _, cur -> (cur ?: 0) + 1 } ?: 1
+            return next <= MAX_UIDT_TRANSIENT_RETRIES
+        }
+
+        internal fun clearTransientRetryCount(jobId: Int) {
+            transientRetryCounts.remove(jobId)
+        }
 
         internal fun shouldRescheduleOnStop(jobId: Int, stopReason: Int = 0): Boolean {
             val explicitlyCancelled = userCancelledJobIds.remove(jobId)
