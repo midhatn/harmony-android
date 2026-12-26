@@ -274,7 +274,7 @@ class V41McpWebSecurityHardeningUnitTest {
             "https://224.0.0.1:8765/mcp",
             "https://metadata.google.internal/computeMetadata/v1/",
             "https://0251.0376.0251.0376/latest/meta-data/",
-            "https://user:pass@192.168.1.50:8765/mcp",
+            "https://user:pass@10.20.30.40:8765/mcp",
         )
         for (url in blockedUrls) {
             assertNotNull("Expected McpPolicyFirewall.validateEndpointUrl to reject: $url", McpPolicyFirewall.validateEndpointUrl(url))
@@ -570,24 +570,24 @@ class V41McpWebSecurityHardeningUnitTest {
         // MCP endpoints: loopback HTTP allowed; LAN HTTPS allowed; LAN cleartext HTTP rejected with guidance
         assertNull(McpPolicyFirewall.validateEndpointUrl("http://127.0.0.1:8765/mcp"))
         assertNull(McpPolicyFirewall.validateEndpointUrl("http://localhost:8765/mcp"))
-        assertNull(McpPolicyFirewall.validateEndpointUrl("https://192.168.1.50:8765/mcp"))
+        assertNull(McpPolicyFirewall.validateEndpointUrl("https://10.20.30.40:8765/mcp"))
         assertNull(McpPolicyFirewall.validateEndpointUrl("https://pc.tail.ts.net/mcp"))
 
-        val lanHttpErr = McpPolicyFirewall.validateEndpointUrl("http://192.168.1.50:8765/mcp")
+        val lanHttpErr = McpPolicyFirewall.validateEndpointUrl("http://10.20.30.40:8765/mcp")
         assertNotNull(lanHttpErr)
         assertTrue("Expected actionable HTTPS guidance, got: $lanHttpErr", lanHttpErr!!.contains("HTTPS", ignoreCase = true))
 
-        val lanWsErr = McpPolicyFirewall.validateEndpointUrl("ws://192.168.1.50:8765/mcp")
+        val lanWsErr = McpPolicyFirewall.validateEndpointUrl("ws://10.20.30.40:8765/mcp")
         assertNotNull(lanWsErr)
         assertTrue("Expected actionable WSS guidance, got: $lanWsErr", lanWsErr!!.contains("WSS", ignoreCase = true))
 
         // SearXNG endpoints: LAN HTTPS allowed; LAN cleartext HTTP rejected with actionable error in searchHybrid
-        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://192.168.1.50:8888"))
-        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://192.168.1.50:8888"))
+        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://10.20.30.40:8888"))
+        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://10.20.30.40:8888"))
         val hybridOutcome = WebResearchEngine.searchHybrid(
             query = "harmony",
             provider = WebSearchProvider.SEARXNG,
-            customSearchEndpoint = "http://192.168.1.50:8888",
+            customSearchEndpoint = "http://10.20.30.40:8888",
         )
         assertTrue(hybridOutcome.sources.isEmpty())
         assertTrue(
