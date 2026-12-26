@@ -94,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harmony.qwen4.arabic.LocalTashkeelRenderState
@@ -231,9 +232,29 @@ fun HarmonyApp(
         }
 
         // Contextual POST_NOTIFICATIONS launcher (triggered ONLY on user Download / Start tap, never on frame 1!)
+        var showNotifSettingsDialog by rememberSaveable { mutableStateOf(false) }
+        val hostActivity = remember(context) { context.findHostActivity() }
+        val shouldShowNotifRationale: () -> Boolean = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                hostActivity?.let {
+                    ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.POST_NOTIFICATIONS)
+                } ?: false
+            } else {
+                false
+            }
+        }
         val notifLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission(),
-        ) { /* Notification permission is optional; FGS & UIDT proceed either way */ }
+        ) { granted ->
+            vm.markPostNotificationsPermissionRequested()
+            if (!granted && RuntimePermissionPolicy.isPermanentlyDeniedAfterResult(
+                    granted = false,
+                    shouldShowRationale = shouldShowNotifRationale(),
+                )
+            ) {
+                showNotifSettingsDialog = true
+            }
+        }
 
         val requestNotifIfNeeded: () -> Unit = {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -241,14 +262,58 @@ fun HarmonyApp(
                     context,
                     Manifest.permission.POST_NOTIFICATIONS,
                 ) == PackageManager.PERMISSION_GRANTED
-                if (!granted) {
-                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                when (
+                    RuntimePermissionPolicy.resolveAction(
+                        isGranted = granted,
+                        wasRequestedBefore = state.postNotificationsPermissionRequested,
+                        shouldShowRationale = shouldShowNotifRationale(),
+                    )
+                ) {
+                    PermissionRequestAction.ALREADY_GRANTED -> Unit
+                    PermissionRequestAction.SHOW_PERMANENT_DENIAL_SETTINGS_DIALOG -> {
+                        showNotifSettingsDialog = true
+                    }
+                    PermissionRequestAction.REQUEST_SYSTEM_PROMPT -> {
+                        vm.markPostNotificationsPermissionRequested()
+                        notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
             }
         }
 
         val showToast: (String) -> Unit = { msg ->
             scope.launch { snackbarHostState.showSnackbar(msg) }
+        }
+
+        if (showNotifSettingsDialog) {
+            AlertDialog(
+                onDismissRequest = { showNotifSettingsDialog = false },
+                title = { Text(strings.permNotifDeniedDialogTitle) },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(strings.permNotifDeniedDialogBody)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showNotifSettingsDialog = false }) {
+                        Text(strings.permContinueWithoutNotifBtn)
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showNotifSettingsDialog = false
+                            runCatching {
+                                context.startActivity(RuntimePermissionPolicy.createAppSettingsIntent(context))
+                            }.onFailure {
+                                showToast(strings.openAppSettingsFailedToast)
+                            }
+                        },
+                    ) {
+                        Text(strings.openAppSettingsBtn)
+                    }
+                },
+            )
         }
 
         LaunchedEffect(state.memoryFeedback?.nonce) {

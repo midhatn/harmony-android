@@ -236,7 +236,7 @@ class UltraSimpleSettingsUxUnitTest {
         assertTrue(modelsSrc.contains("backContentDescription: String? = null"))
         assertTrue(modelsSrc.contains("backContentDescription ?: strings.backToChatDesc"))
         assertFalse(modelsSrc.contains("Restart :engine in Settings if switching models while running."))
-        assertTrue(modelsSrc.contains("Restart :engine in Developer Options if switching models while running."))
+        assertTrue(modelsSrc.contains("strings.byomRestartHint"))
 
         val apiHubSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ApiHubScreen.kt").readText()
         assertTrue(apiHubSrc.contains("backContentDescription: String? = null"))

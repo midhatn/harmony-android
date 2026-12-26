@@ -87,6 +87,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
@@ -1396,7 +1397,7 @@ fun LiveArtifactPaneContent(
 
     val saveArtifact: () -> Unit = {
         runCatching { saveDocumentLauncher.launch(artifact.resolvedFileName) }
-            .onFailure { onToast("File saver unavailable on this device") }
+            .onFailure { onToast(strings.fileSaverUnavailableToast) }
     }
 
     val shareArtifact: () -> Unit = {
@@ -1516,7 +1517,7 @@ fun LiveArtifactPaneContent(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = artifact.title,
+                                text = strings.localizedArtifactTitle(artifact.title, artifact.kind),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = titleFg,
@@ -1740,8 +1741,11 @@ fun LiveArtifactPaneContent(
                     }
                     // key(renderGeneration) guarantees clean WebView recreation after onRenderProcessGone!
                     key(renderGeneration) {
+                        val previewWebViewDesc = strings.liveCanvasWebViewDesc
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .semantics { contentDescription = previewWebViewDesc },
                             factory = { ctx ->
                                 runCatching { CookieManager.getInstance().setAcceptCookie(false) }
                                 WebView(ctx).apply {

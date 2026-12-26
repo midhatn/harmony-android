@@ -10,6 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.pow
 
 /**
  * Supported visual themes for Harmony's 8-color algorithmic Tajweed renderer.
@@ -45,64 +46,64 @@ enum class TajweedColorBucket(
         key = "edgham",
         labelEn = "Silent letter",
         labelAr = "الحرف الساكن",
-        lightColor = Color(0xFFA5A5A5),
-        darkColor = Color(0xFF999999),
-        sepiaColor = Color(0xFFABABAB),
+        lightColor = Color(0xFF59606D),
+        darkColor = Color(0xFF9CA3AF),
+        sepiaColor = Color(0xFF57534E),
     ),
     MAD_2(
         key = "mad-2",
         labelEn = "Normal madd (2)",
         labelAr = "مدّ حركتان",
-        lightColor = Color(0xFFCE9E00),
+        lightColor = Color(0xFF7D5A00),
         darkColor = Color(0xFFFFC1E0),
-        sepiaColor = Color(0xFFC09725),
+        sepiaColor = Color(0xFF735100),
     ),
     MAD_2_4_6(
         key = "mad-2-4-6",
         labelEn = "Separated madd (2/4/6)",
         labelAr = "المد المنفصل (2 / 4 / 6 حركات)",
-        lightColor = Color(0xFFFF7B00),
+        lightColor = Color(0xFFAD4300),
         darkColor = Color(0xFFFF8E3B),
-        sepiaColor = Color(0xFFE67B00),
+        sepiaColor = Color(0xFFA33E00),
     ),
     MAD_4_5(
         key = "mad-4-5",
         labelEn = "Connected madd (4/5)",
         labelAr = "المد المتصل (4 أو 5 حركات)",
-        lightColor = Color(0xFFF40000),
-        darkColor = Color(0xFFFF5E8E),
-        sepiaColor = Color(0xFFFF0000),
+        lightColor = Color(0xFFC40000),
+        darkColor = Color(0xFFFF6B9D),
+        sepiaColor = Color(0xFFB80014),
     ),
     MAD_6(
         key = "mad-6",
         labelEn = "Necessary madd (6)",
         labelAr = "المد اللازم (6 حركات)",
-        lightColor = Color(0xFFB50000),
-        darkColor = Color(0xFFE30000),
-        sepiaColor = Color(0xFFB7001C),
+        lightColor = Color(0xFF990000),
+        darkColor = Color(0xFFFF5C6C),
+        sepiaColor = Color(0xFF930016),
     ),
     EKHFA(
         key = "ekhfa",
         labelEn = "Ghunna/ikhfa'",
         labelAr = "غنة / إخفاء",
-        lightColor = Color(0xFF09B000),
+        lightColor = Color(0xFF007A00),
         darkColor = Color(0xFF26B55D),
-        sepiaColor = Color(0xFF09B000),
+        sepiaColor = Color(0xFF006E00),
     ),
     QALQALA(
         key = "qalqala",
         labelEn = "Qalqala (echo)",
         labelAr = "قلقلة",
-        lightColor = Color(0xFF2FADFF),
+        lightColor = Color(0xFF006699),
         darkColor = Color(0xFF00DEFF),
-        sepiaColor = Color(0xFF00B4E0),
+        sepiaColor = Color(0xFF005F8F),
     ),
     TAFKHIM(
         key = "tafkhim",
         labelEn = "Tafkhim (heavy)",
         labelAr = "تفخيم الصوت",
         lightColor = Color(0xFF3F48E6),
-        darkColor = Color(0xFF3C84D5),
+        darkColor = Color(0xFF5BA4FF),
         sepiaColor = Color(0xFF134FE1),
     ),
     ;
@@ -513,6 +514,23 @@ object QuranTajweedRenderer {
             if (v.isNotBlank()) return v
         }
         return ""
+    }
+
+    /**
+     * Exact W3C WCAG 2.1 relative luminance contrast ratio between two Compose [Color] values.
+     */
+    fun wcagContrastRatio(fg: Color, bg: Color): Double {
+        fun linearize(channel: Float): Double {
+            val c = channel.toDouble()
+            return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+        }
+        fun relLum(c: Color): Double =
+            0.2126 * linearize(c.red) + 0.7152 * linearize(c.green) + 0.0722 * linearize(c.blue)
+        val l1 = relLum(fg)
+        val l2 = relLum(bg)
+        val lighter = maxOf(l1, l2)
+        val darker = minOf(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
     }
 }
 

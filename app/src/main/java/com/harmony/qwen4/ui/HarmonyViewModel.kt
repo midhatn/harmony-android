@@ -624,6 +624,8 @@ data class HarmonyUiState(
     val supertonic3Steps: Int = HarmonyPreferences.DEFAULT_SUPERTONIC3_STEPS,
     val neuralVoicePreset: NeuralVoicePreset = NeuralVoicePreset.DEFAULT,
     val fullDuplexMicConsentAccepted: Boolean = false,
+    val recordAudioPermissionRequested: Boolean = false,
+    val postNotificationsPermissionRequested: Boolean = false,
     val mediaFriendlyMicMode: Boolean = false,
     val fullDuplexSnapshot: FullDuplexSnapshot = FullDuplexSnapshot(),
     // v4.0.0 (V8) Engine Intelligence, Fastpath & Editable Personal Notes
@@ -1047,6 +1049,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 supertonic3Steps = prefs.supertonic3Steps,
                 neuralVoicePreset = NeuralVoicePreset.fromId(prefs.neuralVoicePresetId),
                 fullDuplexMicConsentAccepted = prefs.fullDuplexMicConsentAccepted,
+                recordAudioPermissionRequested = prefs.recordAudioPermissionRequested,
+                postNotificationsPermissionRequested = prefs.postNotificationsPermissionRequested,
                 mediaFriendlyMicMode = prefs.mediaFriendlyMicMode,
                 appFunctionsEnabled = prefs.appFunctionsEnabled,
                 v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
@@ -2786,10 +2790,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             modelsDir = modelsDir,
             format = TashkeelFontFormat.WOFF2,
         )
-        val effectivePalette = TashkeelKitabEngine.resolveCpalPaletteForDarkTheme(
-            isDarkTheme = effectiveDarkThemeForTashkeel,
+        val surface = com.harmony.qwen4.arabic.TashkeelSurfaceTheme.fromDarkFlag(effectiveDarkThemeForTashkeel)
+        val effectivePalette = TashkeelKitabEngine.resolveCpalPalette(
+            surface = surface,
             choice = paletteChoice,
         )
+        val effectiveHex = effectivePalette.hexColorFor(surface)
         // Lazy Compose Typeface + CPAL palette materialization & off-thread pre-diacritizer warm:
         // ZERO Typeface, SFNT parse, or disk copy while OFF!
         val composeFamily = if (mode.isEnabled && verifiedTtf != null) {
@@ -2797,8 +2803,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 sourceTtf = verifiedTtf,
                 targetPalette = effectivePalette,
                 cacheDir = appContext.cacheDir,
+                overrideHexColor = effectiveHex,
             )
-            val cacheKey = "${targetTtf.absolutePath}:${targetTtf.lastModified()}:${effectivePalette.index}"
+            val cacheKey = "${targetTtf.absolutePath}:${targetTtf.lastModified()}:${effectivePalette.index}:$effectiveHex"
             tashkeelComposeFontCache[cacheKey] ?: TashkeelKitabEngine.loadComposeFontFamily(targetTtf)?.also { loaded ->
                 tashkeelComposeFontCache[cacheKey] = loaded
             }
@@ -3379,6 +3386,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(fullDuplexMicConsentAccepted = true) }
     }
 
+    fun markRecordAudioPermissionRequested() {
+        if (!prefs.recordAudioPermissionRequested) {
+            prefs.recordAudioPermissionRequested = true
+        }
+        _ui.update { it.copy(recordAudioPermissionRequested = true) }
+    }
+
+    fun markPostNotificationsPermissionRequested() {
+        if (!prefs.postNotificationsPermissionRequested) {
+            prefs.postNotificationsPermissionRequested = true
+        }
+        _ui.update { it.copy(postNotificationsPermissionRequested = true) }
+    }
+
     private fun isLastTurnArabic(): Boolean {
         val lastText = _ui.value.messages.asReversed()
             .firstOrNull { it.content.isNotBlank() }
@@ -3401,7 +3422,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexSession.setVoicePreset(_ui.value.neuralVoicePreset)
         val mediaFriendly = _ui.value.mediaFriendlyMicMode
         fullDuplexSession.setMediaFriendlyMicMode(mediaFriendly)
-        val started = fullDuplexDriver.startForegroundCapture(mediaFriendlyMode = mediaFriendly) { frame ->
+        val started = fullDuplexDriver.startForegroundCapture(
+            mediaFriendlyMode = mediaFriendly,
+            onCaptureError = { errorCode -> handleFullDuplexCaptureError(errorCode) },
+        ) { frame ->
             fullDuplexSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
         }
         if (started) {
@@ -3550,6 +3574,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob?.cancel()
         fullDuplexWarmupJob = null
         fullDuplexSession.markPermissionDeclined()
+        completeActiveFullDuplexTtsLease()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { fullDuplexDriver.stopAndRelease() }
+        }
+    }
+
+    private fun handleFullDuplexCaptureError(errorCode: Int) {
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
+        fullDuplexSession.handleCaptureFailure(errorCode)
         completeActiveFullDuplexTtsLease()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { fullDuplexDriver.stopAndRelease() }
