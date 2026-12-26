@@ -107,6 +107,8 @@ data class FullDuplexSnapshot(
     val permissionDeclinedFallback: Boolean = false,
     val lastInterruptedContext: String = "",
     val mediaFriendlyMicMode: Boolean = false,
+    val lastCaptureErrorCode: Int = 0,
+    val captureErrorNonce: Int = 0,
 )
 
 /**
@@ -353,6 +355,43 @@ class FullDuplexVoiceSession(
             )
         }
         abortNativeTtsSafe()
+    }
+
+    /**
+     * Graceful recovery when `AudioRecord.read()` returns a fatal negative error code mid-session
+     * (e.g., `ERROR_DEAD_OBJECT`, audio HAL reset, or mic preemption by an incoming call).
+     * Exits `FullDuplexState.LISTENING`/`USER_SPEAKING` cleanly into `FALLBACK_HALF_DUPLEX` and
+     * increments `captureErrorNonce` so `LiveVoiceDialog` notifies the user instead of hanging in
+     * a zombie `Full-Duplex Barge-In` UI state.
+     */
+    fun handleCaptureFailure(errorCode: Int) {
+        var transitioned = false
+        synchronized(lock) {
+            if (_snapshot.value.usingFullDuplex || _snapshot.value.state != FullDuplexState.FALLBACK_HALF_DUPLEX) {
+                turnEpoch.incrementAndGet()
+                streamDoneForEpoch = -1L
+                drainPendingTtsQueueLocked()
+                resetSmartTurnTrackingLocked()
+                playbackSink.flushImmediately()
+                preRollFrames.clear()
+                capturedUtterance.clear()
+                splitter.reset()
+                _snapshot.value = _snapshot.value.copy(
+                    state = FullDuplexState.FALLBACK_HALF_DUPLEX,
+                    aecActive = false,
+                    noiseSuppressorActive = false,
+                    vadProbability = 0f,
+                    usingFullDuplex = false,
+                    permissionDeclinedFallback = true,
+                    lastCaptureErrorCode = errorCode,
+                    captureErrorNonce = _snapshot.value.captureErrorNonce + 1,
+                )
+                transitioned = true
+            }
+        }
+        if (transitioned) {
+            abortNativeTtsSafe()
+        }
     }
 
     fun beginAssistantTurn(): Long = synchronized(lock) {
@@ -1430,6 +1469,7 @@ class AndroidFullDuplexAudioDriver(
     @SuppressLint("MissingPermission")
     fun startForegroundCapture(
         mediaFriendlyMode: Boolean = false,
+        onCaptureError: (Int) -> Unit = {},
         onFrame: (ShortArray) -> Unit,
     ): Boolean {
         if (!running.compareAndSet(false, true)) return true
@@ -1511,11 +1551,21 @@ class AndroidFullDuplexAudioDriver(
                     if (activeMediaFriendlyMode && micPausedForTts) {
                         continue
                     }
-                    if (read == reusableFrame.size && running.get() && sessionGeneration.get() == myGen) {
-                        runCatching { onFrame(reusableFrame) }
-                    } else if (read > 0 && running.get() && sessionGeneration.get() == myGen) {
-                        runCatching { onFrame(reusableFrame.copyOf(read)) }
-                    } else if (read < 0) {
+                    val keepLooping = dispatchAudioReadResult(
+                        read = read,
+                        stillRunning = running.get() && sessionGeneration.get() == myGen,
+                        onValidSamples = { count ->
+                            if (count == reusableFrame.size) {
+                                runCatching { onFrame(reusableFrame) }
+                            } else {
+                                runCatching { onFrame(reusableFrame.copyOf(count)) }
+                            }
+                        },
+                        onFatalError = { errCode ->
+                            runCatching { onCaptureError(errCode) }
+                        },
+                    )
+                    if (!keepLooping) {
                         break
                     }
                 }
@@ -1819,5 +1869,32 @@ class AndroidFullDuplexAudioDriver(
     companion object {
         const val PLAYBACK_QUEUE_CAPACITY: Int = BoundedEpochPcmQueue.DEFAULT_CAPACITY
         private const val THREAD_JOIN_TIMEOUT_MS: Long = 500L
+
+        /**
+         * Pure JVM-testable dispatcher for a single `AudioRecord.read()` result:
+         * - `read > 0 && stillRunning` -> forwards valid sample count to [onValidSamples], returns `true`.
+         * - `read == 0 && stillRunning` -> keeps looping without error, returns `true`.
+         * - `read < 0` -> when [stillRunning] is `true`, invokes [onFatalError] before returning `false`
+         *   so `FullDuplexVoiceSession` never stays stuck in a zombie active listening state!
+         */
+        internal fun dispatchAudioReadResult(
+            read: Int,
+            stillRunning: Boolean,
+            onValidSamples: (Int) -> Unit,
+            onFatalError: (Int) -> Unit,
+        ): Boolean = when {
+            read > 0 && stillRunning -> {
+                onValidSamples(read)
+                true
+            }
+            read == 0 && stillRunning -> true
+            read < 0 -> {
+                if (stillRunning) {
+                    onFatalError(read)
+                }
+                false
+            }
+            else -> false
+        }
     }
 }

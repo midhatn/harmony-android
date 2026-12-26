@@ -299,7 +299,7 @@ class QaUiA11yAndContrastUnitTest {
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
         assertTrue(modelsSrc.contains("PendingModelDeletion"))
         assertTrue(modelsSrc.contains("Delete Downloaded Model?"))
-        assertTrue(modelsSrc.contains("contentDescription = \"Download from URL\""))
+        assertTrue(modelsSrc.contains("contentDescription = strings.byomDownloadUrlDesc"))
         assertFalse("ModelsScreen must not retain stale '~21 GB' cellular warning", modelsSrc.contains("\"~21 GB\""))
 
         val overlaySrc = resolveAppFile("src/sideload/java/com/harmony/app/cua/SideloadPearlCursorOverlay.kt").readText()

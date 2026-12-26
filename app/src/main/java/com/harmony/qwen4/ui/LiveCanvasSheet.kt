@@ -82,6 +82,7 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -727,7 +728,7 @@ fun LiveCanvasSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = block.title,
+                        text = strings.localizedCanvasTitle(block.title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -907,8 +908,11 @@ fun LiveCanvasSheet(
                                 destroyCanvasWebView(localWebViewRef.getAndSet(null), isIncognito = isIncognito)
                             }
                         }
+                        val canvasWebViewDesc = strings.liveCanvasWebViewDesc
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .semantics { contentDescription = canvasWebViewDesc },
                             factory = { ctx ->
                                 WebView(ctx).apply {
                                     LiveCanvasSandboxPolicy.configureWebView(

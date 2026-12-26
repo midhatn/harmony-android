@@ -240,7 +240,7 @@ fun McpServersSettingsSection(
                             onClick = { pcUseHttps = !pcUseHttps },
                             label = {
                                 Text(
-                                    isolateLtr(if (pcUseHttps) "HTTPS :8765" else "HTTP :8765"),
+                                    isolateLtr(if (pcUseHttps) "HTTPS 8765" else "HTTP 8765"),
                                     maxLines = 1,
                                     softWrap = false,
                                 )
@@ -264,7 +264,7 @@ fun McpServersSettingsSection(
                                         port = selectedPresetKind.defaultPort,
                                         useHttps = pcUseHttps,
                                     )
-                                    onToast("${isolateLtr(added.handle)} (${added.name}) -> ${added.endpointUrl}")
+                                    onToast("${isolateLtr(added.handle)} (${added.name}) -> ${isolateLtr(added.endpointUrl)}")
                                 }
                             },
                             shape = RoundedCornerShape(14.dp),
@@ -376,7 +376,13 @@ fun McpServersSettingsSection(
                                 Button(
                                     onClick = {
                                         val added = vm.addDiscoveredLanMcpService(svc)
-                                        onToast("Added ${added.handle} (${added.endpointUrl})")
+                                        onToast(
+                                            if (strings.isArabic) {
+                                                "تمت إضافة ${isolateLtr(added.handle)} (${isolateLtr(added.endpointUrl)})"
+                                            } else {
+                                                "Added ${added.handle} (${added.endpointUrl})"
+                                            },
+                                        )
                                     },
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
@@ -668,7 +674,7 @@ fun McpServersSettingsSection(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "${aw.wfConfirmPushBodyPrefix} ${pending.targetHandle} (${pending.toolName}):",
+                        text = "${aw.wfConfirmPushBodyPrefix} ${isolateLtr(pending.targetHandle)} (${isolateLtr(pending.toolName)}):",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Surface(
@@ -710,7 +716,13 @@ fun McpServersSettingsSection(
             onImport = { raw ->
                 val res = vm.importMcpServersJson(raw)
                 if (res.importedServers.isNotEmpty() && res.stdioSuggestions.isEmpty() && res.errors.isEmpty()) {
-                    onToast("Imported ${res.importedServers.size} MCP server(s)")
+                    onToast(
+                        if (strings.isArabic) {
+                            "تم استيراد ${isolateLtr(res.importedServers.size.toString())} خادم \u2066MCP\u2069"
+                        } else {
+                            "Imported ${res.importedServers.size} MCP server(s)"
+                        },
+                    )
                     showImportJsonDialog = false
                 }
                 res
@@ -800,7 +812,13 @@ fun McpServersSettingsSection(
                         customHeaders = parsedHeaders,
                     )
                     showAddCustomDialog = false
-                    onToast("Saved MCP server $normHandle")
+                    onToast(
+                        if (strings.isArabic) {
+                            "تم حفظ خادم \u2066MCP\u2069 ${isolateLtr(normHandle)}"
+                        } else {
+                            "Saved MCP server $normHandle"
+                        },
+                    )
                 }
             },
         )
@@ -1205,7 +1223,11 @@ private fun McpServerEntryCard(
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     Text(
-                        text = "Quarantined (schema changed): ${server.quarantinedTools.sorted().joinToString(", ")}",
+                        text = if (isArabic) {
+                            "تم الحجر (تغيّر المخطط): ${isolateLtr(server.quarantinedTools.sorted().joinToString(", "))}"
+                        } else {
+                            "Quarantined (schema changed): ${server.quarantinedTools.sorted().joinToString(", ")}"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1239,7 +1261,7 @@ private fun McpServerEntryCard(
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         text = if (isArabic) {
-                            "هل تريد إزالة ${server.name} (${server.handle}) وحذف جميع بيانات الاعتماد والرموز المشفّرة المحفوظة له نهائياً؟"
+                            "هل تريد إزالة ${server.name} (${isolateLtr(server.handle)}) وحذف جميع بيانات الاعتماد والرموز المشفّرة المحفوظة له نهائياً؟"
                         } else {
                             "Remove ${server.name} (${server.handle}) and permanently delete its stored encrypted credentials?"
                         },
@@ -1610,14 +1632,18 @@ private fun ImportMcpJsonDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "Paste Claude Desktop, Cursor, VS Code, or Gemini CLI mcpServers JSON. Desktop stdio entries automatically generate supergateway / mcp-proxy bridge commands.",
+                    text = if (isArabic) {
+                        "الصق إعداد \u2066mcpServers JSON\u2069 من \u2066Claude Desktop\u2069 أو \u2066Cursor\u2069 أو \u2066VS Code\u2069 أو \u2066Gemini CLI\u2069. تُولَّد أوامر جسر \u2066supergateway / mcp-proxy\u2069 تلقائياً لإدخالات \u2066stdio\u2069."
+                    } else {
+                        "Paste Claude Desktop, Cursor, VS Code, or Gemini CLI mcpServers JSON. Desktop stdio entries automatically generate supergateway / mcp-proxy bridge commands."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     value = jsonInput,
                     onValueChange = { jsonInput = it },
-                    label = { Text("JSON config") },
+                    label = { Text(if (isArabic) "إعداد \u2066JSON\u2069" else "JSON config") },
                     minLines = 4,
                     maxLines = 8,
                     modifier = Modifier.fillMaxWidth(),
@@ -1625,7 +1651,11 @@ private fun ImportMcpJsonDialog(
                 lastResult?.let { res ->
                     if (res.importedServers.isNotEmpty()) {
                         Text(
-                            text = "Imported: ${res.importedServers.joinToString { it.config.handle }}",
+                            text = if (isArabic) {
+                                "تم الاستيراد: ${res.importedServers.joinToString { isolateLtr(it.config.handle) }}"
+                            } else {
+                                "Imported: ${res.importedServers.joinToString { it.config.handle }}"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -1641,7 +1671,11 @@ private fun ImportMcpJsonDialog(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = "${s.suggestedHandle} uses desktop stdio — bridge over HTTP with:",
+                                    text = if (isArabic) {
+                                        "${isolateLtr(s.suggestedHandle)} يستخدم \u2066stdio\u2069 لسطح المكتب — اربطه عبر \u2066HTTP\u2069 باستخدام:"
+                                    } else {
+                                        "${s.suggestedHandle} uses desktop stdio — bridge over HTTP with:"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )

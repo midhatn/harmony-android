@@ -53,6 +53,10 @@ import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,6 +67,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -90,6 +95,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
@@ -106,6 +112,7 @@ import com.harmony.qwen4.data.OfflineSpeechPolicy
 import com.harmony.qwen4.data.TtsVoiceQualityMode
 import com.harmony.qwen4.models.LocalModelFile
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 private enum class LiveOrbState {
@@ -145,32 +152,88 @@ fun LiveVoiceDialog(
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var showCameraConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showFullDuplexMicConsentDialog by rememberSaveable { mutableStateOf(false) }
+    var showMicPermanentDenialDialog by rememberSaveable { mutableStateOf(false) }
     var lastHandledSpeechNonce by remember { mutableIntStateOf(state.liveSpeechDoneNonce) }
+    var lastHandledCaptureErrNonce by remember { mutableIntStateOf(state.fullDuplexSnapshot.captureErrorNonce) }
+
+    // Internal SnackbarHost inside LiveVoiceDialog so permission/fallback/camera notices render
+    // visibly above the opaque full-screen AMOLED Dialog instead of behind it ([P1-2]).
+    val dialogSnackbarHostState = remember { SnackbarHostState() }
+    val dialogScope = rememberCoroutineScope()
+    val showDialogNotice: (String) -> Unit = { msg ->
+        if (msg.isNotBlank()) {
+            dialogScope.launch {
+                dialogSnackbarHostState.currentSnackbarData?.dismiss()
+                dialogSnackbarHostState.showSnackbar(
+                    message = msg,
+                    duration = SnackbarDuration.Short,
+                )
+            }
+        }
+    }
 
     val fdSnap = state.fullDuplexSnapshot
+    val hostActivity = remember(context) { context.findHostActivity() }
     val hasRecordAudioPermission: () -> Boolean = {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+    val shouldShowRecordAudioRationale: () -> Boolean = {
+        hostActivity?.let {
+            ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
+        } ?: false
     }
 
     val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        vm.markRecordAudioPermissionRequested()
         if (granted) {
+            showMicPermanentDenialDialog = false
             vm.startFullDuplexLiveVoice()
         } else {
             // Zero-friction fallback to zero-permission RecognizerIntent + SAF audio import
             vm.markFullDuplexPermissionDeclined()
-            onToast(aw.fullDuplexFallbackNotice)
+            if (RuntimePermissionPolicy.isPermanentlyDeniedAfterResult(
+                    granted = false,
+                    shouldShowRationale = shouldShowRecordAudioRationale(),
+                )
+            ) {
+                showMicPermanentDenialDialog = true
+            }
+            showDialogNotice(aw.fullDuplexFallbackNotice)
+        }
+    }
+
+    val launchRecordAudioPromptOrSettings: () -> Unit = {
+        when (
+            RuntimePermissionPolicy.resolveAction(
+                isGranted = hasRecordAudioPermission(),
+                wasRequestedBefore = state.recordAudioPermissionRequested,
+                shouldShowRationale = shouldShowRecordAudioRationale(),
+            )
+        ) {
+            PermissionRequestAction.ALREADY_GRANTED -> {
+                showMicPermanentDenialDialog = false
+                vm.startFullDuplexLiveVoice()
+            }
+            PermissionRequestAction.SHOW_PERMANENT_DENIAL_SETTINGS_DIALOG -> {
+                showMicPermanentDenialDialog = true
+            }
+            PermissionRequestAction.REQUEST_SYSTEM_PROMPT -> {
+                vm.markRecordAudioPermissionRequested()
+                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
     val requestOrStartFullDuplex: () -> Unit = {
         when {
             hasRecordAudioPermission() -> {
+                showMicPermanentDenialDialog = false
                 vm.startFullDuplexLiveVoice()
             }
             state.fullDuplexMicConsentAccepted -> {
-                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                launchRecordAudioPromptOrSettings()
             }
             else -> {
                 showFullDuplexMicConsentDialog = true
@@ -180,11 +243,17 @@ fun LiveVoiceDialog(
 
     // Strict Google Play foreground-only mic & 12 GB RAM coexistence boundary:
     // release AudioRecord + AEC + AudioTrack AND munmap audio .q4aud weights immediately on ON_STOP!
+    // On ON_RESUME, automatically upgrade into Full-Duplex if user just granted RECORD_AUDIO in App Settings.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 vm.stopFullDuplexLiveVoice()
                 vm.releaseAudioNativeSession()
+            } else if (event == Lifecycle.Event.ON_RESUME && hasRecordAudioPermission()) {
+                if (showMicPermanentDenialDialog || state.fullDuplexSnapshot.permissionDeclinedFallback) {
+                    showMicPermanentDenialDialog = false
+                    vm.startFullDuplexLiveVoice()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -192,6 +261,13 @@ fun LiveVoiceDialog(
             lifecycleOwner.lifecycle.removeObserver(observer)
             vm.stopFullDuplexLiveVoice()
             vm.releaseAudioNativeSession()
+        }
+    }
+
+    LaunchedEffect(fdSnap.captureErrorNonce) {
+        if (fdSnap.captureErrorNonce > lastHandledCaptureErrNonce) {
+            lastHandledCaptureErrNonce = fdSnap.captureErrorNonce
+            showDialogNotice(strings.fullDuplexMicInterruptedNotice)
         }
     }
 
@@ -250,16 +326,16 @@ fun LiveVoiceDialog(
             }.onFailure {
                 isListening = false
                 autoListen = false
-                onToast(if (isArabic) "تعذّر بدء الإدخال الصوتي" else "Could not start voice input")
+                showDialogNotice(if (isArabic) "تعذّر بدء الإدخال الصوتي" else "Could not start voice input")
             }
         },
-        onToast = onToast,
+        onToast = showDialogNotice,
     )
     liveVoiceGateRef = liveVoiceGate
 
     val launchListening: () -> Unit = {
         if (!voiceAvailable) {
-            onToast(
+            showDialogNotice(
                 if (isArabic) {
                     "التعرف على الكلام على الجهاز غير متاح على هذا الجهاز"
                 } else {
@@ -292,7 +368,7 @@ fun LiveVoiceDialog(
         if (uri != null) {
             vm.stopSpeaking()
             if (state.isGenerating) vm.abortGeneration()
-            vm.importAudioNoteUri(uri, autoSend = true) { msg -> onToast(msg) }
+            vm.importAudioNoteUri(uri, autoSend = true) { msg -> showDialogNotice(msg) }
         }
     }
 
@@ -308,7 +384,7 @@ fun LiveVoiceDialog(
         }.onFailure {
             pendingCameraPath?.let { p -> runCatching { File(p).delete() } }
             pendingCameraPath = null
-            onToast(if (isArabic) "الكاميرا غير متاحة على هذا الجهاز" else "Camera unavailable on this device")
+            showDialogNotice(strings.cameraUnavailableToast)
         }
     }
 
@@ -459,6 +535,7 @@ fun LiveVoiceDialog(
             color = Color(0xFF000000),
             modifier = Modifier.fillMaxSize(),
         ) {
+            Box(modifier = Modifier.fillMaxSize()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -582,7 +659,7 @@ fun LiveVoiceDialog(
                                     runCatching {
                                         liveAudioNotePicker.launch(OfflineAudioOrchestrator.buildSafAudioPickerMimeTypes())
                                     }.onFailure {
-                                        onToast(
+                                        showDialogNotice(
                                             if (isArabic) "منتقي الملفات الصوتية غير متاح على هذا الجهاز" else "Audio picker unavailable on this device",
                                         )
                                     }
@@ -618,7 +695,7 @@ fun LiveVoiceDialog(
                                 }
                                 .clickable(role = Role.Button) {
                                     val next = vm.cycleNeuralVoicePreset()
-                                    onToast("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
+                                    showDialogNotice("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
                                 },
                         ) {
                             Surface(
@@ -660,7 +737,7 @@ fun LiveVoiceDialog(
                                             TtsVoiceQualityMode.STUDIO_16
                                         }
                                         vm.setTtsVoiceQualityMode(next)
-                                        onToast(
+                                        showDialogNotice(
                                             if (next == TtsVoiceQualityMode.STUDIO_16) aw.voiceQualityStudio
                                             else aw.voiceQualityConversational,
                                         )
@@ -1114,6 +1191,22 @@ fun LiveVoiceDialog(
                     }
                 }
             }
+            SnackbarHost(
+                hostState = dialogSnackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, bottom = extraBottomInsetDp + 86.dp),
+            ) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = Color(0xFF1E293B),
+                    contentColor = Color(0xFFF8FAFC),
+                    actionColor = Color(0xFF38BDF8),
+                    shape = RoundedCornerShape(14.dp),
+                )
+            }
+            }
         }
     }
 
@@ -1148,10 +1241,42 @@ fun LiveVoiceDialog(
                     onClick = {
                         showFullDuplexMicConsentDialog = false
                         vm.acceptFullDuplexMicConsent()
-                        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        launchRecordAudioPromptOrSettings()
                     },
                 ) {
                     Text(confirm)
+                }
+            },
+        )
+    }
+
+    if (showMicPermanentDenialDialog) {
+        val (_, _, _, fallbackCancel) = strings.consentCopy(FeatureConsentType.FULL_DUPLEX_MIC)
+        AlertDialog(
+            onDismissRequest = { showMicPermanentDenialDialog = false },
+            title = { Text(strings.permMicDeniedDialogTitle) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(strings.permMicDeniedDialogBody)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMicPermanentDenialDialog = false }) {
+                    Text(fallbackCancel)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showMicPermanentDenialDialog = false
+                        runCatching {
+                            context.startActivity(RuntimePermissionPolicy.createAppSettingsIntent(context))
+                        }.onFailure {
+                            showDialogNotice(strings.openAppSettingsFailedToast)
+                        }
+                    },
+                ) {
+                    Text(strings.openAppSettingsBtn)
                 }
             },
         )
