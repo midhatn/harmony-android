@@ -100,12 +100,22 @@ class FreeJsReaderAndSearxngV071UnitTest {
 
     @Test
     fun searxngBaseUrlValidationAllowsSelfHostedLanTailscaleAndBlocksLoopbackAndLinkLocal() {
-        // Allowed self-hosted LAN, Tailscale, and public SearXNG base URLs
+        // Allowed self-hosted LAN, Tailscale, and public HTTPS SearXNG base URLs
         assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://search.example.org"))
         assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://searx.homelab.ts.net/search"))
-        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("http://192.168.1.50:8888"))
-        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("http://10.0.0.25:8080"))
-        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("http://100.64.12.34:8888"))
+        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://192.168.1.50:8888"))
+        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://10.0.0.25:8080"))
+        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("https://100.64.12.34:8888"))
+
+        // Cleartext LAN HTTP rejected upfront with actionable Android TLS guidance (matches network_security_config.xml)
+        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://192.168.1.50:8888"))
+        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://10.0.0.25:8080"))
+        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://100.64.12.34:8888"))
+        assertTrue(
+            WebResearchEngine.validateSearxngBaseUrlError("http://192.168.1.50:8888")
+                .orEmpty()
+                .contains("HTTPS", ignoreCase = true),
+        )
 
         // Strictly BLOCKED: loopback, unspecified, link-local (protects Harmony :engine 127.0.0.1:8080!)
         assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://127.0.0.1:8080"))
@@ -134,9 +144,10 @@ class FreeJsReaderAndSearxngV071UnitTest {
             WebResearchEngine.normalizeSearxngSearchUrl("https://search.example.org/search", "qwen4"),
         )
         assertEquals(
-            "http://192.168.1.50:8888/search?q=qwen4&format=json",
-            WebResearchEngine.normalizeSearxngSearchUrl("http://192.168.1.50:8888", "qwen4"),
+            "https://192.168.1.50:8888/search?q=qwen4&format=json",
+            WebResearchEngine.normalizeSearxngSearchUrl("https://192.168.1.50:8888", "qwen4"),
         )
+        assertNull(WebResearchEngine.normalizeSearxngSearchUrl("http://192.168.1.50:8888", "qwen4"))
         assertNull(WebResearchEngine.normalizeSearxngSearchUrl("http://127.0.0.1:8080", "qwen4"))
         assertNull(WebResearchEngine.normalizeSearxngSearchUrl("javascript:alert(1)", "qwen4"))
     }
@@ -176,7 +187,10 @@ class FreeJsReaderAndSearxngV071UnitTest {
     fun searxngClientBoundsResponseBodyAndUsesNonLoopbackDns() {
         val engineSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/WebResearchEngine.kt").readText()
         assertTrue(engineSrc.contains(".dns(nonLoopbackDns)"))
-        assertTrue(engineSrc.contains("while (total < MAX_PAGE_BYTES)"))
+        assertTrue(
+            engineSrc.contains("readBoundedTextFromBody(resp.body, resp.header(\"Content-Type\"), MAX_PAGE_BYTES)") &&
+                engineSrc.contains("while (total < maxBytes)"),
+        )
         assertTrue(engineSrc.contains("host == \"jina.ai\" || host.endsWith(\".jina.ai\")"))
     }
 

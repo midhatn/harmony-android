@@ -471,6 +471,7 @@ class McpPcControlClient(
             connectTimeoutSec = 8L,
             readTimeoutSec = 15L,
             writeTimeoutSec = 10L,
+            callTimeoutSec = 20L,
         )
     }
 
@@ -514,6 +515,7 @@ class McpPcControlClient(
             connectTimeoutSec = 8L,
             readTimeoutSec = 15L,
             writeTimeoutSec = 10L,
+            callTimeoutSec = 20L,
         )
     }
 
@@ -533,6 +535,7 @@ class McpPcControlClient(
         val eventsUrl = "${deriveControlBaseUrl(mcpEndpointUrl)}/api/v1/events"
         val sseClient = resolveClientForEndpoint(eventsUrl, tlsFingerprintSha256).newBuilder()
             .readTimeout(0, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
             .build()
         val reqBuilder = Request.Builder()
             .url(eventsUrl)

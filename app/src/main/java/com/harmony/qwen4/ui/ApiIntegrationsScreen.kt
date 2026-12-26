@@ -586,7 +586,7 @@ fun DeveloperOptionsScreen(
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
         clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-        onToast("Copied $label")
+        onToast(strings.copiedItemToast(label))
     }
     val safWorkspaceSavedToast = stringResource(R.string.saf_workspace_saved_toast)
     val safWorkspaceClearedToast = stringResource(R.string.saf_workspace_cleared_toast)
@@ -1856,11 +1856,12 @@ fun DeveloperOptionsScreen(
                                     OutlinedButton(
                                         onClick = {
                                             val clean = searxngUrlInput.trim()
-                                            if (clean.isEmpty() || WebResearchEngine.isValidSearxngBaseUrl(clean)) {
+                                            val err = if (clean.isEmpty()) null else WebResearchEngine.validateSearxngBaseUrlError(clean)
+                                            if (err == null) {
                                                 vm.setSearxngUrl(clean)
-                                                onToast(if (clean.isEmpty()) "SearXNG URL cleared" else "SearXNG URL saved")
+                                                onToast(if (clean.isEmpty()) strings.devSearxngClearedToast else strings.devSearxngSavedToast)
                                             } else {
-                                                onToast("Enter a valid http:// or https:// SearXNG URL")
+                                                onToast(err.ifBlank { strings.devSearxngInvalidToast })
                                             }
                                         },
                                     ) {
@@ -1871,7 +1872,7 @@ fun DeveloperOptionsScreen(
                                             onClick = {
                                                 searxngUrlInput = ""
                                                 vm.setSearxngUrl("")
-                                                onToast("SearXNG URL cleared")
+                                                onToast(strings.devSearxngClearedToast)
                                             },
                                         ) {
                                             Text(strings.clearLabel)
@@ -1936,9 +1937,9 @@ fun DeveloperOptionsScreen(
                                                 vm.saveTavilyApiKey(trimmed) { ok ->
                                                     if (ok) {
                                                         tavilyKeyInput = ""
-                                                        onToast("Tavily key saved securely")
+                                                        onToast(strings.devTavilySavedToast)
                                                     } else {
-                                                        onToast("Could not store key securely")
+                                                        onToast(strings.devTavilySaveFailedToast)
                                                     }
                                                 }
                                             }
@@ -1954,7 +1955,7 @@ fun DeveloperOptionsScreen(
                                             onClick = {
                                                 tavilyKeyInput = ""
                                                 vm.clearTavilyApiKey()
-                                                onToast("Tavily key cleared")
+                                                onToast(strings.devTavilyClearedToast)
                                             },
                                         ) {
                                             Text(strings.clearLabel)
@@ -2112,7 +2113,7 @@ fun DeveloperOptionsScreen(
                                             Intent(Intent.ACTION_VIEW, Uri.parse(FeatureConsent.PRIVACY_POLICY_URL)),
                                         )
                                     }.onFailure {
-                                        onToast("Unable to open Privacy Policy")
+                                        onToast(strings.devPrivacyPolicyOpenFailedToast)
                                     }
                                 },
                             ) {
@@ -2250,7 +2251,7 @@ fun DeveloperOptionsScreen(
                                                 consentGranted = enable,
                                             )
                                             onToast(
-                                                if (ok) "Sideload OS-Wide CUA: ON" else "Sideload OS-Wide CUA: OFF",
+                                                if (ok) strings.devSideloadCuaOnToast else strings.devSideloadCuaOffToast,
                                             )
                                         },
                                     ),
@@ -2323,7 +2324,7 @@ fun DeveloperOptionsScreen(
                                     ),
                                     onClick = {
                                         val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
-                                        onToast(if (ok) "CUA step started" else "CUA step blocked")
+                                        onToast(if (ok) strings.devCuaStepStartedToast else strings.devCuaStepBlockedToast)
                                     },
                                 ) {
                                     Text(
@@ -2335,7 +2336,7 @@ fun DeveloperOptionsScreen(
                                 OutlinedButton(
                                     onClick = {
                                         vm.abortSideloadCuaSession("manual_stop")
-                                        onToast("Sideload CUA stopped")
+                                        onToast(strings.devCuaStoppedToast)
                                     },
                                 ) {
                                     Text(
@@ -2470,7 +2471,7 @@ fun DeveloperOptionsScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
-                            text = "Display, Vision & Context",
+                            text = strings.devDisplayVisionContextTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.semantics { heading() },
@@ -2486,14 +2487,14 @@ fun DeveloperOptionsScreen(
                                     role = Role.Switch,
                                     onValueChange = { enabled ->
                                         vm.setShowPerformanceStats(enabled)
-                                        onToast("Live performance HUD ${if (enabled) "shown" else "hidden"}")
+                                        onToast(strings.devLivePerfToast(enabled))
                                     },
                                 ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Show live performance stats",
+                                    text = strings.devShowLivePerfTitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -2512,19 +2513,19 @@ fun DeveloperOptionsScreen(
                             // Photo Detail Level (Fast / Standard / High Detail — tucked away from Chat!)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "Photo Detail Level",
+                                    text = strings.devPhotoDetailTitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "Camera captures default to crisp 1024px detail automatically; choose Fast to save memory.",
+                                    text = strings.devPhotoDetailSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 val detailLabels = listOf(
-                                    VisionPreset.FAST to "Fast",
-                                    VisionPreset.BALANCED to "Standard",
-                                    VisionPreset.DETAILED to "High Detail",
+                                    VisionPreset.FAST to strings.devPhotoDetailFast,
+                                    VisionPreset.BALANCED to strings.devPhotoDetailStandard,
+                                    VisionPreset.DETAILED to strings.devPhotoDetailHigh,
                                 )
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2535,7 +2536,7 @@ fun DeveloperOptionsScreen(
                                             selected = state.visionPreset == preset,
                                             onClick = {
                                                 vm.setVisionPreset(preset)
-                                                onToast("Photo detail: $label")
+                                                onToast(strings.devPhotoDetailToast(label))
                                             },
                                             label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         )
@@ -2848,7 +2849,12 @@ fun DeveloperOptionsScreen(
                                             selected = state.autoTashkeelPalette == paletteChoice,
                                             onClick = {
                                                 vm.setAutoTashkeelPalette(paletteChoice)
-                                                onToast(strings.autoTashkeelPaletteLabel(paletteChoice))
+                                                val surface = com.harmony.qwen4.arabic.TashkeelSurfaceTheme.fromDarkFlag(isDark)
+                                                if (com.harmony.qwen4.arabic.TashkeelKitabEngine.isChoiceContrastGuarded(surface, paletteChoice)) {
+                                                    onToast(strings.tashkeelContrastGuardedNotice)
+                                                } else {
+                                                    onToast(strings.autoTashkeelPaletteLabel(paletteChoice))
+                                                }
                                             },
                                             label = {
                                                 Text(
@@ -2859,6 +2865,15 @@ fun DeveloperOptionsScreen(
                                             },
                                         )
                                     }
+                                }
+                                val activeTashkeelSurface = com.harmony.qwen4.arabic.TashkeelSurfaceTheme.fromDarkFlag(isDark)
+                                if (com.harmony.qwen4.arabic.TashkeelKitabEngine.isChoiceContrastGuarded(activeTashkeelSurface, state.autoTashkeelPalette)) {
+                                    Text(
+                                        text = strings.tashkeelContrastGuardedNotice,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    )
                                 }
                                 Text(
                                     text = strings.autoTashkeelFontStatusLabel(
@@ -3481,7 +3496,7 @@ fun DeveloperOptionsScreen(
                                                 totalSessionMb,
                                             )
                                         } else {
-                                            "Session cache: empty (0 B on disk)"
+                                            strings.devSessionCacheEmpty
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3492,11 +3507,11 @@ fun DeveloperOptionsScreen(
                                     OutlinedButton(
                                         onClick = {
                                             vm.clearSessionCache()
-                                            onToast("Clearing session cache…")
+                                            onToast(strings.devClearingSessionCacheToast)
                                         },
                                         enabled = totalSessionFiles > 0,
                                     ) {
-                                        Text("Clear")
+                                        Text(strings.clearLabel)
                                     }
                                 }
                             }
@@ -3512,19 +3527,19 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setTwoPassPrefillEnabled(enabled)
-                                            onToast("Two-Pass Ultra Prefill (K=$kSuper) ${if (enabled) "enabled" else "disabled"}")
+                                            onToast(strings.devTwoPassToast(kSuper, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Two-Pass Ultra Prefill (K=$kSuper)",
+                                        text = strings.devTwoPassTitle(kSuper),
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "Solo-NPU layer-major super-chunk prefill (K=$kSuper, GPU share forced to 0%; restart engine to apply).",
+                                        text = strings.devTwoPassSubtitle(kSuper),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -3538,7 +3553,7 @@ fun DeveloperOptionsScreen(
                             // Verifiable RSI Mode
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "Verifiable RSI Mode (${state.rsiPreset.shortLabel})",
+                                    text = strings.devRsiModeTitle(state.rsiPreset.shortLabel),
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -3558,7 +3573,7 @@ fun DeveloperOptionsScreen(
                                             selected = state.rsiPreset == preset,
                                             onClick = {
                                                 vm.setRsiPreset(preset)
-                                                onToast("Verifiable RSI: ${preset.menuTitle}")
+                                                onToast(strings.devRsiModeTitle(preset.shortLabel))
                                             },
                                             label = { Text(preset.shortLabel, maxLines = 1, softWrap = false) },
                                         )
@@ -3569,15 +3584,15 @@ fun DeveloperOptionsScreen(
                             // Prefix Cache RAM LRU
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "Prefix Cache RAM LRU (Sticky L0 System Prompt)",
+                                    text = strings.devPrefixCacheLruTitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 val ramSlotChoices = listOf(
-                                    HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO to "Auto (2)",
-                                    0 to "Disk Only",
-                                    1 to "1 Slot",
-                                    2 to "2 Slots",
+                                    HarmonyPreferences.PREFIX_RAM_SLOTS_AUTO to strings.devPrefixAutoLabel,
+                                    0 to strings.devPrefixDiskOnlyLabel,
+                                    1 to strings.devPrefix1SlotLabel,
+                                    2 to strings.devPrefix2SlotsLabel,
                                 )
                                 Row(
                                     modifier = Modifier
@@ -3590,7 +3605,7 @@ fun DeveloperOptionsScreen(
                                             selected = state.prefixCacheRamSlots == slotsVal,
                                             onClick = {
                                                 vm.setPrefixCacheRamSlots(slotsVal)
-                                                onToast("Prefix Cache RAM LRU: $label")
+                                                onToast("${strings.devPrefixCacheLruTitle}: $label")
                                             },
                                             label = {
                                             Text(
@@ -3607,15 +3622,15 @@ fun DeveloperOptionsScreen(
                             // MoE Active Experts (Top-K)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "MoE Active Experts (Top-K)",
+                                    text = strings.devMoeTopKTitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
                                     text = if (top16Allowed) {
-                                        "16 GB+ physical RAM detected: Top-16 High-Reasoning mode unlocked."
+                                        strings.devMoeTopK16Unlocked
                                     } else {
-                                        "Top-16 requires >= 14.5 GiB physical DRAM (stock Top-8 active)."
+                                        strings.devMoeTopK16Locked
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3628,18 +3643,18 @@ fun DeveloperOptionsScreen(
                                         selected = state.moeTopK == HarmonyPreferences.DEFAULT_MOE_TOP_K,
                                         onClick = {
                                             vm.setMoeTopK(HarmonyPreferences.DEFAULT_MOE_TOP_K)
-                                            onToast("MoE routing: Top-8")
+                                            onToast(strings.devMoeTop8Toast)
                                         },
-                                        label = { Text("Top-8 (Default)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        label = { Text(strings.devMoeTop8Chip, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     )
                                     FilterChip(
                                         selected = state.moeTopK == HarmonyPreferences.HIGH_REASONING_MOE_TOP_K && top16Allowed,
                                         enabled = top16Allowed,
                                         onClick = {
                                             vm.setMoeTopK(HarmonyPreferences.HIGH_REASONING_MOE_TOP_K)
-                                            onToast("High-Reasoning Top-16 enabled — restart engine to apply")
+                                            onToast(strings.devMoeTop16Toast)
                                         },
-                                        label = { Text("Top-16 (16 GB+)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        label = { Text(strings.devMoeTop16Chip, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     )
                                 }
                             }
@@ -3648,11 +3663,7 @@ fun DeveloperOptionsScreen(
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 val effectiveGpuShare = if (state.twoPassPrefillEnabled) 0 else state.prefillGpuShare
                                 Text(
-                                    text = if (state.twoPassPrefillEnabled) {
-                                        "Vulkan 1.4 Prefill GPU Share (0% · Two-Pass Solo NPU)"
-                                    } else {
-                                        "Vulkan 1.4 Prefill GPU Share (${state.prefillGpuShare}%)"
-                                    },
+                                    text = strings.devVulkanGpuShareTitle(state.twoPassPrefillEnabled, state.prefillGpuShare),
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -3662,13 +3673,17 @@ fun DeveloperOptionsScreen(
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     HarmonyPreferences.PREFILL_GPU_SHARE_PRESETS.forEach { pct ->
-                                        val chipText = if (pct == 0) "0% (NPU)" else "$pct%"
+                                        val chipText = if (pct == 0) {
+                                            if (strings.isArabic) "\u20660% (NPU)\u2069" else "0% (NPU)"
+                                        } else {
+                                            isolateLtr("$pct%")
+                                        }
                                         FilterChip(
                                             selected = effectiveGpuShare == pct,
                                             enabled = !state.twoPassPrefillEnabled || pct == 0,
                                             onClick = {
                                                 vm.setPrefillGpuShare(pct)
-                                                onToast("Vulkan prefill share: $chipText")
+                                                onToast(strings.devVulkanGpuShareTitle(false, pct))
                                             },
                                             label = { Text(chipText, maxLines = 1, softWrap = false) },
                                         )
@@ -3676,16 +3691,16 @@ fun DeveloperOptionsScreen(
                                 }
                             }
 
-                            val (realLocalEngineRunning, _) = resolveLocalApiCardStatus(state.endpointMode, state.telemetry)
+                            val (realLocalEngineRunning, _) = resolveLocalApiCardStatus(state.endpointMode, state.telemetry, isArabic = strings.isArabic)
                             if (realLocalEngineRunning && !state.telemetry.attachedExternal) {
                                 OutlinedButton(
                                     onClick = {
                                         onRequestNotifications()
                                         vm.applyEngineSettingsAndRestart()
-                                        onToast("Restarting engine with updated settings…")
+                                        onToast(strings.devRestartingEngineToast)
                                     },
                                 ) {
-                                    Text("Apply Engine Settings & Restart")
+                                    Text(strings.devApplyEngineRestartBtn)
                                 }
                             }
                         }
@@ -3702,19 +3717,19 @@ fun DeveloperOptionsScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Shared Local OpenAI API (:engine)",
+                                text = strings.devLocalApiSectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.semantics { heading() },
                             )
                             Text(
-                                text = "http://127.0.0.1:${state.port}/v1",
+                                text = isolateLtr("http://127.0.0.1:${state.port}/v1"),
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary,
                             )
-                            val (localApiRunning, localApiStatusLabel) = remember(state.endpointMode, state.telemetry) {
-                                resolveLocalApiCardStatus(state.endpointMode, state.telemetry)
+                            val (localApiRunning, localApiStatusLabel) = remember(state.endpointMode, state.telemetry, strings.isArabic) {
+                                resolveLocalApiCardStatus(state.endpointMode, state.telemetry, isArabic = strings.isArabic)
                             }
                             Text(
                                 text = localApiStatusLabel,
@@ -3741,14 +3756,14 @@ fun DeveloperOptionsScreen(
                                         contentDescription = null,
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text(if (localApiRunning) "Stop & Unload" else "Start Local API")
+                                    Text(if (localApiRunning) strings.devLocalApiStopBtn else strings.devLocalApiStartBtn)
                                 }
                                 OutlinedButton(
-                                    onClick = { copyWithToast("Base URL", "http://127.0.0.1:${state.port}/v1") },
+                                    onClick = { copyWithToast(strings.devLocalApiCopyUrlBtn, "http://127.0.0.1:${state.port}/v1") },
                                 ) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Copy URL")
+                                    Text(strings.devLocalApiCopyUrlBtn)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -3763,31 +3778,31 @@ fun DeveloperOptionsScreen(
                                                 ) { res ->
                                                     val msg = when (res) {
                                                         StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                                                            "Pinned \"Harmony API\" to Quick Settings!"
+                                                            if (strings.isArabic) "تم تثبيت اختصار واجهة هارموني في الإعدادات السريعة!" else "Pinned \"Harmony API\" to Quick Settings!"
                                                         StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                                                            "\"Harmony API\" tile is already in Quick Settings."
-                                                        else -> "Tile pin dismissed."
+                                                            if (strings.isArabic) "اختصار واجهة هارموني مثبّت بالفعل في الإعدادات السريعة." else "\"Harmony API\" tile is already in Quick Settings."
+                                                        else -> if (strings.isArabic) "تم إلغاء تثبيت الاختصار." else "Tile pin dismissed."
                                                     }
                                                     onToast(msg)
                                                 }
                                             }.onFailure {
-                                                onToast("Open Quick Settings edit panel to add \"Harmony API\".")
+                                                onToast(if (strings.isArabic) "افتح لوحة تعديل الإعدادات السريعة لإضافة اختصار هارموني." else "Open Quick Settings edit panel to add \"Harmony API\".")
                                             }
                                         } else {
-                                            onToast("Swipe down Quick Settings -> Edit to pin \"Harmony API\".")
+                                            onToast(if (strings.isArabic) "اسحب الإعدادات السريعة ← تعديل لتثبيت اختصار هارموني." else "Swipe down Quick Settings -> Edit to pin \"Harmony API\".")
                                         }
                                     },
                                 ) {
                                     Icon(Icons.Default.DashboardCustomize, contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Pin Tile")
+                                    Text(strings.devLocalApiPinTileBtn)
                                 }
                             }
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                             Text(
-                                text = "Chat Backend Mode",
+                                text = strings.devChatBackendModeTitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -3798,7 +3813,7 @@ fun DeveloperOptionsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 EndpointMode.entries.forEach { m ->
-                                    val chipLabel = if (m == EndpointMode.DEMO_REPLAY) "Demo" else m.label
+                                    val chipLabel = if (m == EndpointMode.DEMO_REPLAY) strings.devBackendDemoLabel else m.label
                                     FilterChip(
                                         selected = state.endpointMode == m,
                                         onClick = { vm.setEndpointMode(m) },
@@ -3810,7 +3825,7 @@ fun DeveloperOptionsScreen(
                                 OutlinedTextField(
                                     value = customUrlInput,
                                     onValueChange = { customUrlInput = it },
-                                    label = { Text("HTTPS OpenAI Base URL (e.g. https://.../v1)") },
+                                    label = { Text(strings.devCustomUrlFieldLabel) },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -3818,7 +3833,7 @@ fun DeveloperOptionsScreen(
                                     OutlinedTextField(
                                         value = customKeyInput,
                                         onValueChange = { customKeyInput = it },
-                                        label = { Text("Optional Bearer API Key") },
+                                        label = { Text(strings.devCustomKeyFieldLabel) },
                                         visualTransformation = PasswordVisualTransformation(),
                                         keyboardOptions = ChatComposerImePolicy.buildSecretFieldKeyboardOptions(),
                                         singleLine = true,
@@ -3837,11 +3852,11 @@ fun DeveloperOptionsScreen(
                                             onToast(err)
                                         } else {
                                             vm.setCustomEndpoint(customUrlInput, customKeyInput)
-                                            onToast("Saved Custom HTTPS endpoint")
+                                            onToast(strings.devSavedCustomEndpointToast)
                                         }
                                     },
                                 ) {
-                                    Text("Save Custom Endpoint")
+                                    Text(strings.devSaveCustomEndpointBtn)
                                 }
                             }
                         }
@@ -3870,7 +3885,7 @@ fun DeveloperOptionsScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Hermes APK & Termux SDK",
+                                text = strings.devHermesSdkTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.semantics { heading() },
@@ -3924,15 +3939,15 @@ fun DeveloperOptionsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                OutlinedButton(onClick = { copyWithToast("Hermes config", safeHermesSnippet) }) {
+                                OutlinedButton(onClick = { copyWithToast(strings.devCopyHermesBtn, safeHermesSnippet) }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Copy Hermes")
+                                    Text(strings.devCopyHermesBtn)
                                 }
-                                OutlinedButton(onClick = { copyWithToast("Python snippet", safePythonSnippet) }) {
+                                OutlinedButton(onClick = { copyWithToast(strings.devCopyPythonBtn, safePythonSnippet) }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Copy Python")
+                                    Text(strings.devCopyPythonBtn)
                                 }
                             }
                         }
@@ -3974,7 +3989,7 @@ fun DeveloperOptionsScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Local OpenAI API Server & Network Binding",
+                                text = strings.devApiNetworkSectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.semantics { heading() },
@@ -3989,20 +4004,14 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setLocalApiServerEnabled(enabled)
-                                            onToast(
-                                                if (enabled) {
-                                                    "Local OpenAI API enabled on 127.0.0.1:${state.port}/v1 (256-bit Bearer key)"
-                                                } else {
-                                                    "Local OpenAI API disabled"
-                                                },
-                                            )
+                                            onToast(strings.devLocalApiToggledToast(enabled, state.port))
                                         },
                                     ),
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Enable Local OpenAI API Server", style = MaterialTheme.typography.bodySmall)
+                                    Text(strings.devEnableLocalApiTitle, style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        "Off by default • Loopback 127.0.0.1:${state.port}/v1",
+                                        strings.devEnableLocalApiSubtitle(state.port),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -4022,7 +4031,7 @@ fun DeveloperOptionsScreen(
                                         vm.setPort(digits)
                                     }
                                 },
-                                label = { Text("Port") },
+                                label = { Text(strings.devPortLabel) },
                                 isError = portInvalid,
                                 singleLine = true,
                                 modifier = Modifier.widthIn(min = 120.dp, max = 200.dp),
@@ -4039,9 +4048,9 @@ fun DeveloperOptionsScreen(
                                     ),
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("LAN Access (0.0.0.0)", style = MaterialTheme.typography.bodySmall)
+                                    Text(strings.devLanAccessTitle, style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        "Secondary opt-in • Enforces 256-bit constant-time Bearer auth",
+                                        strings.devLanAccessSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -4053,9 +4062,9 @@ fun DeveloperOptionsScreen(
                             }
                             if (state.lanEnabled) {
                                 val lanEndpointText = if (state.localLanIpv4.isNotBlank()) {
-                                    "http://${state.localLanIpv4}:${state.port}/v1"
+                                    isolateLtr("http://${state.localLanIpv4}:${state.port}/v1")
                                 } else {
-                                    "Wi-Fi IPv4 unavailable (connect to Wi-Fi)"
+                                    strings.devLanWifiUnavailable
                                 }
                                 Surface(
                                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
@@ -4068,14 +4077,14 @@ fun DeveloperOptionsScreen(
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
                                         Text(
-                                            text = "⚠ LAN Access active — persistent notification warning shown while serving.",
+                                            text = strings.devLanActiveWarning,
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onErrorContainer,
                                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                         )
                                         Text(
-                                            text = "Endpoint: $lanEndpointText",
+                                            text = "${strings.devLanEndpointPrefix} $lanEndpointText",
                                             fontFamily = FontFamily.Monospace,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onErrorContainer,
@@ -4085,16 +4094,16 @@ fun DeveloperOptionsScreen(
                             }
                             if (portInvalid) {
                                 Text(
-                                    text = "Enter a valid TCP port between 1024 and 65535.",
+                                    text = strings.devInvalidPortError,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             }
                             Text(
                                 text = if (state.apiKey.isBlank()) {
-                                    "Bearer Key: disabled (loopback 127.0.0.1 only)"
+                                    strings.devBearerKeyDisabled
                                 } else {
-                                    "Bearer Key (256-bit): ${state.apiKey.take(12)}••••••••"
+                                    strings.devBearerKeyMasked(state.apiKey.take(12))
                                 },
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.bodySmall,
@@ -4105,28 +4114,28 @@ fun DeveloperOptionsScreen(
                             ) {
                                 OutlinedButton(onClick = {
                                     vm.regenerateApiKey()
-                                    onToast("Rotated 256-bit Bearer API key")
+                                    onToast(strings.devRotateKeyToast)
                                 }) {
                                     Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Rotate Key")
+                                    Text(strings.devRotateKeyBtn)
                                 }
                                 if (state.apiKey.isNotBlank()) {
-                                    OutlinedButton(onClick = { copyWithToast("Bearer API key", state.apiKey) }) {
-                                        Text("Copy Key")
+                                    OutlinedButton(onClick = { copyWithToast(strings.devCopyKeyBtn, state.apiKey) }) {
+                                        Text(strings.devCopyKeyBtn)
                                     }
                                     if (!state.lanEnabled && !state.localApiServerEnabled) {
                                         OutlinedButton(onClick = { vm.clearApiKey() }) {
-                                            Text("Clear")
+                                            Text(strings.clearLabel)
                                         }
                                     }
                                 }
                                 OutlinedButton(
-                                    onClick = { copyWithToast("curl example", curlExample) },
+                                    onClick = { copyWithToast(strings.devCopyCurlBtn, curlExample) },
                                 ) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Copy curl")
+                                    Text(strings.devCopyCurlBtn)
                                 }
                             }
                             if (state.localApiServerEnabled || state.lanEnabled) {
@@ -4170,14 +4179,18 @@ fun DeveloperOptionsScreen(
                                 modifier = Modifier.semantics { heading() },
                             )
                             Text(
-                                text = state.socProfile.badgeLabel,
+                                text = strings.localizeSocBadgeLabel(state.socProfile),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = socTierColor(state.socProfile.tier, isDark = isDark),
                             )
                             Text(
-                                text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR_LABEL}) • " +
-                                    "PageSize: ${state.deviceProbe.pageSize} B • " +
-                                    "FastRPC: ${state.deviceProbe.hasCdsprpc} • i8mm: ${state.deviceProbe.hasI8mm}",
+                                text = strings.localizeDiagnosticsVersionLine(
+                                    versionName = BuildConfig.VERSION_NAME,
+                                    flavorLabel = BuildConfig.FLAVOR_LABEL,
+                                    pageSize = state.deviceProbe.pageSize,
+                                    hasCdsprpc = state.deviceProbe.hasCdsprpc,
+                                    hasI8mm = state.deviceProbe.hasI8mm,
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -4191,45 +4204,57 @@ fun DeveloperOptionsScreen(
                                     verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Text(
-                                        text = "Engine Capabilities • ${formatEngineFamilyDiagnostic(state.engineCapabilities.engineFamily)}",
+                                        text = strings.devDiagnosticsCapabilitiesHeader(
+                                            formatEngineFamilyDiagnostic(state.engineCapabilities.engineFamily),
+                                        ),
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "Source: ${state.engineCapabilities.modelSourceStatus}",
+                                        text = strings.localizeDiagnosticsSourceLine(state.engineCapabilities.modelSourceStatus),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
                                     Text(
-                                        text = "Kernel: ${formatKernelDiagnosticStatus(state.engineCapabilities.fitqKernelStatus, state.deviceProbe.hasI8mm)}",
+                                        text = strings.localizeDiagnosticsKernelLine(
+                                            formatKernelDiagnosticStatus(state.engineCapabilities.fitqKernelStatus, state.deviceProbe.hasI8mm),
+                                        ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = "DFlash2: ${state.engineCapabilities.dflash2Status}",
+                                        text = strings.localizeDiagnosticsDflash2Line(state.engineCapabilities.dflash2Status),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = "Swift Overlay: ${state.engineCapabilities.swiftOverlayStatus}",
+                                        text = strings.localizeDiagnosticsSwiftOverlayLine(state.engineCapabilities.swiftOverlayStatus),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = "Q4PC Cache: ${state.engineCapabilities.q4pcRamLruStatus}",
+                                        text = strings.localizeDiagnosticsQ4pcLine(state.engineCapabilities.q4pcRamLruStatus),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     if (state.telemetry.hasAdaptiveStats) {
                                         Text(
-                                            text = "Adaptive Spec: ${state.telemetry.formatAdaptiveDiagnostics()}",
+                                            text = if (strings.isArabic) {
+                                                "المسرّع التكيّفي: ${isolateLtr(state.telemetry.formatAdaptiveDiagnostics())}"
+                                            } else {
+                                                "Adaptive Spec: ${state.telemetry.formatAdaptiveDiagnostics()}"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.secondary,
                                         )
                                     }
                                     if (state.telemetry.hasTreeStats) {
                                         Text(
-                                            text = "Spine Tree: ${state.telemetry.formatTreeDiagnostics()}",
+                                            text = if (strings.isArabic) {
+                                                "شجرة التوقع: ${isolateLtr(state.telemetry.formatTreeDiagnostics())}"
+                                            } else {
+                                                "Spine Tree: ${state.telemetry.formatTreeDiagnostics()}"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.secondary,
                                         )
@@ -4276,9 +4301,11 @@ fun DeveloperOptionsScreen(
                                 )
                             }
                             Text(
-                                text = "RAM Tier: ${DiagnosticsReportBuilder.formatRamTierLabel(DeviceMemoryTierPolicy.classifyRamTier(state.memTotalMb))} • " +
-                                    "Thermal: ${DiagnosticsReportBuilder.formatThermalStatus(state.currentThermalStatus)} • " +
-                                    "Silicon Check: ${DiagnosticsReportBuilder.formatSiliconSanitySummary(state.siliconSanityResult)}",
+                                text = strings.localizeRamThermalSiliconLine(
+                                    ramTierLabel = DiagnosticsReportBuilder.formatRamTierLabel(DeviceMemoryTierPolicy.classifyRamTier(state.memTotalMb)),
+                                    thermalLabel = DiagnosticsReportBuilder.formatThermalStatus(state.currentThermalStatus),
+                                    siliconSummary = DiagnosticsReportBuilder.formatSiliconSanitySummary(state.siliconSanityResult),
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (state.siliconSanityResult?.passed == false) {
                                     MaterialTheme.colorScheme.error
@@ -4299,10 +4326,8 @@ fun DeveloperOptionsScreen(
                                     Text(
                                         if (state.siliconSanityRunning) {
                                             strings.devDiagnosticsCheckingSiliconBtn
-                                        } else if (strings.isArabic) {
-                                            strings.devDiagnosticsRunSiliconBtn
                                         } else {
-                                            "Re-run Silicon Self-Check"
+                                            strings.devDiagnosticsRunSiliconBtn
                                         },
                                     )
                                 }
@@ -4320,7 +4345,7 @@ fun DeveloperOptionsScreen(
                                     )
                                 }
                                 OutlinedButton(
-                                    onClick = { copyWithToast("PII-free diagnostics", vm.buildPiiFreeDiagnostics()) },
+                                    onClick = { copyWithToast(strings.devDiagnosticsCopyBtn, vm.buildPiiFreeDiagnostics()) },
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
                                     Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -4342,16 +4367,20 @@ fun DeveloperOptionsScreen(
                                 }
                             }
                             Text(
-                                text = if (state.ignoringBatteryOpt) {
-                                    "${state.oemGuide.oemName}: Battery Unrestricted"
-                                } else {
-                                    "${state.oemGuide.oemName}: ${state.oemGuide.steps}"
-                                },
+                                text = strings.localizeOemBatteryGuide(
+                                    oemName = state.oemGuide.oemName,
+                                    stepsEn = state.oemGuide.steps,
+                                    unrestricted = state.ignoringBatteryOpt,
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = "App: ${ModelCatalog.ANDROID_REPO_URL}\nEngine: ${ModelCatalog.GITHUB_REPO_URL}\nWeights: ${ModelCatalog.HF_REPO_ID}",
+                                text = strings.localizeRepoLinksBlock(
+                                    appUrl = ModelCatalog.ANDROID_REPO_URL,
+                                    engineUrl = ModelCatalog.GITHUB_REPO_URL,
+                                    hfRepoId = ModelCatalog.HF_REPO_ID,
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -4559,6 +4588,7 @@ private fun AddEditMemoryDialog(
 internal fun resolveLocalApiCardStatus(
     endpointMode: EndpointMode,
     telemetry: EngineTelemetry,
+    isArabic: Boolean = false,
 ): Pair<Boolean, String> {
     val isPreview = isApiHubPreviewDemo(endpointMode, telemetry)
     val hasLocalBackend = telemetry.backend.isNotBlank() &&
@@ -4570,16 +4600,31 @@ internal fun resolveLocalApiCardStatus(
         hasLocalBackend &&
         (endpointMode == EndpointMode.LOCAL_NPU || telemetry.dspAvailable || telemetry.attachedExternal)
     if (isRealLocalRunning) {
+        if (isArabic) {
+            val attachedAr = if (telemetry.attachedExternal) " (متصل خارجياً)" else ""
+            return true to "يعمل · ${isolateLtr(telemetry.backend)} · ${isolateLtr(telemetry.modelProfile.ifBlank { "loaded" })}$attachedAr"
+        }
         val attached = if (telemetry.attachedExternal) " (attached)" else ""
         return true to "RUNNING • ${telemetry.backend} • ${telemetry.modelProfile.ifBlank { "loaded" }}$attached"
     }
-    val label = when {
-        endpointMode == EndpointMode.CUSTOM_URL ->
-            "Custom HTTPS (Local Server Stopped)"
-        endpointMode == EndpointMode.DEMO_REPLAY || isPreview ->
-            "Preview Demo (Local Server Stopped)"
-        else ->
-            "STOPPED • Pin the Harmony API Quick Settings tile for 1-tap launch."
+    val label = if (isArabic) {
+        when {
+            endpointMode == EndpointMode.CUSTOM_URL ->
+                "خادم \u2066HTTPS\u2069 مخصص (الخادم المحلي متوقف)"
+            endpointMode == EndpointMode.DEMO_REPLAY || isPreview ->
+                "معاينة تفاعلية (الخادم المحلي متوقف)"
+            else ->
+                "متوقف · ثبّت اختصار واجهة هارموني في الإعدادات السريعة للتشغيل بنقرة واحدة."
+        }
+    } else {
+        when {
+            endpointMode == EndpointMode.CUSTOM_URL ->
+                "Custom HTTPS (Local Server Stopped)"
+            endpointMode == EndpointMode.DEMO_REPLAY || isPreview ->
+                "Preview Demo (Local Server Stopped)"
+            else ->
+                "STOPPED • Pin the Harmony API Quick Settings tile for 1-tap launch."
+        }
     }
     return false to label
 }

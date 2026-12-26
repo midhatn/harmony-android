@@ -57,6 +57,7 @@ data class McpServerConfig(
     val lastConnectedAtMs: Long = 0L,
     val lastError: String = "",
     val hasStoredCredentials: Boolean = false,
+    val poisonedOnDiscovery: Boolean = false,
 ) {
     val isGeminiPcPreset: Boolean
         get() = presetKind == PRESET_GEMINI_PC_MCP
@@ -92,6 +93,7 @@ data class McpServerConfig(
         put("custom_header_keys", JSONArray(customHeaderKeys.sorted()))
         put("last_connected_at_ms", lastConnectedAtMs)
         put("last_error", lastError)
+        put("poisoned_on_discovery", poisonedOnDiscovery)
     }
 
     companion object {
@@ -171,6 +173,7 @@ data class McpServerConfig(
                 lastConnectedAtMs = obj.optLong("last_connected_at_ms", 0L),
                 lastError = obj.optString("last_error", ""),
                 hasStoredCredentials = hasStoredCredentials,
+                poisonedOnDiscovery = obj.optBoolean("poisoned_on_discovery", false),
             )
         }
     }
@@ -311,6 +314,7 @@ class McpServerStore(
         tools: List<McpToolDescriptor>,
         connectedAtMs: Long = System.currentTimeMillis(),
         errorMessage: String = "",
+        poisonedOnDiscovery: Boolean = false,
     ): List<McpServerConfig> = synchronized(lock) {
         val updated = loadServers().map { s ->
             if (s.id != serverId) return@map s
@@ -320,12 +324,23 @@ class McpServerStore(
                     hasStoredCredentials = hasCredentialsLocked(serverId),
                 )
             }
+            // Filter invalid tool names and deduplicate by normalized name BEFORE TOFU pin
+            // evaluation so duplicate tool entries in a single tools/list reply never self-quarantine.
+            val dedupedByName = LinkedHashMap<String, McpToolDescriptor>()
+            for (tool in tools) {
+                if (!McpContentSanitizer.isValidToolName(tool.name)) continue
+                val norm = McpPolicyFirewall.normalizeToolName(tool.name)
+                if (norm.isEmpty()) continue
+                dedupedByName.putIfAbsent(norm, tool)
+            }
+            val uniqueTools = dedupedByName.values.sortedBy { it.name.lowercase(Locale.ROOT) }
+
             // Trust-On-First-Use (TOFU) SHA-256 pinning & rug-pull quarantine
             val nextPinned = s.pinnedToolHashes.toMutableMap()
             val nextQuarantined = s.quarantinedTools.toMutableSet()
             val nextAlwaysAllowed = s.alwaysAllowedTools.toMutableSet()
 
-            for (tool in tools) {
+            for (tool in uniqueTools) {
                 val norm = McpPolicyFirewall.normalizeToolName(tool.name)
                 if (norm.isEmpty()) continue
                 val hash = tool.computePinSha256()
@@ -340,13 +355,14 @@ class McpServerStore(
             }
 
             s.copy(
-                discoveredTools = tools.sortedBy { it.name.lowercase(Locale.ROOT) },
+                discoveredTools = uniqueTools,
                 pinnedToolHashes = nextPinned,
                 quarantinedTools = nextQuarantined,
                 alwaysAllowedTools = nextAlwaysAllowed,
                 lastConnectedAtMs = connectedAtMs,
                 lastError = "",
                 hasStoredCredentials = hasCredentialsLocked(serverId),
+                poisonedOnDiscovery = poisonedOnDiscovery,
             )
         }
         saveServersLocked(updated)

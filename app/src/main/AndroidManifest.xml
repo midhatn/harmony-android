@@ -64,6 +64,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Play-safe ROLE_ASSISTANT / ACTION_ASSIST entrypoint (0 extra permissions) -->
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <!-- Invisible task-isolating trampoline for external shares, PROCESS_TEXT, and harmony-mcp://pair -->
+        <activity
+            android:name=".ShareTrampolineActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/app_short_name"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -112,15 +130,28 @@
                     android:host="pair"
                     android:scheme="harmony-mcp" />
             </intent-filter>
-            <!-- Play-safe ROLE_ASSISTANT / ACTION_ASSIST entrypoint (0 extra permissions) -->
+        </activity>
+
+        <!-- Non-exported internal trampoline for dynamic shortcuts, home widget, and QS tile (per-process UUID token) -->
+        <activity
+            android:name=".ShortcutEntryActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <!-- Zero-wakeup Material You 4x1 Home Screen Quick Widget (updatePeriodMillis="0", 0 extra permissions) -->
+        <receiver
+            android:name=".HarmonyQuickWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_harmony_label">
             <intent-filter>
-                <action android:name="android.intent.action.ASSIST" />
-                <category android:name="android.intent.category.DEFAULT" />
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data
-                android:name="android.app.shortcuts"
-                android:resource="@xml/shortcuts" />
-        </activity>
+                android:name="android.appwidget.provider"
+                android:resource="@xml/harmony_quick_widget_info" />
+        </receiver>
 
         <!-- Isolated C11 Hexagon v81 + ARM64 engine & 127.0.0.1:8080/v1 server process (sole FGS lease holder) -->
         <service

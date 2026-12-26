@@ -383,7 +383,7 @@ fun ChatScreen(
         }.onFailure {
             pendingCameraPath?.let { p -> runCatching { File(p).delete() } }
             pendingCameraPath = null
-            onToast("Camera unavailable on this device")
+            onToast(strings.cameraUnavailableToast)
         }
     }
 
@@ -442,7 +442,7 @@ fun ChatScreen(
                 preferOffline = preferOffline,
             )
             runCatching { voiceLauncher.launch(intent) }
-                .onFailure { onToast("Voice input unavailable on this device") }
+                .onFailure { onToast(strings.voiceInputUnavailableToast) }
         },
         onToast = onToast,
     )
@@ -1035,9 +1035,9 @@ fun ChatScreen(
                                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                             }
                                                             context.startActivity(Intent.createChooser(share, strings.artifactShareLabel))
-                                                        }.onFailure { onToast("Unable to share image") }
+                                                        }.onFailure { onToast(strings.unableToShareImageToast) }
                                                     } else {
-                                                        onToast("Image unavailable to share")
+                                                        onToast(strings.imageUnavailableToShareToast)
                                                     }
                                                 }
                                             },
@@ -1174,7 +1174,7 @@ fun ChatScreen(
                 onVoiceInput = {
                     requireVoiceConsent {
                         if (!voiceAvailable) {
-                            onToast("Voice input unavailable on this device")
+                            onToast(strings.voiceInputUnavailableToast)
                         } else {
                             chatVoiceGate.requestVoiceLaunch()
                         }
@@ -1409,7 +1409,7 @@ fun ChatScreen(
                 onCompactMemory = {
                     showAnswerStyleSheet = false
                     vm.compactConversationInPlace()
-                    onToast("Compacting earlier messages in place…")
+                    onToast(strings.compactingToast)
                 },
                 onOpenEngineSettings = {
                     showAnswerStyleSheet = false
@@ -1629,7 +1629,7 @@ fun ChatScreen(
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(src.url)))
                         }.onFailure {
-                            onToast("Could not open browser")
+                            onToast(strings.couldNotOpenBrowserToast)
                         }
                     }
                 },
@@ -1781,15 +1781,20 @@ fun ChatScreen(
                                             )
                                         }
                                     }
+                                    val pdfKb = (res.byteSize / 1024L).coerceAtLeast(1L)
                                     onToast(
                                         if (strings.isArabic) {
-                                            "تم تصدير PDF قابل للبحث (${res.byteSize / 1024L} KB)"
+                                            "تم تصدير \u2066PDF\u2069 قابل للبحث (${strings.formatKbSize(pdfKb)})"
                                         } else {
-                                            "Exported Searchable Arabic PDF (${res.byteSize / 1024L} KB)"
+                                            "Exported Searchable Arabic PDF (${strings.formatKbSize(pdfKb)})"
                                         },
                                     )
                                 } else {
-                                    onToast(res.error.ifBlank { "Searchable Arabic PDF export unavailable" })
+                                    onToast(
+                                        res.error.ifBlank {
+                                            if (strings.isArabic) "تصدير \u2066PDF\u2069 العربي غير متاح" else "Searchable Arabic PDF export unavailable"
+                                        },
+                                    )
                                 }
                             }
                         },
@@ -3758,6 +3763,14 @@ private fun QuickPhotoChip(
     }
 }
 
+/**
+ * Stacks the Navigation Drawer header (`strings.drawerTitle` above `+ New Chat`) whenever
+ * large font scales (`>= 1.4x`, e.g. `200%` + `540 dpi`) or narrow drawers would otherwise crush
+ * the title and split words mid-word (`المحاد / ثات`, `Harmon / y`) (`[P1-4]`).
+ */
+internal fun shouldStackDrawerHeader(fontScale: Float, drawerWidthDp: Float = 300f): Boolean =
+    fontScale >= 1.4f || drawerWidthDp < 240f
+
 @Composable
 internal fun ChatHistoryDrawerSheet(
     state: HarmonyUiState,
@@ -3788,6 +3801,41 @@ internal fun ChatHistoryDrawerSheet(
         )
     }
 
+    val stackHeader = shouldStackDrawerHeader(fontScale)
+
+    @Composable
+    fun DrawerNewChatButton() {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(50))
+                .semantics(mergeDescendants = true) { role = Role.Button }
+                .clickable(onClick = onNewChat),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = strings.drawerNewChat,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
     @Composable
     fun DrawerSheetBody() {
         Column(
@@ -3797,43 +3845,42 @@ internal fun ChatHistoryDrawerSheet(
                 .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = strings.drawerTitle,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics { heading() },
-                )
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(50))
-                        .semantics(mergeDescendants = true) { role = Role.Button }
-                        .clickable(onClick = onNewChat),
+            if (stackHeader) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = strings.drawerNewChat,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                    Text(
+                        text = strings.drawerTitle,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { heading() },
+                    )
+                    DrawerNewChatButton()
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = strings.drawerTitle,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { heading() },
+                    )
+                    DrawerNewChatButton()
                 }
             }
 
@@ -5825,12 +5872,12 @@ private fun PhotoLightboxDialog(
                                                 putExtra(Intent.EXTRA_STREAM, uri)
                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             }
-                                            context.startActivity(Intent.createChooser(share, "Share Photo"))
+                                            context.startActivity(Intent.createChooser(share, strings.sharePhotoChooserTitle))
                                         }.onFailure {
-                                            onToast("Unable to share photo")
+                                            onToast(strings.unableToSharePhotoToast)
                                         }
                                     } else {
-                                        onToast("Photo unavailable to share")
+                                        onToast(strings.photoUnavailableToShareToast)
                                     }
                                 }
                             },
@@ -6089,7 +6136,7 @@ private fun OfficeDocumentArtifactCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${fmt?.label ?: "OFFICE"} · ${sizeKb} KB · ${strings.files.officeDocReadyLabel}",
+                    text = "${isolateLtr(fmt?.label ?: "OFFICE")} · ${strings.formatKbSize(sizeKb)} · ${strings.files.officeDocReadyLabel}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

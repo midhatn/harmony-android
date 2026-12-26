@@ -119,6 +119,8 @@ import com.harmony.qwen4.data.MemoryItem
 import com.harmony.qwen4.data.MemoryMutationKind
 import com.harmony.qwen4.data.MemoryPromptComposer
 import com.harmony.qwen4.data.MemoryRepository
+import com.harmony.qwen4.data.NetworkMonitor
+import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.NeuralVoicePreset
 import com.harmony.qwen4.data.ImportedAudioNoteResult
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
@@ -630,6 +632,8 @@ data class HarmonyUiState(
     val supertonic3Steps: Int = HarmonyPreferences.DEFAULT_SUPERTONIC3_STEPS,
     val neuralVoicePreset: NeuralVoicePreset = NeuralVoicePreset.DEFAULT,
     val fullDuplexMicConsentAccepted: Boolean = false,
+    val recordAudioPermissionRequested: Boolean = false,
+    val postNotificationsPermissionRequested: Boolean = false,
     val mediaFriendlyMicMode: Boolean = false,
     val fullDuplexSnapshot: FullDuplexSnapshot = FullDuplexSnapshot(),
     // v4.0.0 (V8) Engine Intelligence, Fastpath & Editable Personal Notes
@@ -1059,6 +1063,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 supertonic3Steps = prefs.supertonic3Steps,
                 neuralVoicePreset = NeuralVoicePreset.fromId(prefs.neuralVoicePresetId),
                 fullDuplexMicConsentAccepted = prefs.fullDuplexMicConsentAccepted,
+                recordAudioPermissionRequested = prefs.recordAudioPermissionRequested,
+                postNotificationsPermissionRequested = prefs.postNotificationsPermissionRequested,
                 mediaFriendlyMicMode = prefs.mediaFriendlyMicMode,
                 appFunctionsEnabled = prefs.appFunctionsEnabled,
                 v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
@@ -2973,10 +2979,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             modelsDir = modelsDir,
             format = TashkeelFontFormat.WOFF2,
         )
-        val effectivePalette = TashkeelKitabEngine.resolveCpalPaletteForDarkTheme(
-            isDarkTheme = effectiveDarkThemeForTashkeel,
+        val surface = com.harmony.qwen4.arabic.TashkeelSurfaceTheme.fromDarkFlag(effectiveDarkThemeForTashkeel)
+        val effectivePalette = TashkeelKitabEngine.resolveCpalPalette(
+            surface = surface,
             choice = paletteChoice,
         )
+        val effectiveHex = effectivePalette.hexColorFor(surface)
         // Lazy Compose Typeface + CPAL palette materialization & off-thread pre-diacritizer warm:
         // ZERO Typeface, SFNT parse, or disk copy while OFF!
         val composeFamily = if (mode.isEnabled && verifiedTtf != null) {
@@ -2984,8 +2992,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 sourceTtf = verifiedTtf,
                 targetPalette = effectivePalette,
                 cacheDir = appContext.cacheDir,
+                overrideHexColor = effectiveHex,
             )
-            val cacheKey = "${targetTtf.absolutePath}:${targetTtf.lastModified()}:${effectivePalette.index}"
+            val cacheKey = "${targetTtf.absolutePath}:${targetTtf.lastModified()}:${effectivePalette.index}:$effectiveHex"
             tashkeelComposeFontCache[cacheKey] ?: TashkeelKitabEngine.loadComposeFontFamily(targetTtf)?.also { loaded ->
                 tashkeelComposeFontCache[cacheKey] = loaded
             }
@@ -3566,6 +3575,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(fullDuplexMicConsentAccepted = true) }
     }
 
+    fun markRecordAudioPermissionRequested() {
+        if (!prefs.recordAudioPermissionRequested) {
+            prefs.recordAudioPermissionRequested = true
+        }
+        _ui.update { it.copy(recordAudioPermissionRequested = true) }
+    }
+
+    fun markPostNotificationsPermissionRequested() {
+        if (!prefs.postNotificationsPermissionRequested) {
+            prefs.postNotificationsPermissionRequested = true
+        }
+        _ui.update { it.copy(postNotificationsPermissionRequested = true) }
+    }
+
     private fun isLastTurnArabic(): Boolean {
         val lastText = _ui.value.messages.asReversed()
             .firstOrNull { it.content.isNotBlank() }
@@ -3588,7 +3611,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexSession.setVoicePreset(_ui.value.neuralVoicePreset)
         val mediaFriendly = _ui.value.mediaFriendlyMicMode
         fullDuplexSession.setMediaFriendlyMicMode(mediaFriendly)
-        val started = fullDuplexDriver.startForegroundCapture(mediaFriendlyMode = mediaFriendly) { frame ->
+        val started = fullDuplexDriver.startForegroundCapture(
+            mediaFriendlyMode = mediaFriendly,
+            onCaptureError = { errorCode -> handleFullDuplexCaptureError(errorCode) },
+        ) { frame ->
             fullDuplexSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
         }
         if (started) {
@@ -3737,6 +3763,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob?.cancel()
         fullDuplexWarmupJob = null
         fullDuplexSession.markPermissionDeclined()
+        completeActiveFullDuplexTtsLease()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { fullDuplexDriver.stopAndRelease() }
+        }
+    }
+
+    private fun handleFullDuplexCaptureError(errorCode: Int) {
+        fullDuplexWarmupJob?.cancel()
+        fullDuplexWarmupJob = null
+        fullDuplexSession.handleCaptureFailure(errorCode)
         completeActiveFullDuplexTtsLease()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { fullDuplexDriver.stopAndRelease() }
@@ -4085,44 +4121,75 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setAgentMode(mode: AgentMode) {
         _ui.update { cur ->
-            if (cur.isIncognito && (mode == AgentMode.WEB_SEARCH || mode == AgentMode.DEEP_RESEARCH)) {
-                val msg = if (resolveIsArabic(cur.appLanguage)) {
-                    "البحث على الويب معطّل في المحادثة المؤقتة للحفاظ على الخصوصية."
-                } else {
-                    "Web search is disabled in Temporary Chat for privacy."
+            val isWebMode = mode == AgentMode.WEB_SEARCH || mode == AgentMode.DEEP_RESEARCH
+            when {
+                cur.isIncognito && isWebMode -> {
+                    val msg = if (resolveIsArabic(cur.appLanguage)) {
+                        "البحث على الويب معطّل في المحادثة المؤقتة للحفاظ على الخصوصية."
+                    } else {
+                        "Web search is disabled in Temporary Chat for privacy."
+                    }
+                    cur.copy(
+                        agentMode = AgentMode.OFF,
+                        singleLinkUrlToRead = null,
+                        engineStatusBanner = msg,
+                    )
                 }
-                cur.copy(
-                    agentMode = AgentMode.OFF,
-                    singleLinkUrlToRead = null,
-                    engineStatusBanner = msg,
-                )
-            } else {
-                cur.copy(
-                    agentMode = mode,
-                    singleLinkUrlToRead = if (mode != AgentMode.OFF) null else cur.singleLinkUrlToRead,
-                )
+                !cur.webResearchConsentAccepted && isWebMode -> {
+                    val msg = if (resolveIsArabic(cur.appLanguage)) {
+                        "البحث على الويب معطّل للخصوصية دون اتصال. فعّل موافقة البحث على الويب أولاً."
+                    } else {
+                        "Web search is off for offline privacy. Enable Web Research consent first."
+                    }
+                    cur.copy(
+                        agentMode = AgentMode.OFF,
+                        singleLinkUrlToRead = null,
+                        engineStatusBanner = msg,
+                    )
+                }
+                else -> {
+                    cur.copy(
+                        agentMode = mode,
+                        singleLinkUrlToRead = if (mode != AgentMode.OFF) null else cur.singleLinkUrlToRead,
+                    )
+                }
             }
         }
     }
 
     fun toggleReadLinkUrl(url: String) {
         _ui.update { cur ->
-            if (cur.isIncognito) {
-                val msg = if (resolveIsArabic(cur.appLanguage)) {
-                    "قراءة روابط الويب معطّلة في المحادثة المؤقتة للحفاظ على الخصوصية."
-                } else {
-                    "Web link reading is disabled in Temporary Chat for privacy."
+            when {
+                cur.isIncognito -> {
+                    val msg = if (resolveIsArabic(cur.appLanguage)) {
+                        "قراءة روابط الويب معطّلة في المحادثة المؤقتة للحفاظ على الخصوصية."
+                    } else {
+                        "Web link reading is disabled in Temporary Chat for privacy."
+                    }
+                    cur.copy(
+                        singleLinkUrlToRead = null,
+                        agentMode = AgentMode.OFF,
+                        engineStatusBanner = msg,
+                    )
                 }
-                cur.copy(
-                    singleLinkUrlToRead = null,
-                    agentMode = AgentMode.OFF,
-                    engineStatusBanner = msg,
-                )
-            } else {
-                cur.copy(
-                    singleLinkUrlToRead = if (cur.singleLinkUrlToRead == url) null else url,
-                    agentMode = AgentMode.OFF,
-                )
+                !cur.webResearchConsentAccepted -> {
+                    val msg = if (resolveIsArabic(cur.appLanguage)) {
+                        "قراءة روابط الويب معطّلة للخصوصية دون اتصال. فعّل موافقة البحث على الويب أولاً."
+                    } else {
+                        "Web link reading is off for offline privacy. Enable Web Research consent first."
+                    }
+                    cur.copy(
+                        singleLinkUrlToRead = null,
+                        agentMode = AgentMode.OFF,
+                        engineStatusBanner = msg,
+                    )
+                }
+                else -> {
+                    cur.copy(
+                        singleLinkUrlToRead = if (cur.singleLinkUrlToRead == url) null else url,
+                        agentMode = AgentMode.OFF,
+                    )
+                }
             }
         }
     }
@@ -7435,14 +7502,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                // Hard privacy invariant (#26): Temporary / Incognito Chat blocks ALL outbound web research
-                // (singleLinkUrl, WEB_SEARCH, DEEP_RESEARCH, and Serial Team web grounding).
+                // Hard privacy invariant (#26 / V4.1 [P0-1]): Temporary / Incognito Chat AND
+                // unconsented offline privacy (webResearchConsentAccepted == false) block ALL
+                // outbound web research (singleLinkUrl, WEB_SEARCH, DEEP_RESEARCH, Serial Team web).
                 val isIncognitoTurn = state.isIncognito
-                val allowOutboundWeb = !voiceMode && !isIncognitoTurn
+                val allowOutboundWeb = !voiceMode && !isIncognitoTurn && state.webResearchConsentAccepted
                 val effectiveAgentMode = resolveEffectiveAgentMode(
                     requestedMode = agentMode,
                     isIncognito = isIncognitoTurn,
                     voiceMode = voiceMode,
+                    webResearchConsentAccepted = state.webResearchConsentAccepted,
                 )
                 val effectiveSingleLinkUrl = if (allowOutboundWeb) singleLinkUrl else null
                 val skipWebSearchForLocalDocs = shouldSkipWebSearchForAttachedDocuments(
@@ -7454,6 +7523,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val tavilyKey = cachedTavilyApiKey
                 val effectiveSearxng = state.searxngUrl.ifBlank { state.customSearchEndpoint }
                 val allowJsReader = allowOutboundWeb && state.webResearchConsentAccepted && state.jsMarkdownReaderEnabled
+                val isDeviceOffline = allowOutboundWeb &&
+                    NetworkMonitor.currentNetworkStatus(appContext) == NetworkStatus.OFFLINE
                 if (allowOutboundWeb && effectiveSingleLinkUrl != null) {
                     val prepared = SerialAgentRunner.prepareSingleUrlRead(
                         userPrompt = latestUserPrompt,
@@ -7462,6 +7533,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         searchProvider = state.webSearchProvider,
                         tavilyApiKey = tavilyKey,
                         jsMarkdownReaderEnabled = allowJsReader,
+                        isOffline = isDeviceOffline,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -7479,6 +7551,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         tavilyApiKey = tavilyKey,
                         tavilySearchDepth = state.tavilySearchDepth,
                         jsMarkdownReaderEnabled = allowJsReader,
+                        isOffline = isDeviceOffline,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -7499,6 +7572,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         tavilyApiKey = tavilyKey,
                         tavilySearchDepth = state.tavilySearchDepth,
                         jsMarkdownReaderEnabled = allowJsReader,
+                        isOffline = isDeviceOffline,
                         onStepsUpdate = { steps, srcs -> publishAgentProgress(steps, srcs) },
                     )
                     preparedAgentTurn = prepared
@@ -7887,15 +7961,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     var roundContent = coalescer.currentContentString()
                     var roundStreamTools = toolCallsAcc.toList()
                     var round = 0
+                    var executedAnyToolRound = false
                     while (round < McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN && activeTurnId.get() == turnId) {
                         val parsedCalls = McpToolBridge.parseToolCalls(roundContent, roundStreamTools)
                         if (parsedCalls.isEmpty()) break
                         round++
+                        executedAnyToolRound = true
                         _ui.update { it.copy(isGenerating = true) }
+
+                        val cappedCalls = parsedCalls.take(McpToolBridge.MAX_TOOL_CALLS_PER_ROUND)
+                        val droppedFanoutCount = (parsedCalls.size - cappedCalls.size).coerceAtLeast(0)
+                        val isFinalToolRound = round >= McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN
 
                         val responseBlocks = mutableListOf<String>()
                         val toolAttachments = mutableListOf<MediaAttachment>()
-                        for (call in parsedCalls) {
+                        for (call in cappedCalls) {
                             if (activeTurnId.get() != turnId) break
                             val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
                                 withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
@@ -7952,13 +8032,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
 
+                        val fanoutNote = if (droppedFanoutCount > 0) {
+                            "\n\n[Tool fan-out cap: executed ${cappedCalls.size} of ${parsedCalls.size} calls this round (max ${McpToolBridge.MAX_TOOL_CALLS_PER_ROUND} per round).]"
+                        } else {
+                            ""
+                        }
+                        val finalRoundDirective = if (isFinalToolRound) {
+                            "\n\n[Tool step limit (${McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN}) reached. Do NOT call any further tools; write your concise final natural-language answer summarizing the tool findings above.]"
+                        } else {
+                            ""
+                        }
+
                         val assistantToolWireContent = roundContent.ifBlank {
-                            serializeToolCallsAsQwenXml(parsedCalls)
+                            serializeToolCallsAsQwenXml(cappedCalls)
                         }
                         roundWire += WireChatMessage(role = "assistant", content = assistantToolWireContent)
                         roundWire += WireChatMessage(
                             role = "user",
-                            content = responseBlocks.joinToString("\n") + ocrNote,
+                            content = responseBlocks.joinToString("\n") + ocrNote + fanoutNote + finalRoundDirective,
                             attachments = toolAttachments,
                         )
                         val boundedRoundWire = ConversationCompactor.enforcePromptWindowOnWireMessages(
@@ -7988,8 +8079,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 includeLogprobs = false,
                                 draftAdaptive = state.draftAdaptiveEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
                                 draftTree = state.draftTreeEnabled && endpoint.mode == EndpointMode.LOCAL_NPU,
-                                toolsJson = combinedOpenAiTools,
-                                stopSequences = toolHallucinatedResultStops,
+                                toolsJson = if (isFinalToolRound) null else combinedOpenAiTools,
+                                stopSequences = if (isFinalToolRound) emptyList() else toolHallucinatedResultStops,
                             ).collect { ev ->
                                 val now2 = SystemClock.elapsedRealtime()
                                 when (ev) {
@@ -8087,6 +8178,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         if (roundFailed) break
                         roundContent = coalescer.currentContentString()
                         roundStreamTools = nextRoundTools
+                    }
+                    if (executedAnyToolRound && activeTurnId.get() == turnId && !streamEncounteredError) {
+                        val rawAfterLoop = coalescer.currentContentString()
+                        val cleanedAfterLoop = finalizePostToolLoopContent(
+                            rawContent = rawAfterLoop,
+                            maxRounds = McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN,
+                            isArabic = resolveIsArabic(state.appLanguage),
+                        )
+                        if (cleanedAfterLoop != rawAfterLoop) {
+                            coalescer.replaceContent(cleanedAfterLoop, forceFlush = true)
+                        }
                     }
                 }
 
@@ -10732,7 +10834,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(mcpBusyServerId = serverId) }
             try {
                 mcpToolBridge.pairServerWithPin(serverId, pin)
-                val tools = mcpToolBridge.discoverToolsForServer(serverId)
+                val activeConvId = _ui.value.activeConversationId.ifBlank { McpToolBridge.DEFAULT_SPILL_CONV_ID }
+                val tools = mcpToolBridge.discoverToolsForServer(serverId, convId = activeConvId)
                 _ui.update { it.copy(mcpServers = mcpServerStore.loadServers(), mcpBusyServerId = null) }
                 withContext(Dispatchers.Main) {
                     onResult(true, "Paired & discovered ${tools.size} tools")
@@ -10761,7 +10864,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(mcpBusyServerId = serverId) }
             try {
-                val tools = mcpToolBridge.discoverToolsForServer(serverId)
+                val activeConvId = _ui.value.activeConversationId.ifBlank { McpToolBridge.DEFAULT_SPILL_CONV_ID }
+                val tools = mcpToolBridge.discoverToolsForServer(serverId, convId = activeConvId)
                 _ui.update { it.copy(mcpServers = mcpServerStore.loadServers(), mcpBusyServerId = null) }
                 withContext(Dispatchers.Main) {
                     onResult(true, "Discovered ${tools.size} tools")
@@ -11808,6 +11912,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
             return ""
         }
+        if (!_ui.value.webResearchConsentAccepted) {
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
+            _ui.update {
+                it.copy(
+                    engineStatusBanner = if (isAr) {
+                        "وكلاء الويب معطّلون للخصوصية دون اتصال. فعّل موافقة البحث على الويب أولاً."
+                    } else {
+                        "Background web agents are off for offline privacy. Enable Web Research consent first."
+                    },
+                )
+            }
+            return ""
+        }
         val env = TaskCapabilityEnvelope.sealFromUserPrompt(
             userPrompt = "$userPrompt $url",
             maxRiskTier = maxRiskTier,
@@ -12474,19 +12591,40 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
 
         /**
-         * Pure JVM-testable Temporary / Incognito Chat agent-mode guard (`#26`):
-         * hard-blocks outbound web research modes (`WEB_SEARCH`, `DEEP_RESEARCH`) whenever
-         * [isIncognito] or [voiceMode] is active.
+         * Pure JVM-testable Temporary / Incognito Chat & offline privacy consent agent-mode guard
+         * (`#26` / V4.1 `[P0-1]`): hard-blocks outbound web research modes (`WEB_SEARCH`,
+         * `DEEP_RESEARCH`) whenever [isIncognito], [voiceMode], or `!webResearchConsentAccepted`.
          */
         internal fun resolveEffectiveAgentMode(
             requestedMode: AgentMode,
             isIncognito: Boolean,
             voiceMode: Boolean,
+            webResearchConsentAccepted: Boolean = true,
         ): AgentMode = when {
             voiceMode -> AgentMode.OFF
-            isIncognito && (requestedMode == AgentMode.WEB_SEARCH || requestedMode == AgentMode.DEEP_RESEARCH) ->
+            (isIncognito || !webResearchConsentAccepted) &&
+                (requestedMode == AgentMode.WEB_SEARCH || requestedMode == AgentMode.DEEP_RESEARCH) ->
                 AgentMode.OFF
             else -> requestedMode
+        }
+
+        /**
+         * Strips any residual inline `<tool_call>` / `<invoke>` / `<function_results>` tags after
+         * the tool-call loop exits and ensures a non-blank localized fallback message when the
+         * model exhausted `MAX_TOOL_ROUNDS_PER_TURN` without producing final prose (`V4.1 [P1-3]`).
+         */
+        internal fun finalizePostToolLoopContent(
+            rawContent: String,
+            maxRounds: Int = McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN,
+            isArabic: Boolean = false,
+        ): String {
+            val stripped = McpToolBridge.stripInlineToolCallTags(rawContent)
+            if (stripped.isNotBlank()) return stripped
+            return if (isArabic) {
+                "تم الوصول إلى الحد الأقصى لخطوات الأدوات ($maxRounds)."
+            } else {
+                "Reached maximum tool steps ($maxRounds)."
+            }
         }
 
         /**

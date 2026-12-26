@@ -12,18 +12,23 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 enum class AgentMode(val label: String, val shortLabel: String) {
@@ -135,7 +140,8 @@ data class ExtractedPage(
  */
 object WebResearchEngine {
 
-    private const val MAX_PAGE_BYTES = 256 * 1024 // 256 KiB hard cap per fetched page
+    private const val MAX_PAGE_BYTES = 256 * 1024 // 256 KiB hard cap per retained page/API body
+    const val MAX_HTML_WIRE_SCAN_BYTES = 6 * 1024 * 1024 // 6 MiB hard decompressed wire cap while stream-skipping <script>/<style>/<svg>
     const val MAX_JINA_READER_BYTES = 128 * 1024 // 128 KiB hard cap per r.jina.ai response
     const val JINA_MIN_INTERVAL_MS = 3_200L // Stays safely under 20 RPM zero-key limit
     const val JINA_MAX_CALLS_PER_RUN = 3
@@ -216,6 +222,10 @@ object WebResearchEngine {
             .followSslRedirects(false)
             .build()
     }
+
+    private val HEADER_CHARSET_RE = Regex("(?i)\\bcharset\\s*=\\s*[\"']?([A-Za-z0-9._-]+)[\"']?")
+    private val META_CHARSET_RE = Regex("(?is)<meta\\b[^>]*\\bcharset\\s*=\\s*[\"']?\\s*([A-Za-z0-9._-]+)")
+    private val XML_ENCODING_RE = Regex("(?is)<\\?xml\\b[^>]*\\bencoding\\s*=\\s*[\"']([A-Za-z0-9._-]+)[\"']")
 
     private val JINA_DATA_IMG_RE = Regex("!\\[[^\\]]*]\\(data:[^)]+\\)")
     private val SPA_MARKER_RE = Regex(
@@ -338,7 +348,9 @@ object WebResearchEngine {
         // Reject localhost, local domains, and bare non-dotted hostnames
         if (
             hostNoBrackets == "localhost" ||
+            hostNoBrackets == "localhost.localdomain" ||
             hostNoBrackets.endsWith(".localhost") ||
+            hostNoBrackets.endsWith(".localhost.localdomain") ||
             hostNoBrackets.endsWith(".local") ||
             hostNoBrackets.endsWith(".internal") ||
             hostNoBrackets.endsWith(".lan") ||
@@ -879,7 +891,7 @@ object WebResearchEngine {
                         errorNotice = cls.userNotice,
                     )
                 }
-                val body = resp.body?.string().orEmpty()
+                val body = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 parseTavilySearchResponse(body, maxResults = maxResults)
             }
         }.getOrElse {
@@ -925,7 +937,7 @@ object WebResearchEngine {
                         errorNotice = cls.userNotice,
                     )
                 }
-                val body = resp.body?.string().orEmpty()
+                val body = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 parseTavilyExtractResponse(body, maxCharsPerUrl = maxCharsPerUrl)
             }
         }.getOrElse {
@@ -983,25 +995,38 @@ object WebResearchEngine {
         a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224
 
     /**
-     * Validates a user-configured BYO SearXNG instance URL (`http://` or `https://`, non-empty
-     * host, zero embedded credentials). Rejects loopback (`localhost`, `127.*`, `::1`, `::ffff:127.*`),
-     * unspecified (`0.0.0.0`, `::`), and link-local (`169.254.*`, `fe80:*`) hosts so SearXNG can
-     * never target Harmony's own local `:engine` API, while still allowing LAN/Tailscale self-hosted
-     * SearXNG base URLs. Every returned result URL STILL passes strict [isSafePublicHttpsUrl].
+     * Validates a user-configured BYO SearXNG instance URL and returns a clear actionable error
+     * message on rejection (`null` when valid).
+     *
+     * Because Android's `network_security_config.xml` enforces `<base-config cleartextTrafficPermitted="false" />`
+     * for Play Data Safety & OWASP MASVS-NETWORK, non-loopback `http://` LAN/Tailscale SearXNG URLs
+     * are rejected upfront with an actionable HTTPS guidance message instead of failing silently
+     * at runtime with `UnknownServiceException`. Loopback, unspecified, link-local, `.internal`,
+     * and cloud-metadata hosts are strictly blocked so SearXNG can never target `:engine` or metadata.
      */
-    fun isValidSearxngBaseUrl(rawUrl: String): Boolean {
+    fun validateSearxngBaseUrlError(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty() || trimmed.length > 512) return false
-        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase() ?: return false
-        if (scheme != "https" && scheme != "http") return false
-        if (!uri.userInfo.isNullOrBlank()) return false
-        val host = uri.host?.trim()?.lowercase()?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]")
-            ?: return false
-        if (host.isEmpty()) return false
+        if (trimmed.isEmpty() || trimmed.length > 512) {
+            return "Enter a valid https:// SearXNG URL (e.g., https://search.example.org)."
+        }
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+            ?: return "Invalid SearXNG URL format."
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+            ?: return "SearXNG URL must use https://."
+        if (!uri.userInfo.isNullOrBlank()) {
+            return "SearXNG URL must not contain embedded credentials."
+        }
+        val host = uri.host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]")
+            ?: return "SearXNG URL is missing a hostname."
+        if (host.isEmpty()) return "SearXNG URL is missing a hostname."
         if (
             host == "localhost" ||
+            host == "localhost.localdomain" ||
             host.endsWith(".localhost") ||
+            host.endsWith(".localhost.localdomain") ||
+            host.endsWith(".internal") ||
+            host == "metadata.google.internal" ||
+            host == "metadata.goog" ||
             host == "0.0.0.0" ||
             host == "::" ||
             host == "::1" ||
@@ -1013,7 +1038,7 @@ object WebResearchEngine {
             host.startsWith("::ffff:0.") ||
             host.startsWith("::ffff:169.254.")
         ) {
-            return false
+            return "Loopback, link-local, and internal metadata hosts are not allowed for SearXNG."
         }
         val hostParts = host.split('.')
         val isAllNumericLabels = hostParts.all { part ->
@@ -1023,26 +1048,41 @@ object WebResearchEngine {
                 )
         }
         if (isAllNumericLabels) {
-            if (hostParts.size != 4) return false
+            if (hostParts.size != 4) return "Invalid numeric IP address for SearXNG."
             if (hostParts.any { it.startsWith("0x") || (it.length > 1 && it.startsWith("0")) }) {
-                return false
+                return "Obfuscated numeric IP addresses are not allowed for SearXNG."
             }
         }
         val ipv4 = IPV4_RE.matchEntire(host)
         if (ipv4 != null) {
-            val a = ipv4.groupValues[1].toIntOrNull() ?: return false
-            val b = ipv4.groupValues[2].toIntOrNull() ?: return false
-            val c = ipv4.groupValues[3].toIntOrNull() ?: return false
-            val d = ipv4.groupValues[4].toIntOrNull() ?: return false
-            if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
-            if (isLoopbackOrLinkLocalIpv4(a, b)) return false
+            val a = ipv4.groupValues[1].toIntOrNull() ?: return "Invalid IPv4 address for SearXNG."
+            val b = ipv4.groupValues[2].toIntOrNull() ?: return "Invalid IPv4 address for SearXNG."
+            val c = ipv4.groupValues[3].toIntOrNull() ?: return "Invalid IPv4 address for SearXNG."
+            val d = ipv4.groupValues[4].toIntOrNull() ?: return "Invalid IPv4 address for SearXNG."
+            if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) {
+                return "Invalid IPv4 address for SearXNG."
+            }
+            if (isLoopbackOrLinkLocalIpv4(a, b)) {
+                return "Loopback, link-local, and reserved IPs are not allowed for SearXNG."
+            }
         }
         if (host.contains(':')) {
-            val literalAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
-            if (isBlockedSearxngInetAddress(literalAddr)) return false
+            val literalAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
+                ?: return "Invalid IPv6 address for SearXNG."
+            if (isBlockedSearxngInetAddress(literalAddr)) {
+                return "Loopback, link-local, and multicast IPv6 addresses are not allowed for SearXNG."
+            }
         }
-        return true
+        if (scheme == "http") {
+            return "Android blocks cleartext HTTP on LAN — enable HTTPS (--tls) or Tailscale Serve for your SearXNG instance."
+        }
+        if (scheme != "https") {
+            return "SearXNG URL must use https://."
+        }
+        return null
     }
+
+    fun isValidSearxngBaseUrl(rawUrl: String): Boolean = validateSearxngBaseUrlError(rawUrl) == null
 
     /**
      * Normalizes a user-configured SearXNG base URL (e.g. `https://searx.example.org` or
@@ -1179,19 +1219,7 @@ object WebResearchEngine {
         runCatching {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body ?: return@use null
-                val stream = body.byteStream()
-                val buf = ByteArray(8192)
-                val out = ByteArrayOutputStream()
-                var total = 0
-                while (total < MAX_JINA_READER_BYTES) {
-                    val toRead = minOf(buf.size, MAX_JINA_READER_BYTES - total)
-                    val n = stream.read(buf, 0, toRead)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    total += n
-                }
-                val rawMd = out.toString(StandardCharsets.UTF_8.name())
+                val rawMd = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_JINA_READER_BYTES)
                 val page = cleanJinaMarkdown(rawMd, maxChars = maxChars)
                 if (page.cleanText.isBlank()) null else page
             }
@@ -1220,19 +1248,7 @@ object WebResearchEngine {
         runCatching {
             searxngClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
-                val body = resp.body ?: return@use emptyList()
-                val stream = body.byteStream()
-                val buf = ByteArray(8192)
-                val out = ByteArrayOutputStream()
-                var total = 0
-                while (total < MAX_PAGE_BYTES) {
-                    val toRead = minOf(buf.size, MAX_PAGE_BYTES - total)
-                    val n = stream.read(buf, 0, toRead)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    total += n
-                }
-                val boundedJson = out.toString(StandardCharsets.UTF_8.name())
+                val boundedJson = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 deduplicateSources(parseSearxngJson(boundedJson, maxResults = maxResults), maxResults = maxResults)
             }
         }.getOrDefault(emptyList())
@@ -1279,11 +1295,16 @@ object WebResearchEngine {
         }
 
         if (provider == WebSearchProvider.SEARXNG) {
-            if (!isValidSearxngBaseUrl(cleanSearxng)) {
+            val searxErr = if (cleanSearxng.isEmpty()) {
+                "SearXNG URL not configured. Add your instance URL in Settings → Web Research → Advanced or switch to Auto."
+            } else {
+                validateSearxngBaseUrlError(cleanSearxng)
+            }
+            if (searxErr != null) {
                 return HybridSearchOutcome(
                     sources = emptyList(),
                     activeProvider = PROVIDER_SEARXNG,
-                    errorMessage = "SearXNG URL not configured. Add your instance URL in Settings → Web Research → Advanced or switch to Auto.",
+                    errorMessage = searxErr,
                 )
             }
             val srcs = searxngExecutor(cleanSearxng, cleanQuery, maxResults)
@@ -1609,6 +1630,315 @@ object WebResearchEngine {
         return if (isSafePublicHttpsUrl(resolved)) resolved else null
     }
 
+    /**
+     * Resolves a charset name safely (supporting `windows-1256`, `cp1256`, `iso-8859-6`,
+     * `windows-1252`, `iso-8859-1`, `utf-8`, etc.).
+     */
+    internal fun resolveSafeCharset(rawName: String?): Charset? {
+        val clean = rawName?.trim()?.trim('"', '\'')?.lowercase(Locale.ROOT).orEmpty()
+        if (clean.isEmpty()) return null
+        val mapped = when (clean) {
+            "utf8", "utf-8" -> "UTF-8"
+            "win-1256", "win1256", "cp1256", "windows-1256" -> "windows-1256"
+            "iso-8859-6", "iso8859-6", "arabic", "asmo-708", "ecma-114" -> "ISO-8859-6"
+            "win-1252", "win1252", "cp1252", "windows-1252" -> "windows-1252"
+            "iso-8859-1", "iso8859-1", "latin1", "latin-1" -> "ISO-8859-1"
+            else -> clean
+        }
+        return runCatching { Charset.forName(mapped) }.getOrNull()
+    }
+
+    /**
+     * Detects response character encoding in strict priority order:
+     * 1. HTTP `Content-Type` header `charset=...`
+     * 2. UTF-8 / UTF-16 BOM
+     * 3. HTML `<meta charset="...">` / `<meta http-equiv="Content-Type" content="...; charset=...">`
+     *    or XML `<?xml ... encoding="..."?>` within the first `4,096` bytes
+     * 4. Fallback to `UTF-8`
+     */
+    fun decodeResponseBytes(bytes: ByteArray, contentTypeHeader: String? = null): String {
+        if (bytes.isEmpty()) return ""
+        val headerCharset = contentTypeHeader?.let { ct ->
+            ct.toMediaTypeOrNull()?.charset()
+                ?: HEADER_CHARSET_RE.find(ct)?.groupValues?.getOrNull(1)?.let { resolveSafeCharset(it) }
+        }
+        if (headerCharset != null) {
+            return String(bytes, headerCharset)
+        }
+        // BOM detection
+        if (bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xEF &&
+            (bytes[1].toInt() and 0xFF) == 0xBB &&
+            (bytes[2].toInt() and 0xFF) == 0xBF
+        ) {
+            return String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
+        }
+        if (bytes.size >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFE && b1 == 0xFF) return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
+            if (b0 == 0xFF && b1 == 0xFE) return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16LE)
+        }
+        // Sniff <meta charset> / <meta http-equiv="Content-Type"> / <?xml encoding> from ASCII head
+        val headStr = String(bytes, 0, minOf(bytes.size, 4_096), StandardCharsets.ISO_8859_1)
+        val metaName = META_CHARSET_RE.find(headStr)?.groupValues?.getOrNull(1)
+            ?: XML_ENCODING_RE.find(headStr)?.groupValues?.getOrNull(1)
+        val metaCharset = resolveSafeCharset(metaName)
+        return String(bytes, metaCharset ?: StandardCharsets.UTF_8)
+    }
+
+    private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream(minOf(maxBytes, 16_384))
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = stream.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun readBoundedTextFromBody(body: ResponseBody?, contentTypeHeader: String?, maxBytes: Int): String {
+        if (body == null) return ""
+        val bytes = readBoundedBytes(body.byteStream(), maxBytes)
+        return decodeResponseBytes(bytes, contentTypeHeader ?: body.contentType()?.toString())
+    }
+
+    /**
+     * Streaming O(N) zero-backtracking HTML byte filter that skips heavy `<script>`, `<style>`,
+     * `<svg>`, `<noscript>`, and `<!-- ... -->` blocks on-the-fly while reading up to
+     * [maxWireScanBytes] (`6 MiB`) of decompressed wire bytes and retaining at most
+     * [maxKeptBytes] (`256 KiB`) of filtered markup (preserving `<meta charset>`, `<title>`,
+     * and late `<article>`/`<main>` sections on `5 MB` pages while keeping `293.8:1` gzip-bomb
+     * heap & CPU strictly bounded!).
+     */
+    internal fun readBoundedHtmlFilteredBytes(
+        stream: InputStream,
+        maxKeptBytes: Int = MAX_PAGE_BYTES,
+        maxWireScanBytes: Int = MAX_HTML_WIRE_SCAN_BYTES,
+    ): ByteArray {
+        val out = ByteArrayOutputStream(minOf(maxKeptBytes, 32_768))
+        val buf = ByteArray(8192)
+        val tagBuf = ByteArray(16)
+        var tagLen = 0
+
+        // State machine constants
+        val stNormal = 0
+        val stTagOpen = 1
+        val stSkipComment = 2
+        val stSkipRaw = 3
+        val stSkipSvgOpenTag = 4
+        val stSkipSvgBody = 5
+
+        var state = stNormal
+        var dashCount = 0
+        var rawCloseTarget = "" // e.g. "/script", "/style", "/noscript"
+        var rawMatchIdx = -1 // -1 = waiting for '<', 0..len-1 = matching rawCloseTarget, len = waiting for '>'
+        var svgDepth = 0
+        var svgPrevByte = 0
+        var svgSubTagLen = 0
+        val svgSubBuf = ByteArray(10)
+
+        fun toLowerAscii(b: Int): Int = if (b in 'A'.code..'Z'.code) b + 32 else b
+        fun isTagDelim(b: Int): Boolean =
+            b == ' '.code || b == '\t'.code || b == '\n'.code || b == '\r'.code || b == 0x0C || b == '>'.code || b == '/'.code
+        fun isAsciiWs(b: Int): Boolean =
+            b == ' '.code || b == '\t'.code || b == '\n'.code || b == '\r'.code || b == 0x0C
+
+        fun writeOutByte(b: Int) {
+            if (out.size() < maxKeptBytes) out.write(b)
+        }
+
+        fun flushTagBuf() {
+            val avail = maxKeptBytes - out.size()
+            if (avail > 0 && tagLen > 0) {
+                out.write(tagBuf, 0, minOf(tagLen, avail))
+            }
+            tagLen = 0
+        }
+
+        fun matchesPrefix(target: String): Boolean {
+            if (tagLen > target.length) return false
+            for (i in 0 until tagLen) {
+                if (toLowerAscii(tagBuf[i].toInt() and 0xFF) != target[i].code) return false
+            }
+            return true
+        }
+
+        fun matchesExact(target: String): Boolean = tagLen == target.length && matchesPrefix(target)
+
+        fun couldStillMatchSkipTag(): Boolean =
+            matchesPrefix("<!--") ||
+                matchesPrefix("<script") ||
+                matchesPrefix("<style") ||
+                matchesPrefix("<noscript") ||
+                matchesPrefix("<svg")
+
+        var wireScanned = 0
+        while (wireScanned < maxWireScanBytes && out.size() < maxKeptBytes) {
+            val maxRead = minOf(buf.size, maxWireScanBytes - wireScanned)
+            val n = stream.read(buf, 0, maxRead)
+            if (n <= 0) break
+            wireScanned += n
+
+            var i = 0
+            while (i < n && out.size() < maxKeptBytes) {
+                val b = buf[i].toInt() and 0xFF
+                when (state) {
+                    stNormal -> {
+                        if (b == '<'.code) {
+                            tagBuf[0] = b.toByte()
+                            tagLen = 1
+                            state = stTagOpen
+                        } else {
+                            writeOutByte(b)
+                        }
+                    }
+                    stTagOpen -> {
+                        if (isTagDelim(b) && (matchesExact("<script") || matchesExact("<style") || matchesExact("<noscript"))) {
+                            rawCloseTarget = when {
+                                matchesExact("<script") -> "/script"
+                                matchesExact("<style") -> "/style"
+                                else -> "/noscript"
+                            }
+                            tagLen = 0
+                            rawMatchIdx = -1
+                            writeOutByte(' '.code)
+                            state = stSkipRaw
+                        } else if (isTagDelim(b) && matchesExact("<svg")) {
+                            tagLen = 0
+                            writeOutByte(' '.code)
+                            if (b == '>'.code) {
+                                svgDepth = 1
+                                svgSubTagLen = 0
+                                state = stSkipSvgBody
+                            } else {
+                                svgPrevByte = b
+                                state = stSkipSvgOpenTag
+                            }
+                        } else if (b == '<'.code) {
+                            flushTagBuf()
+                            tagBuf[0] = b.toByte()
+                            tagLen = 1
+                        } else if (tagLen < tagBuf.size) {
+                            tagBuf[tagLen++] = b.toByte()
+                            if (matchesExact("<!--")) {
+                                tagLen = 0
+                                dashCount = 0
+                                writeOutByte(' '.code)
+                                state = stSkipComment
+                            } else if (!couldStillMatchSkipTag()) {
+                                flushTagBuf()
+                                state = stNormal
+                            }
+                        } else {
+                            flushTagBuf()
+                            writeOutByte(b)
+                            state = stNormal
+                        }
+                    }
+                    stSkipComment -> {
+                        if (b == '-'.code) {
+                            dashCount++
+                        } else if (b == '>'.code && dashCount >= 2) {
+                            dashCount = 0
+                            state = stNormal
+                        } else {
+                            dashCount = 0
+                        }
+                    }
+                    stSkipRaw -> {
+                        if (b == '<'.code) {
+                            rawMatchIdx = 0
+                        } else if (rawMatchIdx in 0 until rawCloseTarget.length) {
+                            if (toLowerAscii(b) == rawCloseTarget[rawMatchIdx].code) {
+                                rawMatchIdx++
+                            } else {
+                                rawMatchIdx = -1
+                            }
+                        } else if (rawMatchIdx == rawCloseTarget.length) {
+                            if (b == '>'.code) {
+                                rawMatchIdx = -1
+                                state = stNormal
+                            } else if (!isAsciiWs(b)) {
+                                rawMatchIdx = -1
+                            }
+                        }
+                    }
+                    stSkipSvgOpenTag -> {
+                        if (b == '>'.code) {
+                            if (svgPrevByte == '/'.code) {
+                                // Self-closing <svg ... />
+                                if (svgDepth <= 0) {
+                                    state = stNormal
+                                } else {
+                                    svgSubTagLen = 0
+                                    state = stSkipSvgBody
+                                }
+                            } else {
+                                svgDepth++
+                                svgSubTagLen = 0
+                                state = stSkipSvgBody
+                            }
+                        }
+                        svgPrevByte = b
+                    }
+                    stSkipSvgBody -> {
+                        if (b == '<'.code) {
+                            svgSubBuf[0] = b.toByte()
+                            svgSubTagLen = 1
+                        } else if (svgSubTagLen > 0) {
+                            val lc = toLowerAscii(b)
+                            // Check for nested <svg or closing </svg
+                            if (svgSubTagLen == 4 &&
+                                toLowerAscii(svgSubBuf[1].toInt() and 0xFF) == 's'.code &&
+                                toLowerAscii(svgSubBuf[2].toInt() and 0xFF) == 'v'.code &&
+                                toLowerAscii(svgSubBuf[3].toInt() and 0xFF) == 'g'.code &&
+                                isTagDelim(b)
+                            ) {
+                                svgSubTagLen = 0
+                                if (b == '>'.code) {
+                                    svgDepth++
+                                } else {
+                                    svgPrevByte = b
+                                    state = stSkipSvgOpenTag
+                                }
+                            } else if (svgSubTagLen == 5 &&
+                                (svgSubBuf[1].toInt() and 0xFF) == '/'.code &&
+                                toLowerAscii(svgSubBuf[2].toInt() and 0xFF) == 's'.code &&
+                                toLowerAscii(svgSubBuf[3].toInt() and 0xFF) == 'v'.code &&
+                                toLowerAscii(svgSubBuf[4].toInt() and 0xFF) == 'g'.code
+                            ) {
+                                if (b == '>'.code) {
+                                    svgSubTagLen = 0
+                                    svgDepth--
+                                    if (svgDepth <= 0) {
+                                        svgDepth = 0
+                                        state = stNormal
+                                    }
+                                } else if (!isAsciiWs(b)) {
+                                    svgSubTagLen = 0
+                                }
+                            } else if (svgSubTagLen < 5) {
+                                svgSubBuf[svgSubTagLen++] = lc.toByte()
+                            } else {
+                                svgSubTagLen = 0
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+        }
+        if (state == stTagOpen) {
+            flushTagBuf()
+        }
+        return out.toByteArray()
+    }
+
     private fun fetchBoundedText(url: String, bearerKey: String = ""): Pair<String, String>? {
         var currentUrl = url
         val initialHost = runCatching { URI(url).host?.lowercase() }.getOrNull()
@@ -1634,18 +1964,20 @@ object WebResearchEngine {
                     val finalUrl = resp.request.url.toString()
                     if (!isSafePublicHttpsUrl(finalUrl)) return@use Pair<String?, Pair<String, String>?>(null, null)
                     val body = resp.body ?: return@use Pair<String?, Pair<String, String>?>(null, null)
-                    val stream = body.byteStream()
-                    val buf = ByteArray(8192)
-                    val out = ByteArrayOutputStream()
-                    var total = 0
-                    while (total < MAX_PAGE_BYTES) {
-                        val toRead = minOf(buf.size, MAX_PAGE_BYTES - total)
-                        val n = stream.read(buf, 0, toRead)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        total += n
+                    val ctHeader = resp.header("Content-Type") ?: body.contentType()?.toString()
+                    val ctLower = ctHeader.orEmpty().lowercase(Locale.ROOT)
+                    val isHtmlLike = ctLower.isEmpty() || ctLower.contains("html") || ctLower.contains("xhtml")
+                    val rawBytes = if (isHtmlLike) {
+                        readBoundedHtmlFilteredBytes(
+                            stream = body.byteStream(),
+                            maxKeptBytes = MAX_PAGE_BYTES,
+                            maxWireScanBytes = MAX_HTML_WIRE_SCAN_BYTES,
+                        )
+                    } else {
+                        readBoundedBytes(body.byteStream(), MAX_PAGE_BYTES)
                     }
-                    Pair<String?, Pair<String, String>?>(null, finalUrl to out.toString(StandardCharsets.UTF_8.name()))
+                    val decoded = decodeResponseBytes(rawBytes, ctHeader)
+                    Pair<String?, Pair<String, String>?>(null, finalUrl to decoded)
                 }
             }.getOrNull() ?: return null
 

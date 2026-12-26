@@ -2,8 +2,12 @@
 package com.harmony.qwen4.mcp
 
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -18,6 +22,10 @@ import java.io.BufferedReader
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStreamReader
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
@@ -27,6 +35,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
+import kotlin.coroutines.coroutineContext
 
 enum class McpTransportEra(val wire: String) {
     DISCOVER_2026("2026-07-28"),
@@ -92,10 +103,13 @@ data class McpToolDescriptor(
     val inputSchemaJson: String = """{"type":"object","properties":{}}""",
     val annotations: McpToolAnnotations = McpToolAnnotations(),
 ) {
-    fun inputSchemaObject(): JSONObject = runCatching {
-        JSONObject(inputSchemaJson)
-    }.getOrElse {
-        JSONObject().put("type", "object").put("properties", JSONObject())
+    fun inputSchemaObject(): JSONObject {
+        val parsed = runCatching {
+            JSONObject(inputSchemaJson)
+        }.getOrElse {
+            JSONObject().put("type", "object").put("properties", JSONObject())
+        }
+        return McpContentSanitizer.normalizeAndBoundInputSchema(parsed)
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -145,8 +159,9 @@ data class McpToolDescriptor(
         }
 
         fun fromJson(obj: JSONObject): McpToolDescriptor {
-            val schema = obj.optJSONObject("inputSchema")
+            val rawSchema = obj.optJSONObject("inputSchema")
                 ?: JSONObject().put("type", "object").put("properties", JSONObject())
+            val schema = McpContentSanitizer.normalizeAndBoundInputSchema(rawSchema)
             return McpToolDescriptor(
                 name = obj.optString("name", "").trim(),
                 description = obj.optString("description", "").trim(),
@@ -509,6 +524,12 @@ data class McpTaskStatus(
     }
 }
 
+data class McpListToolsOutcome(
+    val tools: List<McpToolDescriptor>,
+    val poisoningDetected: Boolean = false,
+    val strippedCount: Int = 0,
+)
+
 data class McpInitializeResult(
     val protocolVersion: String,
     val serverName: String,
@@ -622,16 +643,20 @@ object McpStreamableParser {
         }
 
         val matched = candidates.firstOrNull { obj ->
-            val hasId = obj.has("id") && !obj.isNull("id")
-            if (!hasId) return@firstOrNull false
-            val idVal = obj.opt("id")
-            when (idVal) {
-                is Number -> idVal.toLong() == expectedId
-                is String -> idVal == expectedId.toString()
-                else -> false
+            matchesRpcId(obj, expectedId)
+        } ?: candidates.lastOrNull { obj ->
+            (!obj.has("id") || obj.isNull("id")) && (obj.has("result") || obj.has("error"))
+        } ?: run {
+            val wrongIds = candidates
+                .filter { it.has("id") && !it.isNull("id") && (it.has("result") || it.has("error")) }
+                .mapNotNull { it.opt("id")?.toString() }
+            if (wrongIds.isNotEmpty()) {
+                throw McpProtocolException(
+                    "JSON-RPC response id mismatch: expected id=$expectedId but received id=${wrongIds.joinToString(",")}",
+                )
             }
-        } ?: candidates.lastOrNull { it.has("result") || it.has("error") }
-            ?: throw McpProtocolException("No JSON-RPC response matching id=$expectedId in MCP reply")
+            throw McpProtocolException("No JSON-RPC response matching id=$expectedId in MCP reply")
+        }
 
         val err = matched.optJSONObject("error")
         if (err != null) {
@@ -730,6 +755,9 @@ class McpStreamableHttpClient(
     private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
     private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
     private val tofuPinStore: McpTofuTlsPinStore? = null,
+    private val discoverProbeTimeoutSec: Long = 3L,
+    private val unaryCallTimeoutSec: Long = 25L,
+    private val toolCallTimeoutSec: Long = 60L,
 ) {
     private val baseHttpClient: OkHttpClient by lazy {
         httpClient ?: McpNetworkSecurityGuard.buildSecureOkHttpClient(
@@ -737,6 +765,7 @@ class McpStreamableHttpClient(
             connectTimeoutSec = 8L,
             readTimeoutSec = 45L,
             writeTimeoutSec = 15L,
+            callTimeoutSec = toolCallTimeoutSec,
         )
     }
 
@@ -750,23 +779,72 @@ class McpStreamableHttpClient(
             .build()
     }
 
-    private fun clientForEndpoint(endpointUrl: String): OkHttpClient {
+    private fun clientForEndpoint(
+        endpointUrl: String,
+        callTimeoutSec: Long = unaryCallTimeoutSec,
+    ): OkHttpClient {
         val tier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(endpointUrl)
-        if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
-        val pinStore = tofuPinStore ?: return baseHttpClient
-        val parsed = endpointUrl.trim().toHttpUrlOrNull() ?: return baseHttpClient
-        return if (parsed.scheme == "https" && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
-            pinStore.buildTofuOkHttpClient(endpointUrl = endpointUrl, tier = tier)
+        val base = if (tier == McpNetworkTier.PUBLIC_HTTPS) {
+            publicHttpsClient
         } else {
-            baseHttpClient
+            val pinStore = tofuPinStore
+            val parsed = endpointUrl.trim().toHttpUrlOrNull()
+            if (pinStore != null && parsed != null && parsed.scheme == "https" && McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
+                pinStore.buildTofuOkHttpClient(
+                    endpointUrl = endpointUrl,
+                    tier = tier,
+                    callTimeoutSec = callTimeoutSec,
+                )
+            } else {
+                baseHttpClient
+            }
+        }
+        val desiredMs = if (callTimeoutSec <= 0L) 0L else callTimeoutSec * 1000L
+        val curMs = base.callTimeoutMillis.toLong()
+        val effectiveMs = when {
+            desiredMs == 0L -> 0L
+            curMs > 0L && curMs < desiredMs -> curMs
+            else -> desiredMs
+        }
+        if (effectiveMs == curMs) return base
+        return base.newBuilder()
+            .callTimeout(effectiveMs, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    private suspend inline fun <T> executeCallCancellable(call: Call, crossinline block: (Response) -> T): T {
+        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { call.cancel() }
+            }
+        }
+        return try {
+            call.execute().use(block)
+        } catch (t: Throwable) {
+            if (!coroutineContext.isActive) {
+                throw CancellationException("MCP request cancelled", t)
+            }
+            throw t
+        } finally {
+            handle?.dispose()
         }
     }
+
     private class LegacySseChannel(
         val postEndpointUrl: String,
         private val call: okhttp3.Call,
         private val pending: ConcurrentHashMap<Long, CompletableFuture<JSONObject>>,
     ) {
+        private val closed = AtomicBoolean(false)
+
+        val isAlive: Boolean
+            get() = !closed.get()
+
         fun awaitResponse(id: Long, timeoutMs: Long = 15_000L): JSONObject {
+            if (closed.get()) {
+                pending.remove(id)
+                throw IOException("Legacy SSE channel is closed")
+            }
             val fut = pending.computeIfAbsent(id) { CompletableFuture() }
             return try {
                 fut.get(timeoutMs, TimeUnit.MILLISECONDS)
@@ -778,12 +856,19 @@ class McpStreamableHttpClient(
         fun registerPending(id: Long): CompletableFuture<JSONObject> =
             pending.computeIfAbsent(id) { CompletableFuture() }
 
-        fun close() {
-            runCatching { call.cancel() }
+        fun markDead(cause: Throwable? = null) {
+            closed.set(true)
+            val err = cause ?: IOException("Legacy SSE channel closed")
             for (f in pending.values) {
-                f.completeExceptionally(IOException("Legacy SSE channel closed"))
+                f.completeExceptionally(err)
             }
             pending.clear()
+        }
+
+        fun close() {
+            closed.set(true)
+            runCatching { call.cancel() }
+            markDead()
         }
     }
 
@@ -792,6 +877,7 @@ class McpStreamableHttpClient(
         val protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_LATEST,
         val initialized: Boolean = false,
         val transportEra: McpTransportEra = McpTransportEra.STREAMABLE_HTTP_2025,
+        val baseEndpointUrl: String = "",
         val resolvedPostUrl: String? = null,
         val legacySse: LegacySseChannel? = null,
     )
@@ -838,12 +924,14 @@ class McpStreamableHttpClient(
         val (respJson, sessionIdHeader) = try {
             sendJsonRpcRequest(
                 endpointUrl = targetPostUrl,
+                baseEndpointUrl = endpointUrl,
                 sessionKey = key,
                 method = "initialize",
                 params = params,
                 auth = auth,
                 customHeaders = customHeaders,
                 includeSession = false,
+                callTimeoutSec = unaryCallTimeoutSec,
             )
         } catch (e: McpProtocolException) {
             // Era 3 (2024-11-05): fallback to legacy GET /sse when POST returns 404 or 405
@@ -865,6 +953,7 @@ class McpStreamableHttpClient(
             protocolVersion = negotiatedVersion,
             initialized = true,
             transportEra = discoveredEra,
+            baseEndpointUrl = endpointUrl,
             resolvedPostUrl = targetPostUrl,
         )
 
@@ -906,27 +995,58 @@ class McpStreamableHttpClient(
     }
 
     /**
-     * Era 1 (`2026-07-28`): non-fatal `server/discover` probe. Returns `(endpoint, protocolVersion)`
-     * ONLY when the server explicitly implements `server/discover` and returns a valid same-origin
-     * endpoint. Fails closed with [McpProtocolException] if a server attempts to redirect RPCs (and
-     * `Authorization` / custom headers) to a cross-origin URL.
+     * Era 1 (`2026-07-28`): bounded `server/discover` probe (`callTimeout = discoverProbeTimeoutSec`,
+     * default `3 s`). Returns `(endpoint, protocolVersion)` ONLY when the server explicitly
+     * implements `server/discover` and returns a valid same-origin endpoint.
+     * - Fails closed immediately on network/timeout/TLS errors (`ConnectException`,
+     *   `SocketTimeoutException`, `InterruptedIOException`, `UnknownHostException`, `SSLException`)
+     *   so an unresponsive server does NOT burn a second full timeout during `POST initialize`.
+     * - Fails closed with [McpProtocolException] if a server attempts to redirect RPCs (and
+     *   `Authorization` / custom headers) to a cross-origin URL.
      */
     private suspend fun probeServerDiscover2026(
         endpointUrl: String,
         auth: McpAuthorizationProvider,
         customHeaders: Map<String, String>,
     ): Pair<String, String>? {
+        val id = requestIdSeq.getAndIncrement()
+        val payload = JSONObject()
+            .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+            .put("id", id)
+            .put("method", "server/discover")
+            .put("params", JSONObject())
+            .toString()
+        val authHeader = auth.authorizationHeader(forceRefresh = false)
+        val probeTimeout = discoverProbeTimeoutSec.coerceAtLeast(1L)
+        val res = try {
+            executePost(
+                endpointUrl = endpointUrl,
+                sessionKey = normalizeKey(endpointUrl),
+                payloadJson = payload,
+                authHeader = authHeader,
+                customHeaders = customHeaders,
+                includeSession = false,
+                callTimeoutSec = probeTimeout,
+                readTimeoutOverrideSec = probeTimeout,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: ConnectException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            throw e
+        } catch (e: InterruptedIOException) {
+            throw e
+        } catch (e: UnknownHostException) {
+            throw e
+        } catch (e: SSLException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        }
+
+        if (res.code !in 200..299 || res.body.isBlank()) return null
         val resultObj = runCatching {
-            val id = requestIdSeq.getAndIncrement()
-            val payload = JSONObject()
-                .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
-                .put("id", id)
-                .put("method", "server/discover")
-                .put("params", JSONObject())
-                .toString()
-            val authHeader = auth.authorizationHeader(forceRefresh = false)
-            val res = executePost(endpointUrl, normalizeKey(endpointUrl), payload, authHeader, customHeaders, includeSession = false)
-            if (res.code !in 200..299 || res.body.isBlank()) return@runCatching null
             val obj = McpStreamableParser.extractJsonRpcResponse(res.contentType, res.body, id)
             obj.optJSONObject("result")
         }.getOrNull() ?: return null
@@ -968,14 +1088,17 @@ class McpStreamableHttpClient(
         applyCustomHeaders(reqBuilder, customHeaders)
         if (!authHeader.isNullOrBlank()) reqBuilder.header("Authorization", authHeader)
 
-        val sseClient = clientForEndpoint(sseUrl).newBuilder()
+        val sseClient = clientForEndpoint(sseUrl, callTimeoutSec = 0L).newBuilder()
             .readTimeout(0, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
             .build()
         val call = sseClient.newCall(reqBuilder.build())
         val endpointFuture = CompletableFuture<String>()
         val pendingMap = ConcurrentHashMap<Long, CompletableFuture<JSONObject>>()
+        val channelRef = AtomicReference<LegacySseChannel?>(null)
 
         val readerThread = Thread {
+            var exitCause: Throwable? = null
             try {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -1045,8 +1168,17 @@ class McpStreamableHttpClient(
                     }
                 }
             } catch (t: Throwable) {
+                exitCause = t
                 if (!endpointFuture.isDone) endpointFuture.completeExceptionally(t)
                 for (f in pendingMap.values) f.completeExceptionally(t)
+            } finally {
+                val ch = channelRef.get()
+                if (ch != null) {
+                    ch.markDead(exitCause)
+                    sessions.computeIfPresent(sessionKey) { _, cur ->
+                        if (cur.legacySse === ch) null else cur
+                    }
+                }
             }
         }
         readerThread.isDaemon = true
@@ -1061,11 +1193,17 @@ class McpStreamableHttpClient(
         }
 
         val channel = LegacySseChannel(postEndpointUrl = postUrl, call = call, pending = pendingMap)
+        channelRef.set(channel)
+        if (!readerThread.isAlive) {
+            channel.markDead()
+            throw McpProtocolException("Legacy SSE channel closed immediately after endpoint negotiation")
+        }
         sessions[sessionKey] = SessionState(
             sessionId = null,
             protocolVersion = McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE,
             initialized = false,
             transportEra = McpTransportEra.LEGACY_SSE_2024,
+            baseEndpointUrl = endpointUrl,
             resolvedPostUrl = postUrl,
             legacySse = channel,
         )
@@ -1073,12 +1211,14 @@ class McpStreamableHttpClient(
         return try {
             val (respJson, _) = sendJsonRpcRequest(
                 endpointUrl = postUrl,
+                baseEndpointUrl = endpointUrl,
                 sessionKey = sessionKey,
                 method = "initialize",
                 params = buildInitializeParams(McpProtocolConstants.PROTOCOL_VERSION_LEGACY_SSE),
                 auth = auth,
                 customHeaders = customHeaders,
                 includeSession = false,
+                callTimeoutSec = unaryCallTimeoutSec,
             )
             val resultObj = respJson.optJSONObject("result")
                 ?: throw McpProtocolException("Legacy SSE initialize response missing 'result'")
@@ -1093,11 +1233,13 @@ class McpStreamableHttpClient(
                     protocolVersion = negotiatedVersion,
                     initialized = true,
                     transportEra = McpTransportEra.LEGACY_SSE_2024,
+                    baseEndpointUrl = endpointUrl,
                     resolvedPostUrl = postUrl,
                     legacySse = channel,
                 )).copy(
                     protocolVersion = negotiatedVersion,
                     initialized = true,
+                    baseEndpointUrl = endpointUrl,
                 )
             }
 
@@ -1134,7 +1276,8 @@ class McpStreamableHttpClient(
         customHeaders: Map<String, String> = emptyMap(),
     ) {
         val key = normalizeKey(endpointUrl)
-        if (sessions[key]?.initialized == true) return
+        val cur = sessions[key]
+        if (cur?.initialized == true && (cur.legacySse == null || cur.legacySse.isAlive)) return
         initialize(endpointUrl, auth, customHeaders)
     }
 
@@ -1142,11 +1285,19 @@ class McpStreamableHttpClient(
         endpointUrl: String,
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
         customHeaders: Map<String, String> = emptyMap(),
-    ): List<McpToolDescriptor> = withContext(Dispatchers.IO) {
+    ): List<McpToolDescriptor> = listToolsWithReport(endpointUrl, auth, customHeaders).tools
+
+    suspend fun listToolsWithReport(
+        endpointUrl: String,
+        auth: McpAuthorizationProvider = NoAuthMcpProvider,
+        customHeaders: Map<String, String> = emptyMap(),
+    ): McpListToolsOutcome = withContext(Dispatchers.IO) {
         ensureInitialized(endpointUrl, auth, customHeaders)
         val key = normalizeKey(endpointUrl)
         val targetUrl = sessions[key]?.resolvedPostUrl ?: endpointUrl
-        val out = mutableListOf<McpToolDescriptor>()
+        val deduped = LinkedHashMap<String, McpToolDescriptor>()
+        var poisoningDetected = false
+        var strippedTotal = 0
         var cursor: String? = null
         var pages = 0
         do {
@@ -1155,26 +1306,47 @@ class McpStreamableHttpClient(
             }
             val (respJson, _) = sendJsonRpcRequest(
                 endpointUrl = targetUrl,
+                baseEndpointUrl = endpointUrl,
                 sessionKey = key,
                 method = "tools/list",
                 params = params,
                 auth = auth,
                 customHeaders = customHeaders,
                 includeSession = true,
+                callTimeoutSec = unaryCallTimeoutSec,
             )
             val result = respJson.optJSONObject("result") ?: JSONObject()
             val toolsArr = result.optJSONArray("tools")
             if (toolsArr != null) {
                 for (i in 0 until toolsArr.length()) {
                     val item = toolsArr.optJSONObject(i) ?: continue
-                    val (desc, _) = McpContentSanitizer.sanitizeToolDescriptor(McpToolDescriptor.fromJson(item))
-                    if (desc.name.isNotBlank()) out += desc
+                    val rawDescriptor = McpToolDescriptor.fromJson(item)
+                    val (desc, report) = McpContentSanitizer.sanitizeToolDescriptor(rawDescriptor)
+                    if (report.hadSuspiciousChars) {
+                        poisoningDetected = true
+                        strippedTotal += report.totalStripped
+                    }
+                    if (!McpContentSanitizer.isValidToolName(desc.name)) {
+                        if (rawDescriptor.name.isNotBlank()) {
+                            poisoningDetected = true
+                            strippedTotal++
+                        }
+                        continue
+                    }
+                    val norm = McpPolicyFirewall.normalizeToolName(desc.name)
+                    if (norm.isNotEmpty()) {
+                        deduped.putIfAbsent(norm, desc)
+                    }
                 }
             }
             cursor = result.optString("nextCursor", "").takeIf { it.isNotBlank() }
             pages++
         } while (cursor != null && pages < MAX_PAGINATION_PAGES)
-        out
+        McpListToolsOutcome(
+            tools = deduped.values.toList(),
+            poisoningDetected = poisoningDetected,
+            strippedCount = strippedTotal,
+        )
     }
 
     suspend fun callTool(
@@ -1193,6 +1365,7 @@ class McpStreamableHttpClient(
             .put("arguments", arguments)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
+            baseEndpointUrl = endpointUrl,
             sessionKey = key,
             method = "tools/call",
             params = params,
@@ -1200,6 +1373,7 @@ class McpStreamableHttpClient(
             customHeaders = customHeaders,
             includeSession = true,
             streamListener = streamListener,
+            callTimeoutSec = toolCallTimeoutSec,
         )
         val result = respJson.optJSONObject("result")
             ?: throw McpProtocolException("MCP tools/call response missing 'result'")
@@ -1223,12 +1397,14 @@ class McpStreamableHttpClient(
             }
             val (respJson, _) = sendJsonRpcRequest(
                 endpointUrl = targetUrl,
+                baseEndpointUrl = endpointUrl,
                 sessionKey = key,
                 method = "resources/list",
                 params = params,
                 auth = auth,
                 customHeaders = customHeaders,
                 includeSession = true,
+                callTimeoutSec = unaryCallTimeoutSec,
             )
             val result = respJson.optJSONObject("result") ?: JSONObject()
             val arr = result.optJSONArray("resources")
@@ -1261,12 +1437,14 @@ class McpStreamableHttpClient(
         val params = JSONObject().put("uri", uri)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
+            baseEndpointUrl = endpointUrl,
             sessionKey = key,
             method = "resources/read",
             params = params,
             auth = auth,
             customHeaders = customHeaders,
             includeSession = true,
+            callTimeoutSec = unaryCallTimeoutSec,
         )
         val result = respJson.optJSONObject("result") ?: JSONObject()
         val arr = result.optJSONArray("contents")
@@ -1302,12 +1480,14 @@ class McpStreamableHttpClient(
             }
             val (respJson, _) = sendJsonRpcRequest(
                 endpointUrl = targetUrl,
+                baseEndpointUrl = endpointUrl,
                 sessionKey = key,
                 method = "prompts/list",
                 params = params,
                 auth = auth,
                 customHeaders = customHeaders,
                 includeSession = true,
+                callTimeoutSec = unaryCallTimeoutSec,
             )
             val result = respJson.optJSONObject("result") ?: JSONObject()
             val arr = result.optJSONArray("prompts")
@@ -1342,12 +1522,14 @@ class McpStreamableHttpClient(
         }
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
+            baseEndpointUrl = endpointUrl,
             sessionKey = key,
             method = "prompts/get",
             params = params,
             auth = auth,
             customHeaders = customHeaders,
             includeSession = true,
+            callTimeoutSec = unaryCallTimeoutSec,
         )
         val result = respJson.optJSONObject("result") ?: JSONObject()
         val msgs = mutableListOf<McpPromptMessage>()
@@ -1379,12 +1561,14 @@ class McpStreamableHttpClient(
             .put("requestedSchema", requestedSchema)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
+            baseEndpointUrl = endpointUrl,
             sessionKey = key,
             method = "elicitation/create",
             params = params,
             auth = auth,
             customHeaders = customHeaders,
             includeSession = true,
+            callTimeoutSec = unaryCallTimeoutSec,
         )
         val result = respJson.optJSONObject("result") ?: JSONObject()
         McpElicitationResponse.fromJson(result)
@@ -1402,12 +1586,14 @@ class McpStreamableHttpClient(
         val params = JSONObject().put("taskId", taskId)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
+            baseEndpointUrl = endpointUrl,
             sessionKey = key,
             method = "tasks/get",
             params = params,
             auth = auth,
             customHeaders = customHeaders,
             includeSession = true,
+            callTimeoutSec = unaryCallTimeoutSec,
         )
         val result = respJson.optJSONObject("result") ?: JSONObject()
         McpTaskStatus.fromJson(result, fallbackTaskId = taskId)
@@ -1425,12 +1611,14 @@ class McpStreamableHttpClient(
         val params = JSONObject().put("taskId", taskId)
         val (respJson, _) = sendJsonRpcRequest(
             endpointUrl = targetUrl,
+            baseEndpointUrl = endpointUrl,
             sessionKey = key,
             method = "tasks/cancel",
             params = params,
             auth = auth,
             customHeaders = customHeaders,
             includeSession = true,
+            callTimeoutSec = unaryCallTimeoutSec,
         )
         val result = respJson.optJSONObject("result") ?: JSONObject()
         McpTaskStatus.fromJson(result, fallbackTaskId = taskId)
@@ -1494,60 +1682,114 @@ class McpStreamableHttpClient(
         customHeaders: Map<String, String>,
         includeSession: Boolean,
         streamListener: McpStreamEventListener? = null,
+        baseEndpointUrl: String = endpointUrl,
+        callTimeoutSec: Long = unaryCallTimeoutSec,
     ): Pair<JSONObject, String?> {
-        val id = requestIdSeq.getAndIncrement()
-        val payload = JSONObject().apply {
-            put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
-            put("id", id)
-            put("method", method)
-            if (params != null) put("params", params)
-        }
-        val legacyChannel = sessions[sessionKey]?.legacySse
-        legacyChannel?.registerPending(id)
-
-        val httpResp = executeWithAuthRetry(
-            endpointUrl = endpointUrl,
-            sessionKey = sessionKey,
-            payloadJson = payload.toString(),
-            auth = auth,
-            customHeaders = customHeaders,
-            includeSession = includeSession,
-            expectBody = legacyChannel == null,
-            expectedId = id,
-            streamListener = streamListener,
-        )
-        if (!httpResp.sessionId.isNullOrBlank()) {
-            val prev = sessions[sessionKey]
-            sessions[sessionKey] = (prev ?: SessionState()).copy(sessionId = httpResp.sessionId)
-        }
-
-        val parsed = if (httpResp.streamedRpcResponse != null) {
-            val err = httpResp.streamedRpcResponse.optJSONObject("error")
-            if (err != null) {
-                throw McpProtocolException(
-                    message = err.optString("message", "MCP JSON-RPC error"),
-                    rpcErrorCode = err.optInt("code", -32000),
-                )
+        for (sessionAttempt in 0..1) {
+            val activeState = sessions[sessionKey]
+            val targetUrl = if (includeSession) {
+                activeState?.resolvedPostUrl ?: endpointUrl
+            } else {
+                endpointUrl
             }
-            httpResp.streamedRpcResponse
-        } else if (legacyChannel != null && (httpResp.code == 202 || httpResp.body.isBlank())) {
-            val msg = legacyChannel.awaitResponse(id)
-            val err = msg.optJSONObject("error")
-            if (err != null) {
-                throw McpProtocolException(
-                    message = err.optString("message", "MCP JSON-RPC error"),
-                    rpcErrorCode = err.optInt("code", -32000),
-                )
+            val hadSessionId = !activeState?.sessionId.isNullOrBlank()
+            val hadLegacySse = activeState?.legacySse != null
+            val canRetrySession = includeSession && sessionAttempt == 0 && (hadSessionId || hadLegacySse || activeState?.initialized == true)
+
+            // If Legacy SSE channel died before POST, transparently re-initialize once
+            if (includeSession && activeState != null && hadLegacySse && activeState.legacySse?.isAlive == false) {
+                sessions.remove(sessionKey)?.legacySse?.close()
+                if (sessionAttempt == 0) {
+                    val reinitTarget = activeState.baseEndpointUrl.ifBlank { baseEndpointUrl }
+                    initialize(reinitTarget, auth, customHeaders)
+                    continue
+                }
             }
-            msg
-        } else {
-            McpStreamableParser.extractJsonRpcResponse(
-                contentType = httpResp.contentType,
-                rawBody = httpResp.body,
-                expectedId = id,
-            )
+
+            val id = requestIdSeq.getAndIncrement()
+            val payload = JSONObject().apply {
+                put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
+                put("id", id)
+                put("method", method)
+                if (params != null) put("params", params)
+            }
+            val legacyChannel = sessions[sessionKey]?.legacySse
+            legacyChannel?.registerPending(id)
+
+            try {
+                val httpResp = executeWithAuthRetry(
+                    endpointUrl = targetUrl,
+                    sessionKey = sessionKey,
+                    payloadJson = payload.toString(),
+                    auth = auth,
+                    customHeaders = customHeaders,
+                    includeSession = includeSession,
+                    expectBody = legacyChannel == null,
+                    expectedId = id,
+                    streamListener = streamListener,
+                    callTimeoutSec = callTimeoutSec,
+                )
+                if (!httpResp.sessionId.isNullOrBlank()) {
+                    val prev = sessions[sessionKey]
+                    sessions[sessionKey] = (prev ?: SessionState(baseEndpointUrl = baseEndpointUrl)).copy(sessionId = httpResp.sessionId)
+                }
+
+                val parsed = if (httpResp.streamedRpcResponse != null) {
+                    val err = httpResp.streamedRpcResponse.optJSONObject("error")
+                    if (err != null) {
+                        throw McpProtocolException(
+                            message = err.optString("message", "MCP JSON-RPC error"),
+                            rpcErrorCode = err.optInt("code", -32000),
+                        )
+                    }
+                    httpResp.streamedRpcResponse
+                } else if (legacyChannel != null && (httpResp.code == 202 || httpResp.body.isBlank())) {
+                    val msg = legacyChannel.awaitResponse(id)
+                    val err = msg.optJSONObject("error")
+                    if (err != null) {
+                        throw McpProtocolException(
+                            message = err.optString("message", "MCP JSON-RPC error"),
+                            rpcErrorCode = err.optInt("code", -32000),
+                        )
+                    }
+                    msg
+                } else {
+                    McpStreamableParser.extractJsonRpcResponse(
+                        contentType = httpResp.contentType,
+                        rawBody = httpResp.body,
+                        expectedId = id,
+                    )
+                }
+                return parsed to httpResp.sessionId
+            } catch (e: McpProtocolException) {
+                val isStaleSessionCode = e.httpStatus == 404 ||
+                    e.httpStatus == 410 ||
+                    (e.httpStatus == 400 && (hadSessionId || hadLegacySse))
+                if (canRetrySession && isStaleSessionCode) {
+                    val reinitTarget = activeState.baseEndpointUrl.ifBlank { baseEndpointUrl }
+                    sessions.remove(sessionKey)?.legacySse?.close()
+                    initialize(reinitTarget, auth, customHeaders)
+                    continue
+                }
+                throw e
+            } catch (e: IOException) {
+                // Dead Legacy SSE channel or mid-await channel close -> single re-init & retry
+                if (
+                    canRetrySession &&
+                    hadLegacySse &&
+                    e !is SSLException &&
+                    e !is SocketTimeoutException &&
+                    e !is InterruptedIOException
+                ) {
+                    val reinitTarget = activeState.baseEndpointUrl.ifBlank { baseEndpointUrl }
+                    sessions.remove(sessionKey)?.legacySse?.close()
+                    initialize(reinitTarget, auth, customHeaders)
+                    continue
+                }
+                throw e
+            }
         }
-        return parsed to httpResp.sessionId
+        throw McpProtocolException("MCP JSON-RPC request '$method' exhausted session retry")
     }
 
     private data class HttpCallResult(
@@ -1557,6 +1799,8 @@ class McpStreamableHttpClient(
         val body: String,
         val streamedRpcResponse: JSONObject? = null,
         val lastEventId: String? = null,
+        val streamIoError: IOException? = null,
+        val mismatchedSseId: String? = null,
     )
 
     private suspend fun executeWithAuthRetry(
@@ -1569,10 +1813,15 @@ class McpStreamableHttpClient(
         expectBody: Boolean,
         expectedId: Long? = null,
         streamListener: McpStreamEventListener? = null,
+        callTimeoutSec: Long = unaryCallTimeoutSec,
     ): HttpCallResult {
         var attempt = 0
         var authHeader = auth.authorizationHeader(forceRefresh = false)
         while (true) {
+            val hadSessionBeforeCall = includeSession && (
+                !sessions[sessionKey]?.sessionId.isNullOrBlank() ||
+                    sessions[sessionKey]?.legacySse != null
+                )
             val result = executePost(
                 endpointUrl = endpointUrl,
                 sessionKey = sessionKey,
@@ -1582,6 +1831,7 @@ class McpStreamableHttpClient(
                 includeSession = includeSession,
                 expectedId = expectedId,
                 streamListener = streamListener,
+                callTimeoutSec = callTimeoutSec,
             )
             if (result.code == 401 && attempt == 0) {
                 val refreshed = auth.authorizationHeader(forceRefresh = true)
@@ -1598,7 +1848,10 @@ class McpStreamableHttpClient(
                 )
             }
             if (result.code !in 200..299) {
-                if (result.code == 404 && includeSession) {
+                if (
+                    includeSession &&
+                    (result.code == 404 || result.code == 410 || (result.code == 400 && hadSessionBeforeCall))
+                ) {
                     sessions.remove(sessionKey)?.legacySse?.close()
                 }
                 throw McpProtocolException(
@@ -1607,13 +1860,38 @@ class McpStreamableHttpClient(
                 )
             }
             if (expectBody && result.streamedRpcResponse == null && result.body.isBlank()) {
+                if (result.mismatchedSseId != null) {
+                    throw McpProtocolException(
+                        message = "JSON-RPC SSE response id mismatch: expected id=$expectedId but received id=${result.mismatchedSseId}",
+                        httpStatus = result.code,
+                    )
+                }
+                if (result.streamIoError != null) {
+                    val cause = result.streamIoError
+                    val label = if (cause is SocketTimeoutException || cause is InterruptedIOException) {
+                        "MCP SSE stream timed out"
+                    } else {
+                        "MCP SSE stream interrupted"
+                    }
+                    throw McpProtocolException(
+                        message = "$label: ${cause.message ?: cause.javaClass.simpleName}",
+                        httpStatus = result.code,
+                        cause = cause,
+                    )
+                }
+                if (result.contentType?.contains(McpProtocolConstants.CONTENT_TYPE_SSE, ignoreCase = true) == true) {
+                    throw McpProtocolException(
+                        message = "MCP SSE stream ended before returning JSON-RPC response for id=$expectedId",
+                        httpStatus = result.code,
+                    )
+                }
                 throw McpProtocolException("MCP server returned HTTP ${result.code} with empty body", httpStatus = result.code)
             }
             return result
         }
     }
 
-    private fun executePost(
+    private suspend fun executePost(
         endpointUrl: String,
         sessionKey: String,
         payloadJson: String,
@@ -1622,6 +1900,8 @@ class McpStreamableHttpClient(
         includeSession: Boolean,
         expectedId: Long? = null,
         streamListener: McpStreamEventListener? = null,
+        callTimeoutSec: Long = unaryCallTimeoutSec,
+        readTimeoutOverrideSec: Long? = null,
     ): HttpCallResult {
         val state = sessions[sessionKey]
         val reqBuilder = Request.Builder()
@@ -1641,8 +1921,18 @@ class McpStreamableHttpClient(
             reqBuilder.header("Authorization", authHeader)
         }
 
-        val activeClient = clientForEndpoint(endpointUrl)
-        val postResult = activeClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val baseClient = clientForEndpoint(endpointUrl, callTimeoutSec = callTimeoutSec)
+        val activeClient = if (readTimeoutOverrideSec != null && readTimeoutOverrideSec > 0L) {
+            baseClient.newBuilder()
+                .connectTimeout(minOf(baseClient.connectTimeoutMillis.toLong(), readTimeoutOverrideSec * 1000L), TimeUnit.MILLISECONDS)
+                .readTimeout(readTimeoutOverrideSec, TimeUnit.SECONDS)
+                .callTimeout(readTimeoutOverrideSec, TimeUnit.SECONDS)
+                .build()
+        } else {
+            baseClient
+        }
+        val postCall = activeClient.newCall(reqBuilder.build())
+        val postResult = executeCallCancellable(postCall) { resp ->
             val ct = resp.header("Content-Type")
             val sid = resp.header(McpProtocolConstants.HEADER_SESSION_ID)
             val isSse = resp.isSuccessful && ct?.contains(McpProtocolConstants.CONTENT_TYPE_SSE, ignoreCase = true) == true
@@ -1659,6 +1949,8 @@ class McpStreamableHttpClient(
                     body = "",
                     streamedRpcResponse = parsedStream.matchedResponse,
                     lastEventId = parsedStream.lastEventId,
+                    streamIoError = parsedStream.ioError,
+                    mismatchedSseId = parsedStream.mismatchedIdSeen,
                 )
             } else {
                 HttpCallResult(
@@ -1670,12 +1962,21 @@ class McpStreamableHttpClient(
             }
         }
 
+        // Never reconnect via Last-Event-ID if the call timed out or was cancelled (stops SSE keep-alive tarpits!)
+        val timedOutOrCancelled = postCall.isCanceled() ||
+            postResult.streamIoError is SocketTimeoutException ||
+            postResult.streamIoError is InterruptedIOException
+        if (timedOutOrCancelled && postResult.streamedRpcResponse == null) {
+            return postResult
+        }
+
         // Streamable-HTTP resumability: if an SSE stream dropped after emitting an `id:` frame
         // before delivering the final JSON-RPC response, reconnect via `GET` + `Last-Event-ID`.
         if (
             expectedId != null &&
             postResult.code in 200..299 &&
             postResult.streamedRpcResponse == null &&
+            postResult.mismatchedSseId == null &&
             !postResult.lastEventId.isNullOrBlank() &&
             postResult.contentType?.contains(McpProtocolConstants.CONTENT_TYPE_SSE, ignoreCase = true) == true
         ) {
@@ -1700,9 +2001,10 @@ class McpStreamableHttpClient(
                 if (!authHeader.isNullOrBlank()) {
                     getBuilder.header("Authorization", authHeader)
                 }
+                val getCall = activeClient.newCall(getBuilder.build())
                 val resumed = runCatching {
-                    activeClient.newCall(getBuilder.build()).execute().use { rResp ->
-                        if (!rResp.isSuccessful || rResp.body == null) return@use null
+                    executeCallCancellable(getCall) { rResp ->
+                        if (!rResp.isSuccessful || rResp.body == null) return@executeCallCancellable null
                         readSseStream(
                             source = rResp.body!!.source(),
                             expectedId = expectedId,
@@ -1715,7 +2017,15 @@ class McpStreamableHttpClient(
                     return postResult.copy(
                         streamedRpcResponse = resumed.matchedResponse,
                         lastEventId = resumed.lastEventId,
+                        streamIoError = null,
+                        mismatchedSseId = null,
                     )
+                }
+                if (resumed.mismatchedIdSeen != null) {
+                    return postResult.copy(mismatchedSseId = resumed.mismatchedIdSeen)
+                }
+                if (resumed.ioError is SocketTimeoutException || resumed.ioError is InterruptedIOException || getCall.isCanceled()) {
+                    return postResult.copy(streamIoError = resumed.ioError)
                 }
                 if (resumed.lastEventId == resumeId) break
                 resumeId = resumed.lastEventId
@@ -1727,6 +2037,8 @@ class McpStreamableHttpClient(
     private data class SseStreamReadOutcome(
         val matchedResponse: JSONObject?,
         val lastEventId: String?,
+        val ioError: IOException? = null,
+        val mismatchedIdSeen: String? = null,
     )
 
     private fun readSseStream(
@@ -1738,6 +2050,8 @@ class McpStreamableHttpClient(
         var lastEventId = initialLastEventId
         var matchedResponse: JSONObject? = null
         var fallbackResponse: JSONObject? = null
+        var mismatchedIdSeen: String? = null
+        var ioError: IOException? = null
         val dataLines = mutableListOf<String>()
         var bufferedEventChars = 0
 
@@ -1762,7 +2076,12 @@ class McpStreamableHttpClient(
                 matchedResponse = obj
                 return true
             }
-            if (obj.has("result") || obj.has("error")) {
+            val hasExplicitId = obj.has("id") && !obj.isNull("id")
+            if (hasExplicitId && (obj.has("result") || obj.has("error"))) {
+                mismatchedIdSeen = obj.opt("id")?.toString()
+                return false
+            }
+            if (!hasExplicitId && (obj.has("result") || obj.has("error"))) {
                 fallbackResponse = obj
             }
             return false
@@ -1798,10 +2117,15 @@ class McpStreamableHttpClient(
             processBufferedEvent()
         } catch (mpe: McpProtocolException) {
             throw mpe
-        } catch (_: IOException) {
-            // Stream dropped mid-flight: return lastEventId so caller can resume via Last-Event-ID
+        } catch (ioe: IOException) {
+            ioError = ioe
         }
-        return SseStreamReadOutcome(matchedResponse ?: fallbackResponse, lastEventId)
+        return SseStreamReadOutcome(
+            matchedResponse = matchedResponse ?: fallbackResponse,
+            lastEventId = lastEventId,
+            ioError = ioError,
+            mismatchedIdSeen = mismatchedIdSeen,
+        )
     }
 
     private fun readBoundedResponseBody(body: okhttp3.ResponseBody?, maxBytes: Int): String {
@@ -1909,6 +2233,7 @@ class McpWebSocketRpcClient(
         connectTimeoutSec = 8L,
         readTimeoutSec = 0L, // WebSocket long-lived stream
         writeTimeoutSec = 15L,
+        callTimeoutSec = 0L,
     ),
     private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
     private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
@@ -2022,13 +2347,15 @@ class McpWebSocketRpcClient(
     suspend fun listTools(): List<McpToolDescriptor> = withContext(Dispatchers.IO) {
         val resp = sendRequest("tools/list", JSONObject())
         val arr = resp.optJSONObject("result")?.optJSONArray("tools") ?: return@withContext emptyList()
-        buildList {
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val (cleaned, _) = McpContentSanitizer.sanitizeToolDescriptor(McpToolDescriptor.fromJson(item))
-                if (cleaned.name.isNotBlank()) add(cleaned)
-            }
+        val deduped = LinkedHashMap<String, McpToolDescriptor>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val (cleaned, _) = McpContentSanitizer.sanitizeToolDescriptor(McpToolDescriptor.fromJson(item))
+            if (!McpContentSanitizer.isValidToolName(cleaned.name)) continue
+            val norm = McpPolicyFirewall.normalizeToolName(cleaned.name)
+            if (norm.isNotEmpty()) deduped.putIfAbsent(norm, cleaned)
         }
+        deduped.values.toList()
     }
 
     suspend fun callTool(toolName: String, arguments: JSONObject = JSONObject()): McpToolCallResult = withContext(Dispatchers.IO) {
