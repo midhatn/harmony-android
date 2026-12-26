@@ -139,6 +139,8 @@ import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
+import com.harmony.qwen4.engine.MoeCacheMode
+import com.harmony.qwen4.engine.VoiceNpuStatus
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
@@ -617,6 +619,15 @@ fun DeveloperOptionsScreen(
     ) { uri ->
         if (uri != null) {
             vm.importTashkeelFontFromUri(uri) { _, msg ->
+                onToast(msg)
+            }
+        }
+    }
+    val devAceGspPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.importAceGspFromUri(uri) { _, msg ->
                 onToast(msg)
             }
         }
@@ -3184,6 +3195,208 @@ fun DeveloperOptionsScreen(
                                 )
                             }
 
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            // Harmony v4.1 Engine & NPU Controls (8 GB MoE Cache Mode, ACE Eq. 4 Skip, Voice Hexagon NPU Offload)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = strings.devV41SectionTitle,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                                Text(
+                                    text = strings.devV41SectionSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            // 1) 8 GB MoE Cache Mode selector (Lossless / Balanced CECAR / Max Speed Primal-Dual LRU)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = strings.devV41MoeCacheModeTitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = strings.devV41MoeCacheModeSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    MoeCacheMode.entries.forEach { mode ->
+                                        FilterChip(
+                                            selected = state.moeCacheMode == mode,
+                                            onClick = {
+                                                vm.setMoeCacheMode(mode)
+                                                onToast(strings.moeCacheModeLabel(mode))
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = strings.moeCacheModeLabel(mode),
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.moeCacheModeDetail(state.moeCacheMode),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                )
+                            }
+
+                            // 2) ACE Cold-Miss Skip (Watch-Your-Norms Eq. 4) toggle — default OFF, verified q4ac_v7_gsp.bin gate
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = state.aceColdMissSkipEnabled,
+                                            role = Role.Switch,
+                                            onValueChange = { enabled ->
+                                                vm.setAceColdMissSkipEnabled(enabled)
+                                                val stateTxt = if (strings.isArabic) {
+                                                    if (enabled) "مفعّل" else "معطّل"
+                                                } else {
+                                                    if (enabled) "ON" else "OFF"
+                                                }
+                                                onToast("${strings.devV41AceSkipTitle}: $stateTxt")
+                                            },
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = strings.devV41AceSkipTitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = strings.devV41AceSkipSubtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.aceColdMissSkipEnabled,
+                                        onCheckedChange = null,
+                                    )
+                                }
+                                Text(
+                                    text = strings.aceGspStatusLabel(
+                                        enabled = state.aceColdMissSkipEnabled,
+                                        verified = state.aceGspVerified,
+                                        reason = state.aceGspStatusReason,
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = when {
+                                        state.aceColdMissSkipEnabled && state.aceGspVerified -> MaterialTheme.colorScheme.secondary
+                                        state.aceColdMissSkipEnabled && !state.aceGspVerified -> MaterialTheme.colorScheme.tertiary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                )
+                                if (!state.aceGspVerified) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                devAceGspPicker.launch(arrayOf("application/octet-stream", "*/*"))
+                                            }.onFailure {
+                                                onToast(
+                                                    if (strings.isArabic) "تعذّر فتح منتقي الملفات" else "Unable to open file picker",
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Text(strings.devV41AceImportBtn)
+                                    }
+                                }
+                            }
+
+                            // 3) Voice Hexagon NPU Offload (CDSP Hypervisor) toggle — default Auto / CPU Fallback + live status
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = state.voiceHexagonNpuOffloadEnabled,
+                                            role = Role.Switch,
+                                            onValueChange = { enabled ->
+                                                vm.setVoiceHexagonNpuOffloadEnabled(enabled)
+                                                val stateTxt = if (strings.isArabic) {
+                                                    if (enabled) "تلقائي / احتياطي المعالج" else "المعالج فقط"
+                                                } else {
+                                                    if (enabled) "Auto / CPU Fallback" else "CPU Only"
+                                                }
+                                                onToast("${strings.devV41VoiceNpuTitle}: $stateTxt")
+                                            },
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = strings.devV41VoiceNpuTitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = strings.devV41VoiceNpuSubtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.voiceHexagonNpuOffloadEnabled,
+                                        onCheckedChange = null,
+                                    )
+                                }
+                                Surface(
+                                    color = if (state.voiceNpuStatus == VoiceNpuStatus.HEXAGON_NPU_ACTIVE) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    },
+                                    shape = RoundedCornerShape(50),
+                                ) {
+                                    Text(
+                                        text = strings.voiceNpuStatusLabel(state.voiceNpuStatus),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (state.voiceNpuStatus == VoiceNpuStatus.HEXAGON_NPU_ACTIVE) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            .semantics { liveRegion = LiveRegionMode.Polite },
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                             // RAM-Only Typing Pre-Warm (Wave-15B POST /api/prewarm, 0 B flash wear)
                             Row(
                                 modifier = Modifier
@@ -3949,7 +4162,7 @@ fun DeveloperOptionsScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Hardware Diagnostics & Background Survival",
+                                text = strings.devDiagnosticsSectionTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.semantics { heading() },
@@ -4019,6 +4232,37 @@ fun DeveloperOptionsScreen(
                                             color = MaterialTheme.colorScheme.secondary,
                                         )
                                     }
+                                    Text(
+                                        text = "${strings.devDiagnosticsMoeCacheLabel}: ${strings.moeCacheModeLabel(state.moeCacheMode)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${strings.devDiagnosticsAceSkipLabel}: ${
+                                            strings.aceGspStatusLabel(
+                                                enabled = state.aceColdMissSkipEnabled,
+                                                verified = state.aceGspVerified,
+                                                reason = state.aceGspStatusReason,
+                                            )
+                                        }",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${strings.devDiagnosticsVoiceNpuLabel}: ${strings.voiceNpuStatusLabel(state.voiceNpuStatus)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${strings.devDiagnosticsFlashAdapterLabel}: ${
+                                            state.telemetry.flashAdapterKv.formatUiSummary(
+                                                contextMaxTokens = state.contextMaxTokens,
+                                                isArabic = strings.isArabic,
+                                            )
+                                        }",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                    )
                                 }
                             }
                             state.fastRpcProbe?.let { p ->
@@ -4048,31 +4292,51 @@ fun DeveloperOptionsScreen(
                                 OutlinedButton(
                                     onClick = { vm.runSiliconSanityCheck(manual = true) },
                                     enabled = !state.siliconSanityRunning && state.telemetry.running,
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
-                                    Text(if (state.siliconSanityRunning) "Checking Silicon…" else "Re-run Silicon Self-Check")
+                                    Text(
+                                        if (state.siliconSanityRunning) {
+                                            strings.devDiagnosticsCheckingSiliconBtn
+                                        } else if (strings.isArabic) {
+                                            strings.devDiagnosticsRunSiliconBtn
+                                        } else {
+                                            "Re-run Silicon Self-Check"
+                                        },
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = { vm.runFastRpcSelfTest() },
                                     enabled = !state.isProbingNpu,
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
-                                    Text(if (state.isProbingNpu) "Probing…" else "Run 1s NPU Probe")
+                                    Text(
+                                        if (state.isProbingNpu) {
+                                            strings.devDiagnosticsProbingNpuBtn
+                                        } else {
+                                            strings.devDiagnosticsRunNpuProbeBtn
+                                        },
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = { copyWithToast("PII-free diagnostics", vm.buildPiiFreeDiagnostics()) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
                                     Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Copy Diagnostics")
+                                    Text(strings.devDiagnosticsCopyBtn)
                                 }
-                                OutlinedButton(onClick = {
-                                    runCatching {
-                                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                            data = Uri.fromParts("package", context.packageName, null)
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                data = Uri.fromParts("package", context.packageName, null)
+                                            }
+                                            context.startActivity(intent)
                                         }
-                                        context.startActivity(intent)
-                                    }
-                                }) {
-                                    Text("App Battery Settings")
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(strings.devDiagnosticsBatterySettingsBtn)
                                 }
                             }
                             Text(

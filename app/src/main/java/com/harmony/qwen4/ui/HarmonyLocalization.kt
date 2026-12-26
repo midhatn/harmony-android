@@ -2408,3 +2408,209 @@ val AppStrings.autoTashkeelToggleDesc: String get() = if (isArabic) {
 } else {
     "Toggle live Arabic Auto-Tashkeel"
 }
+
+// =========================================================================
+// Harmony v4.1 Developer Options Controls & Diagnostics (EN + AR)
+// =========================================================================
+
+val AppStrings.devV41SectionTitle: String get() = if (isArabic) {
+    "أدوات محرك Harmony v4.1 والذاكرة العصبية"
+} else {
+    "Harmony v4.1 Engine & NPU Controls"
+}
+
+val AppStrings.devV41SectionSubtitle: String get() = if (isArabic) {
+    "تحكم متقدم بذاكرة MoE لهواتف 8 GB وتخطي ACE Eq.4 وتفريغ الصوت إلى Hexagon NPU — أعد تشغيل المحرك لتطبيق تغييرات البدء."
+} else {
+    "Advanced 8 GB MoE cache routing, ACE Eq. 4 cold-miss skip, and Voice CDSP Hypervisor offload — restart :engine to apply launch changes."
+}
+
+val AppStrings.devV41MoeCacheModeTitle: String get() = if (isArabic) {
+    "وضع ذاكرة خبراء MoE لهواتف 8 GB"
+} else {
+    "8 GB MoE Cache Mode"
+}
+
+val AppStrings.devV41MoeCacheModeSubtitle: String get() = if (isArabic) {
+    "يضبط توجيه خبراء MoE عند القراءة من UFS دون استهلاك ذاكرة إضافية (+0 B) مع حماية دائمة للخبير الأول (Top-1)."
+} else {
+    "Tunes 8 GB MoE UFS-cache routing with +0 B RAM/disk overhead and unconditional top-1 expert protection."
+}
+
+fun AppStrings.moeCacheModeLabel(mode: com.harmony.qwen4.engine.MoeCacheMode): String = when (mode) {
+    com.harmony.qwen4.engine.MoeCacheMode.LOSSLESS -> if (isArabic) {
+        "بدون فقدان (افتراضي)"
+    } else {
+        "Lossless (Default)"
+    }
+    com.harmony.qwen4.engine.MoeCacheMode.BALANCED_CECAR -> if (isArabic) {
+        "متوازن (CECAR)"
+    } else {
+        "Balanced (CECAR)"
+    }
+    com.harmony.qwen4.engine.MoeCacheMode.MAX_SPEED_PD_LRU -> if (isArabic) {
+        "أقصى سرعة (Primal-Dual LRU)"
+    } else {
+        "Max Speed (Primal-Dual LRU)"
+    }
+}
+
+fun AppStrings.moeCacheModeDetail(mode: com.harmony.qwen4.engine.MoeCacheMode): String = when (mode) {
+    com.harmony.qwen4.engine.MoeCacheMode.LOSSLESS -> if (isArabic) {
+        "FlashMoE / AdapMoE بدون أي فقدان دقة (${isolateLtr("0.000 KLD")})."
+    } else {
+        "FlashMoE / AdapMoE exact unbiased routing (0.000 KLD)."
+    }
+    com.harmony.qwen4.engine.MoeCacheMode.BALANCED_CECAR -> if (isArabic) {
+        "يقلّص أخطاء UFS بنسبة ${isolateLtr("-24.3%")} (${isolateLtr("+0 B")}) مع حماية كاملة للخبير الأول (Top-1)."
+    } else {
+        "-24.3% UFS misses, +0 B overhead, top-1 protected (Q4_CECAR_MODE=fixed, beta=0.10)."
+    }
+    com.harmony.qwen4.engine.MoeCacheMode.MAX_SPEED_PD_LRU -> if (isArabic) {
+        "يقلّص أخطاء UFS بنسبة ${isolateLtr("-28.6%")} (${isolateLtr("+0 B")}) مع حماية كاملة للخبير الأول (Top-1)."
+    } else {
+        "-28.6% UFS misses, +0 B overhead, top-1 protected (Q4_CECAR_MODE=pdlru, kappa=2.5)."
+    }
+}
+
+val AppStrings.devV41AceSkipTitle: String get() = if (isArabic) {
+    "تخطي ACE للأخطاء الباردة (Watch-Your-Norms Eq. 4)"
+} else {
+    "ACE Cold-Miss Skip (Watch-Your-Norms Eq. 4)"
+}
+
+val AppStrings.devV41AceSkipSubtitle: String get() = if (isArabic) {
+    "معطّل افتراضياً — يتفعّل تلقائياً فقط بعد التحقق من SHA-256 وCRC32 لملف q4ac_v7_gsp.bin مع حفظ التباين وحماية العربية وأفضل 4 خبراء."
+} else {
+    "Off by default — auto-activates only when q4ac_v7_gsp.bin (20 KiB Q4AC v1) passes CRC32 + SHA-256 verification; preserves Eq. 4 variance, top-4 ranks & Arabic tokens."
+}
+
+fun AppStrings.aceGspStatusLabel(enabled: Boolean, verified: Boolean, reason: String): String = when {
+    enabled && verified -> if (isArabic) {
+        "مفعّل وموثّق: q4ac_v7_gsp.bin جاهز (Watch-Your-Norms Eq. 4)"
+    } else {
+        "Active & verified: q4ac_v7_gsp.bin verified (Watch-Your-Norms Eq. 4)"
+    }
+    enabled && !verified -> if (isArabic) {
+        "مطلوب ولكنه متوقف بأمان — لم يتم التحقق من q4ac_v7_gsp.bin ($reason)"
+    } else {
+        "Requested (inactive — fail-closed until verified q4ac_v7_gsp.bin is installed: $reason)"
+    }
+    !enabled && verified -> if (isArabic) {
+        "متوقف افتراضياً — ملف q4ac_v7_gsp.bin موثّق وجاهز عند التفعيل"
+    } else {
+        "Off (default) — verified q4ac_v7_gsp.bin detected and ready"
+    }
+    else -> if (isArabic) {
+        "متوقف افتراضياً — ملف q4ac_v7_gsp.bin غير مثبّت محلياً بعد"
+    } else {
+        "Off (default) — q4ac_v7_gsp.bin not installed yet"
+    }
+}
+
+val AppStrings.devV41AceImportBtn: String get() = if (isArabic) {
+    "استيراد q4ac_v7_gsp.bin"
+} else {
+    "Import q4ac_v7_gsp.bin"
+}
+
+val AppStrings.devV41VoiceNpuTitle: String get() = if (isArabic) {
+    "تفريغ الصوت إلى Hexagon NPU (مشرف CDSP)"
+} else {
+    "Voice Hexagon NPU Offload (CDSP Hypervisor)"
+}
+
+val AppStrings.devV41VoiceNpuSubtitle: String get() = if (isArabic) {
+    "الافتراضي: تلقائي / احتياطي المعالج — يسرّع Cohere ASR وSupertonic-3 على Hexagon HMX عند توفره مع رجوع تلقائي بدون فقدان إلى ARM64 CPU."
+} else {
+    "Default: Auto / CPU Fallback — offloads Cohere ASR & Supertonic-3 onto the single-PD CDSP Hypervisor when available with lossless ARM64 CPU fallback."
+}
+
+fun AppStrings.voiceNpuStatusLabel(status: com.harmony.qwen4.engine.VoiceNpuStatus): String = when (status) {
+    com.harmony.qwen4.engine.VoiceNpuStatus.HEXAGON_NPU_ACTIVE -> if (isArabic) {
+        "الحالة الحية: Hexagon NPU نشط (مشرف CDSP HMX)"
+    } else {
+        "Live status: Hexagon NPU Active (CDSP Hypervisor HMX)"
+    }
+    com.harmony.qwen4.engine.VoiceNpuStatus.AUTO_CPU_FALLBACK -> if (isArabic) {
+        "الحالة الحية: تلقائي · يعمل على احتياطي المعالج ARM64 CPU"
+    } else {
+        "Live status: Auto / CPU Fallback Active (ARM64 NEON/i8mm)"
+    }
+    com.harmony.qwen4.engine.VoiceNpuStatus.DISABLED_CPU_ONLY -> if (isArabic) {
+        "الحالة الحية: احتياطي المعالج فقط (التفريغ إلى NPU معطّل)"
+    } else {
+        "Live status: CPU Fallback Only (NPU offload disabled)"
+    }
+    com.harmony.qwen4.engine.VoiceNpuStatus.AUDIO_ENGINE_UNAVAILABLE -> if (isArabic) {
+        "الحالة الحية: محرك الصوت الأصلي غير محمّل (احتياطي النظام)"
+    } else {
+        "Live status: Native Audio Engine Unavailable (System speech fallback)"
+    }
+}
+
+val AppStrings.devDiagnosticsSectionTitle: String get() = if (isArabic) {
+    "تشخيص العتاد والفحص الذاتي لـ NPU"
+} else {
+    "Hardware Diagnostics & NPU Self-Check"
+}
+
+val AppStrings.devDiagnosticsFlashAdapterLabel: String get() = if (isArabic) {
+    "ذاكرة FlashAdapter-KV (السياق الطويل)"
+} else {
+    "FlashAdapter-KV (Long-Context)"
+}
+
+val AppStrings.devDiagnosticsMoeCacheLabel: String get() = if (isArabic) {
+    "ذاكرة MoE (8 GB)"
+} else {
+    "8 GB MoE Cache"
+}
+
+val AppStrings.devDiagnosticsAceSkipLabel: String get() = if (isArabic) {
+    "تخطي ACE Eq.4"
+} else {
+    "ACE Eq. 4 Skip"
+}
+
+val AppStrings.devDiagnosticsVoiceNpuLabel: String get() = if (isArabic) {
+    "تفريغ الصوت NPU"
+} else {
+    "Voice NPU Offload"
+}
+
+val AppStrings.devDiagnosticsCopyBtn: String get() = if (isArabic) {
+    "نسخ التشخيص (بدون بيانات شخصية)"
+} else {
+    "Copy Diagnostics"
+}
+
+val AppStrings.devDiagnosticsRunNpuProbeBtn: String get() = if (isArabic) {
+    "تشغيل فحص NPU (ثانية واحدة)"
+} else {
+    "Run 1s NPU Probe"
+}
+
+val AppStrings.devDiagnosticsProbingNpuBtn: String get() = if (isArabic) {
+    "جارٍ فحص NPU…"
+} else {
+    "Probing…"
+}
+
+val AppStrings.devDiagnosticsRunSiliconBtn: String get() = if (isArabic) {
+    "إعادة الفحص الذاتي للعتاد"
+} else {
+    "Re-run Silicon Self-Check"
+}
+
+val AppStrings.devDiagnosticsCheckingSiliconBtn: String get() = if (isArabic) {
+    "جارٍ فحص العتاد…"
+} else {
+    "Checking Silicon…"
+}
+
+val AppStrings.devDiagnosticsBatterySettingsBtn: String get() = if (isArabic) {
+    "إعدادات بطارية التطبيق"
+} else {
+    "App Battery Settings"
+}

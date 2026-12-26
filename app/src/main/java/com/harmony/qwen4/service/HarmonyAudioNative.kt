@@ -63,6 +63,7 @@ data class AudioEngineCapabilities(
     val eagerDuplexSupported: Boolean = false,
     val defaultStepsSupertonic3: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS,
     val ttsModelName: String = "",
+    val npuAudioHmxSupported: Boolean = false,
 ) {
     val isSupertonic3Active: Boolean
         get() = ttsModelName.contains("supertonic", ignoreCase = true) ||
@@ -872,6 +873,7 @@ object HarmonyAudioNative {
                 defaultStepsSupertonic3 = obj.optInt("default_steps_st3", SUPERTONIC3_DEFAULT_STEPS)
                     .coerceIn(1, 32),
                 ttsModelName = obj.optString("tts_model", "").trim(),
+                npuAudioHmxSupported = obj.optBoolean("npu_audio_hmx", false),
             )
         }.getOrElse {
             AudioEngineCapabilities(nativeLoaded = nativeLoadedFallback)
