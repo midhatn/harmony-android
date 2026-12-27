@@ -3757,7 +3757,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         val rawJson = com.harmony.qwen4.service.NativeHarmonyAudioBackend
                             .transcribePcm16(handle, pcm16, sampleRate, hint)
                         val parsed = com.harmony.qwen4.service.HarmonyAudioNative.parseTranscriptionJson(rawJson)
-                        if (parsed.ok && parsed.text.isNotBlank()) parsed.text.trim() else null
+                        if (parsed.ok && parsed.text.isNotBlank()) {
+                            OfflineAudioOrchestrator.normalizeArabicAsrTranscript(
+                                text = parsed.text.trim(),
+                                languageHint = parsed.language.ifBlank { hint },
+                            )
+                        } else {
+                            null
+                        }
                     }
                 }
             } catch (_: Throwable) {

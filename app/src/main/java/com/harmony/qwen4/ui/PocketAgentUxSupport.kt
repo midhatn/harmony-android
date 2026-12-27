@@ -1046,8 +1046,15 @@ object DevOpsSearchRegistry {
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.PERSONALIZATION,
-            keywordsEn = listOf("personalize", "instructions", "tone", "voice", "tts", "neural", "speech", "rate", "mic", "microphone", "audio", "verbatim", "ode"),
-            keywordsAr = listOf("التخصيص", "تعليمات", "نبرة", "صوت", "سرعة", "ميكروفون", "نطق", "تفريغ"),
+            keywordsEn = listOf(
+                "personalize", "instructions", "tone", "voice", "tts", "neural", "speech", "rate",
+                "mic", "microphone", "audio", "verbatim", "ode", "transcription", "asr", "cohere",
+                "supertonic", "diarization", "itn", "arabic itn", "voice note",
+            ),
+            keywordsAr = listOf(
+                "التخصيص", "تعليمات", "نبرة", "صوت", "صوتي", "سرعة", "ميكروفون", "نطق",
+                "تفريغ", "التفريغ الصوتي", "تمييز المتحدثين", "ملاحظات صوتية", "تطبيع الأرقام",
+            ),
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.MEMORY,
@@ -1076,18 +1083,40 @@ object DevOpsSearchRegistry {
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.DISPLAY_VISION_CONTEXT,
-            keywordsEn = listOf("context", "32k", "64k", "128k", "vision", "ocr", "waraqa", "turath", "tashkeel", "diacritics", "arabic", "font", "kitab", "hud", "stats", "performance"),
-            keywordsAr = listOf("سياق", "رؤية", "ورقة", "تراث", "تشكيل", "حركات", "عربي", "خطوط", "أداء", "إحصائيات"),
+            keywordsEn = listOf(
+                "context", "32k", "64k", "128k", "vision", "ocr", "waraqa", "turath", "tashkeel",
+                "diacritics", "arabic", "font", "kitab", "hud", "stats", "performance",
+                "horizonkv", "horizon kv", "av video", "audio-visual", "video", "diarization",
+                "uthmani", "imla",
+            ),
+            keywordsAr = listOf(
+                "سياق", "رؤية", "ورقة", "تراث", "تشكيل", "حركات", "عربي", "خطوط", "أداء", "إحصائيات",
+                "فيديو", "فيديو سمعي", "تمييز المتحدثين", "عثماني", "إملائي",
+            ),
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.ENGINE_ACCELERATORS,
-            keywordsEn = listOf("npu", "hexagon", "accelerator", "moe", "top-k", "dflash2", "speculative", "draft", "tree", "gpu", "prefill", "two-pass", "state cache", "prefix cache", "prewarm", "rsi", "reflex"),
-            keywordsAr = listOf("مسرعات", "المحرك", "معالج", "مسودة", "تخزين", "مؤقت", "تسخين"),
+            keywordsEn = listOf(
+                "npu", "hexagon", "accelerator", "moe", "top-k", "dflash2", "speculative", "draft",
+                "tree", "gpu", "prefill", "two-pass", "state cache", "prefix cache", "prewarm",
+                "rsi", "reflex", "cecar", "ace", "pd-lru", "primal-dual", "horizonkv", "horizon kv",
+                "voice npu", "cdsp",
+            ),
+            keywordsAr = listOf("مسرعات", "المحرك", "معالج", "مسودة", "تخزين", "مؤقت", "تسخين", "تخزين خبراء"),
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.V41_CONTROLS,
-            keywordsEn = listOf("v4.1", "v8", "reflex", "fastpath", "auto effort", "noise gate", "notes db", "image", "studio", "flux", "ming", "rgba", "transparent", "typography", "harmonizer"),
-            keywordsAr = listOf("صور", "استوديو", "شفاف", "خط عربي", "تناغم", "ضوضاء", "تلقائي"),
+            keywordsEn = listOf(
+                "v4.1", "v8", "reflex", "fastpath", "auto effort", "noise gate", "notes db",
+                "image", "studio", "flux", "ming", "rgba", "transparent", "typography", "harmonizer",
+                "cecar", "ace", "cold-miss", "gsp", "pd-lru", "primal-dual", "lru", "moe cache",
+                "horizonkv", "horizon kv", "kv cache", "av video", "audio-visual", "diarization",
+                "cam++", "ced-tiny", "lr-asd", "voice npu", "cdsp", "arabic itn", "itn",
+            ),
+            keywordsAr = listOf(
+                "صور", "استوديو", "شفاف", "خط عربي", "تناغم", "ضوضاء", "تلقائي",
+                "تخزين خبراء", "فيديو سمعي", "تمييز المتحدثين", "التفريغ الصوتي", "معالج الصوت",
+            ),
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.LOCAL_API_HERMES_NETWORK,
@@ -1096,7 +1125,10 @@ object DevOpsSearchRegistry {
         ),
         DevOpsSectionDescriptor(
             id = DevOpsSectionId.DIAGNOSTICS,
-            keywordsEn = listOf("diagnostics", "soc", "fastrpc", "self-test", "selftest", "ram", "thermal", "telemetry", "kernel", "i8mm", "version", "copy", "pii", "silicon"),
+            keywordsEn = listOf(
+                "diagnostics", "soc", "fastrpc", "self-test", "selftest", "ram", "thermal",
+                "telemetry", "kernel", "i8mm", "version", "copy", "pii", "silicon", "ace", "gsp",
+            ),
             keywordsAr = listOf("تشخيص", "اختبار", "حرارة", "معالج", "إصدار", "تقرير", "نسخ"),
         ),
     )
@@ -1106,11 +1138,15 @@ object DevOpsSearchRegistry {
         desc.id to normalizeSearchText(joined)
     }
 
+    private fun isArabicLetterWord(word: String): Boolean =
+        word.isNotEmpty() && word.all { it in '\u0600'..'\u06FF' }
+
     internal fun normalizeSearchText(raw: String): String {
         val stripped = ARABIC_DIACRITICS_REGEX.replace(raw.trim().lowercase(Locale.ROOT), "")
-        val sb = StringBuilder(stripped.length)
+        if (stripped.isEmpty()) return ""
+        val folded = StringBuilder(stripped.length)
         for (ch in stripped) {
-            sb.append(
+            folded.append(
                 when (ch) {
                     'أ', 'إ', 'آ', 'ٱ' -> 'ا'
                     'ة' -> 'ه'
@@ -1119,7 +1155,18 @@ object DevOpsSearchRegistry {
                 },
             )
         }
-        return sb.toString()
+        val words = folded.toString().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return ""
+        return words.joinToString(" ") { word ->
+            // Strip Arabic definite article "ال" on stems >= 2 chars (word length >= 4) so
+            // natural queries like "التشكيل", "الرؤية", "السياق", "البحث", "التفريغ الصوتي"
+            // match bare and definite indexed keywords seamlessly.
+            if (word.length >= 4 && word.startsWith("ال") && isArabicLetterWord(word)) {
+                word.substring(2)
+            } else {
+                word
+            }
+        }
     }
 
     fun matches(sectionId: DevOpsSectionId, rawQuery: String): Boolean {

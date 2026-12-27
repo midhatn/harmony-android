@@ -1084,14 +1084,34 @@ class OfflineAudioOrchestrator(
         )
         val parsed: AudioTranscriptionResult = HarmonyAudioNative.parseTranscriptionJson(rawJson)
         return if (parsed.ok && parsed.text.isNotBlank()) {
-            val resolvedSegments = parsed.segments.ifEmpty {
-                VoiceNoteSegmentSearch.synthesizeFallbackSegments(parsed.text, parsed.durationMs)
+            val resolvedLanguage = parsed.language.ifBlank { langHint }
+            val normalizedTranscript = normalizeArabicAsrTranscript(
+                text = parsed.text,
+                languageHint = resolvedLanguage,
+                verbatim = verbatim,
+            )
+            val resolvedSegments = if (parsed.segments.isNotEmpty()) {
+                if (verbatim) {
+                    parsed.segments
+                } else {
+                    parsed.segments.map { seg ->
+                        seg.copy(
+                            text = normalizeArabicAsrTranscript(
+                                text = seg.text,
+                                languageHint = resolvedLanguage,
+                                verbatim = false,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                VoiceNoteSegmentSearch.synthesizeFallbackSegments(normalizedTranscript, parsed.durationMs)
             }
             ImportedAudioNoteResult(
                 ok = true,
                 displayName = displayName,
-                transcript = parsed.text,
-                language = parsed.language.ifBlank { langHint },
+                transcript = normalizedTranscript,
+                language = resolvedLanguage,
                 rtf = parsed.rtf,
                 durationMs = parsed.durationMs,
                 segments = resolvedSegments,
@@ -1597,6 +1617,26 @@ class OfflineAudioOrchestrator(
             text.any { it in 'A'..'Z' || it in 'a'..'z' } -> "en"
             isArabicUi -> "ar"
             else -> "en"
+        }
+
+        /**
+         * Post-ASR inverse text normalization hook for Harmony's offline Arabic voice pipeline
+         * (`Cohere Transcribe 2.0`): formats spoken Arabic numbers, phone numbers (`SA`/`AE`/`EG`
+         * from [locale]), currencies, times, dates, emails, and order IDs while preserving verbatim
+         * recordings, English-only transcripts, and Sacred Quran / heavy-Tashkeel text untouched.
+         */
+        fun normalizeArabicAsrTranscript(
+            text: String,
+            languageHint: String = "",
+            verbatim: Boolean = false,
+            locale: Locale = Locale.getDefault(),
+        ): String {
+            if (verbatim || text.isBlank()) return text
+            return ArabicAsrItn.normalizePostAsrSafe(
+                text = text,
+                languageHint = languageHint,
+                locale = locale,
+            )
         }
 
         /**
