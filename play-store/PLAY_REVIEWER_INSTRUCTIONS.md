@@ -17,8 +17,8 @@ Nothing downloads automatically in the background unless the user explicitly tap
    - On launch, review the Welcome disclosure (offline-by-default AI, explicit opt-in consent prompts, AI accuracy & generated-image notice, independent non-affiliation, and clickable "Privacy Policy" button). Tap "Continue".
 
 2. Automatic Non-Crashing Hardware Compatibility Screen & 30-Second Demo:
-   - On < 12 GB RAM test phones/emulators (e.g., 8 GB Pixel devices), Harmony automatically detects physical RAM, displays a friendly "12 GB RAM Required" notice preventing accidental ~23.4 GiB OOM downloads, and places "Try Interactive Demo" directly as the primary button (with a secondary "Load a smaller custom model" link).
-   - On >= 12 GB phones without a supported Snapdragon NPU, Harmony displays a "CPU-Only Mode (Slower Replies)" notice and promotes "Preview demo first" above the download button.
+   - On < 8 GB RAM test phones/emulators (e.g., 4–6 GB devices), Harmony automatically detects physical RAM, displays a friendly "8 GB RAM Required" notice preventing accidental OOM downloads, and places "Try Interactive Demo" directly as the primary button (with a secondary "Load a smaller custom model" link).
+   - On >= 8 GB phones without a supported Snapdragon NPU, Harmony displays a "Snapdragon AI Chip Recommended" notice and promotes "Preview demo first" above the download button.
    - Tap "Try Interactive Demo" (or "Preview demo first") to enter zero-download Offline Preview Mode immediately.
    - Send the pre-filled prompt ("What is 17 times 23? Show Harmony preview.") to verify:
      • Live streaming response + collapsible "Thought for Xs" block + formatted code block

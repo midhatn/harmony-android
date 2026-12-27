@@ -12472,6 +12472,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 voiceAudioBackend = s.audioBackendName,
                 contextMaxTokens = s.contextMaxTokens,
                 flashAdapterKv = s.telemetry.flashAdapterKv,
+                adaptiveSpec = s.telemetry.adaptiveSpec,
                 extraNotes = listOf(
                     "PageSize=${s.deviceProbe.pageSize} B, FastRPC=${s.deviceProbe.hasCdsprpc}, i8mm=${s.deviceProbe.hasI8mm}",
                 ),

@@ -55,6 +55,8 @@ data class EngineLkgConfigSnapshot(
     val quranDbPath: String = "",
     val engramWarmseedPath: String = "",
     val frspecVocabPath: String = "",
+    val expertPermPath: String = "",
+    val expertProfilePath: String = "",
     val moeCacheMode: MoeCacheMode = HarmonyPreferences.DEFAULT_MOE_CACHE_MODE,
     val aceColdMissSkipEnabled: Boolean = HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
     val aceGspPath: String = "",
@@ -90,6 +92,8 @@ data class EngineLkgConfigSnapshot(
             quranDbPath = quranDbPath,
             engramWarmseedPath = engramWarmseedPath,
             frspecVocabPath = frspecVocabPath,
+            expertPermPath = expertPermPath,
+            expertProfilePath = expertProfilePath,
             moeCacheMode = moeCacheMode,
             aceColdMissSkipEnabled = aceColdMissSkipEnabled,
             aceGspPath = aceGspPath,
@@ -125,6 +129,8 @@ data class EngineLkgConfigSnapshot(
         put("quranDbPath", quranDbPath)
         put("engramWarmseedPath", engramWarmseedPath)
         put("frspecVocabPath", frspecVocabPath)
+        put("expertPermPath", expertPermPath)
+        put("expertProfilePath", expertProfilePath)
         put("moeCacheMode", moeCacheMode.wire)
         put("aceColdMissSkipEnabled", aceColdMissSkipEnabled)
         put("aceGspPath", aceGspPath)
@@ -162,6 +168,8 @@ data class EngineLkgConfigSnapshot(
                 quranDbPath = cfg.quranDbPath,
                 engramWarmseedPath = cfg.engramWarmseedPath,
                 frspecVocabPath = cfg.frspecVocabPath,
+                expertPermPath = cfg.expertPermPath,
+                expertProfilePath = cfg.expertProfilePath,
                 moeCacheMode = cfg.moeCacheMode,
                 aceColdMissSkipEnabled = cfg.aceColdMissSkipEnabled,
                 aceGspPath = cfg.aceGspPath,
@@ -201,6 +209,8 @@ data class EngineLkgConfigSnapshot(
                 quranDbPath = obj.optString("quranDbPath", ""),
                 engramWarmseedPath = obj.optString("engramWarmseedPath", ""),
                 frspecVocabPath = obj.optString("frspecVocabPath", ""),
+                expertPermPath = obj.optString("expertPermPath", ""),
+                expertProfilePath = obj.optString("expertProfilePath", ""),
                 moeCacheMode = MoeCacheMode.fromWire(obj.optString("moeCacheMode", "")),
                 aceColdMissSkipEnabled = obj.optBoolean("aceColdMissSkipEnabled", HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP),
                 aceGspPath = obj.optString("aceGspPath", ""),

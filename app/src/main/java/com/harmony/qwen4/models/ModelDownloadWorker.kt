@@ -634,17 +634,38 @@ class ModelDownloadWorker(
                                 errorMessage = "Invalid Q4VP FR-Spec vocab permutation header in $fileName",
                             )
                         }
-                    } else if (!fileName.endsWith(".q4p", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Invalid Profile (.q4vp/.q4p) artifact: $fileName",
-                        )
+                    } else if (fileName.endsWith(".q4ep", ignoreCase = true)) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4EP) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4EP",
+                                badgeLabel = "Q4EP Expert Permutation (.q4ep)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4EP expert permutation header in $fileName",
+                            )
+                        }
+                    } else if (fileName.endsWith(".q4p", ignoreCase = true)) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4PR) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4PR",
+                                badgeLabel = "Q4PR Routing Profile (.q4p)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4PR expert routing profile header in $fileName",
+                            )
+                        }
                     } else {
                         HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.PROFILE,
-                            magicTag = "Q4P",
-                            badgeLabel = "Routing Profile (.q4p)",
+                            valid = false,
+                            errorMessage = "Invalid Profile (.q4vp/.q4ep/.q4p) artifact: $fileName",
                         )
                     }
                 }

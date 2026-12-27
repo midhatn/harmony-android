@@ -3,6 +3,7 @@ package com.harmony.qwen4.data
 
 import android.os.PowerManager
 import com.harmony.qwen4.engine.AceGspVerifier
+import com.harmony.qwen4.engine.AdaptiveSpecCounters
 import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.FlashAdapterKvTelemetry
 import com.harmony.qwen4.engine.MoeCacheMode
@@ -44,6 +45,7 @@ data class DiagnosticsSnapshot(
     val voiceAudioBackend: String = "",
     val contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
     val flashAdapterKv: FlashAdapterKvTelemetry = FlashAdapterKvTelemetry(),
+    val adaptiveSpec: AdaptiveSpecCounters = AdaptiveSpecCounters(),
     val extraNotes: List<String> = emptyList(),
 )
 
@@ -194,6 +196,9 @@ object DiagnosticsReportBuilder {
                     snapshot.flashAdapterKv.formatRedactedReportLine(snapshot.contextMaxTokens)
                 }",
             )
+            if (snapshot.adaptiveSpec.hasAnyActivity) {
+                appendLine("- **Adaptive Spec (v4.1):** ${snapshot.adaptiveSpec.formatDiagnostics()}")
+            }
             val notes = snapshot.extraNotes.map { it.trim() }.filter { it.isNotEmpty() }
             if (notes.isNotEmpty()) {
                 appendLine("- **Notes:**")

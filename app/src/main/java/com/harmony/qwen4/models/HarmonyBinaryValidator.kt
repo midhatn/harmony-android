@@ -39,6 +39,8 @@ object HarmonyBinaryValidator {
     const val MAGIC_HQUR: Int = 0x52555148 // "HQUR" (.q4qr Canonical Hafs Uthmani Quran DB)
     const val MAGIC_Q4WS: Int = 0x53573451 // "Q4WS" (ple_warmseed_*.bin Q4WS v1 Engram Warm-Seed)
     const val MAGIC_Q4VP: Int = 0x50563451 // "Q4VP" (.q4vp FR-Spec Stratified Vocab Permutation)
+    const val MAGIC_Q4EP: Int = 0x50453451 // "Q4EP" (.q4ep V7/v4.1 Expert Permutation Table)
+    const val MAGIC_Q4PR: Int = 0x52503451 // "Q4PR" (.q4p Expert Routing Frequency Profile)
     const val MAGIC_Q4RF: Int = 0x46523451 // "Q4RF" (.q4rf Tier-0 Reflex Container)
     const val MAGIC_GGUF: Int = 0x46554747 // "GGUF"
     const val MAGIC_ELF: Int = 0x464C457F  // "\x7fELF"
@@ -732,17 +734,32 @@ object HarmonyBinaryValidator {
                     } else {
                         mismatchError(expected = "Q4VP (.q4vp FR-Spec vocab permutation)", actualMagic = magic, fileName = fileName)
                     }
-                } else if (!fileName.endsWith(".q4p", ignoreCase = true)) {
-                    ValidationResult(
-                        valid = false,
-                        errorMessage = "Profile artifact must use .q4vp or .q4p container extension: $fileName",
-                    )
+                } else if (fileName.endsWith(".q4ep", ignoreCase = true)) {
+                    if (magic == MAGIC_Q4EP) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4EP",
+                            badgeLabel = "Q4EP Expert Permutation (.q4ep)",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4EP (.q4ep expert permutation)", actualMagic = magic, fileName = fileName)
+                    }
+                } else if (fileName.endsWith(".q4p", ignoreCase = true)) {
+                    if (magic == MAGIC_Q4PR) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4PR",
+                            badgeLabel = "Q4PR Routing Profile (.q4p)",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4PR (.q4p expert routing profile)", actualMagic = magic, fileName = fileName)
+                    }
                 } else {
                     ValidationResult(
-                        valid = true,
-                        detectedRole = ModelRole.PROFILE,
-                        magicTag = "Q4P",
-                        badgeLabel = "Routing Profile (.q4p)",
+                        valid = false,
+                        errorMessage = "Profile artifact must use .q4vp, .q4ep, or .q4p container extension: $fileName",
                     )
                 }
             }

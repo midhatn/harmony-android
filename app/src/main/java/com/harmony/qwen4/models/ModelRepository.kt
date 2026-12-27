@@ -952,6 +952,8 @@ class ModelRepository(private val context: Context) {
         val activeQuranDbPath = paired.quranDb?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
         val activeWarmseedPath = paired.warmseed?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
         val activeFrspecVocabPath = paired.frspecVocab?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
+        val activeExpertPermPath = paired.expertPerm?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
+        val activeExpertProfilePath = paired.expertProfile?.file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: ""
 
         return HarmonyEngineService.StartConfig(
             modelPath = paired.trunk?.file?.absolutePath ?: File(modelsDir, ModelCatalog.V8_TRUNK_FILENAME).absolutePath,
@@ -986,6 +988,8 @@ class ModelRepository(private val context: Context) {
             quranDbPath = activeQuranDbPath,
             engramWarmseedPath = activeWarmseedPath,
             frspecVocabPath = activeFrspecVocabPath,
+            expertPermPath = activeExpertPermPath,
+            expertProfilePath = activeExpertProfilePath,
             moeCacheMode = prefs.moeCacheMode,
             aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
             aceGspPath = verifiedAceGspPath,
@@ -1048,6 +1052,8 @@ class ModelRepository(private val context: Context) {
         val quranDb: LocalModelFile? = null,
         val warmseed: LocalModelFile? = null,
         val frspecVocab: LocalModelFile? = null,
+        val expertPerm: LocalModelFile? = null,
+        val expertProfile: LocalModelFile? = null,
     )
 
     companion object {
@@ -1542,14 +1548,40 @@ class ModelRepository(private val context: Context) {
                                 errorMessage = "Invalid Q4VP FR-Spec vocab permutation header in $safeName",
                             )
                         }
+                    } else if (lower.endsWith(".q4ep")) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4EP) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4EP",
+                                badgeLabel = "Q4EP Expert Permutation (.q4ep)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4EP expert permutation header in $safeName",
+                            )
+                        }
+                    } else if (lower.endsWith(".q4p")) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4PR) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4PR",
+                                badgeLabel = "Q4PR Routing Profile (.q4p)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4PR expert routing profile header in $safeName",
+                            )
+                        }
                     } else if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
                         HarmonyBinaryValidator.validateBytes(headerBytes, safeName, ModelRole.TRUNK)
                     } else {
                         HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.PROFILE,
-                            magicTag = "Q4P",
-                            badgeLabel = "Routing Profile (.q4p)",
+                            valid = false,
+                            errorMessage = "Unsupported profile format: $safeName",
                         )
                     }
                 }
@@ -1709,6 +1741,34 @@ class ModelRepository(private val context: Context) {
             val frspecVocab = complete.firstOrNull {
                 it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4vp", ignoreCase = true)
             }
+            val trunkStem = trunk?.file?.name
+                ?.removeSuffix(".q4rm")
+                ?.removeSuffix(".Q4RM")
+                .orEmpty()
+            val permFiles = complete.filter {
+                it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4ep", ignoreCase = true)
+            }
+            val expertPerm = (if (trunkStem.isNotBlank()) {
+                permFiles.firstOrNull { it.file.name.equals("$trunkStem.q4ep", ignoreCase = true) }
+            } else {
+                null
+            })
+                ?: permFiles.firstOrNull { it.file.name.equals("expert_perm_v7.q4ep", ignoreCase = true) }
+                ?: permFiles.firstOrNull { it.file.name.equals("expert_perm.q4ep", ignoreCase = true) }
+                ?: permFiles.firstOrNull()
+
+            val profileFiles = complete.filter {
+                it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4p", ignoreCase = true)
+            }
+            val expertProfile = (if (trunkStem.isNotBlank()) {
+                profileFiles.firstOrNull { it.file.name.equals("$trunkStem.q4p", ignoreCase = true) }
+            } else {
+                null
+            })
+                ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_v7_40x256.q4p", ignoreCase = true) }
+                ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_40x256.q4p", ignoreCase = true) }
+                ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq.q4p", ignoreCase = true) }
+                ?: profileFiles.firstOrNull()
 
             return PairedLocalArtifacts(
                 trunk = trunk,
@@ -1722,6 +1782,8 @@ class ModelRepository(private val context: Context) {
                 quranDb = quranDb,
                 warmseed = warmseed,
                 frspecVocab = frspecVocab,
+                expertPerm = expertPerm,
+                expertProfile = expertProfile,
             )
         }
 

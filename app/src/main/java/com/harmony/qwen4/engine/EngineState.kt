@@ -22,6 +22,121 @@ data class ReleaseProof(
 }
 
 @Immutable
+data class AdaptiveSpecCounters(
+    val downshifts: Long = 0L,
+    val upshifts: Long = 0L,
+    val treeOffSteps: Long = 0L,
+    val finalK: Int = 0,
+    val k0Steps: Long = 0L,
+    val k0Sam: Long = 0L,
+    val reprobes: Long = 0L,
+    val confTrims: Long = 0L,
+) {
+    val hasAnyActivity: Boolean
+        get() = downshifts > 0L ||
+            upshifts > 0L ||
+            treeOffSteps > 0L ||
+            finalK > 0 ||
+            k0Steps > 0L ||
+            k0Sam > 0L ||
+            reprobes > 0L ||
+            confTrims > 0L
+
+    fun formatDiagnostics(): String {
+        if (!hasAnyActivity) return ""
+        val parts = mutableListOf<String>()
+        if (finalK > 0) parts += "final_k=$finalK"
+        if (downshifts > 0L || upshifts > 0L) parts += "down=$downshifts · up=$upshifts"
+        if (treeOffSteps > 0L) parts += "tree_off=$treeOffSteps"
+        parts += "k0_steps=$k0Steps · k0_sam=$k0Sam · reprobes=$reprobes · conf_trims=$confTrims"
+        return parts.joinToString(" · ")
+    }
+
+    companion object {
+        private val ADAPTIVE_SPEC_LOG_PREFIX_RE = Regex("""\badaptive_spec\s*:\s*(.+)$""")
+        private val KV_TOKEN_RE = Regex("""\b([a-zA-Z0-9_]+)=(-?\d+)\b""")
+
+        private fun optNonNegLong(obj: JSONObject, vararg keys: String): Long {
+            for (k in keys) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    return obj.optLong(k, 0L).coerceAtLeast(0L)
+                }
+            }
+            return 0L
+        }
+
+        private fun optNonNegInt(obj: JSONObject, vararg keys: String): Int {
+            for (k in keys) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    return obj.optInt(k, 0).coerceAtLeast(0)
+                }
+            }
+            return 0
+        }
+
+        fun fromJsonObject(obj: JSONObject): AdaptiveSpecCounters {
+            val nested = obj.optJSONObject("adaptive_spec")
+            fun readLong(vararg keys: String): Long {
+                if (nested != null) {
+                    val v = optNonNegLong(nested, *keys)
+                    if (v > 0L || keys.any { nested.has(it) && !nested.isNull(it) }) return v
+                }
+                return optNonNegLong(obj, *keys)
+            }
+            fun readInt(vararg keys: String): Int {
+                if (nested != null) {
+                    val v = optNonNegInt(nested, *keys)
+                    if (v > 0 || keys.any { nested.has(it) && !nested.isNull(it) }) return v
+                }
+                return optNonNegInt(obj, *keys)
+            }
+            return AdaptiveSpecCounters(
+                downshifts = readLong("adaptive_spec_downshifts", "downshifts"),
+                upshifts = readLong("adaptive_spec_upshifts", "upshifts"),
+                treeOffSteps = readLong("adaptive_spec_tree_off_steps", "tree_off_steps"),
+                finalK = readInt("adaptive_spec_final_k", "final_k"),
+                k0Steps = readLong("adaptive_spec_k0_steps", "k0_bypass_steps", "k0_steps"),
+                k0Sam = readLong("adaptive_spec_k0_sam", "k0_sam_fb_steps", "k0_sam"),
+                reprobes = readLong("adaptive_spec_reprobes", "k0_reprobes", "reprobes"),
+                confTrims = readLong("adaptive_spec_conf_trims", "conf_cutoff_trims", "conf_trims"),
+            )
+        }
+
+        /**
+         * Parses native C `q4_adaptive_spec_format_summary()` diagnostics lines emitted by
+         * Engine PR `#274`/`#280`:
+         * `[q4-npu] adaptive_spec: downshifts=3 upshifts=1 tree_off_steps=14 final_k=4 k0_steps=12 k0_sam=5 reprobes=2 conf_trims=4`
+         */
+        fun parseLogLine(line: String): AdaptiveSpecCounters? {
+            val match = ADAPTIVE_SPEC_LOG_PREFIX_RE.find(line) ?: return null
+            val payload = match.groupValues[1]
+            val kvs = HashMap<String, Long>()
+            for (m in KV_TOKEN_RE.findAll(payload)) {
+                val raw = m.groupValues[2].toLongOrNull() ?: continue
+                kvs[m.groupValues[1].lowercase(Locale.ROOT)] = raw.coerceAtLeast(0L)
+            }
+            if (kvs.isEmpty()) return null
+            val recognized = listOf(
+                "downshifts", "upshifts", "tree_off_steps", "final_k",
+                "k0_steps", "k0_bypass_steps", "k0_sam", "k0_sam_fb_steps",
+                "reprobes", "k0_reprobes", "conf_trims", "conf_cutoff_trims",
+            )
+            if (recognized.none { it in kvs }) return null
+            return AdaptiveSpecCounters(
+                downshifts = kvs["downshifts"] ?: 0L,
+                upshifts = kvs["upshifts"] ?: 0L,
+                treeOffSteps = kvs["tree_off_steps"] ?: 0L,
+                finalK = (kvs["final_k"] ?: 0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                k0Steps = kvs["k0_steps"] ?: kvs["k0_bypass_steps"] ?: 0L,
+                k0Sam = kvs["k0_sam"] ?: kvs["k0_sam_fb_steps"] ?: 0L,
+                reprobes = kvs["reprobes"] ?: kvs["k0_reprobes"] ?: 0L,
+                confTrims = kvs["conf_trims"] ?: kvs["conf_cutoff_trims"] ?: 0L,
+            )
+        }
+    }
+}
+
+@Immutable
 data class EngineTelemetry(
     val running: Boolean = false,
     val attachedExternal: Boolean = false,
@@ -58,6 +173,7 @@ data class EngineTelemetry(
     val leaseActive: Boolean = false,
     val releaseProof: ReleaseProof? = null,
     val flashAdapterKv: FlashAdapterKvTelemetry = FlashAdapterKvTelemetry(),
+    val adaptiveSpec: AdaptiveSpecCounters = AdaptiveSpecCounters(),
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
@@ -68,13 +184,13 @@ data class EngineTelemetry(
             adaptiveK8Cycles.coerceAtLeast(0L))
 
     val hasAdaptiveStats: Boolean
-        get() = totalAdaptiveCycles > 0L
+        get() = totalAdaptiveCycles > 0L || adaptiveSpec.hasAnyActivity
 
     val hasTreeStats: Boolean
         get() = treeCycles > 0L
 
     fun formatAdaptiveCompact(): String {
-        if (!hasAdaptiveStats) return ""
+        if (totalAdaptiveCycles <= 0L) return ""
         val pClamped = emaPHat.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 1.0) ?: 0.0
         return String.format(
             Locale.US,
@@ -88,15 +204,23 @@ data class EngineTelemetry(
 
     fun formatAdaptiveDiagnostics(): String {
         if (!hasAdaptiveStats) return "Inactive (fixed K)"
-        val pClamped = emaPHat.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 1.0) ?: 0.0
-        return String.format(
-            Locale.US,
-            "K4=%d · K6=%d · K8=%d · ema_p_hat=%.3f",
-            adaptiveK4Cycles,
-            adaptiveK6Cycles,
-            adaptiveK8Cycles,
-            pClamped,
-        )
+        val parts = mutableListOf<String>()
+        if (totalAdaptiveCycles > 0L) {
+            val pClamped = emaPHat.takeIf { !it.isNaN() && !it.isInfinite() }?.coerceIn(0.0, 1.0) ?: 0.0
+            parts += String.format(
+                Locale.US,
+                "K4=%d · K6=%d · K8=%d · ema_p_hat=%.3f",
+                adaptiveK4Cycles,
+                adaptiveK6Cycles,
+                adaptiveK8Cycles,
+                pClamped,
+            )
+        }
+        val specSummary = adaptiveSpec.formatDiagnostics()
+        if (specSummary.isNotEmpty()) {
+            parts += specSummary
+        }
+        return parts.joinToString(" · ")
     }
 
     fun formatTreeCompact(): String {
@@ -192,6 +316,7 @@ data class EngineTelemetry(
                         )
                     },
                     flashAdapterKv = FlashAdapterKvTelemetry.fromJsonObject(obj),
+                    adaptiveSpec = AdaptiveSpecCounters.fromJsonObject(obj),
                 )
             } catch (_: Throwable) {
                 EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")
@@ -470,6 +595,9 @@ data class SelfHealDecision(
 
 object MemoryGuard {
     private const val MIN_OS_HEADROOM_MB = 1536L
+    private const val MIN_16GB_OS_HEADROOM_MB = 1280L
+    private const val SIXTEEN_GB_HEADROOM_RAMP_START_AVAIL_MB = 8000L
+    private const val SIXTEEN_GB_HEADROOM_RAMP_END_AVAIL_MB = 8500L
     private const val MIN_8GB_OS_HEADROOM_MB = 640L
     private const val MIN_PHYSICAL_RAM_FOR_35B_MB = 9728L // 9.5 GiB physical DRAM floor (legacy 12 GB+ mode)
     private const val MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB = DeviceMemoryTierPolicy.EIGHT_GB_MIN_TOTAL_RAM_MB // 6.0 GiB (all real 8 GB phones)
@@ -480,6 +608,37 @@ object MemoryGuard {
     const val MIN_SELF_HEAL_BUDGET_MB = 3072
     const val MIN_SELF_HEAL_BUDGET_8GB_MB = 1536
     const val SELF_HEAL_STEP_DOWN_MB = 1024
+
+    /**
+     * Computes OS headroom aligned with merged Engine PR `#269` (`q4_compute_safe_ram_budget`):
+     * - 8 GB elastic tier (`6,144..9,999 MiB` physical DRAM): `640 MiB` (paired with `<= 3.0 GiB` elastic cap).
+     * - 12 GB tier (`10,000..13,312 MiB` physical DRAM) & unknown `memTotalMb <= 0`: conservative `1,536 MiB`.
+     * - 16 GB+ tier (`> 13,312 MiB` physical DRAM):
+     *   - `memAvailMb >= 8,500 MiB` -> `1,280 MiB` (`+256 MiB` extra MoE cache RAM while keeping OS safe).
+     *   - `8,000 < memAvailMb < 8,500 MiB` -> smooth monotonic linear ramp `1,536 -> 1,280 MiB` (zero cliff).
+     *   - `memAvailMb <= 8,000 MiB` -> conservative `1,536 MiB`.
+     */
+    fun computeOsHeadroomMb(
+        memTotalMb: Long,
+        memAvailMb: Long,
+        allow8GbElasticMode: Boolean = true,
+    ): Long {
+        val is8GbElasticTier = allow8GbElasticMode &&
+            memTotalMb in MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB until DeviceMemoryTierPolicy.TWELVE_GB_MIN_TOTAL_RAM_MB
+        if (is8GbElasticTier) return MIN_8GB_OS_HEADROOM_MB
+        val is16GbPlus = memTotalMb > TWELVE_GB_UPPER_MB
+        if (!is16GbPlus) return MIN_OS_HEADROOM_MB
+        return when {
+            memAvailMb >= SIXTEEN_GB_HEADROOM_RAMP_END_AVAIL_MB -> MIN_16GB_OS_HEADROOM_MB
+            memAvailMb > SIXTEEN_GB_HEADROOM_RAMP_START_AVAIL_MB -> {
+                val span = SIXTEEN_GB_HEADROOM_RAMP_END_AVAIL_MB - SIXTEEN_GB_HEADROOM_RAMP_START_AVAIL_MB
+                val delta = memAvailMb - SIXTEEN_GB_HEADROOM_RAMP_START_AVAIL_MB
+                val reduction = ((MIN_OS_HEADROOM_MB - MIN_16GB_OS_HEADROOM_MB) * delta) / span
+                (MIN_OS_HEADROOM_MB - reduction).coerceIn(MIN_16GB_OS_HEADROOM_MB, MIN_OS_HEADROOM_MB)
+            }
+            else -> MIN_OS_HEADROOM_MB
+        }
+    }
 
     /**
      * Parses Linux `/proc/meminfo` text to extract true physical `MemTotal`, `MemAvailable`,
@@ -568,7 +727,11 @@ object MemoryGuard {
 
         val is8GbElasticTier = allow8GbElasticMode &&
             memTotalMb in MIN_PHYSICAL_RAM_FOR_8GB_ELASTIC_MB until DeviceMemoryTierPolicy.TWELVE_GB_MIN_TOTAL_RAM_MB
-        val osHeadroomMb = if (is8GbElasticTier) MIN_8GB_OS_HEADROOM_MB else MIN_OS_HEADROOM_MB
+        val osHeadroomMb = computeOsHeadroomMb(
+            memTotalMb = memTotalMb,
+            memAvailMb = memAvailMb,
+            allow8GbElasticMode = allow8GbElasticMode,
+        )
         val minWorkingSetMb = when {
             is8GbElasticTier -> EIGHT_GB_MIN_WORKING_SET_MB
             isLarge35B -> 2560L
