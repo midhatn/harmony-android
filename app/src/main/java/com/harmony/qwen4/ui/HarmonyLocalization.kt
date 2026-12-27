@@ -13,6 +13,7 @@ import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.SlashCommand
 import com.harmony.qwen4.data.ThemeMode
 import com.harmony.qwen4.data.WebSearchProvider
+import com.harmony.qwen4.engine.HardwareCompatibility
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.ModelCatalog
 import java.util.Locale
@@ -2035,6 +2036,44 @@ fun AppStrings.packImageLowRamNotice(detectedRamLabel: String): String {
             "Image Generation requires 8 GB+ RAM. Image Generation is disabled on devices under 8 GB RAM to prevent out-of-memory crashes."
         }
     }
+}
+
+fun AppStrings.packCoreLowRamNotice(detectedRamLabel: String): String {
+    val cleanRam = detectedRamLabel.trim()
+    val minGb = HardwareCompatibility.ADVERTISED_MIN_RAM_GB
+    val minRamPlus = "$minGb GB+"
+    val minRamPlain = "$minGb GB"
+    return if (isArabic) {
+        if (cleanRam.isNotBlank()) {
+            "يتطلب ذاكرة ${isolateLtr(minRamPlus)} (جهازك ${isolateLtr(cleanRam)}). تم تعطيل $packCoreTitle على الأجهزة الأقل من ${isolateLtr(minRamPlain)} لحمايتها من نفاد الذاكرة."
+        } else {
+            "يتطلب ذاكرة ${isolateLtr(minRamPlus)}. تم تعطيل $packCoreTitle على الأجهزة الأقل من ${isolateLtr(minRamPlain)} لحمايتها من نفاد الذاكرة."
+        }
+    } else {
+        if (cleanRam.isNotBlank()) {
+            "$minRamPlus RAM required (detected $cleanRam). $packCoreTitle is disabled on devices under $minRamPlain RAM to prevent out-of-memory crashes."
+        } else {
+            "$minRamPlus RAM required. $packCoreTitle is disabled on devices under $minRamPlain RAM to prevent out-of-memory crashes."
+        }
+    }
+}
+
+val AppStrings.packLowStorageBadge: String get() = if (isArabic) "مساحة غير كافية" else "Low storage"
+
+fun AppStrings.packInsufficientStorageNotice(requiredBytes: Long, freeBytes: Long): String {
+    val needLabel = HarmonyPackCatalog.formatPackGib(requiredBytes.coerceAtLeast(0L))
+    val freeLabel = HarmonyPackCatalog.formatPackGib(freeBytes.coerceAtLeast(0L))
+    return if (isArabic) {
+        "لا توجد مساحة تخزين كافية (المطلوب ${isolateLtr("~$needLabel")}، المتاح ${isolateLtr(freeLabel)}) — أفرغ مساحة وحاول مجدداً."
+    } else {
+        "Not enough storage (need ~$needLabel, $freeLabel free) — free up space and retry."
+    }
+}
+
+val AppStrings.attachmentAccessDeniedNotice: String get() = if (isArabic) {
+    "تعذّر الوصول إلى الملف — يُرجى اختياره مجددًا أو منح إذن الوصول."
+} else {
+    "Couldn't access that file — please pick it again or grant storage access."
 }
 
 fun AppStrings.packCoreDownloadCta(sizeLabel: String): String = if (isArabic) {
