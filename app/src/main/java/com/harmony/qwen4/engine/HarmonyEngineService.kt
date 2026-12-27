@@ -34,8 +34,10 @@ import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.LocalApiServerConfig
+import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.Q4pcCacheManager
 import com.harmony.qwen4.service.HarmonyImageService
 import kotlinx.coroutines.CancellationException
@@ -1583,6 +1585,8 @@ class HarmonyEngineService : Service() {
         val quranDbPath: String = "",
         val engramWarmseedPath: String = "",
         val frspecVocabPath: String = "",
+        val expertPermPath: String = "",
+        val expertProfilePath: String = "",
         val moeCacheMode: MoeCacheMode = HarmonyPreferences.DEFAULT_MOE_CACHE_MODE,
         val aceColdMissSkipEnabled: Boolean = HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
         val aceGspPath: String = "",
@@ -1622,9 +1626,11 @@ class HarmonyEngineService : Service() {
                     .takeIf { it.isFile && it.length() == AceGspVerifier.EXPECTED_FILE_BYTES }
                     ?.absolutePath
                     ?: ""
+                val resolvedModelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel
+                val defaultSidecars = ModelCatalog.resolveTrunkSidecarPaths(File(resolvedModelPath))
 
                 return StartConfig(
-                    modelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel,
+                    modelPath = resolvedModelPath,
                     engramPath = intent?.getStringExtra(EXTRA_ENGRAM_PATH) ?: defaultEngram,
                     tokenizerPath = intent?.getStringExtra(EXTRA_TOKENIZER_PATH)?.ifBlank { defaultTok } ?: defaultTok,
                     dflash2Path = intent?.getStringExtra(EXTRA_DFLASH2_PATH) ?: defaultDflash,
@@ -1705,6 +1711,16 @@ class HarmonyEngineService : Service() {
                         intent.getStringExtra(EXTRA_V8_FRSPEC_VOCAB_PATH).orEmpty().trim()
                     } else {
                         defaultFrspecVocabPath
+                    },
+                    expertPermPath = if (intent != null && intent.hasExtra(EXTRA_EXPERT_PERM_PATH)) {
+                        intent.getStringExtra(EXTRA_EXPERT_PERM_PATH).orEmpty().trim()
+                    } else {
+                        defaultSidecars.expertPermPath
+                    },
+                    expertProfilePath = if (intent != null && intent.hasExtra(EXTRA_EXPERT_PROFILE_PATH)) {
+                        intent.getStringExtra(EXTRA_EXPERT_PROFILE_PATH).orEmpty().trim()
+                    } else {
+                        defaultSidecars.expertProfilePath
                     },
                     moeCacheMode = MoeCacheMode.fromWire(
                         intent?.getStringExtra(EXTRA_MOE_CACHE_MODE),
@@ -1867,6 +1883,8 @@ class HarmonyEngineService : Service() {
         const val EXTRA_V8_QURAN_DB_PATH = "extra_v8_quran_db_path"
         const val EXTRA_V8_ENGRAM_WARMSEED_PATH = "extra_v8_engram_warmseed_path"
         const val EXTRA_V8_FRSPEC_VOCAB_PATH = "extra_v8_frspec_vocab_path"
+        const val EXTRA_EXPERT_PERM_PATH = "extra_v41_expert_perm_path"
+        const val EXTRA_EXPERT_PROFILE_PATH = "extra_v41_expert_profile_path"
         const val EXTRA_MOE_CACHE_MODE = "extra_v41_moe_cache_mode"
         const val EXTRA_ACE_COLD_MISS_SKIP = "extra_v41_ace_cold_miss_skip"
         const val EXTRA_ACE_GSP_PATH = "extra_v41_ace_gsp_path"
@@ -1892,6 +1910,8 @@ class HarmonyEngineService : Service() {
         const val ENV_QURAN_DB = "HARMONY_QURAN_DB"
         const val ENV_ENGRAM_WARMSEED = "HARMONY_ENGRAM_WARMSEED"
         const val ENV_FRSPEC_VOCAB = "HARMONY_FRSPEC_VOCAB"
+        const val ENV_EXPERT_PERM = "Q4_EXPERT_PERM"
+        const val ENV_EXPERT_PROFILE = "Q4_EXPERT_PROFILE"
         const val ENV_CECAR_MODE = "Q4_CECAR_MODE"
         const val ENV_CECAR_BETA = "Q4_CECAR_BETA"
         const val ENV_CECAR_KAPPA = "Q4_CECAR_KAPPA"
@@ -1954,6 +1974,25 @@ class HarmonyEngineService : Service() {
             val validFrspecVocabPath = cfg.frspecVocabPath.trim().takeIf {
                 it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
             }
+            val modelFileForSidecars = cfg.modelPath.trim().takeIf { it.isNotEmpty() }?.let(::File)
+            val discoveredSidecars = modelFileForSidecars?.let { ModelCatalog.resolveTrunkSidecarPaths(it) }
+                ?: ModelCatalog.TrunkSidecarPaths()
+            val explicitPermPath = cfg.expertPermPath.trim().takeIf { p ->
+                p.isNotEmpty() && File(p).let { f ->
+                    f.isFile && f.length() >= 64L &&
+                        HarmonyBinaryValidator.validateFile(f, ModelRole.PROFILE).valid
+                }
+            }
+            val validExpertPermPath = explicitPermPath
+                ?: discoveredSidecars.expertPermPath.takeIf { it.isNotEmpty() }
+            val explicitProfilePath = cfg.expertProfilePath.trim().takeIf { p ->
+                p.isNotEmpty() && File(p).let { f ->
+                    f.isFile && f.length() >= 256L &&
+                        HarmonyBinaryValidator.validateFile(f, ModelRole.PROFILE).valid
+                }
+            }
+            val validExpertProfilePath = explicitProfilePath
+                ?: discoveredSidecars.expertProfilePath.takeIf { it.isNotEmpty() }
             // v4.1 ACE Cold-Miss Skip (Watch-Your-Norms Eq. 4): fail-closed — ONLY export
             // Q4_ACE_GSP_PATH & Q4_ACE_GSP_SHA256 when toggle is ON AND q4ac_v7_gsp.bin is verified!
             val expectedAceSha = cfg.aceGspExpectedSha256.trim().lowercase(java.util.Locale.ROOT)
@@ -1996,6 +2035,8 @@ class HarmonyEngineService : Service() {
                 ENV_QURAN_DB to validQuranDbPath,
                 ENV_ENGRAM_WARMSEED to validWarmseedPath,
                 ENV_FRSPEC_VOCAB to validFrspecVocabPath,
+                ENV_EXPERT_PERM to validExpertPermPath,
+                ENV_EXPERT_PROFILE to validExpertProfilePath,
                 ENV_CECAR_MODE to cfg.moeCacheMode.envMode,
                 ENV_CECAR_BETA to cfg.moeCacheMode.envBeta,
                 ENV_CECAR_KAPPA to cfg.moeCacheMode.envKappa,
@@ -2191,6 +2232,8 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_V8_QURAN_DB_PATH, cfg.quranDbPath)
                 putExtra(EXTRA_V8_ENGRAM_WARMSEED_PATH, cfg.engramWarmseedPath)
                 putExtra(EXTRA_V8_FRSPEC_VOCAB_PATH, cfg.frspecVocabPath)
+                putExtra(EXTRA_EXPERT_PERM_PATH, cfg.expertPermPath)
+                putExtra(EXTRA_EXPERT_PROFILE_PATH, cfg.expertProfilePath)
                 putExtra(EXTRA_MOE_CACHE_MODE, cfg.moeCacheMode.wire)
                 putExtra(EXTRA_ACE_COLD_MISS_SKIP, cfg.aceColdMissSkipEnabled)
                 putExtra(EXTRA_ACE_GSP_PATH, cfg.aceGspPath)

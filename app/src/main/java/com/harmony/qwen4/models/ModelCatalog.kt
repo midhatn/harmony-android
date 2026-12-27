@@ -35,7 +35,7 @@ enum class ModelRole(val wire: String, val label: String) {
                 "arabic_ocr", "ocr", "vlocr" -> return OCR_PACK
                 "quran", "hqur" -> return QURAN_DB
                 "ple_warmseed", "engram_warmseed" -> return WARMSEED
-                "frspec_vocab", "expert_perm", "vocab_perm" -> return PROFILE
+                "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile" -> return PROFILE
                 "smart_turn", "voice" -> return AUDIO_PACK
                 "image" -> return IMAGE_PACK
             }
@@ -46,7 +46,7 @@ enum class ModelRole(val wire: String, val label: String) {
                 lower.endsWith(".q4v") -> VISION
                 lower.endsWith(".q4d") -> DFLASH2
                 lower.endsWith(".q4t") -> TOKENIZER
-                lower.endsWith(".q4vp") || lower.endsWith(".q4p") -> PROFILE
+                lower.endsWith(".q4vp") || lower.endsWith(".q4p") || lower.endsWith(".q4ep") -> PROFILE
                 lower.endsWith(".q4sc") || lower.endsWith(".q4sc.json") -> OVERLAY
                 lower.endsWith(".q4img") ||
                     lower.endsWith(".q4img.json") ||
@@ -290,19 +290,92 @@ object ModelCatalog {
         val visionPath: String,
     )
 
+    data class TrunkSidecarPaths(
+        val expertPermPath: String = "",
+        val expertProfilePath: String = "",
+    )
+
+    private fun hasExpectedMagic4(file: File, expectedMagic: Int, minBytes: Long): Boolean {
+        if (!file.isFile || !file.canRead() || file.length() < minBytes) return false
+        return runCatching {
+            file.inputStream().use { fis ->
+                val hdr = ByteArray(4)
+                var off = 0
+                while (off < 4) {
+                    val n = fis.read(hdr, off, 4 - off)
+                    if (n <= 0) return@use false
+                    off += n
+                }
+                val magic = java.nio.ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                magic == expectedMagic
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Resolves validated sibling `.q4ep` (Q4EP expert permutation) and `.q4p` (Q4PR expert routing
+     * frequency profile) sidecars alongside [modelFile] using the exact priority order implemented
+     * in `harmony-hexagon-v81/src/fastrpc_bridge.c`:
+     * - `.q4ep`: `<stem>.q4ep` -> `expert_perm_v7.q4ep` -> `expert_perm.q4ep` (min 64 B, magic `Q4EP`)
+     * - `.q4p`:  `<stem>.q4p` -> `expert_freq_v7_40x256.q4p` -> `expert_freq_40x256.q4p` -> `expert_freq.q4p` (min 256 B, magic `Q4PR`)
+     */
+    fun resolveTrunkSidecarPaths(modelFile: File): TrunkSidecarPaths {
+        val dir = modelFile.parentFile ?: return TrunkSidecarPaths()
+        if (!dir.isDirectory) return TrunkSidecarPaths()
+        val stem = modelFile.name.removeSuffix(".q4rm").removeSuffix(".Q4RM")
+        val permCandidates = buildList {
+            if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4ep")
+            add("expert_perm_v7.q4ep")
+            add("expert_perm.q4ep")
+        }
+        val profileCandidates = buildList {
+            if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4p")
+            add("expert_freq_v7_40x256.q4p")
+            add("expert_freq_40x256.q4p")
+            add("expert_freq.q4p")
+        }
+        val permPath = permCandidates
+            .firstNotNullOfOrNull { name ->
+                File(dir, name).takeIf { hasExpectedMagic4(it, HarmonyBinaryValidator.MAGIC_Q4EP, 64L) }?.absolutePath
+            }
+            ?: ""
+        val profilePath = profileCandidates
+            .firstNotNullOfOrNull { name ->
+                File(dir, name).takeIf { hasExpectedMagic4(it, HarmonyBinaryValidator.MAGIC_Q4PR, 256L) }?.absolutePath
+            }
+            ?: ""
+        return TrunkSidecarPaths(
+            expertPermPath = permPath,
+            expertProfilePath = profilePath,
+        )
+    }
+
     /**
      * Single source of truth for resolving default local engine artifact paths in [baseDir],
-     * preferring live V8 Core filenames with clean compatibility fallback to legacy generations.
+     * preferring live Harmony v4.1 / V8 Core filenames with clean compatibility fallback to legacy generations.
      */
     fun resolveDefaultLocalPaths(baseDir: File): DefaultLocalArtifactPaths {
+        val discoveredV41Trunk = baseDir.listFiles()
+            .orEmpty()
+            .filter {
+                it.isFile &&
+                    it.length() > 0L &&
+                    it.name.endsWith(".q4rm", ignoreCase = true) &&
+                    isV41GenerationFilename(it.name)
+            }
+            .sortedByDescending { it.name.lowercase(Locale.ROOT) }
+            .firstOrNull()
+            ?.absolutePath
+
         val trunkCandidates = listOf(
             V8_TRUNK_FILENAME,
             V6B_TRUNK_FILENAME,
             V5A_TRUNK_FILENAME,
             V4_TRUNK_FILENAME,
         )
-        val modelPath = trunkCandidates
-            .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }
+        val modelPath = discoveredV41Trunk
+            ?: trunkCandidates
+                .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }
             ?: File(baseDir, V8_TRUNK_FILENAME).absolutePath
 
         val tokenizerPath = File(baseDir, TOKENIZER_FILENAME).absolutePath
@@ -370,9 +443,17 @@ object ModelCatalog {
         else -> ENGRAM_Q4_FILENAME
     }
 
+    fun isV41GenerationFilename(filename: String): Boolean {
+        val f = filename.lowercase(Locale.ROOT)
+        return f.contains("_v41") || f.contains("-v41") || f.startsWith("v41_") || f.startsWith("v41-") ||
+            f.contains(".v41") || f.contains("v41.") || f.contains("harmony_v41") || f.contains("harmony-v41") ||
+            f.contains("v4.1")
+    }
+
     fun detectGeneration(filename: String): ModelGeneration {
-        val f = filename.lowercase()
+        val f = filename.lowercase(Locale.ROOT)
         return when {
+            isV41GenerationFilename(f) -> ModelGeneration.V8
             f.contains("_v8") || f.contains("-v8") || f.startsWith("v8_") || f.startsWith("v8-") ||
                 f.contains(".v8") || f.contains("v8.") || f.contains("harmony_v8") || f.contains("harmony-v8") ->
                 ModelGeneration.V8

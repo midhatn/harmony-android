@@ -53,7 +53,7 @@ Harmony classifies deterministically using `MIN_REQUIRED_RAM_BYTES = 10_485_760_
 | :--- | :--- | :--- |
 | **`TIER1_READY`** | `totalMem >= 10,000 MiB` (`12 GB+`) **AND** Tier-1 NPU (`SM8850` `v81` Verified, or Zero-Day Beta `SM8845`/`SM8835` `v81`, `SM8750` `v79`, `SM8950`/`SM8975` `v85`, future `SM89xx`/`SM9xxx`) | Zero friction — direct 1-tap **`Download & Start (~23.4 GiB / 25.1 GB Day-1 Core suite)`**. |
 | **`CPU_ONLY_SLOW`** | `totalMem >= 10,000 MiB` (`12 GB+`) **AND** non-Tier-1 SoC (e.g., older `SM8735`/`SM8650`/`SM8550`, Exynos, Tensor, Dimensity) | Displays friendly **CPU-Only Mode (Slower Replies)** card, promotes **`Preview demo first`**, and requires an explicit 1-tap confirmation dialog before downloading `~23.4 GiB (25.1 GB)`. |
-| **`INSUFFICIENT_RAM`** | `0 < totalMem < 10,000 MiB` (`<= 8 GB`, including 8 GB base trims of flagship SoCs) | Displays clean, non-crashing **12 GB RAM Required** card with detected RAM (`~8 GB`), blocks accidental `~23.4 GiB` 35B download, makes **`Try Interactive Demo`** the primary CTA, and provides a secondary **`Load a smaller custom model`** link to Models & Storage (BYOM). |
+| **`INSUFFICIENT_RAM`** | `0 < totalMem < 6,144 MiB` (`< 8 GB`, e.g., 4 GB / 6 GB devices) | Displays clean, non-crashing **8 GB RAM Required** card with detected RAM (`~6 GB`), blocks accidental 35B download, makes **`Try Interactive Demo`** the primary CTA, and provides a secondary **`Load a smaller custom model`** link to Models & Storage (BYOM). |
 | **Defensive `totalMem <= 0`** | Unavailable/zero kernel RAM telemetry | Never falsely locks out a Tier-1 phone; falls back cleanly to SoC classification (`TIER1_READY` or `CPU_ONLY_SLOW`). |
 
 ---

@@ -415,7 +415,7 @@ object HarmonyPackCatalog {
         "reflex" -> ModelRole.REFLEX
         "quran_db", "quran", "hqur" -> ModelRole.QURAN_DB
         "warmseed", "ple_warmseed", "engram_warmseed" -> ModelRole.WARMSEED
-        "frspec_vocab", "expert_perm", "vocab_perm", "profile" -> ModelRole.PROFILE
+        "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile", "profile" -> ModelRole.PROFILE
         else -> ModelRole.fromWire(roleWire, filename)
     }
 
