@@ -722,7 +722,12 @@ class FullDuplexVoiceSession(
                 val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
                 if (turnEpoch.get() == ep) {
                     if (parsed.ok && parsed.text.isNotBlank()) {
-                        callbacks.onUtteranceTranscribed(ep, parsed.text, parsed.language.ifBlank { langHint })
+                        val resolvedLang = parsed.language.ifBlank { langHint }
+                        val normalizedText = OfflineAudioOrchestrator.normalizeArabicAsrTranscript(
+                            text = parsed.text,
+                            languageHint = resolvedLang,
+                        )
+                        callbacks.onUtteranceTranscribed(ep, normalizedText, resolvedLang)
                     } else {
                         synchronized(lock) {
                             if (turnEpoch.get() == ep && _snapshot.value.state == FullDuplexState.TRANSCRIBING) {

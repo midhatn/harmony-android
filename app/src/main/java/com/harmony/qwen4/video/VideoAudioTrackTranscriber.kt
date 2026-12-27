@@ -992,7 +992,11 @@ object VideoAudioTrackTranscriber {
                 }
             } ?: return@withContext null
             val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
-            parsed.text.trim().takeIf { parsed.ok && it.isNotEmpty() }
+            val rawText = parsed.text.trim().takeIf { parsed.ok && it.isNotEmpty() } ?: return@withContext null
+            OfflineAudioOrchestrator.normalizeArabicAsrTranscript(
+                text = rawText,
+                languageHint = parsed.language.ifBlank { langHint },
+            )
         }
     }
 

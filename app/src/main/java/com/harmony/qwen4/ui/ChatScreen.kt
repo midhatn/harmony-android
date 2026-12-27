@@ -2337,6 +2337,56 @@ private fun MinimalChatTopBar(
     }
 }
 
+/**
+ * Formats the endpoint address suffix for the opt-in Live Performance HUD pill:
+ * - [EndpointMode.LOCAL_NPU]: local engine port (`":8080"`).
+ * - [EndpointMode.CUSTOM_URL]: sanitized active `host:port` (or `host` when default port),
+ *   stripping credentials/query/path and hiding unused local `:8080` when blank/unparseable.
+ * - [EndpointMode.DEMO_REPLAY]: empty (no local port active).
+ */
+internal fun formatPerformanceHudEndpointTag(
+    endpointMode: EndpointMode,
+    localPort: Int,
+    customEndpointUrl: String,
+): String = when (endpointMode) {
+    EndpointMode.LOCAL_NPU -> ":$localPort"
+    EndpointMode.DEMO_REPLAY -> ""
+    EndpointMode.CUSTOM_URL -> {
+        val trimmed = customEndpointUrl.trim()
+        if (trimmed.isEmpty()) {
+            ""
+        } else {
+            val candidate = if ("://" in trimmed) trimmed else "https://$trimmed"
+            val parsed = runCatching { java.net.URI(candidate) }.getOrNull()
+            val host = parsed?.host?.trim().orEmpty()
+            val port = parsed?.port ?: -1
+            when {
+                host.isEmpty() -> ""
+                port > 0 -> "$host:$port"
+                else -> host
+            }
+        }
+    }
+}
+
+internal fun formatPerformanceHudMetricsLine(
+    endpointMode: EndpointMode,
+    localPort: Int,
+    customEndpointUrl: String,
+    tpsStr: String,
+    ttftStr: String,
+    ctxStr: String,
+    specSuffix: String,
+): String {
+    val endpointTag = formatPerformanceHudEndpointTag(
+        endpointMode = endpointMode,
+        localPort = localPort,
+        customEndpointUrl = customEndpointUrl,
+    )
+    val endpointSuffix = if (endpointTag.isNotEmpty()) " • $endpointTag" else ""
+    return isolateLtr("$tpsStr • TTFT $ttftStr • Ctx $ctxStr$endpointSuffix$specSuffix")
+}
+
 @Composable
 private fun OptInPerformanceHudPill(
     state: HarmonyUiState,
@@ -2353,7 +2403,9 @@ private fun OptInPerformanceHudPill(
     val isNpu = tel.backend.contains("dsp", ignoreCase = true) || tel.backend.contains("hexagon", ignoreCase = true)
     val backendLabel = when {
         state.endpointMode == EndpointMode.DEMO_REPLAY -> if (strings.isArabic) "معاينة" else "Preview"
-        state.endpointMode == EndpointMode.CUSTOM_URL -> "HTTPS"
+        state.endpointMode == EndpointMode.CUSTOM_URL -> {
+            if (state.customEndpointUrl.trim().startsWith("http://", ignoreCase = true)) "HTTP" else "HTTPS"
+        }
         !tel.running -> if (strings.isArabic) "استعداد" else "Standby"
         isNpu -> "NPU"
         else -> "CPU"
@@ -2362,7 +2414,15 @@ private fun OptInPerformanceHudPill(
     val ttftStr = state.lastTtftMs?.let { "${it}ms" } ?: "--"
     val ctxStr = "${ContextMeter.formatCompact(effectiveContextUsed)}/${ContextMeter.formatCompact(state.contextMaxTokens)}"
     val specSuffix = tel.formatSpecTelemetryCompact().let { if (it.isNotEmpty()) " • $it" else "" }
-    val metricsPart = isolateLtr("$tpsStr • TTFT $ttftStr • Ctx $ctxStr • :${state.port}$specSuffix")
+    val metricsPart = formatPerformanceHudMetricsLine(
+        endpointMode = state.endpointMode,
+        localPort = state.port,
+        customEndpointUrl = state.customEndpointUrl,
+        tpsStr = tpsStr,
+        ttftStr = ttftStr,
+        ctxStr = ctxStr,
+        specSuffix = specSuffix,
+    )
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
