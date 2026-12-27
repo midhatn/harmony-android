@@ -302,12 +302,11 @@ fun ChatScreen(
     var stickToBottom by remember { mutableStateOf(true) }
     var prevGenerating by remember { mutableStateOf(false) }
 
-    // Auto-dismiss stale file/image error banner whenever user attaches a new file or photo
+    // Auto-dismiss stale file/image/video error banner whenever user attaches a new file or photo
     LaunchedEffect(state.pendingDocuments.size, state.pendingAttachments.size) {
         val total = state.pendingDocuments.size + state.pendingAttachments.size
         if (total > lastAttachCount &&
-            (state.engineStatusBanner.startsWith("Could not read file", ignoreCase = true) ||
-                state.engineStatusBanner.startsWith("Image error", ignoreCase = true))
+            HarmonyViewModel.isAttachmentErrorBanner(state.engineStatusBanner)
         ) {
             dismissedStatusBanner = state.engineStatusBanner
         }
@@ -2517,6 +2516,16 @@ private fun GentleStatusPill(
     }
 }
 
+/**
+ * Switches empty-state starter cards to a compact horizontal row layout whenever vertical space is
+ * constrained (landscape / split-screen) or large accessibility font scaling (`>= 1.5x`) is active,
+ * keeping quick-action cards readable and `>= 48.dp` without vertical sliver clipping.
+ */
+internal fun shouldUseCompactEmptyStarterLayout(
+    isCompactHeight: Boolean,
+    fontScale: Float,
+): Boolean = isCompactHeight || fontScale >= 1.5f
+
 @Composable
 private fun EmptyChatStarterView(
     endpointMode: EndpointMode,
@@ -2527,6 +2536,8 @@ private fun EmptyChatStarterView(
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
+    val fontScale = LocalDensity.current.fontScale
+    val compactTileRow = shouldUseCompactEmptyStarterLayout(adaptive.isCompactHeight, fontScale)
     val cardBg = if (isDark) Color(0xFF111318) else MaterialTheme.colorScheme.surface
     val cardBorder = if (isDark) Color(0xFF222630) else MaterialTheme.colorScheme.outlineVariant
     val subtitle = when (endpointMode) {
@@ -2559,9 +2570,19 @@ private fun EmptyChatStarterView(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = if (adaptive.isCompactHeight || isNarrowScreen) 10.dp else 24.dp),
+            .padding(
+                vertical = when {
+                    adaptive.isCompactHeight -> 4.dp
+                    isNarrowScreen -> 10.dp
+                    else -> 24.dp
+                },
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = if (adaptive.isCompactHeight || isNarrowScreen) Arrangement.Top else Arrangement.Center,
+        verticalArrangement = if (adaptive.isCompactHeight || isNarrowScreen || fontScale >= 1.5f) {
+            Arrangement.Top
+        } else {
+            Arrangement.Center
+        },
     ) {
         if (!adaptive.isCompactHeight) {
             Surface(
@@ -2581,45 +2602,80 @@ private fun EmptyChatStarterView(
         }
         Text(
             text = strings.emptyHeroTitle,
-            style = MaterialTheme.typography.headlineSmall,
+            style = when {
+                adaptive.isCompactHeight && fontScale >= 1.3f -> MaterialTheme.typography.titleMedium
+                adaptive.isCompactHeight -> MaterialTheme.typography.titleLarge
+                else -> MaterialTheme.typography.headlineSmall
+            },
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onBackground,
             textAlign = TextAlign.Center,
+            maxLines = if (adaptive.isCompactHeight) 2 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.semantics { heading() },
         )
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(if (adaptive.isCompactHeight) 2.dp else 6.dp))
         Text(
             text = subtitle,
-            style = MaterialTheme.typography.bodyMedium,
+            style = if (adaptive.isCompactHeight && fontScale >= 1.3f) {
+                MaterialTheme.typography.labelSmall
+            } else {
+                MaterialTheme.typography.bodyMedium
+            },
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
+            maxLines = if (adaptive.isCompactHeight) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.height(if (adaptive.isCompactHeight || isNarrowScreen) 14.dp else 28.dp))
+        Spacer(
+            Modifier.height(
+                when {
+                    adaptive.isCompactHeight -> 8.dp
+                    isNarrowScreen -> 14.dp
+                    else -> 28.dp
+                },
+            ),
+        )
 
-        // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) equal-height starter grid
+        // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) starter grid
         Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(if (adaptive.isCompactHeight) 8.dp else 10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             tiles.chunked(cols).forEach { rowItems ->
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Max),
-                ) {
-                    rowItems.forEach { item ->
-                        StarterActionTile(
-                            icon = item.icon,
-                            title = item.title,
-                            subtitle = item.subtitle,
-                            containerColor = cardBg,
-                            borderColor = cardBorder,
-                            onClick = item.onClick,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
+                if (rowItems.size == 1) {
+                    val item = rowItems.first()
+                    StarterActionTile(
+                        icon = item.icon,
+                        title = item.title,
+                        subtitle = item.subtitle,
+                        containerColor = cardBg,
+                        borderColor = cardBorder,
+                        compactRowLayout = compactTileRow,
+                        onClick = item.onClick,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
+                    ) {
+                        rowItems.forEach { item ->
+                            StarterActionTile(
+                                icon = item.icon,
+                                title = item.title,
+                                subtitle = item.subtitle,
+                                containerColor = cardBg,
+                                borderColor = cardBorder,
+                                compactRowLayout = compactTileRow,
+                                onClick = item.onClick,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                            )
+                        }
                     }
                 }
             }
@@ -2634,44 +2690,83 @@ private fun StarterActionTile(
     subtitle: String,
     containerColor: Color,
     borderColor: Color,
+    compactRowLayout: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
         color = containerColor,
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(if (compactRowLayout) 18.dp else 22.dp),
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(if (compactRowLayout) 18.dp else 22.dp))
             .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable(onClick = onClick),
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
+        if (compactRowLayout) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -4076,6 +4171,17 @@ private fun QuickPhotoChip(
 internal fun shouldStackDrawerHeader(fontScale: Float, drawerWidthDp: Float = 300f): Boolean =
     fontScale >= 1.4f || drawerWidthDp < 240f
 
+/**
+ * Scrolls the entire Navigation Drawer body (header, search, Personal Notes, chat history, and
+ * bottom navigation items) inside one unified `LazyColumn` whenever height is constrained
+ * (landscape / split-screen) or large font scaling (`>= 1.3x`, including `200%`) would otherwise
+ * crush the conversation list and hide `AI Models`, `API Hub`, and `Settings`.
+ */
+internal fun shouldScrollFullDrawerBody(
+    isCompactHeight: Boolean,
+    fontScale: Float,
+): Boolean = isCompactHeight || fontScale >= 1.3f
+
 @Composable
 internal fun ChatHistoryDrawerSheet(
     state: HarmonyUiState,
@@ -4097,7 +4203,8 @@ internal fun ChatHistoryDrawerSheet(
     val strings = LocalAppStrings.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
     val fontScale = LocalDensity.current.fontScale
-    val scrollFooterWithHistory = adaptive.isCompactHeight || fontScale >= 1.3f
+    val scrollFullDrawerBody = shouldScrollFullDrawerBody(adaptive.isCompactHeight, fontScale)
+    val scrollFooterWithHistory = scrollFullDrawerBody
     val drawerListState = rememberLazyListState()
     val drawerScope = rememberCoroutineScope()
     var selectedFilterMode by rememberSaveable { mutableStateOf(DrawerFilterMode.ALL) }
@@ -4170,118 +4277,132 @@ internal fun ChatHistoryDrawerSheet(
     }
 
     @Composable
+    fun DrawerHeaderSection() {
+        if (stackHeader) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = strings.drawerTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { heading() },
+                )
+                DrawerNewChatButton()
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = strings.drawerTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
+                )
+                DrawerNewChatButton()
+            }
+        }
+    }
+
+    @Composable
+    fun DrawerSearchField() {
+        OutlinedTextField(
+            value = state.historySearchQuery,
+            onValueChange = onSearchChange,
+            placeholder = { Text(strings.searchChatsPlaceholder, fontSize = 13.sp) },
+            textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+            leadingIcon = {
+                Icon(
+                    Icons.Default.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(50),
+        )
+    }
+
+    @Composable
+    fun DrawerPersonalNotesCard() {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .semantics(mergeDescendants = true) { role = Role.Button }
+                .clickable(onClick = onOpenUserNotes),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.EditNote,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = strings.userNotesTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = strings.userNotesDrawerSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
     fun DrawerSheetBody() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 14.dp, vertical = if (scrollFullDrawerBody) 8.dp else 14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (scrollFullDrawerBody) 6.dp else 10.dp),
         ) {
-            if (stackHeader) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = strings.drawerTitle,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .semantics { heading() },
+            if (!scrollFullDrawerBody) {
+                DrawerHeaderSection()
+                DrawerSearchField()
+                // Wave-D2 UX #5: On-demand status filter chips (auto-hidden when no chats are generating/unread/pending)
+                if (showStatusFilterBar) {
+                    DrawerStatusFilterBar(
+                        selectedMode = effectiveFilterMode,
+                        onSelectMode = { selectedFilterMode = it },
                     )
-                    DrawerNewChatButton()
                 }
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = strings.drawerTitle,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .semantics { heading() },
-                    )
-                    DrawerNewChatButton()
-                }
-            }
-
-            OutlinedTextField(
-                value = state.historySearchQuery,
-                onValueChange = onSearchChange,
-                placeholder = { Text(strings.searchChatsPlaceholder, fontSize = 13.sp) },
-                textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-                leadingIcon = {
-                    Icon(
-                        Icons.Default.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(50),
-            )
-
-            // Wave-D2 UX #5: On-demand status filter chips (auto-hidden when no chats are generating/unread/pending)
-            if (showStatusFilterBar) {
-                DrawerStatusFilterBar(
-                    selectedMode = effectiveFilterMode,
-                    onSelectMode = { selectedFilterMode = it },
-                )
-            }
-
-            // Quick Personal Memory / Editable Notes trigger (bilingual EN+AR, scrub-erase on disk)
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .semantics(mergeDescendants = true) { role = Role.Button }
-                    .clickable(onClick = onOpenUserNotes),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.EditNote,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = strings.userNotesTitle,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = strings.userNotesDrawerSubtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+                // Quick Personal Memory / Editable Notes trigger (bilingual EN+AR, scrub-erase on disk)
+                DrawerPersonalNotesCard()
             }
 
             val hasLscHits = state.historySearchQuery.isNotBlank() && state.lscSearchHits.isNotEmpty()
@@ -4302,9 +4423,39 @@ internal fun ChatHistoryDrawerSheet(
             } else {
                 LazyColumn(
                     state = drawerListState,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = if (scrollFullDrawerBody) 12.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    if (scrollFullDrawerBody) {
+                        item(key = "drawer_header_scrollable") {
+                            Box(modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)) {
+                                DrawerHeaderSection()
+                            }
+                        }
+                        item(key = "drawer_search_scrollable") {
+                            Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                                DrawerSearchField()
+                            }
+                        }
+                        if (showStatusFilterBar) {
+                            item(key = "drawer_status_filter_scrollable") {
+                                Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                                    DrawerStatusFilterBar(
+                                        selectedMode = effectiveFilterMode,
+                                        onSelectMode = { selectedFilterMode = it },
+                                    )
+                                }
+                            }
+                        }
+                        item(key = "drawer_personal_notes_scrollable") {
+                            Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                                DrawerPersonalNotesCard()
+                            }
+                        }
+                    }
                     if (grouped.isEmpty() && !hasLscHits) {
                         item(key = "empty_saved_chats_compact") {
                             Text(
@@ -6377,27 +6528,7 @@ internal fun stripMarkdownPreview(raw: String): String = raw
 
 internal fun formatGentleStatusBanner(banner: String, isArabic: Boolean): String {
     val trimmed = banner.trim()
-    if (trimmed.startsWith("Could not read file", ignoreCase = true)) {
-        val afterColon = trimmed.substringAfter(":", "").trim()
-        val sanitized = afterColon
-            .replace(Regex("content://\\S+"), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        return if (isArabic) {
-            if (sanitized.isBlank()) "تعذر قراءة الملف المحدد." else "تعذر قراءة الملف: $sanitized"
-        } else {
-            if (sanitized.isBlank()) "Could not read selected file." else "Could not read file: $sanitized"
-        }
-    }
-    if (trimmed.startsWith("Image error", ignoreCase = true)) {
-        val afterColon = trimmed.substringAfter(":", "").trim()
-        val sanitized = afterColon.replace(Regex("content://\\S+"), "").trim()
-        return if (isArabic) {
-            if (sanitized.isBlank()) "تعذر تحميل الصورة المحددة." else "خطأ في الصورة: $sanitized"
-        } else {
-            if (sanitized.isBlank()) "Could not load selected image." else "Image error: $sanitized"
-        }
-    }
+    HarmonyViewModel.sanitizeAttachmentErrorBanner(trimmed, isArabic)?.let { return it }
     if (isArabic) {
         if (trimmed.startsWith("Engine failed to start", ignoreCase = true)) {
             val detail = trimmed.substringAfter(":", "").trim()

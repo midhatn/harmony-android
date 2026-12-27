@@ -91,6 +91,7 @@ import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.rememberLiveNetworkStatus
+import com.harmony.qwen4.engine.HardwareCompatibilityReport
 import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.HarmonyPackCatalog
@@ -102,7 +103,9 @@ import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
+import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.StorageSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -114,6 +117,76 @@ private data class PendingModelDeletion(
     val sizeLabel: String,
     val onConfirm: () -> Unit,
 )
+
+internal enum class PackDownloadBlockReason {
+    INSUFFICIENT_RAM,
+    INSUFFICIENT_STORAGE,
+}
+
+internal data class PackDownloadGate(
+    val reason: PackDownloadBlockReason,
+    val badge: String,
+    val notice: String,
+)
+
+internal fun storageSafetyFloorBytesForPack(packId: HarmonyPackId): Long = when (packId) {
+    HarmonyPackId.CORE_AI -> ModelRepository.STORAGE_SAFETY_FLOOR_BYTES
+    HarmonyPackId.IMAGE_GENERATION -> 512L * 1024L * 1024L
+    HarmonyPackId.VOICE -> 256L * 1024L * 1024L
+}
+
+private fun defaultDescriptorForPack(packId: HarmonyPackId) = when (packId) {
+    HarmonyPackId.CORE_AI -> HarmonyPackCatalog.CORE_AI_DESCRIPTOR
+    HarmonyPackId.IMAGE_GENERATION -> HarmonyPackCatalog.IMAGE_GENERATION_DESCRIPTOR
+    HarmonyPackId.VOICE -> HarmonyPackCatalog.VOICE_DESCRIPTOR
+}
+
+/**
+ * Evaluates pre-download hardware RAM and free-disk gates for any of the 3 consumer packs.
+ * Installed or actively downloading packs are never gated so Pause / Remove remain accessible.
+ */
+internal fun resolvePackDownloadGate(
+    packId: HarmonyPackId,
+    progress: HarmonyPackProgress,
+    hardwareCompatibility: HardwareCompatibilityReport,
+    storageSummary: StorageSummary,
+    strings: AppStrings,
+): PackDownloadGate? {
+    if (progress.status == HarmonyPackStatus.INSTALLED || progress.status == HarmonyPackStatus.DOWNLOADING) {
+        return null
+    }
+    if (packId == HarmonyPackId.CORE_AI && hardwareCompatibility.blocksOfficial35bDownload) {
+        return PackDownloadGate(
+            reason = PackDownloadBlockReason.INSUFFICIENT_RAM,
+            badge = strings.packImageLowRamBadge,
+            notice = strings.packCoreLowRamNotice(hardwareCompatibility.detectedRamGbLabel),
+        )
+    }
+    if (packId == HarmonyPackId.IMAGE_GENERATION &&
+        !HarmonyPackCatalog.isImageGenerationSupportedForRam(hardwareCompatibility.totalRamBytes)
+    ) {
+        return PackDownloadGate(
+            reason = PackDownloadBlockReason.INSUFFICIENT_RAM,
+            badge = strings.packImageLowRamBadge,
+            notice = strings.packImageLowRamNotice(hardwareCompatibility.detectedRamGbLabel),
+        )
+    }
+    val requiredBytes = progress.remainingBytes.takeIf { it > 0L }
+        ?: progress.totalBytes.takeIf { it > 0L }
+        ?: defaultDescriptorForPack(packId).defaultSizeBytes
+    val safetyFloor = storageSafetyFloorBytesForPack(packId)
+    if (!storageSummary.hasRoomFor(requiredBytes, safetyFloorBytes = safetyFloor)) {
+        return PackDownloadGate(
+            reason = PackDownloadBlockReason.INSUFFICIENT_STORAGE,
+            badge = strings.packLowStorageBadge,
+            notice = strings.packInsufficientStorageNotice(
+                requiredBytes = requiredBytes,
+                freeBytes = storageSummary.freeBytes,
+            ),
+        )
+    }
+    return null
+}
 
 /**
  * Simplified 3-Pack Downloads & Storage screen:
@@ -216,10 +289,33 @@ fun ModelsScreen(
     }
 
     val requestPackDownload: (HarmonyPackId) -> Unit = { packId ->
-        val progress = packProgressMap[packId]
-        val neededBytes = (progress?.remainingBytes ?: 0L).takeIf { it > 0L }
-            ?: (progress?.totalBytes ?: 0L)
-        if (networkStatus == NetworkStatus.OFFLINE) {
+        val descriptor = defaultDescriptorForPack(packId)
+        val progress = packProgressMap[packId] ?: HarmonyPackProgress(
+            packId = packId,
+            status = HarmonyPackStatus.NOT_INSTALLED,
+            totalBytes = descriptor.defaultSizeBytes,
+            downloadedBytes = 0L,
+            remainingBytes = descriptor.defaultSizeBytes,
+            fraction = 0f,
+            percent = 0,
+            speedBps = 0L,
+            etaSeconds = -1L,
+            installedCount = 0,
+            totalCount = descriptor.artifactCount,
+        )
+        val gate = resolvePackDownloadGate(
+            packId = packId,
+            progress = progress,
+            hardwareCompatibility = state.hardwareCompatibility,
+            storageSummary = state.storageSummary,
+            strings = strings,
+        )
+        val neededBytes = progress.remainingBytes.takeIf { it > 0L }
+            ?: progress.totalBytes.takeIf { it > 0L }
+            ?: descriptor.defaultSizeBytes
+        if (gate != null) {
+            onToast(gate.notice)
+        } else if (networkStatus == NetworkStatus.OFFLINE) {
             onToast(strings.offlineDownloadBlockedToast)
         } else if (
             NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, neededBytes) ||
@@ -416,10 +512,7 @@ fun ModelsScreen(
                 }
             }
 
-            // 2. THE ONLY 3 USER-FACING DOWNLOAD CARDS (1-Click Each: Core AI, Image Generation, Voice)
-            val imageGenSupportedForRam = HarmonyPackCatalog.isImageGenerationSupportedForRam(
-                state.hardwareCompatibility.totalRamBytes,
-            )
+            // 2. THE ONLY 3 USER-FACING DOWNLOAD CARDS (1-Click Each: Core AI, Voice Pack, Image Generation)
             items(
                 items = HarmonyPackCatalog.USER_VISIBLE_PACKS,
                 key = { it.id.wire },
@@ -443,17 +536,15 @@ fun ModelsScreen(
                     HarmonyPackId.VOICE -> Triple(Icons.Default.GraphicEq, strings.packVoiceTitle, strings.packVoiceSubtitle)
                 }
                 val sizeLabel = "~${HarmonyPackCatalog.formatPackGib(progress.totalBytes.takeIf { it > 0L } ?: descriptor.defaultSizeBytes)}"
-                val unavailableNotice = if (
-                    descriptor.id == HarmonyPackId.IMAGE_GENERATION &&
-                    !imageGenSupportedForRam &&
-                    progress.status != HarmonyPackStatus.INSTALLED &&
-                    progress.status != HarmonyPackStatus.DOWNLOADING
-                ) {
-                    strings.packImageLowRamNotice(state.hardwareCompatibility.detectedRamGbLabel)
-                } else {
-                    null
-                }
-                val unavailableBadge = if (unavailableNotice != null) strings.packImageLowRamBadge else null
+                val gate = resolvePackDownloadGate(
+                    packId = descriptor.id,
+                    progress = progress,
+                    hardwareCompatibility = state.hardwareCompatibility,
+                    storageSummary = state.storageSummary,
+                    strings = strings,
+                )
+                val unavailableNotice = gate?.notice
+                val unavailableBadge = gate?.badge
 
                 HarmonyThreePackCard(
                     packId = descriptor.id,

@@ -320,7 +320,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.Base64
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -986,6 +988,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     @Volatile
     private var installedReflexFile: File? = null
     private val activeTurnId = AtomicLong(0L)
+    private val steerSupersededTurnIds: MutableSet<Long> = Collections.newSetFromMap(ConcurrentHashMap())
 
     private val uiForeground = MutableStateFlow(false)
 
@@ -5014,10 +5017,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 _ui.update {
                     it.copy(
-                        engineStatusBanner = formatFriendlyMediaError(
+                        engineStatusBanner = formatFriendlyAttachmentError(
                             kind = "image",
                             rawMessage = encodeError?.message,
                             isArabic = resolveIsArabic(it.appLanguage),
+                            error = encodeError,
                         ),
                     )
                 }
@@ -5049,10 +5053,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }.onFailure { err ->
                 _ui.update {
                     it.copy(
-                        engineStatusBanner = formatFriendlyMediaError(
+                        engineStatusBanner = formatFriendlyAttachmentError(
                             kind = "camera",
                             rawMessage = err.message,
                             isArabic = resolveIsArabic(it.appLanguage),
+                            error = err,
                         ),
                     )
                 }
@@ -5084,10 +5089,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }.onFailure { err ->
                 _ui.update {
                     it.copy(
-                        engineStatusBanner = formatFriendlyMediaError(
+                        engineStatusBanner = formatFriendlyAttachmentError(
                             kind = "camera",
                             rawMessage = err.message,
                             isArabic = resolveIsArabic(it.appLanguage),
+                            error = err,
                         ),
                     )
                 }
@@ -5162,10 +5168,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     bannerHandled = true
                     _ui.update {
                         it.copy(
-                            engineStatusBanner = formatFriendlyMediaError(
+                            engineStatusBanner = formatFriendlyAttachmentError(
                                 kind = "video",
                                 rawMessage = err.message,
                                 isArabic = resolveIsArabic(it.appLanguage),
+                                error = err,
                             ),
                         )
                     }
@@ -5357,7 +5364,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         it.copy(
                             readingDocumentName = null,
                             waraqaOcrProgressLabel = "",
-                            engineStatusBanner = "Could not read file: ${readError?.message ?: "unsupported format"}",
+                            engineStatusBanner = formatFriendlyAttachmentError(
+                                kind = "file",
+                                rawMessage = readError?.message ?: "unsupported format",
+                                isArabic = resolveIsArabic(it.appLanguage),
+                                error = readError,
+                            ),
                         )
                     }
                     clearedReadingIndicator = true
@@ -6431,13 +6443,32 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun abortGenerationForSteer() {
+        val supersededTurnId = activeTurnId.get()
+        val liveMsgId = _activeStreamingMessage.value.messageId
+        val fallbackAssistantId = _ui.value.messages.lastOrNull { it.role == "assistant" }?.id.orEmpty()
+        val targetMsgId = liveMsgId.ifBlank { fallbackAssistantId }
+        if (supersededTurnId > 0L) {
+            steerSupersededTurnIds.add(supersededTurnId)
+        }
+        abortGeneration()
+        if (targetMsgId.isNotBlank()) {
+            _ui.update { cur ->
+                cur.copy(
+                    messages = applySteerSupersedeToMessages(cur.messages, targetMsgId),
+                    needsActionConversationIds = cur.needsActionConversationIds - cur.activeConversationId,
+                )
+            }
+        }
+    }
+
     fun steerWithPrompt(rawPrompt: String = _ui.value.composerText) {
         val state = _ui.value
         val composed = QuoteComposerFormatter.composePromptWithQuote(state.pendingQuotedReply, rawPrompt)
         if (composed.isBlank()) return
         _ui.update { it.withExternalComposerText("").copy(pendingQuotedReply = null) }
         if (state.isGenerating || state.generatingConversationId != null) {
-            abortGeneration()
+            abortGenerationForSteer()
         }
         sendMessageInternal(rawPrompt = composed, clearComposer = true)
     }
@@ -6447,7 +6478,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val item = state.queuedPrompts.firstOrNull { it.id == itemId } ?: return
         _ui.update { it.copy(queuedPrompts = PromptQueueReducer.remove(it.queuedPrompts, itemId)) }
         if (state.isGenerating || state.generatingConversationId != null) {
-            abortGeneration()
+            abortGenerationForSteer()
         }
         sendMessageInternal(rawPrompt = item.text, clearComposer = false)
     }
@@ -8629,9 +8660,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     turnId = turnId,
                 )
                 val finalContentBlank = coalescer.currentContentString().isBlank()
-                val markFinalInterrupted = streamInterrupted ||
-                    (streamEncounteredError && !finalContentBlank) ||
-                    (!isCurrentTurn && viewingTurnChatNow && !loopTriggered)
+                val wasSupersededBySteer = steerSupersededTurnIds.remove(turnId)
+                val markFinalInterrupted = resolveFinalTurnInterruptedState(
+                    supersededBySteer = wasSupersededBySteer,
+                    streamInterrupted = streamInterrupted,
+                    streamEncounteredError = streamEncounteredError,
+                    finalContentBlank = finalContentBlank,
+                    isCurrentTurn = isCurrentTurn,
+                    viewingTurnChatNow = viewingTurnChatNow,
+                    loopTriggered = loopTriggered,
+                )
+                val effectiveFailureDetail = if (wasSupersededBySteer) "" else streamFailureDetail
+                val effectiveStreamError = if (wasSupersededBySteer) false else streamEncounteredError
+                val effectiveLoopTriggered = if (wasSupersededBySteer) false else loopTriggered
+                val effectiveHitCompaction = if (wasSupersededBySteer) false else hitCompactionTrim
                 val bgFinishNeeded = DrawerStatusBadgeResolver.shouldPersistBackgroundCompletion(
                     sameActiveChat = viewingTurnChatNow,
                     isIncognitoTurn = isIncognitoTurn,
@@ -8642,22 +8684,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val snapFinalReasoning = coalescer.currentReasoningString()
                 val snapFinalThinkMs = thinkTracker.elapsedThinkingMs(SystemClock.elapsedRealtime())
                 val snapFinalTools = toolCallsAcc.toList()
+                val droppedEmptySteeredStub = wasSupersededBySteer &&
+                    snapFinalContent.isBlank() &&
+                    snapFinalReasoning.isBlank() &&
+                    snapFinalTools.isEmpty()
                 if (isCurrentTurn) {
                     coalescer.finish(emitIfClean = true)
                     clearActiveStreamingState()
-                    if (viewingTurnChatNow) {
+                    if (viewingTurnChatNow && !droppedEmptySteeredStub) {
                         updateAssistantMessage(assistantMsgId) { m ->
                             m.copy(
                                 interrupted = markFinalInterrupted,
-                                failureDetail = streamFailureDetail,
-                                hitContextCompaction = hitCompactionTrim,
+                                failureDetail = effectiveFailureDetail,
+                                loopStopped = effectiveLoopTriggered,
+                                hitContextCompaction = effectiveHitCompaction,
                             )
                         }
                     }
                 } else {
                     // Synchronously commit any buffered tokens before cancelling on abortGeneration()
                     // so Stop loses 0 ms of trailing text when staying on the same chat (#156 [PR153-4]).
-                    if (viewingTurnChatNow) {
+                    if (viewingTurnChatNow && !droppedEmptySteeredStub) {
                         val ansStarted = thinkTracker.hasFirstAnswerToken || snapFinalContent.isNotBlank()
                         updateAssistantMessage(assistantMsgId) { m ->
                             m.copy(
@@ -8665,12 +8712,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 content = snapFinalContent,
                                 thinkingMs = snapFinalThinkMs,
                                 hasAnswerStarted = ansStarted,
-                                loopStopped = loopTriggered,
+                                loopStopped = effectiveLoopTriggered,
                                 toolCalls = snapFinalTools,
                                 ttftMs = m.ttftMs ?: firstTokMs,
                                 interrupted = markFinalInterrupted,
-                                failureDetail = streamFailureDetail,
-                                hitContextCompaction = hitCompactionTrim,
+                                failureDetail = effectiveFailureDetail,
+                                hitContextCompaction = effectiveHitCompaction,
                             )
                         }
                     }
@@ -8679,9 +8726,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         clearActiveStreamingState()
                     }
                 }
-                if (viewingTurnChatNow) {
+                if (viewingTurnChatNow && !droppedEmptySteeredStub) {
                     completedPreparedAgentTurn?.let { prep ->
-                        val finalizedSteps = if (streamEncounteredError || finalContentBlank) {
+                        val finalizedSteps = if (effectiveStreamError || (finalContentBlank && !wasSupersededBySteer)) {
                             prep.finalSteps.mapIndexed { idx, step ->
                                 if (idx == prep.finalSteps.lastIndex && step.status == AgentStepStatus.DONE) {
                                     step.copy(status = AgentStepStatus.FAILED, detail = "Stream did not finish")
@@ -8709,7 +8756,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                 }
-                if (viewingTurnChatNow) {
+                if (viewingTurnChatNow && !droppedEmptySteeredStub) {
                     var curSnap = _ui.value
                     var finalAssistant = curSnap.messages.firstOrNull { it.id == assistantMsgId }
                     if (finalAssistant == null && (snapFinalContent.isNotBlank() || snapFinalReasoning.isNotBlank() || snapFinalTools.isNotEmpty())) {
@@ -8721,14 +8768,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             reasoning = snapFinalReasoning,
                             thinkingMs = snapFinalThinkMs,
                             hasAnswerStarted = snapFinalContent.isNotBlank(),
-                            loopStopped = loopTriggered,
+                            loopStopped = effectiveLoopTriggered,
                             toolCalls = snapFinalTools,
                             agentSummaryLabel = completedPreparedAgentTurn?.summaryLabel.orEmpty(),
                             sources = completedPreparedAgentTurn?.sources.orEmpty(),
                             ttftMs = firstTokMs,
                             interrupted = markFinalInterrupted,
-                            failureDetail = streamFailureDetail,
-                            hitContextCompaction = hitCompactionTrim,
+                            failureDetail = effectiveFailureDetail,
+                            hitContextCompaction = effectiveHitCompaction,
                         )
                         _ui.update { cur ->
                             if (cur.activeConversationId == convId && cur.isIncognito == isIncognitoTurn) {
@@ -8773,7 +8820,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             checkpointCoordinator = checkpointCoordinator,
                         )
                     }
-                } else if (bgFinishNeeded) {
+                } else if (bgFinishNeeded && !droppedEmptySteeredStub) {
                     // Wave-D2 UX #5 + Wave-D1 Sys #5: serialize final write against periodic checkpoints
                     // under bounded 6s teardown WakeLock grace and refresh conversation activity metadata!
                     val bgCompletedMsg = ChatMessage(
@@ -8784,14 +8831,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         reasoning = snapFinalReasoning,
                         thinkingMs = snapFinalThinkMs,
                         hasAnswerStarted = snapFinalContent.isNotBlank(),
-                        loopStopped = loopTriggered,
+                        loopStopped = effectiveLoopTriggered,
                         toolCalls = snapFinalTools,
                         agentSummaryLabel = completedPreparedAgentTurn?.summaryLabel.orEmpty(),
                         sources = completedPreparedAgentTurn?.sources.orEmpty(),
                         ttftMs = firstTokMs,
                         interrupted = markFinalInterrupted,
-                        failureDetail = streamFailureDetail,
-                        hitContextCompaction = hitCompactionTrim,
+                        failureDetail = effectiveFailureDetail,
+                        hitContextCompaction = effectiveHitCompaction,
                     )
                     val bgNowMs = System.currentTimeMillis()
                     val bgModelProfile = _ui.value.telemetry.modelProfile
@@ -8834,7 +8881,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     } else {
                                         cur.unreadConversationIds
                                     },
-                                    needsActionConversationIds = if ((markFinalInterrupted || streamEncounteredError) && cur.activeConversationId != convId) {
+                                    needsActionConversationIds = if ((markFinalInterrupted || effectiveStreamError) && cur.activeConversationId != convId) {
                                         cur.needsActionConversationIds + convId
                                     } else {
                                         cur.needsActionConversationIds
@@ -10113,6 +10160,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val cur = _ui.value
         val isAr = resolveIsArabic(cur.appLanguage)
         val strings = stringsForLanguage(isAr)
+        if (cur.hardwareCompatibility.blocksOfficial35bDownload) {
+            val msg = strings.packCoreLowRamNotice(cur.hardwareCompatibility.detectedRamGbLabel)
+            _ui.update { it.copy(engineStatusBanner = msg) }
+            return msg
+        }
         val hasExistingI8OnDisk = cur.localFiles.any {
             !it.isPartial && it.file.name.equals(ModelCatalog.ENGRAM_I8_FILENAME, ignoreCase = true)
         }
@@ -13608,27 +13660,197 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        internal fun formatFriendlyMediaError(
+        private val ATTACHMENT_ACCESS_ERROR_RE = Regex(
+            "(?i)(securityexception|filenotfoundexception|has no access|permission denial|permission denied|" +
+                "requires permission|not permitted|\\beacces\\b|\\beperm\\b|setdatasource failed|" +
+                "0xffffffea|0x80000000|status\\s*=\\s*-?(?:0x[0-9a-f]+|\\d+)|no such file|\\benoent\\b|" +
+                "file not found|open failed)",
+        )
+        private val ATTACHMENT_HEX_STATUS_RE = Regex("(?i)\\b(?:status\\s*=\\s*-?(?:0x[0-9a-f]+|\\d+)|0x[0-9a-f]{4,})\\b")
+        private val ATTACHMENT_PACKAGE_ID_RE = Regex("\\b(?:com|org|net|io|android)\\.[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+\\b")
+        private val ATTACHMENT_UID_PID_RE = Regex("(?i)\\b(?:uid|pid)\\s*=?:?\\s*\\d+\\b")
+        private val ATTACHMENT_DANGLING_TAIL_RE = Regex("(?i)(?:\\s+(?:to|from|for|of|at|on|in|by|with))?\\s*[:;,\\-]*$")
+
+        internal fun isAttachmentAccessError(
+            rawMessage: String?,
+            error: Throwable? = null,
+        ): Boolean {
+            if (error is SecurityException || error is FileNotFoundException) return true
+            var cause = error?.cause
+            var depth = 0
+            while (cause != null && depth < 4) {
+                if (cause is SecurityException || cause is FileNotFoundException) return true
+                if (ATTACHMENT_ACCESS_ERROR_RE.containsMatchIn(cause.message.orEmpty())) return true
+                cause = cause.cause
+                depth++
+            }
+            val raw = rawMessage.orEmpty()
+            return raw.isNotBlank() && ATTACHMENT_ACCESS_ERROR_RE.containsMatchIn(raw)
+        }
+
+        internal fun formatFriendlyAttachmentError(
             kind: String,
             rawMessage: String?,
             isArabic: Boolean,
+            error: Throwable? = null,
         ): String {
+            if (isAttachmentAccessError(rawMessage, error)) {
+                return stringsForLanguage(isArabic).attachmentAccessDeniedNotice
+            }
             val clean = rawMessage.orEmpty()
-                .replace(Regex("content://[^\\s]+"), "[file]")
-                .replace(Regex("[A-Za-z0-9_.]+Exception:\\s*"), "")
+                .replace(Regex("(?:content|file|android\\.resource)://\\S+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("[A-Za-z0-9_.]+(?:Exception|Error):\\s*"), "")
+                .replace(ATTACHMENT_PACKAGE_ID_RE, "")
+                .replace(ATTACHMENT_UID_PID_RE, "")
+                .replace(ATTACHMENT_HEX_STATUS_RE, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .replace(ATTACHMENT_DANGLING_TAIL_RE, "")
                 .trim()
                 .take(120)
+            val usableDetail = clean.takeIf { it.count { ch -> ch.isLetter() } >= 3 }.orEmpty()
             return if (isArabic) {
                 when (kind) {
                     "video" -> "تعذّر قراءة الفيديو المحدد. جرّب مقطع MP4 أو MOV آخر."
                     "camera" -> "تعذّر قراءة الصورة الملتقطة. حاول مرة أخرى."
-                    else -> "تعذّر قراءة الصورة المحددة. جرّب ملفاً آخر."
+                    "image" -> "تعذّر قراءة الصورة المحددة. جرّب ملفاً آخر."
+                    else -> if (usableDetail.isNotBlank()) "تعذّر قراءة الملف: $usableDetail" else "تعذّر قراءة الملف المحدد."
                 }
             } else {
                 when (kind) {
-                    "video" -> if (clean.isNotBlank()) "Could not read video: $clean" else "Could not read selected video."
-                    "camera" -> if (clean.isNotBlank()) "Could not read photo: $clean" else "Could not read captured photo."
-                    else -> if (clean.isNotBlank()) "Could not read image: $clean" else "Could not read selected image."
+                    "video" -> if (usableDetail.isNotBlank()) "Could not read video: $usableDetail" else "Could not read selected video."
+                    "camera" -> if (usableDetail.isNotBlank()) "Could not read photo: $usableDetail" else "Could not read captured photo."
+                    "image" -> if (usableDetail.isNotBlank()) "Could not read image: $usableDetail" else "Could not read selected image."
+                    else -> if (usableDetail.isNotBlank()) "Could not read file: $usableDetail" else "Could not read selected file."
+                }
+            }
+        }
+
+        internal fun formatFriendlyMediaError(
+            kind: String,
+            rawMessage: String?,
+            isArabic: Boolean,
+        ): String = formatFriendlyAttachmentError(
+            kind = kind,
+            rawMessage = rawMessage,
+            isArabic = isArabic,
+            error = null,
+        )
+
+        internal fun sanitizeAttachmentErrorBanner(
+            banner: String,
+            isArabic: Boolean,
+        ): String? {
+            val trimmed = banner.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.equals(EnglishStrings.attachmentAccessDeniedNotice, ignoreCase = true) ||
+                trimmed.equals(ArabicStrings.attachmentAccessDeniedNotice, ignoreCase = true)
+            ) {
+                return stringsForLanguage(isArabic).attachmentAccessDeniedNotice
+            }
+            val kind = when {
+                trimmed.startsWith("Could not read file", ignoreCase = true) ||
+                    trimmed.startsWith("تعذر قراءة الملف", ignoreCase = true) ||
+                    trimmed.startsWith("تعذّر قراءة الملف", ignoreCase = true) -> "file"
+                trimmed.startsWith("Could not read video", ignoreCase = true) ||
+                    trimmed.startsWith("Video error", ignoreCase = true) ||
+                    trimmed.startsWith("تعذّر قراءة الفيديو", ignoreCase = true) -> "video"
+                trimmed.startsWith("Could not read photo", ignoreCase = true) ||
+                    trimmed.startsWith("Camera error", ignoreCase = true) ||
+                    trimmed.startsWith("تعذّر قراءة الصورة الملتقطة", ignoreCase = true) -> "camera"
+                trimmed.startsWith("Could not read image", ignoreCase = true) ||
+                    trimmed.startsWith("Image error", ignoreCase = true) ||
+                    trimmed.startsWith("Media error", ignoreCase = true) ||
+                    trimmed.startsWith("تعذر تحميل الصورة", ignoreCase = true) ||
+                    trimmed.startsWith("تعذّر قراءة الصورة", ignoreCase = true) -> "image"
+                else -> return null
+            }
+            val afterColon = trimmed.substringAfter(":", "").trim()
+            return formatFriendlyAttachmentError(
+                kind = kind,
+                rawMessage = afterColon,
+                isArabic = isArabic,
+                error = null,
+            )
+        }
+
+        internal fun isAttachmentErrorBanner(banner: String): Boolean {
+            val trimmed = banner.trim()
+            if (trimmed.isEmpty()) return false
+            return trimmed.equals(EnglishStrings.attachmentAccessDeniedNotice, ignoreCase = true) ||
+                trimmed.equals(ArabicStrings.attachmentAccessDeniedNotice, ignoreCase = true) ||
+                trimmed.startsWith("Could not read file", ignoreCase = true) ||
+                trimmed.startsWith("Could not read selected file", ignoreCase = true) ||
+                trimmed.startsWith("Could not read video", ignoreCase = true) ||
+                trimmed.startsWith("Could not read selected video", ignoreCase = true) ||
+                trimmed.startsWith("Could not read photo", ignoreCase = true) ||
+                trimmed.startsWith("Could not read captured photo", ignoreCase = true) ||
+                trimmed.startsWith("Could not read image", ignoreCase = true) ||
+                trimmed.startsWith("Could not read selected image", ignoreCase = true) ||
+                trimmed.startsWith("Image error:", ignoreCase = true) ||
+                trimmed.startsWith("Camera error:", ignoreCase = true) ||
+                trimmed.startsWith("Video error:", ignoreCase = true) ||
+                trimmed.startsWith("Media error:", ignoreCase = true) ||
+                trimmed.startsWith("Unsupported binary file", ignoreCase = true) ||
+                trimmed.startsWith("Extracting video frames", ignoreCase = true) ||
+                trimmed.startsWith("جارٍ استخراج إطارات الفيديو", ignoreCase = true) ||
+                trimmed.startsWith("تعذّر قراءة ", ignoreCase = true) ||
+                trimmed.startsWith("تعذر قراءة ", ignoreCase = true) ||
+                trimmed.startsWith("تعذر تحميل الصورة", ignoreCase = true) ||
+                trimmed.startsWith("Could not read selected audio file", ignoreCase = true) ||
+                trimmed.startsWith("Could not transcribe", ignoreCase = true)
+        }
+
+        /**
+         * Resolves whether a finished assistant turn should be marked `interrupted = true`
+         * (surfacing the amber Continue / Retry recovery card). Intentional `Steer Now`
+         * redirection cleanly supersedes the prior turn (`false`), whereas real user stops,
+         * stream EOFs, network failures, and process kills keep full recovery intact (`true`).
+         */
+        internal fun resolveFinalTurnInterruptedState(
+            supersededBySteer: Boolean,
+            streamInterrupted: Boolean,
+            streamEncounteredError: Boolean,
+            finalContentBlank: Boolean,
+            isCurrentTurn: Boolean,
+            viewingTurnChatNow: Boolean,
+            loopTriggered: Boolean,
+        ): Boolean {
+            if (supersededBySteer) return false
+            return streamInterrupted ||
+                (streamEncounteredError && !finalContentBlank) ||
+                (!isCurrentTurn && viewingTurnChatNow && !loopTriggered)
+        }
+
+        /**
+         * Marks a superseded assistant turn clean when intentionally redirected via `Steer Now`:
+         * clears recovery/interrupted flags when partial content or reasoning exists, or drops
+         * the empty placeholder stub if no output had arrived yet.
+         */
+        internal fun applySteerSupersedeToMessages(
+            messages: List<ChatMessage>,
+            supersededMessageId: String,
+        ): List<ChatMessage> {
+            val targetIdx = if (supersededMessageId.isNotBlank()) {
+                messages.indexOfLast { it.id == supersededMessageId && it.role == "assistant" }
+            } else {
+                messages.indexOfLast { it.role == "assistant" }
+            }
+            if (targetIdx < 0) return messages
+            val target = messages[targetIdx]
+            if (isOrphanEmptyAssistantRow(target)) {
+                return messages.filterIndexed { idx, _ -> idx != targetIdx }
+            }
+            return messages.mapIndexed { idx, msg ->
+                if (idx == targetIdx) {
+                    msg.copy(
+                        interrupted = false,
+                        failureDetail = "",
+                        loopStopped = false,
+                        hitContextCompaction = false,
+                    )
+                } else {
+                    msg
                 }
             }
         }
@@ -13763,17 +13985,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (warningNote.isNotBlank()) return warningNote
             val trimmed = currentBanner.trim()
             if (trimmed.isEmpty()) return ""
-            val isStaleAttachmentBanner = trimmed.startsWith("Could not read file:", ignoreCase = true) ||
-                trimmed.startsWith("Image error:", ignoreCase = true) ||
-                trimmed.startsWith("Camera error:", ignoreCase = true) ||
-                trimmed.startsWith("Video error:", ignoreCase = true) ||
-                trimmed.startsWith("Media error:", ignoreCase = true) ||
-                trimmed.startsWith("Unsupported binary file", ignoreCase = true) ||
-                trimmed.startsWith("Extracting video frames", ignoreCase = true) ||
-                trimmed.startsWith("جارٍ استخراج إطارات الفيديو", ignoreCase = true) ||
-                trimmed.startsWith("Could not read selected audio file", ignoreCase = true) ||
-                trimmed.startsWith("Could not transcribe", ignoreCase = true)
-            return if (isStaleAttachmentBanner) "" else currentBanner
+            return if (isAttachmentErrorBanner(trimmed)) "" else currentBanner
         }
 
         /**
