@@ -247,8 +247,8 @@ class V41AndroidAlignmentUnitTest {
         assertTrue(HarmonyBinaryValidator.validateFile(badElfPerm, ModelRole.PROFILE).isBlockedEngineBinary)
         assertFalse(HarmonyBinaryValidator.validateFile(badMagicProf, ModelRole.PROFILE).valid)
 
-        // resolveDefaultLocalPaths prefers V41 trunk over older trunks
-        writeMagicFile(dir, ModelCatalog.V8_TRUNK_FILENAME, HarmonyBinaryValidator.MAGIC_Q4RM, 1024)
+        // resolveDefaultLocalPaths prefers V41 trunk over older V7/legacy trunks
+        writeMagicFile(dir, ModelCatalog.V7_TRUNK_FILENAME, HarmonyBinaryValidator.MAGIC_Q4RM, 1024)
         val resolvedDefaults = ModelCatalog.resolveDefaultLocalPaths(dir)
         assertEquals(trunkFile.absolutePath, resolvedDefaults.modelPath)
 
@@ -503,5 +503,126 @@ class V41AndroidAlignmentUnitTest {
         assertTrue(mdReport.contains("k0_sam=3"))
         assertTrue(mdReport.contains("reprobes=1"))
         assertTrue(mdReport.contains("conf_trims=5"))
+    }
+
+    // =========================================================================
+    // 5. PR #194: Verified MidhatN/Harmony-v4 (7756796c) v4.1.0 Catalog,
+    //    Backwards-Compat, Download Validators & PR #193 P2-1 / P2-2 Fixes
+    // =========================================================================
+
+    @Test
+    fun pr194_lockedV41HfCatalogHashesBackwardsCompatValidatorsAndP2Polish() {
+        // (a) Exact Option 1 Core AI v4.1.0 locked hashes (HEAD 7756796c) + TashkeelKitab + Waraqa Turath H=96
+        assertEquals("Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm", ModelCatalog.V8_TRUNK_FILENAME)
+        assertEquals(9_683_927_040L, ModelCatalog.V8_TRUNK_SIZE_BYTES)
+        assertEquals("b47cce1a99540b466700001396a8f04a9cad02eecd5c49ecd2a8454003d5c764", ModelCatalog.V8_TRUNK_SHA256)
+        assertEquals("expert_perm_bpw20_srow180.q4ep", ModelCatalog.V8_EXPERT_PERM_FILENAME)
+        assertEquals(81_984L, ModelCatalog.V8_EXPERT_PERM_SIZE_BYTES)
+        assertEquals("2a350380f9e95e88ea07d206316853c023bafc4865a903d71b0a5db6452ee070", ModelCatalog.V8_EXPERT_PERM_SHA256)
+        assertEquals("expert_freq_bpw20_srow180.q4p", ModelCatalog.V8_EXPERT_FREQ_FILENAME)
+        assertEquals(123_136L, ModelCatalog.V8_EXPERT_FREQ_SIZE_BYTES)
+        assertEquals("1e0b767e8731c27affa8c49a40ec62cc52c50b23831f16d7bb61d1e34daca306", ModelCatalog.V8_EXPERT_FREQ_SHA256)
+        assertEquals("oceanz_dflash2_v41_gu64.q4d", ModelCatalog.V8_DFLASH2_FILENAME)
+        assertEquals(275_714_048L, ModelCatalog.V8_DFLASH2_SIZE_BYTES)
+        assertEquals("a783a778cdd03400963f01e26417c84f2876486be606f7f33406d4d1820e0a30", ModelCatalog.V8_DFLASH2_SHA256)
+        assertEquals("lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc", ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME)
+        assertEquals(127_636_480L, ModelCatalog.V8_LM_HEAD_OVERLAY_SIZE_BYTES)
+        assertEquals("967cd3ec124868f0e72122d2e697959b95558d981146866b893b91edb5d520b8", ModelCatalog.V8_LM_HEAD_OVERLAY_SHA256)
+        assertEquals("q4ac_v7_gsp.bin", ModelCatalog.V8_ACE_GSP_FILENAME)
+        assertEquals(20_736L, ModelCatalog.V8_ACE_GSP_SIZE_BYTES)
+        assertEquals("4de25983f9978b960b3ef49cf3f93680f4a65d8bc9eaa45ebed11eff2ef37672", ModelCatalog.V8_ACE_GSP_SHA256)
+        assertEquals("core/TashkeelKitab-Harmony.ttf", com.harmony.qwen4.arabic.TashkeelFontFormat.TTF.remoteRelativePath)
+        assertEquals("ee906ff98eb7c6a86cd3558fad1f78141844a688188850b6941bca8e41e0e4c5", com.harmony.qwen4.arabic.TashkeelFontFormat.TTF.expectedSha256)
+        assertEquals("core/TashkeelKitab-Harmony.woff2", com.harmony.qwen4.arabic.TashkeelFontFormat.WOFF2.remoteRelativePath)
+        assertEquals("505102fa0715edbb0c5ca4c96c32f600655f7b4434b7b0961fb3778c5c2fcb19", com.harmony.qwen4.arabic.TashkeelFontFormat.WOFF2.expectedSha256)
+        assertEquals("core/waraqa_turath_h96_q8.q4ocr", ModelCatalog.OCR_WARAQA_TURATH_H96_RELPATH)
+        assertEquals(35_021_728L, ModelCatalog.OCR_WARAQA_TURATH_H96_SIZE_BYTES)
+        assertEquals("6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8", ModelCatalog.OCR_WARAQA_TURATH_H96_SHA256)
+
+        // (b) PR #193 P2-2: resolvePairedLocalArtifacts deterministically prefers v4.1 trunk over legacy V8/V7 regardless of list order
+        val dir = tempFolder.newFolder("pr194_p2_pairing")
+        val legacyV8Trunk = writeMagicFile(dir, "Qwen4-35B-A3B-Harmony-V8-legacy.q4rm", HarmonyBinaryValidator.MAGIC_Q4RM, 1024)
+        val v7Trunk = writeMagicFile(dir, ModelCatalog.V7_TRUNK_FILENAME, HarmonyBinaryValidator.MAGIC_Q4RM, 1024)
+        val v41Trunk = writeMagicFile(dir, ModelCatalog.V8_TRUNK_FILENAME, HarmonyBinaryValidator.MAGIC_Q4RM, 1024)
+        val v41Perm = writeMagicFile(dir, ModelCatalog.V8_EXPERT_PERM_FILENAME, HarmonyBinaryValidator.MAGIC_Q4EP, 128)
+        val v41Freq = writeMagicFile(dir, ModelCatalog.V8_EXPERT_FREQ_FILENAME, HarmonyBinaryValidator.MAGIC_Q4PR, 512)
+        val v7Perm = writeMagicFile(dir, "expert_perm_v7.q4ep", HarmonyBinaryValidator.MAGIC_Q4EP, 128)
+        val v41Df2 = writeMagicFile(dir, ModelCatalog.V8_DFLASH2_FILENAME, HarmonyBinaryValidator.MAGIC_Q4DF, 128)
+        val v7Df2 = writeMagicFile(dir, ModelCatalog.V7_DFLASH2_FILENAME, HarmonyBinaryValidator.MAGIC_Q4DF, 128)
+        val v41LmHead = File(dir, ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME).apply { writeBytes(ByteArray(128)) }
+
+        val forwardPaired = ModelRepository.resolvePairedLocalArtifacts(
+            listOf(
+                LocalModelFile(legacyV8Trunk, ModelRole.TRUNK, 1024L),
+                LocalModelFile(v7Trunk, ModelRole.TRUNK, 1024L),
+                LocalModelFile(v41Trunk, ModelRole.TRUNK, 1024L),
+                LocalModelFile(v7Perm, ModelRole.PROFILE, 128L),
+                LocalModelFile(v41Perm, ModelRole.PROFILE, 128L),
+                LocalModelFile(v41Freq, ModelRole.PROFILE, 512L),
+                LocalModelFile(v7Df2, ModelRole.DFLASH2, 128L),
+                LocalModelFile(v41Df2, ModelRole.DFLASH2, 128L),
+                LocalModelFile(v41LmHead, ModelRole.OVERLAY, 128L),
+            ),
+        )
+        assertEquals(ModelCatalog.V8_TRUNK_FILENAME, forwardPaired.trunk?.file?.name)
+        assertEquals(ModelCatalog.V8_EXPERT_PERM_FILENAME, forwardPaired.expertPerm?.file?.name)
+        assertEquals(ModelCatalog.V8_EXPERT_FREQ_FILENAME, forwardPaired.expertProfile?.file?.name)
+        assertEquals(ModelCatalog.V8_DFLASH2_FILENAME, forwardPaired.dflash2?.file?.name)
+        assertEquals(ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME, forwardPaired.lmHeadW2Overlay?.file?.name)
+
+        // Backwards-compat: existing v4.0.0 V7-FITQ2 user without v4.1 trunk still resolves V7-FITQ2 + V7 drafter seamlessly
+        val v7OnlyDir = tempFolder.newFolder("pr194_v7_compat")
+        val existingV7Trunk = writeMagicFile(v7OnlyDir, ModelCatalog.V7_TRUNK_FILENAME, HarmonyBinaryValidator.MAGIC_Q4RM, 1024)
+        val existingV7Df2 = writeMagicFile(v7OnlyDir, ModelCatalog.V7_DFLASH2_FILENAME, HarmonyBinaryValidator.MAGIC_Q4DF, 128)
+        val v7Defaults = ModelCatalog.resolveDefaultLocalPaths(v7OnlyDir)
+        assertEquals(existingV7Trunk.absolutePath, v7Defaults.modelPath)
+        assertEquals(existingV7Df2.absolutePath, v7Defaults.dflash2Path)
+
+        // (c) Backwards-compat: existing v4.0.0 FLUX.2 Mixed SVD files remain discoverable under FLUX2_KLEIN_4B_PACK
+        val legacyImgDir = tempFolder.newFolder("pr194_legacy_flux2")
+        fun writeQ4Img(name: String, archId: Int, compKind: Int) {
+            val buf = ByteArray(4096)
+            val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(0, HarmonyBinaryValidator.MAGIC_Q4IM)
+            bb.putInt(4, HarmonyBinaryValidator.Q4IMG_FMT_VERSION)
+            bb.putInt(8, HarmonyBinaryValidator.Q4IMG_HEADER_BYTES)
+            bb.putInt(12, archId)
+            bb.putInt(16, compKind)
+            bb.putInt(20, HarmonyBinaryValidator.Q4IMG_FLAG_COMMERCIAL_OK)
+            "Apache-2.0".toByteArray(Charsets.US_ASCII).copyInto(buf, 208)
+            File(legacyImgDir, name).writeBytes(buf)
+        }
+        writeQ4Img(ImageModelCatalog.LEGACY_V40_FLUX2_DIT_FILENAME, HarmonyBinaryValidator.Q4IMG_ARCH_FLUX2_KLEIN_4B, HarmonyBinaryValidator.Q4IMG_COMP_DIT)
+        writeQ4Img(ImageModelCatalog.LEGACY_V40_FLUX2_TE_FILENAME, HarmonyBinaryValidator.Q4IMG_ARCH_QWEN3_4B_TE, HarmonyBinaryValidator.Q4IMG_COMP_TE)
+        writeQ4Img(ImageModelCatalog.LEGACY_V40_FLUX2_VAE_FILENAME, HarmonyBinaryValidator.Q4IMG_ARCH_VAE_FLUX2, HarmonyBinaryValidator.Q4IMG_COMP_VAE)
+        val legacyDiscovered = ImageModelCatalog.findInstalledOfficialPack(legacyImgDir)
+        assertNotNull("Already-downloaded v4.0.0 FLUX.2 pack must stay discoverable on upgrade", legacyDiscovered)
+        assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, legacyDiscovered!!.packId)
+        assertEquals(ImageModelCatalog.LEGACY_V40_FLUX2_DIT_FILENAME, legacyDiscovered.ditFile.name)
+
+        // (d) Download validators accept q4ac_v7_gsp.bin (Q4AC) and yunet_q8.q4aud (Q4AU model_kind=8, sampleRate=0)
+        val q4acFile = writeMagicFile(dir, ModelCatalog.V8_ACE_GSP_FILENAME, HarmonyBinaryValidator.MAGIC_Q4AC, 256)
+        assertEquals(ModelRole.PROFILE, ModelRole.fromWire("", q4acFile.name))
+        assertTrue(HarmonyBinaryValidator.validateFile(q4acFile, ModelRole.PROFILE).valid)
+        assertTrue(com.harmony.qwen4.models.ModelDownloadWorker.validateDownloadedArtifact(q4acFile, ModelRole.PROFILE).valid)
+        assertTrue(ModelRepository.scanLocalModelFiles(dir).any { it.file.name == ModelCatalog.V8_ACE_GSP_FILENAME && it.role == ModelRole.PROFILE })
+
+        val yunetBytes = ByteArray(64)
+        val ybb = ByteBuffer.wrap(yunetBytes).order(ByteOrder.LITTLE_ENDIAN)
+        ybb.putInt(0, HarmonyBinaryValidator.MAGIC_Q4AU)
+        ybb.putInt(4, AudioModelCatalog.Q4AU_VERSION_1)
+        ybb.putInt(8, com.harmony.qwen4.models.AudioModelKind.AV_YUNET.headerCode)
+        ybb.putInt(12, 11) // Q8_0
+        ybb.putInt(16, 106) // n_tensors
+        ybb.putInt(20, 0) // sampleRate == 0 for YuNet face detector
+        val yunetFile = File(dir, AudioModelCatalog.V41_AV_YUNET_FILENAME).apply { writeBytes(yunetBytes) }
+        assertTrue(
+            "ModelDownloadWorker must accept yunet_q8.q4aud with sampleRate=0",
+            com.harmony.qwen4.models.ModelDownloadWorker.validateDownloadedArtifact(yunetFile, ModelRole.AUDIO_PACK).valid,
+        )
+
+        // (e) PR #193 P2-1 source guard: StartConfig.fromIntent skips resolveTrunkSidecarPaths when both extras are supplied
+        val svcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
+        assertTrue(svcSrc.contains("if (!hasPermExtra || !hasProfileExtra)"))
     }
 }

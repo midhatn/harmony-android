@@ -779,16 +779,16 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals(layerPack, ImageModelCatalog.packById(layerPack.id))
         assertTrue(layerPack in ImageModelCatalog.optionalLayerPacks)
 
-        // Shipping v4 flagship pack & pinned SHA-256 digests remain 100% intact
+        // Shipping v4.1 flagship pack & pinned SHA-256 digests remain 100% intact
         assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK, ImageModelCatalog.defaultOfficialPack())
         assertEquals(listOf(ImageModelCatalog.FLUX2_KLEIN_4B_PACK), ImageModelCatalog.consumerCatalogPacks)
         assertEquals(3, ImageModelCatalog.officialPacks.size)
         assertEquals(
-            "3f51b93c6dd4b7804f012456bd10e28bbda1b95e9c98732728630a49d11742c4",
+            "483d1c908137ade70a25aaccca96604f067dec2a319cbfed6d3d7b43604e861c",
             ImageModelCatalog.FLUX2_DIT_SHA256,
         )
         assertEquals(
-            "5f98124af22304e1943716d13e697b10d5c5cd870f85aa80c604d6cee80d9894",
+            "8a6022e9f4e4a3551f9c9eaa9c1ee3d4daee34a8b5fd8f5620c083f59c1ca764",
             ImageModelCatalog.FLUX2_TE_SHA256,
         )
         assertEquals(
@@ -853,26 +853,23 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals("2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d", smartTurn.sha256)
         assertTrue(hex64.matches(smartTurn.sha256))
 
-        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B Mixed SVD) exact sizes, SHA-256s & companions
+        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B Universal 8G/16G ET_N/2) exact sizes & SHA-256s
         val fluxArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK)
         assertEquals(4, fluxArts.size)
-        val fluxDit = fluxArts.first { it.filename == "flux2_klein_4b_dit_photo_mixed_svd.q4img" }
-        assertEquals(2_892_984_320L, fluxDit.sizeBytes)
-        assertEquals("3f51b93c6dd4b7804f012456bd10e28bbda1b95e9c98732728630a49d11742c4", fluxDit.sha256)
-        assertEquals(145_917L, fluxDit.companionArtifact?.sizeBytes)
-        assertEquals("c7bd64a9fbc43091f58e29729a661b8a9194f88d738b5dce511161039f7c9144", fluxDit.companionArtifact?.sha256)
+        val fluxDit = fluxArts.first { it.filename == "flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img" }
+        assertEquals(2_553_364_480L, fluxDit.sizeBytes)
+        assertEquals("483d1c908137ade70a25aaccca96604f067dec2a319cbfed6d3d7b43604e861c", fluxDit.sha256)
+        assertNull(fluxDit.companionArtifact)
 
-        val fluxTe = fluxArts.first { it.filename == "qwen3_4b_te27_q_max_w8.q4img" }
-        assertEquals(3_588_771_840L, fluxTe.sizeBytes)
-        assertEquals("5f98124af22304e1943716d13e697b10d5c5cd870f85aa80c604d6cee80d9894", fluxTe.sha256)
-        assertEquals(202_788L, fluxTe.companionArtifact?.sizeBytes)
-        assertEquals("7e5f3790485f558b50005e5b1926ac3e46bb80d02b11a5452ff6ff0bf5fb8e73", fluxTe.companionArtifact?.sha256)
+        val fluxTe = fluxArts.first { it.filename == "qwen3_4b_te27_v8_w4g64_cv2_etn2_q8emb.q4img" }
+        assertEquals(1_935_294_464L, fluxTe.sizeBytes)
+        assertEquals("8a6022e9f4e4a3551f9c9eaa9c1ee3d4daee34a8b5fd8f5620c083f59c1ca764", fluxTe.sha256)
+        assertNull(fluxTe.companionArtifact)
 
-        val fluxVae = fluxArts.first { it.filename == "vae_flux2_bf16.q4img" }
+        val fluxVae = fluxArts.first { it.filename == "vae_flux2_v8_bf16.q4img" }
         assertEquals(168_734_720L, fluxVae.sizeBytes)
         assertEquals("4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5", fluxVae.sha256)
-        assertEquals(167_409L, fluxVae.companionArtifact?.sizeBytes)
-        assertEquals("bff7fce0e23d96ca42ede7091122504e81ad2cde203e2d95135d005e8a7a37e1", fluxVae.companionArtifact?.sha256)
+        assertNull(fluxVae.companionArtifact)
 
         val fluxTok = fluxArts.first { it.filename == "flux2_qwen3_tokenizer.json" }
         assertEquals(11_422_654L, fluxTok.sizeBytes)

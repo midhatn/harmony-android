@@ -208,7 +208,7 @@ class HarmonyUiInstrumentedTest {
     @Test
     fun onboarding_verifies2336GiBCorePackListLazyImageStudioAndStorageOk() {
         val coreBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST)
-        assertEquals("Expected exactly 9 Core AI artifacts", 9, coreBundle.size)
+        assertEquals("Expected exactly 13 Core AI artifacts", 13, coreBundle.size)
         assertFalse(
             "Core AI pack list must exclude optional Image Generation artifacts",
             coreBundle.any { it.role == ModelRole.IMAGE_PACK },
@@ -873,7 +873,7 @@ class HarmonyUiInstrumentedTest {
             val defaultPack = ImageModelCatalog.defaultOfficialPack()
             assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, defaultPack.id)
             val expectedSizeGb = ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes)
-            assertEquals("6.2 GB", expectedSizeGb)
+            assertEquals("4.3 GB", expectedSizeGb)
 
             composeRule.onNodeWithText("${EnglishStrings.packImageTitle} (${isolateLtr("+$expectedSizeGb")})").assertIsDisplayed()
             composeRule.onNodeWithText(EnglishStrings.packImageSubtitle).assertIsDisplayed()

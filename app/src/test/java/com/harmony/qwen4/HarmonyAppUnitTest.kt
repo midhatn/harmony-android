@@ -1374,20 +1374,8 @@ class HarmonyAppUnitTest {
         val fV5 = LocalModelFile(File(dir, ModelCatalog.V5A_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
         val fV6 = LocalModelFile(File(dir, ModelCatalog.V6B_TRUNK_FILENAME), ModelRole.TRUNK, 1024L, false)
 
-        val v8Filename = "Qwen4-35B-A3B-Harmony-V8_fitq2.q4rm"
-        val liveV8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(
-            id = "trunk_v8_live",
-            name = "Harmony V8 Core Trunk",
-            filename = v8Filename,
-            role = ModelRole.TRUNK,
-            sizeBytes = 11_800_000_000L,
-            sha256 = "a".repeat(64),
-            description = "Harmony V8",
-            required = true,
-            recommended = true,
-            generation = ModelGeneration.V8,
-            remoteRelativePath = "core/$v8Filename",
-        )
+        val v8Filename = ModelCatalog.V8_TRUNK_FILENAME
+        val liveV8Catalog = ModelCatalog.defaultArtifacts
 
         // Fresh install without local legacy trunk -> no migration banner
         assertFalse(ModelCatalog.evaluateV4Migration(emptyList(), liveV8Catalog).showBanner)

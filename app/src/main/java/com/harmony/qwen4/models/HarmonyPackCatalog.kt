@@ -198,27 +198,50 @@ object HarmonyPackCatalog {
     )
 
     // ============================================================================================
-    // SINGLE CENTRALIZED CORE_PACK DEFINITION (Harmony v4.0.0 — MidhatN/Harmony-v4/core/)
+    // SINGLE CENTRALIZED CORE_PACK DEFINITION (Harmony v4.1.0 — MidhatN/Harmony-v4/core/)
     //
-    // Wires all 6 already-live MidhatN/Harmony-v4 core/ artifacts with exact verified sizes &
-    // SHA-256s, plus the 3 WS1 core artifacts (V2-clustered .q4rm, bilingual .q4d, and 424/424
-    // Uthmani frspec_vocab_perm_65536.q4vp) as soon as their final verified HF hashes land.
+    // Wires all 13 locked v4.1.0 MidhatN/Harmony-v4 core/ artifacts (plus canonical .q4sc.json
+    // companion = 14 files) with exact verified sizes & SHA-256s from HEAD 7756796c.
     // ============================================================================================
     private val v8CoreArtifactsList: List<HarmonyCorePackArtifactEntry> = buildList {
         if (ModelCatalog.V8_TRUNK_SHA256.length == 64 && ModelCatalog.V8_TRUNK_SIZE_BYTES > 0L) {
             add(
                 HarmonyCorePackArtifactEntry(
-                    id = "trunk_v8_fitq2",
+                    id = "trunk_v41_bpw20_srow180",
                     role = "llm_trunk",
                     required = true,
                     filename = ModelCatalog.V8_TRUNK_FILENAME,
                     bytes = ModelCatalog.V8_TRUNK_SIZE_BYTES,
                     sha256 = ModelCatalog.V8_TRUNK_SHA256,
                     relativePath = ModelCatalog.V8_TRUNK_RELPATH,
-                    description = "Harmony V8 FITQ 2.0 V2-Clustered Core LLM Trunk",
+                    description = "Harmony v4.1 Core LLM Trunk (FITQ 2.0 · 2.02 bpw s_row-180)",
                 ),
             )
         }
+        add(
+            HarmonyCorePackArtifactEntry(
+                id = "expert_perm_v41_bpw20_srow180",
+                role = "expert_perm",
+                required = true,
+                filename = ModelCatalog.V8_EXPERT_PERM_FILENAME,
+                bytes = ModelCatalog.V8_EXPERT_PERM_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_EXPERT_PERM_SHA256,
+                relativePath = ModelCatalog.V8_EXPERT_PERM_RELPATH,
+                description = "Harmony v4.1 Expert Permutation Sidecar (Q4EP v1)",
+            ),
+        )
+        add(
+            HarmonyCorePackArtifactEntry(
+                id = "expert_freq_v41_bpw20_srow180",
+                role = "expert_profile",
+                required = true,
+                filename = ModelCatalog.V8_EXPERT_FREQ_FILENAME,
+                bytes = ModelCatalog.V8_EXPERT_FREQ_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_EXPERT_FREQ_SHA256,
+                relativePath = ModelCatalog.V8_EXPERT_FREQ_RELPATH,
+                description = "Harmony v4.1 Expert Routing Warm-Fill Profile (Q4PR v1)",
+            ),
+        )
         add(
             HarmonyCorePackArtifactEntry(
                 id = "tokenizer",
@@ -246,17 +269,44 @@ object HarmonyPackCatalog {
         if (ModelCatalog.V8_DFLASH2_SHA256.length == 64 && ModelCatalog.V8_DFLASH2_SIZE_BYTES > 0L) {
             add(
                 HarmonyCorePackArtifactEntry(
-                    id = "dflash2_v8_bilingual",
+                    id = "dflash2_v41_oceanz_gu64",
                     role = "speculative_drafter",
                     required = true,
                     filename = ModelCatalog.V8_DFLASH2_FILENAME,
                     bytes = ModelCatalog.V8_DFLASH2_SIZE_BYTES,
                     sha256 = ModelCatalog.V8_DFLASH2_SHA256,
                     relativePath = ModelCatalog.V8_DFLASH2_RELPATH,
-                    description = "DFlash2 V8 Bilingual EN+AR Speculative Drafter (.q4d)",
+                    description = "DFlash2 v4.1 OceanZ GU64 Speculative Drafter (.q4d)",
                 ),
             )
         }
+        add(
+            HarmonyCorePackArtifactEntry(
+                id = "lm_head_w2_v41_canonical",
+                role = "lm_head_overlay",
+                required = true,
+                filename = ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME,
+                bytes = ModelCatalog.V8_LM_HEAD_OVERLAY_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_LM_HEAD_OVERLAY_SHA256,
+                relativePath = ModelCatalog.V8_LM_HEAD_OVERLAY_RELPATH,
+                companionFilename = ModelCatalog.V8_LM_HEAD_COMPANION_FILENAME,
+                companionSizeBytes = ModelCatalog.V8_LM_HEAD_COMPANION_SIZE_BYTES,
+                companionSha256 = ModelCatalog.V8_LM_HEAD_COMPANION_SHA256,
+                description = "2-Bit FWHT-128 Canonical LM-Head Shortlist Sidecar (.q4sc)",
+            ),
+        )
+        add(
+            HarmonyCorePackArtifactEntry(
+                id = "q4ac_v7_gsp_table",
+                role = "ace_gsp",
+                required = true,
+                filename = ModelCatalog.V8_ACE_GSP_FILENAME,
+                bytes = ModelCatalog.V8_ACE_GSP_SIZE_BYTES,
+                sha256 = ModelCatalog.V8_ACE_GSP_SHA256,
+                relativePath = ModelCatalog.V8_ACE_GSP_RELPATH,
+                description = "ACE Cold-Miss Skip GSP Prior Table (Q4AC v1)",
+            ),
+        )
         add(
             HarmonyCorePackArtifactEntry(
                 id = "vision_27l",
@@ -333,12 +383,12 @@ object HarmonyPackCatalog {
         packId = "core_ai_v8_harmony_v4",
         packTier = MANDATORY_CORE_TIER,
         displayName = "Harmony V8 Core",
-        version = "v4.0.0",
-        fitqVersion = "2.0.0",
+        version = "v4.1.0",
+        fitqVersion = "2.0.0-srow180",
         hfRepo = ModelCatalog.HF_REPO_ID,
         hfRevision = "main",
         maxTrunkQ4rmBytes = ModelCatalog.V8_TRUNK_SIZE_BYTES,
-        totalBytes = v8CoreArtifactsList.sumOf { it.bytes },
+        totalBytes = v8CoreArtifactsList.sumOf { it.bytes + it.companionSizeBytes },
         fitq2WeightsSha256 = ModelCatalog.V8_TRUNK_SHA256,
         missingRequiredRoles = v8MissingCoreRoles,
         readyFor1ClickDownload = v8MissingCoreRoles.isEmpty(),
@@ -415,7 +465,7 @@ object HarmonyPackCatalog {
         "reflex" -> ModelRole.REFLEX
         "quran_db", "quran", "hqur" -> ModelRole.QURAN_DB
         "warmseed", "ple_warmseed", "engram_warmseed" -> ModelRole.WARMSEED
-        "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile", "profile" -> ModelRole.PROFILE
+        "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile", "ace_gsp", "q4ac", "profile" -> ModelRole.PROFILE
         else -> ModelRole.fromWire(roleWire, filename)
     }
 

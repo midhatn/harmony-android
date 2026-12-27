@@ -1650,7 +1650,13 @@ class ModelRepository(private val context: Context) {
         ): PairedLocalArtifacts {
             val complete = files.filter { !it.isPartial }
             val trunks = complete.filter { it.role == ModelRole.TRUNK }
+            // PR #193 P2-2 polish: deterministically prefer v4.1 Core trunk over legacy V8/V7 trunks
+            // when multiple trunks coexist in models/ without an explicit selectedTrunkFilename.
             val trunk = trunks.firstOrNull { it.file.name == selectedTrunkFilename }
+                ?: trunks.firstOrNull { it.file.name.equals(ModelCatalog.V8_TRUNK_FILENAME, ignoreCase = true) }
+                ?: trunks
+                    .filter { ModelCatalog.isV41GenerationFilename(it.file.name) }
+                    .maxByOrNull { it.file.name.lowercase(Locale.ROOT) }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
                 ?: trunks.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V6B }
@@ -1668,7 +1674,9 @@ class ModelRepository(private val context: Context) {
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {
-                ModelGeneration.V8 -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
+                ModelGeneration.V8 -> drafters.firstOrNull { it.file.name.equals(ModelCatalog.V8_DFLASH2_FILENAME, ignoreCase = true) }
+                    ?: drafters.firstOrNull { ModelCatalog.isV41GenerationFilename(it.file.name) }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
                     ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
                     ?: drafters.firstOrNull()
                 ModelGeneration.V7 -> drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V7 }
@@ -1753,6 +1761,11 @@ class ModelRepository(private val context: Context) {
             } else {
                 null
             })
+                ?: (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
+                    permFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_PERM_FILENAME, ignoreCase = true) }
+                } else {
+                    null
+                })
                 ?: permFiles.firstOrNull { it.file.name.equals("expert_perm_v7.q4ep", ignoreCase = true) }
                 ?: permFiles.firstOrNull { it.file.name.equals("expert_perm.q4ep", ignoreCase = true) }
                 ?: permFiles.firstOrNull()
@@ -1765,6 +1778,11 @@ class ModelRepository(private val context: Context) {
             } else {
                 null
             })
+                ?: (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
+                    profileFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_FREQ_FILENAME, ignoreCase = true) }
+                } else {
+                    null
+                })
                 ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_v7_40x256.q4p", ignoreCase = true) }
                 ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_40x256.q4p", ignoreCase = true) }
                 ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq.q4p", ignoreCase = true) }

@@ -35,7 +35,7 @@ enum class ModelRole(val wire: String, val label: String) {
                 "arabic_ocr", "ocr", "vlocr" -> return OCR_PACK
                 "quran", "hqur" -> return QURAN_DB
                 "ple_warmseed", "engram_warmseed" -> return WARMSEED
-                "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile" -> return PROFILE
+                "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile", "ace_gsp", "q4ac" -> return PROFILE
                 "smart_turn", "voice" -> return AUDIO_PACK
                 "image" -> return IMAGE_PACK
             }
@@ -46,7 +46,10 @@ enum class ModelRole(val wire: String, val label: String) {
                 lower.endsWith(".q4v") -> VISION
                 lower.endsWith(".q4d") -> DFLASH2
                 lower.endsWith(".q4t") -> TOKENIZER
-                lower.endsWith(".q4vp") || lower.endsWith(".q4p") || lower.endsWith(".q4ep") -> PROFILE
+                lower.endsWith(".q4vp") ||
+                    lower.endsWith(".q4p") ||
+                    lower.endsWith(".q4ep") ||
+                    (lower.endsWith(".bin") && (lower.contains("q4ac") || lower.contains("gsp"))) -> PROFILE
                 lower.endsWith(".q4sc") || lower.endsWith(".q4sc.json") -> OVERLAY
                 lower.endsWith(".q4img") ||
                     lower.endsWith(".q4img.json") ||
@@ -164,9 +167,9 @@ object ModelCatalog {
     const val ANDROID_REPO_URL = "https://github.com/midhatn/harmony-android"
 
     // =========================================================================
-    // Harmony v4.0.0 Official MidhatN/Harmony-v4 Core Artifacts (Option 1)
+    // Harmony v4.1.0 Official MidhatN/Harmony-v4 Core Artifacts (Option 1)
+    // Verified bit-exact against MidhatN/Harmony-v4 (HEAD 7756796c)
     // =========================================================================
-    // 6 already-live core/ artifacts verified on MidhatN/Harmony-v4 (HEAD 28b918a4):
     const val ENGRAM_Q4_FILENAME = "engram_page4k_q4.q4e2"
     const val ENGRAM_Q4_RELPATH = "core/engram_page4k_q4.q4e2"
     const val ENGRAM_Q4_SIZE_BYTES = 10_570_530_816L
@@ -197,21 +200,55 @@ object ModelCatalog {
     const val V8_QURAN_DB_SIZE_BYTES = 321_532L
     const val V8_QURAN_DB_SHA256 = "035ffbbcb29868a53572f36710c57ae895e885fbbb21f9076b31ed3300260dfd"
 
-    // Live WS1 core/ artifacts verified on MidhatN/Harmony-v4 (HEAD 541da009):
-    const val V8_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
-    const val V8_TRUNK_RELPATH = "core/Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
-    const val V8_TRUNK_SIZE_BYTES = 12_034_375_680L
-    const val V8_TRUNK_SHA256 = "e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49"
+    // Locked Harmony v4.1.0 core/ artifacts verified on MidhatN/Harmony-v4 (HEAD 7756796c):
+    const val V8_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm"
+    const val V8_TRUNK_RELPATH = "core/Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm"
+    const val V8_TRUNK_SIZE_BYTES = 9_683_927_040L
+    const val V8_TRUNK_SHA256 = "b47cce1a99540b466700001396a8f04a9cad02eecd5c49ecd2a8454003d5c764"
 
-    const val V8_DFLASH2_FILENAME = "dflash2_harmony_v7_bilingual.q4d"
-    const val V8_DFLASH2_RELPATH = "core/dflash2_harmony_v7_bilingual.q4d"
+    const val V8_EXPERT_PERM_FILENAME = "expert_perm_bpw20_srow180.q4ep"
+    const val V8_EXPERT_PERM_RELPATH = "core/expert_perm_bpw20_srow180.q4ep"
+    const val V8_EXPERT_PERM_SIZE_BYTES = 81_984L
+    const val V8_EXPERT_PERM_SHA256 = "2a350380f9e95e88ea07d206316853c023bafc4865a903d71b0a5db6452ee070"
+
+    const val V8_EXPERT_FREQ_FILENAME = "expert_freq_bpw20_srow180.q4p"
+    const val V8_EXPERT_FREQ_RELPATH = "core/expert_freq_bpw20_srow180.q4p"
+    const val V8_EXPERT_FREQ_SIZE_BYTES = 123_136L
+    const val V8_EXPERT_FREQ_SHA256 = "1e0b767e8731c27affa8c49a40ec62cc52c50b23831f16d7bb61d1e34daca306"
+
+    const val V8_DFLASH2_FILENAME = "oceanz_dflash2_v41_gu64.q4d"
+    const val V8_DFLASH2_RELPATH = "core/oceanz_dflash2_v41_gu64.q4d"
     const val V8_DFLASH2_SIZE_BYTES = 275_714_048L
-    const val V8_DFLASH2_SHA256 = "434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b"
+    const val V8_DFLASH2_SHA256 = "a783a778cdd03400963f01e26417c84f2876486be606f7f33406d4d1820e0a30"
+
+    const val V8_LM_HEAD_OVERLAY_FILENAME = "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc"
+    const val V8_LM_HEAD_OVERLAY_RELPATH = "core/lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc"
+    const val V8_LM_HEAD_OVERLAY_SIZE_BYTES = 127_636_480L
+    const val V8_LM_HEAD_OVERLAY_SHA256 = "967cd3ec124868f0e72122d2e697959b95558d981146866b893b91edb5d520b8"
+    const val V8_LM_HEAD_COMPANION_FILENAME = "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc.json"
+    const val V8_LM_HEAD_COMPANION_SIZE_BYTES = 1_152L
+    const val V8_LM_HEAD_COMPANION_SHA256 = "1cb810fff4a424095407478e54912a0c5cbd9ed0401ac955e8c1d3df1fcbd848"
+
+    const val V8_ACE_GSP_FILENAME = "q4ac_v7_gsp.bin"
+    const val V8_ACE_GSP_RELPATH = "core/q4ac_v7_gsp.bin"
+    const val V8_ACE_GSP_SIZE_BYTES = 20_736L
+    const val V8_ACE_GSP_SHA256 = "4de25983f9978b960b3ef49cf3f93680f4a65d8bc9eaa45ebed11eff2ef37672"
 
     const val V8_FRSPEC_VOCAB_FILENAME = "frspec_vocab_perm_65536.q4vp"
     const val V8_FRSPEC_VOCAB_RELPATH = "core/frspec_vocab_perm_65536.q4vp"
     const val V8_FRSPEC_VOCAB_SIZE_BYTES = 1_986_624L
     const val V8_FRSPEC_VOCAB_SHA256 = "a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338"
+
+    // Preserved Harmony v4.0.0 / V7 local compatibility constants so existing users keep local models
+    const val V7_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
+    const val V7_TRUNK_RELPATH = "core/Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
+    const val V7_TRUNK_SIZE_BYTES = 12_034_375_680L
+    const val V7_TRUNK_SHA256 = "e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49"
+
+    const val V7_DFLASH2_FILENAME = "dflash2_harmony_v7_bilingual.q4d"
+    const val V7_DFLASH2_RELPATH = "core/dflash2_harmony_v7_bilingual.q4d"
+    const val V7_DFLASH2_SIZE_BYTES = 275_714_048L
+    const val V7_DFLASH2_SHA256 = "434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b"
 
     // Legacy v3/v2 filename constants retained strictly for local file migration / BYOM compatibility
     // (NEVER exposed as official v4.0.0 download options!)
@@ -263,9 +300,14 @@ object ModelCatalog {
 
     const val V8_CORE_TOTAL_BYTES: Long =
         V8_TRUNK_SIZE_BYTES +
+            V8_EXPERT_PERM_SIZE_BYTES +
+            V8_EXPERT_FREQ_SIZE_BYTES +
             TOKENIZER_SIZE_BYTES +
             ENGRAM_Q4_SIZE_BYTES +
             V8_DFLASH2_SIZE_BYTES +
+            V8_LM_HEAD_OVERLAY_SIZE_BYTES +
+            V8_LM_HEAD_COMPANION_SIZE_BYTES +
+            V8_ACE_GSP_SIZE_BYTES +
             VISION_SIZE_BYTES +
             V8_NUQTA_OCR_SIZE_BYTES +
             V8_PLE_WARMSEED_SIZE_BYTES +
@@ -325,11 +367,13 @@ object ModelCatalog {
         val stem = modelFile.name.removeSuffix(".q4rm").removeSuffix(".Q4RM")
         val permCandidates = buildList {
             if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4ep")
+            if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_PERM_FILENAME)
             add("expert_perm_v7.q4ep")
             add("expert_perm.q4ep")
         }
         val profileCandidates = buildList {
             if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4p")
+            if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_FREQ_FILENAME)
             add("expert_freq_v7_40x256.q4p")
             add("expert_freq_40x256.q4p")
             add("expert_freq.q4p")
@@ -369,11 +413,13 @@ object ModelCatalog {
 
         val trunkCandidates = listOf(
             V8_TRUNK_FILENAME,
+            V7_TRUNK_FILENAME,
             V6B_TRUNK_FILENAME,
             V5A_TRUNK_FILENAME,
             V4_TRUNK_FILENAME,
         )
-        val modelPath = discoveredV41Trunk
+        val modelPath = File(baseDir, V8_TRUNK_FILENAME).takeIf { it.isFile && it.length() > 0L }?.absolutePath
+            ?: discoveredV41Trunk
             ?: trunkCandidates
                 .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }
             ?: File(baseDir, V8_TRUNK_FILENAME).absolutePath
@@ -386,6 +432,7 @@ object ModelCatalog {
 
         val dflashCandidates = listOf(
             V8_DFLASH2_FILENAME,
+            V7_DFLASH2_FILENAME,
             V6B_DFLASH2_FILENAME,
             V6B_DFLASH2_FITQ_T4_FILENAME,
             V5A_DFLASH2_FILENAME,
@@ -413,6 +460,7 @@ object ModelCatalog {
     const val REFLEX_QWEN35_SHA256 = "a44079dea297dbb9531ba4e367000d0fc99f7104ea592d5ba5551cb3d0976a54"
 
     const val OCR_WARAQA_TURATH_H96_FILENAME = "waraqa_turath_h96_q8.q4ocr"
+    const val OCR_WARAQA_TURATH_H96_RELPATH = "core/waraqa_turath_h96_q8.q4ocr"
     const val OCR_WARAQA_TURATH_H96_SIZE_BYTES = 35_021_728L
     const val OCR_WARAQA_TURATH_H96_SHA256 = "6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8"
 
@@ -495,24 +543,54 @@ object ModelCatalog {
      * ZERO legacy `MidhatN/Qwen4-35B-A3B-HexagonV81` / V6-B / Ming / Audar download entries.
      */
     val defaultArtifacts: List<ModelArtifact> = buildList {
-        // --- Option 1: Harmony V8 Core (Mandatory, 1-click all-in-one) ---
+        // --- Option 1: Harmony v4.1 Core (Mandatory, 1-click all-in-one) ---
         if (V8_TRUNK_SHA256.length == 64 && V8_TRUNK_SIZE_BYTES > 0L) {
             add(
                 ModelArtifact(
-                    id = "trunk_v8_fitq2",
-                    name = "Qwen4-35B-A3B Harmony V8 Core Trunk (FITQ 2.0 · V2-Clustered)",
+                    id = "trunk_v41_bpw20_srow180",
+                    name = "Qwen4-35B-A3B Harmony v4.1 Core Trunk (FITQ 2.0 · 2.02 bpw s_row-180)",
                     filename = V8_TRUNK_FILENAME,
                     role = ModelRole.TRUNK,
                     sizeBytes = V8_TRUNK_SIZE_BYTES,
                     sha256 = V8_TRUNK_SHA256,
-                    description = "Harmony V8 FITQ 2.0 V2-clustered MoE trunk for Snapdragon SM8975/SM8950/SM8850/SM8845/SM8835 (v81+) & SM8750 (v79) flagships.",
+                    description = "Harmony v4.1.0 locked 2.02 bpw s_row-180 FITQ 2.0 2 MiB-clustered MoE trunk (9.02 GiB) for Snapdragon SM8975/SM8950/SM8850/SM8845/SM8835 (v81+) & SM8750 (v79) flagships.",
                     required = true,
                     recommended = true,
-                    generation = ModelGeneration.V7,
+                    generation = ModelGeneration.V8,
                     remoteRelativePath = V8_TRUNK_RELPATH,
                 ),
             )
         }
+        add(
+            ModelArtifact(
+                id = "expert_perm_v41_bpw20_srow180",
+                name = "Harmony v4.1 Expert Permutation Sidecar (Q4EP v1)",
+                filename = V8_EXPERT_PERM_FILENAME,
+                role = ModelRole.PROFILE,
+                sizeBytes = V8_EXPERT_PERM_SIZE_BYTES,
+                sha256 = V8_EXPERT_PERM_SHA256,
+                description = "Q4EP v1 2 MiB-clustered expert permutation sidecar paired to the v4.1.0 Core trunk.",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_EXPERT_PERM_RELPATH,
+            ),
+        )
+        add(
+            ModelArtifact(
+                id = "expert_freq_v41_bpw20_srow180",
+                name = "Harmony v4.1 Expert Routing Warm-Fill Profile (Q4PR v1)",
+                filename = V8_EXPERT_FREQ_FILENAME,
+                role = ModelRole.PROFILE,
+                sizeBytes = V8_EXPERT_FREQ_SIZE_BYTES,
+                sha256 = V8_EXPERT_FREQ_SHA256,
+                description = "Q4PR v1 40x256 perm_sha256-stamped expert routing profile for cold-start T1+T2 warm-fill.",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_EXPERT_FREQ_RELPATH,
+            ),
+        )
         add(
             ModelArtifact(
                 id = "tokenizer",
@@ -546,20 +624,53 @@ object ModelCatalog {
         if (V8_DFLASH2_SHA256.length == 64 && V8_DFLASH2_SIZE_BYTES > 0L) {
             add(
                 ModelArtifact(
-                    id = "dflash2_v8_bilingual",
-                    name = "DFlash2 V7 Bilingual EN+AR Drafter (W4Q8)",
+                    id = "dflash2_v41_oceanz_gu64",
+                    name = "DFlash2 v4.1 OceanZ GU64 Drafter (W4Q8)",
                     filename = V8_DFLASH2_FILENAME,
                     role = ModelRole.DFLASH2,
                     sizeBytes = V8_DFLASH2_SIZE_BYTES,
                     sha256 = V8_DFLASH2_SHA256,
-                    description = "On-policy bilingual EN+AR 5-layer DFlash2 W4Q8 speculative drafter matched to Harmony V7 FITQ 2.0.",
+                    description = "5-layer OceanZ/Qwen4-35B-A3B-DFlash2 speculative drafter repacked with zero-overhead GU64 fused Gate+Up layout.",
                     required = true,
                     recommended = true,
-                    generation = ModelGeneration.V7,
+                    generation = ModelGeneration.V8,
                     remoteRelativePath = V8_DFLASH2_RELPATH,
                 ),
             )
         }
+        add(
+            ModelArtifact(
+                id = "lm_head_w2_v41_canonical",
+                name = "2-Bit FWHT-128 Canonical LM-Head Shortlist Sidecar",
+                filename = V8_LM_HEAD_OVERLAY_FILENAME,
+                role = ModelRole.OVERLAY,
+                sizeBytes = V8_LM_HEAD_OVERLAY_SIZE_BYTES,
+                sha256 = V8_LM_HEAD_OVERLAY_SHA256,
+                description = "Canonical Qwen4-35B-A3B 2-bit FWHT-128 Lloyd-Max nibble-LUT LM-head shortlist sidecar.",
+                required = true,
+                recommended = true,
+                companionFilename = V8_LM_HEAD_COMPANION_FILENAME,
+                companionSizeBytes = V8_LM_HEAD_COMPANION_SIZE_BYTES,
+                companionSha256 = V8_LM_HEAD_COMPANION_SHA256,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_LM_HEAD_OVERLAY_RELPATH,
+            ),
+        )
+        add(
+            ModelArtifact(
+                id = "q4ac_v7_gsp_table",
+                name = "ACE Cold-Miss Skip GSP Prior Table (Q4AC v1)",
+                filename = V8_ACE_GSP_FILENAME,
+                role = ModelRole.PROFILE,
+                sizeBytes = V8_ACE_GSP_SIZE_BYTES,
+                sha256 = V8_ACE_GSP_SHA256,
+                description = "CRC32-verified 40x256 FP16 Q4AC v1 Global Structural Prior table for opt-in 8 GB ACE cold-miss skip.",
+                required = true,
+                recommended = true,
+                generation = ModelGeneration.V8,
+                remoteRelativePath = V8_ACE_GSP_RELPATH,
+            ),
+        )
         add(
             ModelArtifact(
                 id = "vision_27l",

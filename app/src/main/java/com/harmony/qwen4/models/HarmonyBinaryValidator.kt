@@ -41,6 +41,7 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4VP: Int = 0x50563451 // "Q4VP" (.q4vp FR-Spec Stratified Vocab Permutation)
     const val MAGIC_Q4EP: Int = 0x50453451 // "Q4EP" (.q4ep V7/v4.1 Expert Permutation Table)
     const val MAGIC_Q4PR: Int = 0x52503451 // "Q4PR" (.q4p Expert Routing Frequency Profile)
+    const val MAGIC_Q4AC: Int = 0x43413451 // "Q4AC" (q4ac_v7_gsp.bin ACE GSP Prior Table)
     const val MAGIC_Q4RF: Int = 0x46523451 // "Q4RF" (.q4rf Tier-0 Reflex Container)
     const val MAGIC_GGUF: Int = 0x46554747 // "GGUF"
     const val MAGIC_ELF: Int = 0x464C457F  // "\x7fELF"
@@ -756,10 +757,23 @@ object HarmonyBinaryValidator {
                     } else {
                         mismatchError(expected = "Q4PR (.q4p expert routing profile)", actualMagic = magic, fileName = fileName)
                     }
+                } else if (fileName.endsWith(".bin", ignoreCase = true) &&
+                    (fileName.contains("q4ac", ignoreCase = true) || fileName.contains("gsp", ignoreCase = true))
+                ) {
+                    if (magic == MAGIC_Q4AC) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.PROFILE,
+                            magicTag = "Q4AC",
+                            badgeLabel = "Q4AC ACE GSP Prior Table (.bin)",
+                        )
+                    } else {
+                        mismatchError(expected = "Q4AC (q4ac_v7_gsp.bin ACE GSP table)", actualMagic = magic, fileName = fileName)
+                    }
                 } else {
                     ValidationResult(
                         valid = false,
-                        errorMessage = "Profile artifact must use .q4vp, .q4ep, or .q4p container extension: $fileName",
+                        errorMessage = "Profile artifact must use .q4vp, .q4ep, .q4p, or Q4AC .bin container extension: $fileName",
                     )
                 }
             }

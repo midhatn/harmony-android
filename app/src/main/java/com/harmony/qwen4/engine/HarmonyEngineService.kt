@@ -1602,10 +1602,18 @@ class HarmonyEngineService : Service() {
                 val defaultEngram = defaultPaths.engramPath
                 val defaultDflash = defaultPaths.dflash2Path
                 val defaultVision = defaultPaths.visionPath
-                val defaultLmHeadW2 = File(baseDir, ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME)
-                    .takeIf { ModelRepository.isOverlayReady(it) }
-                    ?.absolutePath
-                    ?: ""
+                val defaultLmHeadW2 = if (intent != null && intent.hasExtra(EXTRA_LM_HEAD_W2_PATH)) {
+                    ""
+                } else {
+                    listOf(
+                        ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME,
+                        ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
+                    )
+                        .firstNotNullOfOrNull { name ->
+                            File(baseDir, name).takeIf { ModelRepository.isOverlayReady(it) }?.absolutePath
+                        }
+                        ?: ""
+                }
                 val defaultNotesDbPath = File(
                     context.filesDir,
                     com.harmony.qwen4.data.UserNotesClient.NOTES_DB_FILENAME,
@@ -1627,7 +1635,15 @@ class HarmonyEngineService : Service() {
                     ?.absolutePath
                     ?: ""
                 val resolvedModelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel
-                val defaultSidecars = ModelCatalog.resolveTrunkSidecarPaths(File(resolvedModelPath))
+                // PR #193 P2-1 polish: avoid Main-thread sibling file reads when caller already passed both extras;
+                // background buildV11EnvPlan() still performs fail-closed fallback discovery if empty.
+                val hasPermExtra = intent != null && intent.hasExtra(EXTRA_EXPERT_PERM_PATH)
+                val hasProfileExtra = intent != null && intent.hasExtra(EXTRA_EXPERT_PROFILE_PATH)
+                val defaultSidecars = if (!hasPermExtra || !hasProfileExtra) {
+                    ModelCatalog.resolveTrunkSidecarPaths(File(resolvedModelPath))
+                } else {
+                    ModelCatalog.TrunkSidecarPaths()
+                }
 
                 return StartConfig(
                     modelPath = resolvedModelPath,

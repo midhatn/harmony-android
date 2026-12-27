@@ -63,18 +63,40 @@ class V400CatalogAndComplianceUnitTest {
             HarmonyPackCatalog.resolvePackArtifacts(pack.id)
         }
         val combined = (ModelCatalog.defaultArtifacts + allPackArtifacts).distinctBy { it.filename }
-        assertEquals("Expected exact 20 primary MidhatN/Harmony-v4 artifacts (9 Core + 7 Voice/AV Video + 4 Image, plus 3 .q4img.json companions = 23 files)", 20, combined.size)
+        assertEquals("Expected exact 24 primary MidhatN/Harmony-v4 artifacts (13 Core + 7 Voice/AV Video + 4 Image, plus 1 .q4sc.json companion = 25 files)", 24, combined.size)
         assertTrue("HarmonyPackCatalog.CORE_PACK must be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
 
-        val trunk = combined.firstOrNull { it.filename == "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm" }
-        assertNotNull("Expected live V7-FITQ2 trunk in MidhatN/Harmony-v4 catalog", trunk)
-        assertEquals(12_034_375_680L, trunk!!.sizeBytes)
-        assertEquals("e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49", trunk.sha256)
+        val trunk = combined.firstOrNull { it.filename == "Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm" }
+        assertNotNull("Expected live v4.1 2.02 bpw s_row-180 trunk in MidhatN/Harmony-v4 catalog", trunk)
+        assertEquals(9_683_927_040L, trunk!!.sizeBytes)
+        assertEquals("b47cce1a99540b466700001396a8f04a9cad02eecd5c49ecd2a8454003d5c764", trunk.sha256)
 
-        val drafter = combined.firstOrNull { it.filename == "dflash2_harmony_v7_bilingual.q4d" }
-        assertNotNull("Expected live bilingual V7 DFlash2 drafter in MidhatN/Harmony-v4 catalog", drafter)
+        val drafter = combined.firstOrNull { it.filename == "oceanz_dflash2_v41_gu64.q4d" }
+        assertNotNull("Expected live v4.1 OceanZ GU64 DFlash2 drafter in MidhatN/Harmony-v4 catalog", drafter)
         assertEquals(275_714_048L, drafter!!.sizeBytes)
-        assertEquals("434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b", drafter.sha256)
+        assertEquals("a783a778cdd03400963f01e26417c84f2876486be606f7f33406d4d1820e0a30", drafter.sha256)
+
+        val lmHead = combined.firstOrNull { it.filename == "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc" }
+        assertNotNull("Expected live v4.1 canonical W2 LM-head sidecar in MidhatN/Harmony-v4 catalog", lmHead)
+        assertEquals(127_636_480L, lmHead!!.sizeBytes)
+        assertEquals("967cd3ec124868f0e72122d2e697959b95558d981146866b893b91edb5d520b8", lmHead.sha256)
+        assertEquals(1_152L, lmHead.companionArtifact?.sizeBytes)
+        assertEquals("1cb810fff4a424095407478e54912a0c5cbd9ed0401ac955e8c1d3df1fcbd848", lmHead.companionArtifact?.sha256)
+
+        val expertPerm = combined.firstOrNull { it.filename == "expert_perm_bpw20_srow180.q4ep" }
+        assertNotNull("Expected live v4.1 .q4ep sidecar in MidhatN/Harmony-v4 catalog", expertPerm)
+        assertEquals(81_984L, expertPerm!!.sizeBytes)
+        assertEquals("2a350380f9e95e88ea07d206316853c023bafc4865a903d71b0a5db6452ee070", expertPerm.sha256)
+
+        val expertFreq = combined.firstOrNull { it.filename == "expert_freq_bpw20_srow180.q4p" }
+        assertNotNull("Expected live v4.1 .q4p sidecar in MidhatN/Harmony-v4 catalog", expertFreq)
+        assertEquals(123_136L, expertFreq!!.sizeBytes)
+        assertEquals("1e0b767e8731c27affa8c49a40ec62cc52c50b23831f16d7bb61d1e34daca306", expertFreq.sha256)
+
+        val aceGsp = combined.firstOrNull { it.filename == "q4ac_v7_gsp.bin" }
+        assertNotNull("Expected live v4.1 q4ac_v7_gsp.bin in MidhatN/Harmony-v4 catalog", aceGsp)
+        assertEquals(20_736L, aceGsp!!.sizeBytes)
+        assertEquals("4de25983f9978b960b3ef49cf3f93680f4a65d8bc9eaa45ebed11eff2ef37672", aceGsp.sha256)
 
         val frspec = combined.firstOrNull { it.filename == "frspec_vocab_perm_65536.q4vp" }
         assertNotNull("Expected live 424/424 Uthmani FR-Spec .q4vp in MidhatN/Harmony-v4 catalog", frspec)

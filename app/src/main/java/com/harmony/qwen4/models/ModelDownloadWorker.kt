@@ -515,7 +515,15 @@ class ModelDownloadWorker(
                         )
                     } else {
                         val hdr = AudioModelCatalog.parseQ4auHeader(prefix)
-                        if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
+                        val sampleRateOk = hdr != null && hdr.modelKind != null &&
+                            hdr.sampleRate >= 0 &&
+                            (hdr.sampleRate > 0 || !hdr.modelKind.requiresPositiveSampleRate)
+                        if (hdr != null &&
+                            hdr.version == AudioModelCatalog.Q4AU_VERSION_1 &&
+                            hdr.modelKind != null &&
+                            sampleRateOk &&
+                            hdr.nTensors > 0
+                        ) {
                             HarmonyBinaryValidator.ValidationResult(
                                 valid = true,
                                 detectedRole = ModelRole.AUDIO_PACK,
@@ -662,10 +670,26 @@ class ModelDownloadWorker(
                                 errorMessage = "Invalid Q4PR expert routing profile header in $fileName",
                             )
                         }
+                    } else if (fileName.endsWith(".bin", ignoreCase = true) &&
+                        (fileName.contains("q4ac", ignoreCase = true) || fileName.contains("gsp", ignoreCase = true))
+                    ) {
+                        if (magic == HarmonyBinaryValidator.MAGIC_Q4AC) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.PROFILE,
+                                magicTag = "Q4AC",
+                                badgeLabel = "Q4AC ACE GSP Prior Table (.bin)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4AC ACE GSP prior table header in $fileName",
+                            )
+                        }
                     } else {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = false,
-                            errorMessage = "Invalid Profile (.q4vp/.q4ep/.q4p) artifact: $fileName",
+                            errorMessage = "Invalid Profile (.q4vp/.q4ep/.q4p/Q4AC .bin) artifact: $fileName",
                         )
                     }
                 }

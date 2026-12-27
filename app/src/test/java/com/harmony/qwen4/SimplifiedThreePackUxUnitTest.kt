@@ -65,12 +65,20 @@ class SimplifiedThreePackUxUnitTest {
         val voice = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
         val image = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION)
 
-        // Core AI (MidhatN/Harmony-v4 core/): all 9 verified 1-click Harmony V8 Core files (ZERO placeholders!)
-        assertEquals(9, core.size)
+        // Core AI (MidhatN/Harmony-v4 core/): all 13 locked v4.1.0 Harmony Core files + 1 .q4sc.json companion = 14 files (ZERO placeholders!)
+        assertEquals(13, core.size)
         assertTrue("HarmonyPackCatalog.CORE_PACK MUST be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
-        assertEquals(24_323_048_572L, core.sumOf { it.sizeBytes })
+        assertEquals(
+            22_100_463_420L,
+            core.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },
+        )
+        assertEquals(ModelCatalog.V8_CORE_TOTAL_BYTES, HarmonyPackCatalog.CORE_PACK.totalBytes)
         assertTrue(core.any { it.role == ModelRole.TRUNK && it.filename == ModelCatalog.V8_TRUNK_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.PROFILE && it.filename == ModelCatalog.V8_EXPERT_PERM_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.PROFILE && it.filename == ModelCatalog.V8_EXPERT_FREQ_FILENAME })
         assertTrue(core.any { it.role == ModelRole.DFLASH2 && it.filename == ModelCatalog.V8_DFLASH2_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.OVERLAY && it.filename == ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME && it.companionArtifact?.filename == ModelCatalog.V8_LM_HEAD_COMPANION_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.PROFILE && it.filename == ModelCatalog.V8_ACE_GSP_FILENAME })
         assertTrue(core.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
         assertTrue(core.any { it.role == ModelRole.ENGRAM && it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
         assertTrue(core.any { it.role == ModelRole.VISION && it.filename == ModelCatalog.VISION_FILENAME })
@@ -105,7 +113,7 @@ class SimplifiedThreePackUxUnitTest {
             voice.sumOf { it.sizeBytes },
         )
 
-        // Image Generation Pack (4 primary files + 3 .q4img.json companions): FLUX.2-klein-4B Mixed SVD
+        // Image Generation Pack (4 self-contained Q4IM v1 files, 0 .q4img.json companions): FLUX.2-klein-4B Universal ET_N/2
         assertEquals(4, image.size)
         assertTrue(image.all { it.role == ModelRole.IMAGE_PACK })
         assertEquals(
@@ -117,7 +125,7 @@ class SimplifiedThreePackUxUnitTest {
             ),
             image.map { it.filename }.toSet(),
         )
-        assertEquals(3, image.count { it.companionArtifact != null })
+        assertEquals(0, image.count { it.companionArtifact != null })
         assertEquals(
             ImageModelCatalog.FLUX2_TOTAL_DISK_BYTES,
             image.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },
@@ -415,12 +423,15 @@ class SimplifiedThreePackUxUnitTest {
         val badCompTraversal = subdirV7Json.replace("\"companion_filename\": \"lm_head_v7.q4sc.json\"", "\"companion_filename\": \"../evil.json\"")
         assertNull("Path traversal in companion_filename must be rejected", HarmonyPackCatalog.parseCorePackManifestJson(badCompTraversal))
 
-        // 3. packTransferFilenames includes companion .json so pausePackDownload cancels companions too
+        // 3. packTransferFilenames includes companion .json (Core AI .q4sc.json) and all 4 self-contained Image Generation files
+        val coreTransferNames = HarmonyPackCatalog.packTransferFilenames(HarmonyPackId.CORE_AI)
+        assertTrue(coreTransferNames.contains(ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME))
+        assertTrue(coreTransferNames.contains(ModelCatalog.V8_LM_HEAD_COMPANION_FILENAME))
         val imgTransferNames = HarmonyPackCatalog.packTransferFilenames(HarmonyPackId.IMAGE_GENERATION)
         assertTrue(imgTransferNames.contains(ImageModelCatalog.FLUX2_DIT_FILENAME))
-        assertTrue(imgTransferNames.contains("${ImageModelCatalog.FLUX2_DIT_FILENAME}.json"))
-        assertTrue(imgTransferNames.contains("${ImageModelCatalog.FLUX2_TE_FILENAME}.json"))
-        assertTrue(imgTransferNames.contains("${ImageModelCatalog.FLUX2_VAE_FILENAME}.json"))
+        assertTrue(imgTransferNames.contains(ImageModelCatalog.FLUX2_TE_FILENAME))
+        assertTrue(imgTransferNames.contains(ImageModelCatalog.FLUX2_VAE_FILENAME))
+        assertTrue(imgTransferNames.contains(ImageModelCatalog.FLUX2_TOK_FILENAME))
 
         // 4. Delimited V7 generation detection avoids false positives like armv7 / rev7
         assertEquals(ModelGeneration.V7, ModelCatalog.detectGeneration("Qwen4-35B-A3B-Harmony-V7_fitq2.q4rm"))
