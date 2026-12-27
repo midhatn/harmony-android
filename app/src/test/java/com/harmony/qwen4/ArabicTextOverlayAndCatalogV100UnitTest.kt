@@ -292,9 +292,9 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         assertEquals("Apache-2.0", defaultPack.licenseSpdx)
         assertTrue(defaultPack.commercialAllowed)
         assertTrue(defaultPack.isDefault)
-        assertEquals(6_662_429_648L, defaultPack.totalDiskBytes)
+        assertEquals(4_668_816_318L, defaultPack.totalDiskBytes)
         assertEquals("flux2_qwen3_tokenizer.json", defaultPack.tokenizerFilename)
-        assertEquals("6.2 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
+        assertEquals("4.3 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
 
         // Single user-facing consumer catalog entry: FLUX.2-klein-4B ONLY (legacy Ming-Image-0.2-Design hidden from default picker!)
         assertEquals(listOf(ImageModelCatalog.FLUX2_KLEIN_4B_PACK), ImageModelCatalog.consumerCatalogPacks)
@@ -330,21 +330,21 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         val qwen21GiB = 21L * 1024L * 1024L * 1024L
         val planOff = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = false)
         assertEquals("~21.0 GB", planOff.totalSizeLabel)
-        assertEquals("+6.2 GB", planOff.imagePackDeltaLabel)
+        assertEquals("+4.3 GB", planOff.imagePackDeltaLabel)
         assertEquals(0L, planOff.imagePackBytes)
 
         val planOn = ImageModelCatalog.computeOnboardingDownloadPlan(qwen21GiB, includeImagePack = true)
-        assertEquals("~27.2 GB", planOn.totalSizeLabel)
-        assertEquals("+6.2 GB", planOn.imagePackDeltaLabel)
+        assertEquals("~25.3 GB", planOn.totalSizeLabel)
+        assertEquals("+4.3 GB", planOn.imagePackDeltaLabel)
         assertEquals(defaultPack.totalDiskBytes, planOn.imagePackBytes)
         assertTrue(planOn.requiresWifiWarningOnCellular)
 
         assertEquals(
-            "Set Up All-In-One Harmony (~27.2 GB)",
+            "Set Up All-In-One Harmony (~25.3 GB)",
             EnglishStrings.imageGen.onboardingDownloadCta(false, true, planOn.totalSizeLabel, EnglishStrings.downloadAndStart21GbCta),
         )
         assertEquals(
-            "إعداد هارموني المتكامل (~27.2 GB)",
+            "إعداد هارموني المتكامل (~25.3 GB)",
             ArabicStrings.imageGen.onboardingDownloadCta(true, true, planOn.totalSizeLabel, ArabicStrings.downloadAndStart21GbCta),
         )
 

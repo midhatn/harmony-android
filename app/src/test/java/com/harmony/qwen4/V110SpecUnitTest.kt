@@ -109,11 +109,11 @@ class V110SpecUnitTest {
         assertTrue(flagship.isDefault)
         assertEquals("Apache-2.0", flagship.licenseSpdx)
         assertEquals(4, flagship.defaultSteps)
-        assertEquals(6_662_429_648L, flagship.totalDiskBytes)
-        assertEquals("6.2 GB", ImageModelCatalog.formatPackSizeGb(flagship.totalDiskBytes))
-        assertEquals("flux2_klein_4b_dit_photo_mixed_svd.q4img", flagship.ditFilename)
-        assertEquals("qwen3_4b_te27_q_max_w8.q4img", flagship.teFilename)
-        assertEquals("vae_flux2_bf16.q4img", flagship.vaeFilename)
+        assertEquals(4_668_816_318L, flagship.totalDiskBytes)
+        assertEquals("4.3 GB", ImageModelCatalog.formatPackSizeGb(flagship.totalDiskBytes))
+        assertEquals("flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img", flagship.ditFilename)
+        assertEquals("qwen3_4b_te27_v8_w4g64_cv2_etn2_q8emb.q4img", flagship.teFilename)
+        assertEquals("vae_flux2_v8_bf16.q4img", flagship.vaeFilename)
         assertEquals("flux2_qwen3_tokenizer.json", flagship.tokenizerFilename)
 
         // Legacy Ming-Image-0.2-Design hidden from default consumer catalog picker while preserving legacy compat metadata

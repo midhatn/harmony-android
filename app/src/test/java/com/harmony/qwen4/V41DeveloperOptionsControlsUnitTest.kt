@@ -751,14 +751,14 @@ class V41DeveloperOptionsControlsUnitTest {
         assertTrue("DeveloperOptionsScreen must use localized devContextMemoryTitle", devBody.contains("devContextMemoryTitle("))
         assertFalse("DeveloperOptionsScreen must not hardcode English 'Context Memory Length ('", devBody.contains("\"Context Memory Length ("))
 
-        // 3. HarmonyUiInstrumentedTest aligns with live v4.0.0 9-artifact Core AI & FLUX.2-klein-4B (~6.2 GB) defaults
-        assertEquals(9, ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).size)
+        // 3. HarmonyUiInstrumentedTest aligns with live v4.1.0 13-artifact Core AI & FLUX.2-klein-4B Universal ET_N/2 (~4.3 GB) defaults
+        assertEquals(13, ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST).size)
         val defaultPack = ImageModelCatalog.defaultOfficialPack()
         assertEquals(ImageModelCatalog.FLUX2_KLEIN_4B_PACK.id, defaultPack.id)
-        assertEquals("6.2 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
+        assertEquals("4.3 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
 
         val uiTestSrc = resolveAppFile("src/androidTest/java/com/harmony/qwen4/HarmonyUiInstrumentedTest.kt").readText()
-        assertTrue(uiTestSrc.contains("assertEquals(\"Expected exactly 9 Core AI artifacts\", 9, coreBundle.size)"))
+        assertTrue(uiTestSrc.contains("assertEquals(\"Expected exactly 13 Core AI artifacts\", 13, coreBundle.size)"))
         assertTrue(uiTestSrc.contains("ArabicStrings.packCoreDownloadCta("))
         assertTrue(uiTestSrc.contains("ImageModelCatalog.defaultOfficialPack()"))
         assertTrue(uiTestSrc.contains("EnglishStrings.devDiagnosticsSectionTitle"))
