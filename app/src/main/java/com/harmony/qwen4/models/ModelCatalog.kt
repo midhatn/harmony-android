@@ -1120,9 +1120,7 @@ object ModelCatalog {
                 companionsByParent[filename.removeSuffix(".json").lowercase()] = Triple(filename, size, sha)
                 return
             }
-            if (filename.endsWith(".manifest.json", ignoreCase = true) ||
-                filename.endsWith(".q4ep", ignoreCase = true)
-            ) {
+            if (filename.endsWith(".manifest.json", ignoreCase = true)) {
                 return
             }
             val packHint = item.optString("pack", "").trim()

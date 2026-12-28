@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.harmony.qwen4.R
 import com.harmony.qwen4.data.HarmonyPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +49,7 @@ class HarmonyApiTileService : TileService() {
                     launchTileProxy(cmd)
                     updateTileUi(
                         active = !running,
-                        subtitle = if (running) "Stopping…" else "127.0.0.1:$port",
+                        subtitle = if (running) getString(R.string.tile_api_stopping) else "127.0.0.1:$port",
                     )
                 }
             }
@@ -73,6 +74,8 @@ class HarmonyApiTileService : TileService() {
 
     override fun onDestroy() {
         scope.cancel()
+        runCatching { probeClient.dispatcher.executorService.shutdown() }
+        runCatching { probeClient.connectionPool.evictAll() }
         super.onDestroy()
     }
 
@@ -83,7 +86,7 @@ class HarmonyApiTileService : TileService() {
             withContext(Dispatchers.Main) {
                 updateTileUi(
                     active = alive,
-                    subtitle = if (alive) "127.0.0.1:$port" else "Stopped",
+                    subtitle = if (alive) "127.0.0.1:$port" else getString(R.string.tile_api_stopped),
                 )
             }
         }
@@ -101,7 +104,7 @@ class HarmonyApiTileService : TileService() {
     private fun updateTileUi(active: Boolean, subtitle: String) {
         val tile = qsTile ?: return
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "Harmony API"
+        tile.label = getString(R.string.tile_api_label)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = subtitle
         }

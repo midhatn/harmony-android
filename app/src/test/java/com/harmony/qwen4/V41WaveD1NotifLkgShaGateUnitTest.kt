@@ -546,6 +546,7 @@ class V41WaveD1NotifLkgShaGateUnitTest {
         val storeDir = tempFolder.newFolder("engine_lkg_live_test")
         val modelGood = File(storeDir, "good_model.q4rm").apply { writeBytes(ByteArray(16) { 1 }) }
         val modelBad = File(storeDir, "bad_model.q4rm").apply { writeBytes(ByteArray(16) { 2 }) }
+        val tokGood = File(storeDir, "tokenizer.q4t").apply { writeBytes(ByteArray(16) { 3 }) }
         val store = EngineLkgConfigStore(
             storageDir = storeDir,
             clockMs = { nowMs },
@@ -556,7 +557,7 @@ class V41WaveD1NotifLkgShaGateUnitTest {
         val goodCfg = HarmonyEngineService.StartConfig(
             modelPath = modelGood.absolutePath,
             engramPath = "",
-            tokenizerPath = "/tmp/tokenizer.q4t",
+            tokenizerPath = tokGood.absolutePath,
             dflash2Path = "",
             visionPath = "",
             bindHost = "127.0.0.1",

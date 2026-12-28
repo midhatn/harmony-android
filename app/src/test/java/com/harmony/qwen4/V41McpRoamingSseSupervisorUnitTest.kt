@@ -284,7 +284,8 @@ class V41McpRoamingSseSupervisorUnitTest {
                 "https://metadata.google.internal/computeMetadata/v1/", // GCP metadata -> BLOCKED
                 "https://user:pass@my-pc.tailnet123.ts.net/mcp", // embedded credentials -> BLOCKED
                 "https://my-pc.tailnet123.ts.net/mcp", // duplicate -> stripped
-                "https://backup.example.org/mcp", // valid second HTTPS fallback -> kept
+                "https://backup.example.org/mcp", // arbitrary public HTTPS domain -> BLOCKED (#199 P1-1)
+                "https://10.20.30.99:8765/mcp", // valid private LAN HTTPS fallback -> kept
             ),
             lastReachableEndpointUrl = "https://169.254.169.254/latest/meta-data/", // poisoned -> stripped
             discoveredServiceName = "harmony-pc\r\n",
@@ -294,7 +295,7 @@ class V41McpRoamingSseSupervisorUnitTest {
         val reloaded = store.getServer("pc")
         assertNotNull(reloaded)
         assertEquals(
-            listOf("https://my-pc.tailnet123.ts.net/mcp", "https://backup.example.org/mcp"),
+            listOf("https://my-pc.tailnet123.ts.net/mcp", "https://10.20.30.99:8765/mcp"),
             reloaded!!.fallbackEndpointUrls,
         )
         assertEquals("", reloaded.lastReachableEndpointUrl)

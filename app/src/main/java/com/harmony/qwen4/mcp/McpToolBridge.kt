@@ -7,6 +7,7 @@ import com.harmony.qwen4.data.DocumentChunk
 import com.harmony.qwen4.data.DocumentChunkStoreBackend
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.ToolCallRecord
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -56,6 +57,7 @@ data class McpToolExecutionOutcome(
     val durationMs: Long = 0L,
     val spilledDocId: String? = null,
     val spilledChunkCount: Int = 0,
+    val transportUncertain: Boolean = false,
 ) {
     /**
      * Wraps tool output in a randomized-nonce `<untrusted_mcp_output nonce="...">` prompt-injection
@@ -655,8 +657,9 @@ class McpToolBridge(
                         }
                     }
                     McpApprovalChoice.ALLOW_ONCE -> {
-                        decisionLabel = if (isQuarantined) "REAPPROVED_ALLOW_ONCE" else "ALLOW_ONCE"
-                        if (isQuarantined) store.reapproveQuarantinedTool(freshServer.id, target.tool.name)
+                        // ALLOW_ONCE permits ONLY this single execution; NEVER permanently lift
+                        // rug-pull quarantine or re-pin the changed schema hash on ALLOW_ONCE (#202 item 2).
+                        decisionLabel = if (isQuarantined) "QUARANTINED_ALLOW_ONCE" else "ALLOW_ONCE"
                     }
                 }
             }
@@ -758,9 +761,17 @@ class McpToolBridge(
                 spilledDocId = spilledDocId,
                 spilledChunkCount = spilledChunkCount,
             )
+        } catch (ce: CancellationException) {
+            // Never swallow CancellationException so callers (e.g. ParallelAgentOrchestrator) can
+            // mark in-flight side-effecting calls RECONCILE_REQUIRED cleanly (#202 item 1).
+            throw ce
         } catch (t: Throwable) {
             val elapsed = (clockMs() - startedMs).coerceAtLeast(0L)
             val errMsg = t.message ?: t.javaClass.simpleName
+            val isTransportUncertain = when (t) {
+                is McpProtocolException -> t.httpStatus <= 0 || t.httpStatus == 408 || t.httpStatus >= 500
+                else -> true
+            }
             auditLogger?.record(
                 serverId = freshServer.id,
                 serverName = freshServer.name,
@@ -783,6 +794,7 @@ class McpToolBridge(
                 isError = true,
                 textSummary = "MCP tool '${target.tool.name}' failed: $errMsg",
                 durationMs = elapsed,
+                transportUncertain = isTransportUncertain,
             )
         }
     }

@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Normal zero-prompt permission required so AudioManager.MODE_IN_COMMUNICATION enables hardware AEC -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Normal zero-prompt permission required by AlarmClock ACTION_SET_TIMER / ACTION_SET_ALARM (always EXTRA_SKIP_UI=false) -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
@@ -29,6 +31,10 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <!--
@@ -39,6 +45,7 @@
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="true"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

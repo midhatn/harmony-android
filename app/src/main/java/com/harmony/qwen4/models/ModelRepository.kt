@@ -326,12 +326,11 @@ class ModelRepository(private val context: Context) {
         preferUidt: Boolean,
         wifiOnly: Boolean,
     ): String {
+        ModelDownloadWorker.clearUserCancelled(artifact.filename)
         if (preferUidt && ModelTransferJobService.scheduleUserInitiatedTransfer(context, artifact, wifiOnly = wifiOnly)) {
             return "uidt:${artifact.filename}"
         }
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
-            .build()
+        val constraints = buildWorkDownloadConstraints(wifiOnly)
         val req = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
             .setConstraints(constraints)
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
@@ -356,6 +355,7 @@ class ModelRepository(private val context: Context) {
     fun cancelDownload(filename: String, profileId: String = "") {
         val safeFile = ModelCatalog.sanitizeFilename(filename)
         val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+        ModelDownloadWorker.markUserCancelled(safeFile, safeProfile)
         ModelTransferJobService.cancelUserInitiatedTransfer(context, safeFile, profileId = safeProfile)
         val wm = WorkManager.getInstance(context)
         if (safeProfile.isNotBlank()) {
@@ -367,6 +367,20 @@ class ModelRepository(private val context: Context) {
             wm.cancelAllWorkByTag("file:$safeFile")
         }
         DownloadProgressBus.remove(safeFile)
+    }
+
+    private fun buildWorkDownloadConstraints(wifiOnly: Boolean): Constraints {
+        if (!wifiOnly) {
+            return Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+        }
+        return Constraints.Builder()
+            .setRequiredNetworkRequest(
+                ModelTransferJobService.buildUidtNetworkRequest(wifiOnly = true),
+                NetworkType.CONNECTED,
+            )
+            .build()
     }
 
     /**
@@ -503,6 +517,7 @@ class ModelRepository(private val context: Context) {
         }
         val destDir = customProfileDir(safeProfile)
         val destFile = File(destDir, safeName)
+        ModelDownloadWorker.clearUserCancelled(safeName, safeProfile)
         if (preferUidt && ModelTransferJobService.scheduleCustomUserInitiatedTransfer(
                 context = context,
                 url = url.trim(),
@@ -514,9 +529,7 @@ class ModelRepository(private val context: Context) {
         ) {
             return Result.success(destFile)
         }
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
-            .build()
+        val constraints = buildWorkDownloadConstraints(wifiOnly)
         val req = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
             .setConstraints(constraints)
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)

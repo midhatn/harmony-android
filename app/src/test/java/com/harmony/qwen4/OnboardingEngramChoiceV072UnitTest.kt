@@ -361,9 +361,9 @@ class OnboardingEngramChoiceV072UnitTest {
             NetworkStatus.WIFI_UNMETERED,
             NetworkMonitor.classifyNetworkCapabilities(hasInternet = true, hasWifi = true, isNotMetered = true),
         )
-        // Metered Wi-Fi hotspot (hasWifi = true, isNotMetered = false) -> CELLULAR_OR_METERED (never bypass 21-39 GB warning!)
+        // Metered Wi-Fi (hasWifi = true, isNotMetered = false) -> WIFI_METERED (distinguished from cellular #198 P0!)
         assertEquals(
-            NetworkStatus.CELLULAR_OR_METERED,
+            NetworkStatus.WIFI_METERED,
             NetworkMonitor.classifyNetworkCapabilities(hasInternet = true, hasWifi = true, isNotMetered = false),
         )
         // Unmetered non-Wi-Fi (e.g. Ethernet) -> WIFI_UNMETERED
@@ -420,7 +420,10 @@ class OnboardingEngramChoiceV072UnitTest {
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.networkCellularWarning21Gb))
         assertTrue(ArabicStrings.networkOfflineNotice21Gb.contains(coreGib))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.networkOfflineNotice21Gb))
-        assertEquals("لست متصلاً بـ Wi-Fi — تحميل $coreGib؟", ArabicStrings.mobileDataDialogTitle(coreGib))
+        val arMobileTitle = ArabicStrings.mobileDataDialogTitle(coreGib)
+        assertTrue(arMobileTitle.startsWith("لست متصلاً بـ Wi-Fi — تحميل "))
+        assertTrue(arMobileTitle.contains(coreGib))
+        assertTrue(arMobileTitle.contains("\u2066") && arMobileTitle.contains("\u2069") && arMobileTitle.endsWith("؟"))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.mobileDataDialogBody))
         assertEquals("الانتظار حتى Wi-Fi", ArabicStrings.mobileDataWaitForWifiBtn)
         assertEquals("التحميل عبر بيانات الجوال", ArabicStrings.mobileDataProceedAnywayBtn)

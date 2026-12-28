@@ -12,7 +12,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -120,7 +122,9 @@ object McpPairUriParser {
         val fp = (params["cert_sha256"] ?: params["fp"]).orEmpty().trim()
         val tsRaw = params["ts"].orEmpty().trim()
         val tsEndpoint = if (tsRaw.isNotEmpty()) {
-            normalizeMcpEndpointUrl(tsRaw).takeIf { McpPolicyFirewall.validateEndpointUrl(it) == null }.orEmpty()
+            normalizeMcpEndpointUrl(tsRaw)
+                .takeIf { McpNetworkSecurityGuard.isAllowedTailscaleOrLanFallbackUrl(it) }
+                .orEmpty()
         } else {
             ""
         }
@@ -530,7 +534,7 @@ class McpLanMdnsDiscovery(context: Context) {
             val displayName = normAttrs["name"]?.takeIf { it.isNotBlank() } ?: cleanService
             val tsUrl = normAttrs["ts"]?.takeIf { it.isNotBlank() }
                 ?.let { McpPairUriParser.normalizeMcpEndpointUrl(it) }
-                ?.takeIf { McpPolicyFirewall.validateEndpointUrl(it) == null }
+                ?.takeIf { McpNetworkSecurityGuard.isAllowedTailscaleOrLanFallbackUrl(it) }
                 .orEmpty()
 
             return DiscoveredMcpLanService(
@@ -621,8 +625,17 @@ class PcControlAuthRejectedException(
 class McpPcControlClient(
     httpClient: OkHttpClient? = null,
     private val tofuPinStore: McpTofuTlsPinStore? = null,
-    private val sseCoroutineScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-) {
+    sseCoroutineScope: CoroutineScope? = null,
+) : AutoCloseable {
+    private val ownsCoroutineScope: Boolean = sseCoroutineScope == null
+    private val sseCoroutineScope: CoroutineScope =
+        sseCoroutineScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun close() {
+        if (ownsCoroutineScope) {
+            sseCoroutineScope.cancel()
+        }
+    }
     internal data class OpenedSseStream(
         val endpointUrl: String,
         val call: Call,
@@ -924,6 +937,8 @@ class McpPcControlClient(
                     }
                     onClosed(err)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 val isReadWatchdog = watchdogTripped.get() ||
                     t is SocketTimeoutException ||
@@ -1172,20 +1187,27 @@ class PcControlEventSupervisor(
     private val stableConnectionResetMs: Long = DEFAULT_STABLE_CONNECTION_RESET_MS,
     private val jitterProvider: () -> Double = { ThreadLocalRandom.current().nextDouble() },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val initialNetworkStatus: NetworkStatus? = null,
 ) {
     private class ActiveSupervision(
         val generation: Long,
         val activeJobs: AtomicInteger,
         val activeJobsFlow: MutableStateFlow<Int>,
         val activeCall: AtomicReference<Call?> = AtomicReference(null),
+        val activeConnectJob: AtomicReference<Job?> = AtomicReference(null),
         val activeEndpoint: AtomicReference<String> = AtomicReference(""),
         val wakeupChannel: Channel<Unit> = Channel(Channel.CONFLATED),
         val networkRecycleFlag: AtomicBoolean = AtomicBoolean(false),
         val backgroundPausedFlag: AtomicBoolean = AtomicBoolean(false),
         val jobRef: AtomicReference<Job?> = AtomicReference(null),
     ) {
-        fun cancelNow() {
+        fun cancelInFlightConnection() {
+            activeConnectJob.getAndSet(null)?.cancel()
             activeCall.getAndSet(null)?.cancel()
+        }
+
+        fun cancelNow() {
+            cancelInFlightConnection()
             jobRef.getAndSet(null)?.cancel()
             wakeupChannel.close()
         }
@@ -1207,7 +1229,7 @@ class PcControlEventSupervisor(
         session.activeJobs.set(safeJobs)
         session.activeJobsFlow.value = safeJobs
         if (!isForegroundFlow.value && safeJobs == 0) {
-            session.activeCall.getAndSet(null)?.cancel()
+            session.cancelInFlightConnection()
         }
     }
 
@@ -1288,10 +1310,11 @@ class PcControlEventSupervisor(
         callbacks: PcControlSupervisorCallbacks,
     ) {
         val backoffAttempt = AtomicInteger(0)
-        val initialOffline = (networkStatusFlow as? StateFlow<NetworkStatus>)?.value == NetworkStatus.OFFLINE
+        val initialStatus = initialNetworkStatus ?: (networkStatusFlow as? StateFlow<NetworkStatus>)?.value
+        val initialOffline = initialStatus == NetworkStatus.OFFLINE
         val isOffline = AtomicBoolean(initialOffline)
         val offlineStateFlow = MutableStateFlow(initialOffline)
-        val lastNetStatus = AtomicReference<NetworkStatus?>(null)
+        val lastNetStatus = AtomicReference<NetworkStatus?>(initialStatus)
         var everNotifiedConnectedOrAttempt = false
 
         supervisorScope {
@@ -1302,7 +1325,7 @@ class PcControlEventSupervisor(
                     prevFg = fg
                     if (!isCurrentGeneration(serverId, session)) return@collect
                     if (!fg && session.activeJobs.get() <= 0) {
-                        session.activeCall.getAndSet(null)?.cancel()
+                        session.cancelInFlightConnection()
                     } else if (wasFg == false && fg) {
                         backoffAttempt.set(0)
                         session.wakeupChannel.trySend(Unit)
@@ -1326,14 +1349,14 @@ class PcControlEventSupervisor(
                         val hasLocalPath = routeHasLocalLanOrLoopback(currentRoute)
                         val activeUrl = session.activeEndpoint.get()
                         if (!hasLocalPath) {
-                            session.activeCall.getAndSet(null)?.cancel()
+                            session.cancelInFlightConnection()
                             session.wakeupChannel.trySend(Unit)
                         } else if (activeUrl.isNotBlank() && !isLocalLanOrLoopbackUrl(activeUrl)) {
                             // Active socket was on Tailscale/WAN while a local LAN path exists:
                             // recycle immediately so Happy-Eyeballs fails over to local LAN.
                             backoffAttempt.set(0)
                             session.networkRecycleFlag.set(true)
-                            session.activeCall.getAndSet(null)?.cancel()
+                            session.cancelInFlightConnection()
                             session.wakeupChannel.trySend(Unit)
                         } else if (prev != null && prev != status) {
                             // Keep healthy local LAN/loopback stream alive; if sleeping in backoff,
@@ -1344,10 +1367,12 @@ class PcControlEventSupervisor(
                     } else if (prev != null && prev != status) {
                         backoffAttempt.set(0)
                         session.networkRecycleFlag.set(true)
-                        if (prev == NetworkStatus.WIFI_UNMETERED && status == NetworkStatus.CELLULAR_OR_METERED) {
+                        if ((prev == NetworkStatus.WIFI_UNMETERED || prev == NetworkStatus.WIFI_METERED) &&
+                            status == NetworkStatus.CELLULAR_OR_METERED
+                        ) {
                             val activeUrl = session.activeEndpoint.get()
                             if (McpEndpointRoamer.isPrivateLanOnlyHost(activeUrl)) {
-                                session.activeCall.getAndSet(null)?.cancel()
+                                session.cancelInFlightConnection()
                             }
                         }
                         session.wakeupChannel.trySend(Unit)
@@ -1399,15 +1424,28 @@ class PcControlEventSupervisor(
 
                     val customHeaders = runCatching { customHeadersProvider() }.getOrDefault(emptyMap())
                     val opened = try {
-                        openSupervisedStream(
-                            serverId = serverId,
-                            session = session,
-                            route = route,
-                            authProvider = authProvider,
-                            customHeaders = customHeaders,
-                            tlsFingerprintProvider = tlsFingerprintProvider,
-                            callbacks = callbacks,
-                        )
+                        val connectDeferred = async {
+                            openSupervisedStream(
+                                serverId = serverId,
+                                session = session,
+                                route = route,
+                                authProvider = authProvider,
+                                customHeaders = customHeaders,
+                                tlsFingerprintProvider = tlsFingerprintProvider,
+                                callbacks = callbacks,
+                            )
+                        }
+                        session.activeConnectJob.set(connectDeferred)
+                        if ((!isForegroundFlow.value && session.activeJobs.get() <= 0) ||
+                            (isOffline.get() && !hasLocalPath)
+                        ) {
+                            connectDeferred.cancel()
+                        }
+                        try {
+                            connectDeferred.await()
+                        } finally {
+                            session.activeConnectJob.compareAndSet(connectDeferred, null)
+                        }
                     } catch (ce: CancellationException) {
                         if (!currentCoroutineContext().isActive || !isCurrentGeneration(serverId, session)) throw ce
                         continue

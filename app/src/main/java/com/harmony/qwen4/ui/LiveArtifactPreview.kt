@@ -760,6 +760,18 @@ object ArtifactExtractor {
         return "<head>\n$headSnippet\n</head>\n$doc"
     }
 
+    private val HTML5_RAW_OR_RCDATA_ELEMENTS = setOf(
+        "script",
+        "style",
+        "title",
+        "textarea",
+        "xmp",
+        "noembed",
+        "noframes",
+        "noscript",
+        "iframe",
+    )
+
     private data class HtmlScanPoints(
         val hasFullDoc: Boolean,
         val doctypeEnd: Int?,
@@ -777,7 +789,12 @@ object ArtifactExtractor {
         var firstActiveTagStart: Int? = null
 
         while (i < len) {
-            if (doc[i] != '<') {
+            val ch = doc[i]
+            if (ch != '<') {
+                // Non-whitespace text outside <head> implicitly opens <body> in HTML5!
+                if (!ch.isWhitespace() && headTagEnd == null && firstActiveTagStart == null) {
+                    firstActiveTagStart = i
+                }
                 i++
                 continue
             }
@@ -806,20 +823,26 @@ object ArtifactExtractor {
                 if (tagClose >= 0) {
                     when (tagName) {
                         "html" -> if (htmlTagEnd == null) htmlTagEnd = tagClose + 1
-                        "head" -> if (headTagEnd == null) headTagEnd = tagClose + 1
-                        "script", "iframe", "img", "link", "svg", "object", "embed", "base", "meta" -> {
+                        "head" -> if (headTagEnd == null && firstActiveTagStart == null) headTagEnd = tagClose + 1
+                        else -> {
+                            // ANY non-<html>/non-<head> element (including <div>, <p>, <body>, <video>,
+                            // <audio>, <details>, <math>, <template>, <title>, <script>, etc.) either
+                            // opens an implicit <head> or implicit <body> in HTML5; record it so CSP
+                            // injection ALWAYS happens strictly BEFORE it (#199 P1-4).
                             if (firstActiveTagStart == null) firstActiveTagStart = i
                         }
                     }
-                    // Skip raw-text content inside <script> / <style> so "<head>" in JS strings is ignored
-                    if (tagName == "script" || tagName == "style") {
-                        val closeTag = "</$tagName"
-                        val rawClose = doc.indexOf(closeTag, tagClose + 1, ignoreCase = true)
-                        if (rawClose >= 0) {
-                            val rawEnd = doc.indexOf('>', rawClose + closeTag.length)
-                            i = if (rawEnd >= 0) rawEnd + 1 else len
-                            continue
-                        }
+                    // <plaintext> consumes the remainder of the document per WHATWG HTML5 §13.2.5.7
+                    if (tagName == "plaintext") {
+                        break
+                    }
+                    // Skip ALL HTML5 RCDATA/RAWTEXT elements so fake "<head>" inside <title>,
+                    // <textarea>, <xmp>, <noembed>, <noframes>, <noscript>, <iframe>, <script>,
+                    // or <style> can NEVER hijack CSP injection!
+                    if (tagName in HTML5_RAW_OR_RCDATA_ELEMENTS) {
+                        val rawEnd = LiveCanvasSandboxPolicy.findHtmlRawTextEnd(doc, tagClose + 1, tagName)
+                        i = rawEnd
+                        continue
                     }
                     i = tagClose + 1
                     continue
@@ -838,24 +861,8 @@ object ArtifactExtractor {
         )
     }
 
-    private fun findHtmlTagClose(doc: String, startIdx: Int): Int {
-        var i = startIdx
-        var quote: Char = 0.toChar()
-        while (i < doc.length) {
-            val c = doc[i]
-            if (quote != 0.toChar()) {
-                if (c == quote) quote = 0.toChar()
-            } else {
-                if (c == '"' || c == '\'') {
-                    quote = c
-                } else if (c == '>') {
-                    return i
-                }
-            }
-            i++
-        }
-        return -1
-    }
+    internal fun findHtmlTagClose(doc: String, startIdx: Int): Int =
+        LiveCanvasSandboxPolicy.findHtmlTagCloseStrict(doc, startIdx)
 
     private fun buildSandboxedHtmlDocument(
         artifact: WebArtifact,
@@ -1742,6 +1749,8 @@ fun LiveArtifactPaneContent(
                     // key(renderGeneration) guarantees clean WebView recreation after onRenderProcessGone!
                     key(renderGeneration) {
                         val previewWebViewDesc = strings.liveCanvasWebViewDesc
+                        val latestHtmlRef = remember { java.util.concurrent.atomic.AtomicReference(sandboxedHtml) }
+                        latestHtmlRef.set(sandboxedHtml)
                         AndroidView(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1792,6 +1801,14 @@ fun LiveArtifactPaneContent(
                                                 url = url,
                                                 state = tashkeelStateRef.get(),
                                             )?.let { return it }
+                                            // Serve the main document on synthetic https://harmony.local/
+                                            // with a real HTTP Content-Security-Policy response header (#199 P1-4)
+                                            // so no HTML5 parser differential can ever weaken CSP!
+                                            if (url == ArtifactExtractor.HARMONY_BASE_URL) {
+                                                return LiveCanvasSandboxPolicy.buildCspDocumentResponse(
+                                                    latestHtmlRef.get().orEmpty(),
+                                                )
+                                            }
                                             if (ArtifactExtractor.isAllowedSandboxRequestUrl(url)) {
                                                 return super.shouldInterceptRequest(view, request)
                                             }
@@ -1896,13 +1913,8 @@ fun LiveArtifactPaneContent(
                                 if (view.tag != loadSig) {
                                     view.tag = loadSig
                                     runtimeError = null
-                                    view.loadDataWithBaseURL(
-                                        ArtifactExtractor.HARMONY_BASE_URL,
-                                        sandboxedHtml,
-                                        "text/html",
-                                        "UTF-8",
-                                        null,
-                                    )
+                                    latestHtmlRef.set(sandboxedHtml)
+                                    view.loadUrl(ArtifactExtractor.HARMONY_BASE_URL)
                                 }
                             },
                             onRelease = { view ->

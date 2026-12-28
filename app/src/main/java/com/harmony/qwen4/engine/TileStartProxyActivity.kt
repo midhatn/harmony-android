@@ -10,6 +10,7 @@ import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.harmony.qwen4.MainActivity
+import com.harmony.qwen4.R
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelRepository
 import kotlinx.coroutines.CoroutineScope
@@ -34,7 +35,12 @@ class TileStartProxyActivity : Activity() {
         super.onCreate(savedInstanceState)
         val cmd = intent?.getStringExtra(EXTRA_COMMAND) ?: CMD_START
         if (cmd == CMD_STOP) {
-            runCatching { stopService(Intent(this, HarmonyEngineService::class.java)) }
+            val stopSent = runCatching {
+                startService(HarmonyEngineService.buildStopIntent(this)) != null
+            }.getOrDefault(false)
+            if (!stopSent) {
+                runCatching { stopService(Intent(this, HarmonyEngineService::class.java)) }
+            }
             requestTileRefresh()
             finish()
             return
@@ -54,7 +60,7 @@ class TileStartProxyActivity : Activity() {
                     runCatching {
                         Toast.makeText(
                             appCtx,
-                            "Download Qwen4 core models in Models & Storage before starting the local API server.",
+                            getString(R.string.tile_api_models_missing_toast),
                             Toast.LENGTH_LONG,
                         ).show()
                     }

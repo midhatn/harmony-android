@@ -820,10 +820,12 @@ class QaSecurityHardeningUnitTest {
                 m[ModelDownloadWorker.KEY_EXPECTED_ROLE],
             )
         }
-        // Verify source of scheduleUserInitiatedTransfer actually puts KEY_EXPECTED_ROLE into PersistableBundle
+        // Verify source of UIDT scheduling puts KEY_EXPECTED_ROLE into PersistableBundle
         val workerSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt").readText()
+        val submitSection = workerSrc.substringAfter("private fun submitToJobScheduler(").substringBefore("private fun syncActiveSlotsWithScheduler(")
+        assertTrue(submitSection.contains("putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, req.expectedRole.wire)"))
         val uidtSection = workerSrc.substringAfter("fun scheduleUserInitiatedTransfer(").substringBefore("fun scheduleCustomUserInitiatedTransfer(")
-        assertTrue(uidtSection.contains("putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, artifact.role.wire)"))
+        assertTrue(uidtSection.contains("expectedRole = artifact.role"))
 
         // 3. SAF import & DownloadWorker binary validation block ELF/.so/.apk/GGUF and accept valid containers
         val elfBytes = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0)

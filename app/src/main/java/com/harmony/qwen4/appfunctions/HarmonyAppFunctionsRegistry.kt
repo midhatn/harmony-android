@@ -2,6 +2,7 @@
 package com.harmony.qwen4.appfunctions
 
 import com.harmony.qwen4.mcp.McpContentSanitizer
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -513,6 +514,10 @@ object HarmonyAppFunctionsRegistry {
         }
         val rawResult = try {
             executor(fnId, validation.sanitizedArgs, request.callerPackage.trim())
+        } catch (ce: CancellationException) {
+            // Preserve TimeoutCancellationException / coroutine cancellation so HarmonyAppFunctionsService
+            // emits ipc_timeout instead of swallowing cancellation (#202 item 9).
+            throw ce
         } catch (t: Throwable) {
             HarmonyAppFunctionResult(
                 ok = false,
@@ -523,8 +528,53 @@ object HarmonyAppFunctionsRegistry {
         }
         return rawResult.copy(
             outputText = redactSecrets(rawResult.outputText),
+            structuredJson = redactSecretsInJson(rawResult.structuredJson),
             errorMessage = redactSecrets(rawResult.errorMessage),
         )
+    }
+
+    /**
+     * Recursively scrubs EVERY JSON string value inside [rawJson] through [redactSecrets] so
+     * OCR/tool outputs embedded in `structuredJson` can never leak Bearer/API/Harmony tokens (#202 item 9).
+     */
+    fun redactSecretsInJson(rawJson: String): String {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return "{}"
+        return try {
+            when {
+                trimmed.startsWith("{") -> scrubJsonObject(JSONObject(trimmed)).toString()
+                trimmed.startsWith("[") -> scrubJsonArray(JSONArray(trimmed)).toString()
+                else -> redactSecrets(trimmed)
+            }
+        } catch (_: Throwable) {
+            redactSecrets(trimmed)
+        }
+    }
+
+    private fun scrubJsonObject(obj: JSONObject): JSONObject {
+        val out = JSONObject()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.opt(k)
+            out.put(k, scrubJsonValue(v))
+        }
+        return out
+    }
+
+    private fun scrubJsonArray(arr: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            out.put(scrubJsonValue(arr.opt(i)))
+        }
+        return out
+    }
+
+    private fun scrubJsonValue(v: Any?): Any? = when (v) {
+        is String -> redactSecrets(v)
+        is JSONObject -> scrubJsonObject(v)
+        is JSONArray -> scrubJsonArray(v)
+        else -> v
     }
 
     /**

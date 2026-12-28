@@ -173,8 +173,10 @@ class V400CatalogAndComplianceUnitTest {
         """.trimIndent()
 
         val parsed = ModelCatalog.parseManifestJson(sha256SumsJson)
-        assertEquals(4, parsed.size)
-        assertFalse("Offline .q4ep sidecar must not be exposed as phone download", parsed.any { it.filename.endsWith(".q4ep") })
+        assertEquals(5, parsed.size)
+        val q4ep = parsed.firstOrNull { it.filename == "expert_perm_v7.q4ep" }
+        assertNotNull("Remote .q4ep sidecar MUST be preserved by parseManifestJson (#198 P1-3)", q4ep)
+        assertEquals(ModelRole.PROFILE, q4ep!!.role)
         val hqur = parsed.firstOrNull { it.filename == "hqur_v1.q4qr" }
         assertNotNull(hqur)
         assertEquals(ModelRole.QURAN_DB, hqur!!.role)

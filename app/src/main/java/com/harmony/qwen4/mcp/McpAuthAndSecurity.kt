@@ -25,7 +25,9 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URI
+import javax.security.auth.x500.X500Principal
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -217,8 +219,10 @@ object McpNetworkSecurityGuard {
     /**
      * Unconditionally blocked addresses across ALL schemes (`http`, `https`, `ws`, `wss`) and
      * ALL [McpNetworkTier]s: link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`,
-     * `::ffff:169.254.0.0/112`), unspecified (`0.0.0.0/8`, `::`, `::ffff:0.0.0.0/104`), and
-     * multicast (`224.0.0.0/4`, `ff00::/8`).
+     * `::ffff:169.254.0.0/112`), unspecified (`0.0.0.0/8`, `::`, `::ffff:0.0.0.0/104`),
+     * multicast (`224.0.0.0/4`, `ff00::/8`), and IPv6 transition/embedded-IPv4 bypass ranges
+     * (NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001:0::/32`,
+     * IPv4-translated `::ffff:0:0:0/96`, and IPv4-compatible `::/96` except loopback `::1`).
      */
     fun isAlwaysBlockedMetadataOrInvalidAddress(addr: InetAddress): Boolean {
         if (addr.isLinkLocalAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) return true
@@ -230,18 +234,41 @@ object McpNetworkSecurityGuard {
         }
         if (addr is Inet6Address) {
             val b = addr.address
+            if (b.size != 16) return true
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10 link-local
             if (b0 == 0xFF) return true // ff00::/8 multicast
-            if (b.size == 16 &&
-                (0 until 10).all { b[it] == 0.toByte() } &&
+            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true
+            // 6to4 2002::/16
+            if (b0 == 0x20 && b1 == 0x02) return true
+            // Teredo 2001:0000::/32
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true
+            // IPv4-mapped ::ffff:0:0/96 -> re-validate embedded IPv4 bytes
+            if ((0 until 10).all { b[it] == 0.toByte() } &&
                 b[10] == 0xFF.toByte() &&
                 b[11] == 0xFF.toByte()
             ) {
                 val o0 = b[12].toInt() and 0xFF
                 val o1 = b[13].toInt() and 0xFF
                 return o0 == 0 || (o0 == 169 && o1 == 254) || o0 >= 224
+            }
+            // IPv4-translated ::ffff:0:0:0/96
+            if ((0 until 8).all { b[it] == 0.toByte() } &&
+                b[8] == 0xFF.toByte() &&
+                b[9] == 0xFF.toByte() &&
+                b[10] == 0.toByte() &&
+                b[11] == 0.toByte()
+            ) {
+                return true
+            }
+            // IPv4-compatible ::/96 (permit only ::1 loopback; block ::0 and all ::a.b.c.d)
+            if ((0 until 12).all { b[it] == 0.toByte() }) {
+                val isLoopbackV6 = b[12] == 0.toByte() && b[13] == 0.toByte() && b[14] == 0.toByte() && b[15] == 1.toByte()
+                if (!isLoopbackV6) return true
             }
         }
         return false
@@ -266,12 +293,8 @@ object McpNetworkSecurityGuard {
         ) {
             return true
         }
-        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
-        val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
-        if (isLiteralIpv4 || isLiteralIpv6) {
-            val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return true
-            return isAlwaysBlockedMetadataOrInvalidAddress(addr)
-        }
+        // Check obfuscated numeric/octal/hex IPv4 forms BEFORE isLiteralIpv4 so leading-zero
+        // dotted quads like "012.0.0.1" or "0177.0.0.1" are never silently accepted as decimal!
         val parts = h.split('.')
         val isAllNumericLabels = parts.isNotEmpty() && parts.all { lbl ->
             lbl.isNotEmpty() && (
@@ -287,6 +310,12 @@ object McpNetworkSecurityGuard {
             val a = octets[0]
             val b = octets[1]
             if (a == 0 || (a == 169 && b == 254) || a >= 224) return true
+        }
+        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
+        val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
+        if (isLiteralIpv4 || isLiteralIpv6) {
+            val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return true
+            return isAlwaysBlockedMetadataOrInvalidAddress(addr)
         }
         return false
     }
@@ -315,21 +344,82 @@ object McpNetworkSecurityGuard {
         return false
     }
 
-    private fun isPrivateLanOrTailscaleIpv4Bytes(b: ByteArray, offset: Int): Boolean {
+    internal var tailscaleVpnDetectorForTest: (() -> Boolean)? = null
+
+    /**
+     * Checks whether a local VPN tunnel interface (`tun*`/`utun*`/`tailscale*`) currently carries
+     * a Tailscale CGNAT (`100.64.0.0/10`) or Tailscale ULA (`fd7a:115c:a1e0::/48`) address so
+     * carrier/ISP CGNAT networks are NEVER misclassified as trusted Tailscale peers (#199 P0).
+     */
+    fun isTailscaleVpnInterfaceActive(): Boolean {
+        tailscaleVpnDetectorForTest?.let { return it() }
+        return runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val n = iface.name.lowercase(Locale.ROOT)
+                if (!(n.startsWith("tun") || n.startsWith("utun") || n.contains("tailscale"))) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    val raw = addr.address
+                    if (raw.size == 4 && (raw[0].toInt() and 0xFF) == 100 && (raw[1].toInt() and 0xC0) == 64) {
+                        return@runCatching true
+                    }
+                    if (raw.size == 16 &&
+                        (raw[0].toInt() and 0xFF) == 0xFD &&
+                        (raw[1].toInt() and 0xFF) == 0x7A &&
+                        (raw[2].toInt() and 0xFF) == 0x11 &&
+                        (raw[3].toInt() and 0xFF) == 0x5C
+                    ) {
+                        return@runCatching true
+                    }
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    private fun isCgnat10064Ipv4Bytes(b: ByteArray, offset: Int): Boolean {
+        val o0 = b[offset].toInt() and 0xFF
+        val o1 = b[offset + 1].toInt() and 0xFF
+        return o0 == 100 && o1 in 64..127
+    }
+
+    private fun isPrivateRfc1918OrLoopbackIpv4Bytes(b: ByteArray, offset: Int): Boolean {
         val o0 = b[offset].toInt() and 0xFF
         val o1 = b[offset + 1].toInt() and 0xFF
         return o0 == 127 ||
             o0 == 10 ||
             (o0 == 172 && o1 in 16..31) ||
-            (o0 == 192 && o1 == 168) ||
-            (o0 == 100 && o1 in 64..127) // Tailscale CGNAT 100.64.0.0/10
+            (o0 == 192 && o1 == 168)
     }
 
-    fun isNonPublicAddress(addr: InetAddress): Boolean =
-        isPrivateLanOrTailscaleAddress(addr) ||
-            addr.isAnyLocalAddress ||
-            addr.isLinkLocalAddress ||
-            addr.isMulticastAddress
+    private fun isPrivateLanOrTailscaleIpv4Bytes(b: ByteArray, offset: Int): Boolean =
+        isPrivateRfc1918OrLoopbackIpv4Bytes(b, offset) || isCgnat10064Ipv4Bytes(b, offset)
+
+    fun isNonPublicAddress(addr: InetAddress): Boolean {
+        if (isAlwaysBlockedMetadataOrInvalidAddress(addr) || isPrivateLanOrTailscaleAddress(addr)) return true
+        if (addr is Inet6Address) {
+            val raw = addr.address
+            if (raw.size == 16) {
+                val b0 = raw[0].toInt() and 0xFF
+                val b1 = raw[1].toInt() and 0xFF
+                val b2 = raw[2].toInt() and 0xFF
+                val b3 = raw[3].toInt() and 0xFF
+                // Discard-only 100::/64
+                if (b0 == 0x01 && b1 == 0x00 && (2..7).all { raw[it].toInt() == 0 }) return true
+                // Documentation 2001:db8::/32
+                if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true
+                // Benchmarking 2001:2::/48
+                if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 &&
+                    raw[4].toInt() == 0 && raw[5].toInt() == 0
+                ) return true
+            }
+        }
+        return false
+    }
 
     fun isLoopbackHostname(host: String): Boolean {
         val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
@@ -340,6 +430,71 @@ object McpNetworkSecurityGuard {
         val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
         if (isLoopbackHostname(h) || h.endsWith(".local") || h.endsWith(".ts.net")) return true
         return McpPolicyFirewall.isLoopbackOrPrivateHost(h)
+    }
+
+    /**
+     * Hosts eligible for local self-signed LAN TOFU pinning (#199 P0):
+     * - STRICTLY excludes `*.ts.net` (Tailscale Serve uses Let's Encrypt CA-signed certificates
+     *   and MUST always use Android's standard platform CA trust manager + hostname verifier!).
+     * - STRICTLY excludes `100.64.0.0/10` (shared with ISP/carrier CGNAT!).
+     * - Permits ONLY loopback, RFC1918 LAN IPs, IPv6 ULA (`fc00::/7`), or `.local`/`.lan` names.
+     */
+    fun isEligibleForSelfSignedLanTofu(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.ROOT).trimEnd('.').removeSurrounding("[", "]")
+        if (h.isEmpty() || h.endsWith(".ts.net") || h == "ts.net") return false
+        if (isAlwaysBlockedMetadataOrInvalidHost(h)) return false
+        if (isLoopbackHostname(h)) return true
+        if (h.endsWith(".local") || h.endsWith(".lan")) return true
+        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
+        val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
+        if (!isLiteralIpv4 && !isLiteralIpv6) return false
+        val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return false
+        if (addr is Inet4Address) {
+            return isPrivateRfc1918OrLoopbackIpv4Bytes(addr.address, 0)
+        }
+        if (addr is Inet6Address) {
+            val b = addr.address
+            if (b.size != 16) return false
+            if (addr.isLoopbackAddress) return true
+            if ((0 until 10).all { b[it] == 0.toByte() } && b[10] == 0xFF.toByte() && b[11] == 0xFF.toByte()) {
+                return isPrivateRfc1918OrLoopbackIpv4Bytes(b, 12)
+            }
+            return ((b[0].toInt() and 0xFF) and 0xFE) == 0xFC // IPv6 ULA fc00::/7
+        }
+        return false
+    }
+
+    /**
+     * Validates `ts=` and `fallbackEndpointUrls` candidates (#199 P1-1):
+     * restricts fallback/roaming URLs strictly to `*.ts.net` HTTPS or private LAN / verified
+     * Tailscale endpoints, rejecting arbitrary public `https://` hosts that could exfiltrate
+     * Bearer tokens or custom headers during Happy-Eyeballs failover.
+     */
+    fun isAllowedTailscaleOrLanFallbackUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        if (McpPolicyFirewall.validateEndpointUrl(trimmed) != null) return false
+        val parsed = trimmed
+            .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+            .replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
+            .toHttpUrlOrNull() ?: return false
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+        val host = parsed.host.trim().lowercase(Locale.ROOT).trimEnd('.').removeSurrounding("[", "]")
+        if (host.isEmpty() || isAlwaysBlockedMetadataOrInvalidHost(host)) return false
+        if (host.length > ".ts.net".length && host.endsWith(".ts.net")) {
+            return parsed.scheme == "https"
+        }
+        if (isEligibleForSelfSignedLanTofu(host)) {
+            return parsed.scheme == "https" || (parsed.scheme == "http" && isLoopbackHostname(host))
+        }
+        val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host)
+        if (isLiteralIpv4 && parsed.scheme == "https") {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull()
+            if (addr is Inet4Address && isCgnat10064Ipv4Bytes(addr.address, 0) && isTailscaleVpnInterfaceActive()) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -358,9 +513,9 @@ object McpNetworkSecurityGuard {
 
     /**
      * Strict browser `Origin` / local-server `Host` private-LAN matcher: permits loopback,
-     * literal RFC1918/Tailscale/ULA IP addresses, and `*.ts.net`, while explicitly REJECTING
-     * wildcard `*.local` origins (preventing `https://studio.harmony.local` or arbitrary `.local`
-     * origins from bypassing Origin/Host checks in LAN mode).
+     * literal RFC1918/ULA IP addresses, `*.ts.net`, and `100.64.0.0/10` ONLY when an active
+     * Tailscale VPN interface is present (blocking carrier CGNAT Origin/CORS spoofing — #199 P0),
+     * while explicitly REJECTING wildcard `*.local` origins.
      */
     fun isPrivateLanOrTailscaleOriginHost(host: String): Boolean {
         val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
@@ -372,7 +527,21 @@ object McpNetworkSecurityGuard {
         val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
         if (isLiteralIpv4 || isLiteralIpv6) {
             val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return false
-            return isPrivateLanOrTailscaleAddress(addr)
+            if (addr is Inet4Address) {
+                if (isPrivateRfc1918OrLoopbackIpv4Bytes(addr.address, 0)) return true
+                if (isCgnat10064Ipv4Bytes(addr.address, 0)) return isTailscaleVpnInterfaceActive()
+                return false
+            }
+            if (addr is Inet6Address) {
+                val b = addr.address
+                if (b.size != 16) return false
+                if ((0 until 10).all { b[it] == 0.toByte() } && b[10] == 0xFF.toByte() && b[11] == 0xFF.toByte()) {
+                    if (isPrivateRfc1918OrLoopbackIpv4Bytes(b, 12)) return true
+                    if (isCgnat10064Ipv4Bytes(b, 12)) return isTailscaleVpnInterfaceActive()
+                    return false
+                }
+                return ((b[0].toInt() and 0xFF) and 0xFE) == 0xFC
+            }
         }
         return false
     }
@@ -1343,6 +1512,7 @@ object McpCustomTabsLauncher {
 enum class McpTofuPinStatus(val wire: String) {
     MATCHED("matched"),
     PINNED_FIRST_USE("pinned_first_use"),
+    UNPINNED_CONFIRMATION_REQUIRED("unpinned_confirmation_required"),
     MISMATCH_BLOCKED("mismatch_blocked"),
     INVALID_FINGERPRINT("invalid_fingerprint"),
 }
@@ -1482,20 +1652,83 @@ class McpTofuTlsPinStore(
             .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
             .replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
             .toHttpUrlOrNull() ?: return base
-        if (parsed.scheme != "https" || !McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(parsed.host)) {
+        // Strictly restrict self-signed TOFU pinning to RFC1918/ULA/loopback/.local/.lan (#199 P0).
+        // Tailscale Serve (*.ts.net) and 100.64.0.0/10 MUST always use Android's standard platform
+        // CA X509TrustManager and standard TLS hostname verification (zero MITM blind pinning and
+        // zero Let's Encrypt 60-90 day renewal lockouts).
+        if (parsed.scheme != "https" || !McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu(parsed.host)) {
             return base
         }
         val hostPort = normalizeHostPort(parsed.host, parsed.port)
         val defaultTm = defaultPlatformTrustManager() ?: return base
-        val tofuTm = McpTofuX509TrustManager(hostPort = hostPort, pinStore = this, platformDelegate = defaultTm)
+        val tofuTm = McpTofuX509TrustManager(
+            expectedHost = parsed.host,
+            hostPort = hostPort,
+            pinStore = this,
+            platformDelegate = defaultTm,
+        )
         val sslContext = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(tofuTm), SecureRandom())
         }
         return base.newBuilder()
             .sslSocketFactory(sslContext.socketFactory, tofuTm)
-            .hostnameVerifier(McpTofuHostnameVerifier(expectedHost = parsed.host, expectedPort = parsed.port, pinStore = this))
+            .hostnameVerifier(
+                McpTofuHostnameVerifier(
+                    expectedHost = parsed.host,
+                    expectedPort = parsed.port,
+                    pinStore = this,
+                    platformDelegate = defaultTm,
+                ),
+            )
             .build()
     }
+
+    /**
+     * Verifies a self-signed certificate against an ALREADY-PINNED digest without blindly trusting
+     * an unknown certificate on first contact (requires explicit QR `fp=` pre-pin or user re-trust).
+     */
+    fun verifyStrictPinnedSha256(endpointOrHostPort: String, observedRawSha256: String): McpTofuVerificationResult =
+        synchronized(lock) {
+            val normKey = normalizeHostPortKey(endpointOrHostPort).orEmpty()
+            val observed = normalizeSha256Hex(observedRawSha256)
+            if (normKey.isEmpty() || observed == null) {
+                return@synchronized McpTofuVerificationResult(
+                    status = McpTofuPinStatus.INVALID_FINGERPRINT,
+                    hostPort = normKey.ifBlank { endpointOrHostPort },
+                    expectedSha256 = "",
+                    observedSha256 = observedRawSha256.trim(),
+                    messageEn = "Invalid LAN TLS host or SHA-256 certificate fingerprint.",
+                    messageAr = "بصمة شهادة TLS أو عنوان الشبكة المحلية غير صالح.",
+                )
+            }
+            val existing = getPinnedSha256(normKey)
+                ?: return@synchronized McpTofuVerificationResult(
+                    status = McpTofuPinStatus.UNPINNED_CONFIRMATION_REQUIRED,
+                    hostPort = normKey,
+                    expectedSha256 = "",
+                    observedSha256 = observed,
+                    messageEn = "Unpinned self-signed LAN certificate for $normKey (${observed.take(12)}…). Pair via QR fingerprint or explicitly confirm this certificate before trusting.",
+                    messageAr = "شهادة TLS محلية غير مثبتة لـ $normKey (${observed.take(12)}…). قم بالاقتران عبر رمز QR أو أكد البصمة صراحة قبل الوثوق بها.",
+                )
+            if (MessageDigest.isEqual(existing.toByteArray(Charsets.US_ASCII), observed.toByteArray(Charsets.US_ASCII))) {
+                return@synchronized McpTofuVerificationResult(
+                    status = McpTofuPinStatus.MATCHED,
+                    hostPort = normKey,
+                    expectedSha256 = existing,
+                    observedSha256 = observed,
+                    messageEn = "LAN TLS certificate fingerprint matched pin for $normKey.",
+                    messageAr = "تطابقت بصمة شهادة TLS المحلية لـ $normKey.",
+                )
+            }
+            McpTofuVerificationResult(
+                status = McpTofuPinStatus.MISMATCH_BLOCKED,
+                hostPort = normKey,
+                expectedSha256 = existing,
+                observedSha256 = observed,
+                messageEn = "Blocked connection to $normKey: TLS certificate SHA-256 changed from ${existing.take(12)}… to ${observed.take(12)}…. Re-trust only if you rotated this server's certificate.",
+                messageAr = "تم حظر الاتصال بـ $normKey: تغيّرت بصمة شهادة TLS من ${existing.take(12)}… إلى ${observed.take(12)}…. أعد الوثوق فقط إذا قمت بتجديد شهادة الخادم بنفسك.",
+            )
+        }
 
     companion object {
         private const val PIN_KEY_PREFIX = "tls_tofu_pin_"
@@ -1556,6 +1789,65 @@ class McpTofuTlsPinStore(
 
         fun computeCertSha256Hex(cert: X509Certificate): String = computeEncodedSha256Hex(cert.encoded)
 
+        /**
+         * Validates that [cert] carries a matching Subject Alternative Name (SAN IP/DNS) — or,
+         * only when SAN is absent, a matching Subject CN — for [expectedHost] (#199 P0).
+         */
+        fun certificateMatchesHost(cert: X509Certificate, expectedHost: String): Boolean {
+            val target = expectedHost.trim().lowercase(Locale.ROOT).trimEnd('.').removeSurrounding("[", "]")
+            if (target.isEmpty()) return false
+            val targetAddr = if (target.contains(':') || Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(target)) {
+                runCatching { InetAddress.getByName(target) }.getOrNull()
+            } else {
+                null
+            }
+            val sans = runCatching { cert.subjectAlternativeNames }.getOrNull()
+            if (!sans.isNullOrEmpty()) {
+                for (entry in sans) {
+                    val type = (entry?.getOrNull(0) as? Number)?.toInt() ?: continue
+                    val value = (entry.getOrNull(1) as? String)?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: continue
+                    if (targetAddr != null && type == 7) { // iPAddress SAN
+                        val sanAddr = runCatching { InetAddress.getByName(value.removeSurrounding("[", "]")) }.getOrNull()
+                        if (sanAddr != null && sanAddr.address.contentEquals(targetAddr.address)) return true
+                    } else if (targetAddr == null && type == 2) { // dNSName SAN
+                        if (matchesDnsPattern(target, value)) return true
+                    }
+                }
+                return false
+            }
+            // RFC 6125 fallback to Subject CN only when no SAN extension exists
+            val dn = runCatching { cert.subjectX500Principal.getName(X500Principal.RFC2253) }.getOrDefault("")
+            val cn = extractCommonName(dn)?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+            return if (targetAddr != null) {
+                val cnAddr = runCatching { InetAddress.getByName(cn.removeSurrounding("[", "]")) }.getOrNull()
+                cnAddr != null && cnAddr.address.contentEquals(targetAddr.address)
+            } else {
+                matchesDnsPattern(target, cn)
+            }
+        }
+
+        private fun matchesDnsPattern(host: String, pattern: String): Boolean {
+            if (host == pattern) return true
+            if (pattern.startsWith("*.") && pattern.count { it == '.' } >= 2) {
+                val suffix = pattern.substring(1) // ".example.lan"
+                if (host.endsWith(suffix) && host.length > suffix.length) {
+                    val leftLabel = host.substring(0, host.length - suffix.length)
+                    return !leftLabel.contains('.')
+                }
+            }
+            return false
+        }
+
+        private fun extractCommonName(rfc2253Dn: String): String? {
+            for (part in rfc2253Dn.split(',')) {
+                val trimmed = part.trim()
+                if (trimmed.startsWith("CN=", ignoreCase = true)) {
+                    return trimmed.substring(3).trim()
+                }
+            }
+            return null
+        }
+
         private fun secretKeyFor(normHostPort: String): String =
             PIN_KEY_PREFIX + normHostPort.replace(Regex("[^a-z0-9._-]"), "_")
 
@@ -1568,11 +1860,15 @@ class McpTofuTlsPinStore(
 }
 
 /**
- * Cryptographic LAN TOFU `X509TrustManager`: validates certificate chain presence, X.509 time
- * validity (`checkValidity()`), and SHA-256 leaf pinning via [McpTofuTlsPinStore] (falling back
- * to [platformDelegate] for standard PKI validation if the certificate is CA-signed).
+ * Cryptographic LAN TOFU `X509TrustManager` (#199 P0):
+ * - First delegates to Android's platform CA [platformDelegate] so CA-signed certificates pass PKI
+ *   validation (while still enforcing any explicit leaf pin if one was pre-pinned).
+ * - For self-signed certificates on eligible private LAN hosts ONLY (never `*.ts.net` or CGNAT),
+ *   validates X.509 time validity, certificate SAN/CN against [expectedHost], and requires an
+ *   explicit pre-pin (`fp=` QR or user re-trust) instead of blind first-contact pinning.
  */
 internal class McpTofuX509TrustManager(
+    private val expectedHost: String,
     private val hostPort: String,
     private val pinStore: McpTofuTlsPinStore,
     private val platformDelegate: X509TrustManager,
@@ -1585,33 +1881,66 @@ internal class McpTofuX509TrustManager(
         if (chain.isNullOrEmpty()) {
             throw CertificateException("Empty server certificate chain for $hostPort")
         }
+        if (!McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu(expectedHost)) {
+            platformDelegate.checkServerTrusted(chain, authType)
+            return
+        }
         val leaf = chain[0]
         leaf.checkValidity()
-        val observedSha = McpTofuTlsPinStore.computeCertSha256Hex(leaf)
-        val res = pinStore.verifyOrPinSha256(hostPort, observedSha)
-        if (!res.allowed) {
-            throw CertificateException(res.messageEn, McpTofuTlsMismatchException(res))
+        if (!McpTofuTlsPinStore.certificateMatchesHost(leaf, expectedHost)) {
+            throw CertificateException("TLS certificate SAN/CN does not match expected LAN host '$expectedHost'")
         }
+        val observedSha = McpTofuTlsPinStore.computeCertSha256Hex(leaf)
+        val existingPin = pinStore.getPinnedSha256(hostPort)
+        val caTrusted = runCatching {
+            platformDelegate.checkServerTrusted(chain, authType)
+            true
+        }.getOrDefault(false)
+
+        if (existingPin != null) {
+            val res = pinStore.verifyStrictPinnedSha256(hostPort, observedSha)
+            if (!res.allowed) {
+                throw CertificateException(res.messageEn, McpTofuTlsMismatchException(res))
+            }
+            return
+        }
+        if (caTrusted) {
+            return
+        }
+        val unpinned = pinStore.verifyStrictPinnedSha256(hostPort, observedSha)
+        throw CertificateException(unpinned.messageEn, McpTofuTlsMismatchException(unpinned))
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = platformDelegate.acceptedIssuers
 }
 
 /**
- * Verifies private-LAN TOFU hostname match AND pinned leaf certificate digest against [McpTofuTlsPinStore].
+ * Verifies private-LAN TOFU hostname match, certificate SAN/CN match, AND explicit pin / platform
+ * CA trust (strictly excluding `*.ts.net` and carrier CGNAT — #199 P0).
  */
 internal class McpTofuHostnameVerifier(
     private val expectedHost: String,
     private val expectedPort: Int,
     private val pinStore: McpTofuTlsPinStore,
+    private val platformDelegate: X509TrustManager? = null,
 ) : HostnameVerifier {
     override fun verify(hostname: String?, session: SSLSession?): Boolean {
         val h = hostname?.trim()?.lowercase(Locale.ROOT).orEmpty()
         if (h.isEmpty() || !h.equals(expectedHost.trim(), ignoreCase = true)) return false
-        if (!McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(h)) return false
-        val leaf = runCatching { session?.peerCertificates?.firstOrNull() as? X509Certificate }.getOrNull() ?: return false
-        val res = pinStore.verifyPeerCertificate(h, expectedPort, leaf)
-        return res.allowed
+        if (!McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu(h)) return false
+        val certs = runCatching { session?.peerCertificates }.getOrNull() ?: return false
+        val leaf = certs.firstOrNull() as? X509Certificate ?: return false
+        if (!McpTofuTlsPinStore.certificateMatchesHost(leaf, h)) return false
+        val hostPort = McpTofuTlsPinStore.normalizeHostPort(h, expectedPort)
+        val observedSha = McpTofuTlsPinStore.computeCertSha256Hex(leaf)
+        val existingPin = pinStore.getPinnedSha256(hostPort)
+        if (existingPin != null) {
+            return pinStore.verifyStrictPinnedSha256(hostPort, observedSha).allowed
+        }
+        val delegate = platformDelegate ?: return false
+        val x509Chain = certs.filterIsInstance<X509Certificate>().toTypedArray()
+        return x509Chain.isNotEmpty() &&
+            runCatching { delegate.checkServerTrusted(x509Chain, "RSA"); true }.getOrDefault(false)
     }
 }
 

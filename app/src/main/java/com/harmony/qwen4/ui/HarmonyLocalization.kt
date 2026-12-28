@@ -365,6 +365,11 @@ data class ImageGenStrings(
             } else {
                 "Downloads $totalSizeLabel · Wi-Fi connected (recommended)"
             }
+            NetworkStatus.WIFI_METERED -> if (isArabic) {
+                "سيتم تحميل $safeSize · متصل بشبكة Wi-Fi محدودة البيانات (قد تنطبق حدود الباقة)"
+            } else {
+                "Downloads $totalSizeLabel · Connected to metered Wi-Fi (data caps may apply)"
+            }
             NetworkStatus.CELLULAR_OR_METERED -> if (isArabic) {
                 "سيتم تحميل $safeSize — لست متصلاً بـ Wi-Fi. يُنصح بالاتصال بشبكة Wi-Fi لتجنب استهلاك بيانات الجوال."
             } else {
@@ -815,10 +820,85 @@ data class AppStrings(
     }
 
     fun mobileDataDialogTitle(sizeLabel: String): String = if (isArabic) {
-        "لست متصلاً بـ Wi-Fi — تحميل $sizeLabel؟"
+        "لست متصلاً بـ Wi-Fi — تحميل ${isolateLtr(sizeLabel)}؟"
     } else {
         "Not on Wi-Fi — Download $sizeLabel?"
     }
+
+    val packStatusQueuedLabel: String
+        get() = if (isArabic) "في قائمة الانتظار" else "Queued"
+
+    val meteredWifiDownloadNotice: String
+        get() = if (isArabic) {
+            "متصل بشبكة Wi-Fi محدودة البيانات — جارٍ التنزيل عبر Wi-Fi…"
+        } else {
+            "Connected to metered Wi-Fi — downloading over Wi-Fi…"
+        }
+
+    fun bannerSettingUpCore(remainingCount: Int): String = if (isArabic) {
+        "جارٍ إعداد هارموني (\u2066$remainingCount\u2069 ملفات أساسية عبر \u2066HTTPS\u2069 سريع)…"
+    } else {
+        "Setting up Harmony ($remainingCount core file${if (remainingCount == 1) "" else "s"} via 8-stream HTTPS)…"
+    }
+
+    val bannerDownloadVerifiedStarting: String
+        get() = if (isArabic) {
+            "تم التحقق من التنزيل! جارٍ تشغيل محرك \u2066Qwen4\u2069 المحلي…"
+        } else {
+            "Download verified! Starting local Qwen4 engine…"
+        }
+
+    val bannerDownloadVerifiedOpenToStart: String
+        get() = if (isArabic) {
+            "تم التحقق من التنزيل! افتح هارموني لتشغيل محرك \u2066Qwen4\u2069 المحلي."
+        } else {
+            "Download verified! Open Harmony to start the local Qwen4 engine."
+        }
+
+    fun bannerAssistReady(assistPackage: String): String {
+        val cleanPkg = assistPackage.trim()
+        return if (isArabic) {
+            val pkgNote = if (cleanPkg.isNotEmpty()) " · من \u2066$cleanPkg\u2069" else ""
+            "مساعد هارموني جاهز$pkgNote — شارك لقطة شاشة أو اضغط على الصوت للسؤال دون إنترنت."
+        } else {
+            val pkgNote = if (cleanPkg.isNotEmpty()) " · Assist from $cleanPkg" else ""
+            "Harmony Assist ready$pkgNote — share a screenshot or tap Voice to ask offline."
+        }
+    }
+
+    val bannerStartingIsolatedEngine: String
+        get() = if (isArabic) {
+            "\u20661/4\u2069 جارٍ تشغيل خدمة المحرك المعزولة…"
+        } else {
+            "1/4 Starting isolated :engine service…"
+        }
+
+    val bannerStoppingEngine: String
+        get() = if (isArabic) {
+            "جارٍ إيقاف المحرك وتحرير الذاكرة…"
+        } else {
+            "Stopping engine & releasing RAM…"
+        }
+
+    fun bannerResumingPausedDownloads(count: Int): String = if (isArabic) {
+        "جارٍ استئناف \u2066$count\u2069 تنزيل متوقف مؤقتاً من الأجزاء المحفوظة…"
+    } else {
+        "Resuming $count paused download(s) from saved chunks…"
+    }
+
+    val bannerDownloadsPaused: String
+        get() = if (isArabic) {
+            "تم إيقاف التنزيلات مؤقتاً (تم حفظ تقدم أجزاء \u206632 MiB\u2069 للاستئناف)."
+        } else {
+            "Downloads paused (32 MiB chunk progress saved for resume)."
+        }
+
+    val bannerDisableApiBeforeClearKey: String
+        get() = if (isArabic) {
+            "عطّل واجهة \u2066OpenAI API\u2069 المحلية ووضع \u2066LAN\u2069 قبل مسح مفتاح \u2066Bearer\u2069."
+        } else {
+            "Disable Local OpenAI API and LAN mode before clearing the Bearer API key."
+        }
 
     fun hwRamRequiredBody(detectedRamLabel: String): String {
         val clean = detectedRamLabel.trim()

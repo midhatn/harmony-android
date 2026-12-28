@@ -29,6 +29,7 @@ enum class HarmonyPackId(
 
 enum class HarmonyPackStatus {
     NOT_INSTALLED,
+    QUEUED,
     DOWNLOADING,
     PAUSED_PARTIAL,
     INSTALLED,
@@ -685,7 +686,8 @@ object HarmonyPackCatalog {
         val totalBytes = trackedEntries.sumOf { it.second }.coerceAtLeast(1L)
         var installedCount = 0
         var downloadedBytes = 0L
-        var anyActive = false
+        var anyRunning = false
+        var anyEnqueued = false
         var anyPartial = false
         var speedBps = 0L
 
@@ -698,10 +700,18 @@ object HarmonyPackCatalog {
                     installedCount++
                     downloadedBytes += expectedSize.coerceAtLeast(installedBytes)
                 }
-                transfer != null && (transfer.state == "RUNNING" || transfer.state == "ENQUEUED") -> {
-                    anyActive = true
+                transfer != null && transfer.state == "RUNNING" -> {
+                    anyRunning = true
                     downloadedBytes += transfer.bytesDone.coerceIn(0L, expectedSize.coerceAtLeast(transfer.bytesTotal))
                     speedBps += transfer.speedBps.coerceAtLeast(0L)
+                }
+                transfer != null && transfer.state == "ENQUEUED" -> {
+                    anyEnqueued = true
+                    val effectiveDone = maxOf(
+                        transfer.bytesDone.coerceAtLeast(0L),
+                        (partialBytes ?: 0L).coerceAtLeast(0L),
+                    )
+                    downloadedBytes += effectiveDone.coerceIn(0L, expectedSize.coerceAtLeast(transfer.bytesTotal))
                 }
                 partialBytes != null && partialBytes > 0L -> {
                     anyPartial = true
@@ -715,10 +725,11 @@ object HarmonyPackCatalog {
         val remaining = if (allInstalled) 0L else (totalBytes - clampedDone).coerceAtLeast(0L)
         val fraction = if (allInstalled) 1f else (clampedDone.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
         val percent = if (allInstalled) 100 else (fraction * 100f).toInt().coerceIn(0, 100)
-        val etaSeconds = if (anyActive && speedBps > 0L && remaining > 0L) remaining / speedBps else -1L
+        val etaSeconds = if (anyRunning && speedBps > 0L && remaining > 0L) remaining / speedBps else -1L
         val status = when {
             allInstalled -> HarmonyPackStatus.INSTALLED
-            anyActive -> HarmonyPackStatus.DOWNLOADING
+            anyRunning -> HarmonyPackStatus.DOWNLOADING
+            anyEnqueued -> HarmonyPackStatus.QUEUED
             installedCount > 0 || anyPartial -> HarmonyPackStatus.PAUSED_PARTIAL
             else -> HarmonyPackStatus.NOT_INSTALLED
         }

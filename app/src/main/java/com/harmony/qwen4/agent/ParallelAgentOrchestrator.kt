@@ -674,6 +674,7 @@ class ParallelAgentOrchestrator(
         sideEffecting: Boolean = false,
         callId: String = UUID.randomUUID().toString(),
         isForegroundUserTask: Boolean = false,
+        convId: String = McpToolBridge.DEFAULT_SPILL_CONV_ID,
         onRequestApproval: suspend (McpToolApprovalRequest) -> McpApprovalChoice = { McpApprovalChoice.DENY },
         customExecutor: (suspend () -> McpToolExecutionOutcome)? = null,
     ): String {
@@ -767,7 +768,8 @@ class ParallelAgentOrchestrator(
                         val slug = serverHandle.removePrefix("@")
                         val qualified = if (toolName.startsWith("mcp__")) toolName else "mcp__${slug}__$toolName"
                         bridge.executeToolCall(
-                            ParsedMcpToolCall(id = callId, rawName = qualified, arguments = arguments),
+                            call = ParsedMcpToolCall(id = callId, rawName = qualified, arguments = arguments),
+                            convId = convId,
                             onRequestApproval = { req ->
                                 store.updateTaskStatus(taskId, AgentTaskStatus.WAITING_APPROVAL, nowMs = clockMs())
                                 publishSnapshot()
@@ -797,6 +799,22 @@ class ParallelAgentOrchestrator(
                         return@launch
                     }
                     throw t
+                }
+
+                // Preserve no-blind-replay RECONCILE_REQUIRED invariant whenever McpToolBridge
+                // reports an ambiguous transport/timeout failure on a side-effecting call (#202 item 1).
+                if (sideEffecting && outcome.transportUncertain) {
+                    val reason = "Uncertain transport failure while side-effecting MCP call was in flight: ${outcome.textSummary}"
+                    store.markUncertainCallForReconcile(
+                        taskId = taskId,
+                        callId = callId,
+                        reason = reason,
+                        nowMs = clockMs(),
+                    )
+                    store.upsertStep(
+                        AgentStepRecord(stepId, taskId, 1, "$serverHandle · $toolName", AgentLane.REMOTE_MCP, AgentStepStatus.RECONCILE_REQUIRED, outcome.textSummary, now, clockMs()),
+                    )
+                    return@launch
                 }
 
                 if (sideEffecting) {
@@ -1225,6 +1243,9 @@ class ParallelAgentOrchestrator(
         publishSnapshot()
         return try {
             waiter.deferred.await()
+        } catch (ce: CancellationException) {
+            // Never swallow Kill Switch / task cancellation into a false user refusal (#202 item 8).
+            throw ce
         } catch (_: Throwable) {
             false
         } finally {

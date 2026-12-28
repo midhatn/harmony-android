@@ -1,22 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.models
 
+import android.net.Network
 import android.os.StatFs
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URI
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -48,8 +57,8 @@ object ResumableHttpDownloader {
             .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -60,6 +69,244 @@ object ResumableHttpDownloader {
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
+
+    private val scopedClientLock = Any()
+    private val defaultPublicParallelClient: OkHttpClient = parallelClient.newBuilder()
+        .dns(buildValidatedDns(network = null, allowLoopback = false))
+        .build()
+    private val defaultLoopbackParallelClient: OkHttpClient = parallelClient.newBuilder()
+        .dns(buildValidatedDns(network = null, allowLoopback = true))
+        .build()
+    private val defaultPublicNoRedirectClient: OkHttpClient = noRedirectClient.newBuilder()
+        .dns(buildValidatedDns(network = null, allowLoopback = false))
+        .build()
+    private val defaultLoopbackNoRedirectClient: OkHttpClient = noRedirectClient.newBuilder()
+        .dns(buildValidatedDns(network = null, allowLoopback = true))
+        .build()
+    private val networkParallelClients = WeakHashMap<Network, Pair<OkHttpClient, OkHttpClient>>()
+    private val networkNoRedirectClients = WeakHashMap<Network, Pair<OkHttpClient, OkHttpClient>>()
+
+    private val DOTTED_QUAD_RE = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val INTEGER_OR_HEX_HOST_RE = Regex("""^(0x[0-9a-fA-F]+|\d+|0[0-7]+)(\.(0x[0-9a-fA-F]+|\d+|0[0-7]+)){0,3}$""")
+
+    internal fun isLoopbackHost(host: String): Boolean {
+        val clean = host.trim().lowercase(Locale.ROOT).trimStart('[').trimEnd(']')
+        return clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+    }
+
+    internal fun isInitialLoopbackUrl(url: String): Boolean {
+        val host = runCatching { URI(url.trim()).host }.getOrNull() ?: return false
+        return isLoopbackHost(host)
+    }
+
+    private fun hasLeadingZeroIpv4Octet(host: String): Boolean {
+        if (!DOTTED_QUAD_RE.matches(host)) return false
+        return host.split('.').any { part -> part.length > 1 && part.startsWith('0') }
+    }
+
+    internal fun isBlockedIpv4Bytes(b: ByteArray, allowLoopback: Boolean): Boolean {
+        if (b.size != 4) return true
+        val b0 = b[0].toInt() and 0xFF
+        val b1 = b[1].toInt() and 0xFF
+        val b2 = b[2].toInt() and 0xFF
+        if (b0 == 127) return !allowLoopback
+        if (b0 == 0) return true // 0.0.0.0/8
+        if (b0 == 10) return true // RFC1918 private class-A (/8)
+        if (b0 == 100 && (b1 and 0xC0) == 64) return true // CGNAT shared address space (/10)
+        if (b0 == 169 && b1 == 254) return true // Link-local / Cloud IMDS (/16)
+        if (b0 == 172 && b1 in 16..31) return true // RFC1918 private class-B (/12)
+        if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true // IETF / TEST-NET-1
+        if (b0 == 192 && b1 == 168) return true // RFC1918 private class-C (/16)
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return true // Benchmarking 198.18.0.0/15
+        if (b0 == 198 && b1 == 51 && b2 == 100) return true // TEST-NET-2
+        if (b0 == 203 && b1 == 0 && b2 == 113) return true // TEST-NET-3
+        if (b0 >= 224) return true // Multicast / reserved / broadcast
+        return false
+    }
+
+    internal fun isBlockedDownloadInetAddress(addr: InetAddress, allowLoopback: Boolean): Boolean {
+        if (addr.isLoopbackAddress) return !allowLoopback
+        if (addr.isAnyLocalAddress || addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isSiteLocalAddress) {
+            return true
+        }
+        val raw = addr.address
+        if (addr is Inet4Address || raw.size == 4) {
+            return isBlockedIpv4Bytes(raw, allowLoopback)
+        }
+        if (addr is Inet6Address || raw.size == 16) {
+            val b0 = raw[0].toInt() and 0xFF
+            val b1 = raw[1].toInt() and 0xFF
+            val b2 = raw[2].toInt() and 0xFF
+            val b3 = raw[3].toInt() and 0xFF
+            // Unspecified ::
+            if (raw.all { it.toInt() == 0 }) return true
+            // Loopback ::1
+            if ((0..14).all { raw[it].toInt() == 0 } && (raw[15].toInt() and 0xFF) == 1) {
+                return !allowLoopback
+            }
+            // ULA fc00::/7
+            if ((b0 and 0xFE) == 0xFC) return true
+            // Link-local fe80::/10
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            // Multicast ff00::/8
+            if (b0 == 0xFF) return true
+            // Discard-only 100::/64
+            if (b0 == 0x01 && b1 == 0x00 && (2..7).all { raw[it].toInt() == 0 }) return true
+            // Documentation 2001:db8::/32
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true
+            // Benchmarking 2001:2::/48
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 &&
+                raw[4].toInt() == 0 && raw[5].toInt() == 0
+            ) return true
+            // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true
+            // 6to4 2002::/16
+            if (b0 == 0x20 && b1 == 0x02) return true
+            // Teredo 2001:0000::/32
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true
+            // IPv4-mapped ::ffff:0:0/96
+            val isV4Mapped = (0..9).all { raw[it].toInt() == 0 } &&
+                (raw[10].toInt() and 0xFF) == 0xFF &&
+                (raw[11].toInt() and 0xFF) == 0xFF
+            if (isV4Mapped) {
+                return isBlockedIpv4Bytes(raw.copyOfRange(12, 16), allowLoopback)
+            }
+            // IPv4-translated ::ffff:0:0:0/96
+            val isV4Translated = (0..7).all { raw[it].toInt() == 0 } &&
+                (raw[8].toInt() and 0xFF) == 0xFF &&
+                (raw[9].toInt() and 0xFF) == 0xFF &&
+                raw[10].toInt() == 0 &&
+                raw[11].toInt() == 0
+            if (isV4Translated) return true
+            // IPv4-compatible ::/96 (excluding :: and ::1 handled above)
+            if ((0..11).all { raw[it].toInt() == 0 }) return true
+        }
+        return false
+    }
+
+    /**
+     * Strictly validates every download URL and redirect hop against HTTPS->HTTP downgrade and
+     * SSRF into loopback / RFC1918 / link-local / cloud metadata / IPv6 transition ranges.
+     */
+    internal fun isAllowedRedirectUrl(url: String, allowLoopback: Boolean): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() || it.isWhitespace() }) return false
+        val rawUri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val rawHost = rawUri.host?.trim()?.lowercase(Locale.ROOT)?.trimStart('[')?.trimEnd(']').orEmpty()
+        if (rawHost.isBlank()) return false
+        if (rawUri.rawUserInfo != null) return false
+        if (hasLeadingZeroIpv4Octet(rawHost)) return false
+        // Block obfuscated single-integer / hex / octal IPv4 literals unless exact loopback when permitted
+        if (INTEGER_OR_HEX_HOST_RE.matches(rawHost) && !DOTTED_QUAD_RE.matches(rawHost)) return false
+
+        val parsed = trimmed.toHttpUrlOrNull() ?: return false
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+        val host = parsed.host.lowercase(Locale.ROOT).trimStart('[').trimEnd(']')
+        if (host.isBlank()) return false
+        val loopbackHost = isLoopbackHost(host) || isLoopbackHost(rawHost)
+        if (parsed.scheme == "http") {
+            if (!allowLoopback || !loopbackHost) return false
+        } else if (parsed.scheme != "https") {
+            return false
+        }
+        if (loopbackHost && !allowLoopback) return false
+        if (DOTTED_QUAD_RE.matches(host) || host.contains(':')) {
+            val literalAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            if (isBlockedDownloadInetAddress(literalAddr, allowLoopback)) return false
+        }
+        return true
+    }
+
+    internal fun buildValidatedDns(network: Network?, allowLoopback: Boolean): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val clean = hostname.trim().lowercase(Locale.ROOT).trimStart('[').trimEnd(']')
+            if (clean.isBlank() || hasLeadingZeroIpv4Octet(clean)) {
+                throw UnknownHostException("Blocked invalid download host: $hostname")
+            }
+            if (isLoopbackHost(clean) && !allowLoopback) {
+                throw UnknownHostException("Blocked loopback download host: $hostname")
+            }
+            val resolved = if (network != null) {
+                network.getAllByName(hostname)?.toList().orEmpty()
+            } else {
+                Dns.SYSTEM.lookup(hostname)
+            }
+            if (resolved.isEmpty()) {
+                throw UnknownHostException("No addresses resolved for $hostname")
+            }
+            for (addr in resolved) {
+                if (isBlockedDownloadInetAddress(addr, allowLoopback)) {
+                    throw UnknownHostException("Blocked download target resolving to non-public address: $hostname")
+                }
+            }
+            return resolved
+        }
+    }
+
+    private fun resolveClient(
+        useParallelPool: Boolean,
+        network: Network?,
+        allowLoopback: Boolean,
+    ): OkHttpClient {
+        if (network == null) {
+            return when {
+                useParallelPool && allowLoopback -> defaultLoopbackParallelClient
+                useParallelPool -> defaultPublicParallelClient
+                allowLoopback -> defaultLoopbackNoRedirectClient
+                else -> defaultPublicNoRedirectClient
+            }
+        }
+        return synchronized(scopedClientLock) {
+            val cache = if (useParallelPool) networkParallelClients else networkNoRedirectClients
+            val base = if (useParallelPool) parallelClient else noRedirectClient
+            val pair = cache.getOrPut(network) {
+                val sf = runCatching { network.socketFactory }.getOrNull()
+                val pub = base.newBuilder().apply {
+                    if (sf != null) socketFactory(sf)
+                    dns(buildValidatedDns(network, allowLoopback = false))
+                }.build()
+                val loop = base.newBuilder().apply {
+                    if (sf != null) socketFactory(sf)
+                    dns(buildValidatedDns(network, allowLoopback = true))
+                }.build()
+                pub to loop
+            }
+            if (allowLoopback) pair.second else pair.first
+        }
+    }
+
+    private fun executeWithValidatedRedirects(
+        useParallelPool: Boolean,
+        initialUrl: String,
+        allowLoopback: Boolean,
+        networkProvider: (() -> Network?)?,
+        buildRequest: (String) -> Request,
+    ): Response {
+        var curUrl = initialUrl
+        for (hop in 0 until MAX_REDIRECT_HOPS) {
+            if (!isAllowedRedirectUrl(curUrl, allowLoopback)) {
+                throw SecurityException("Blocked unsafe redirect/download URL (hop=$hop)")
+            }
+            val client = resolveClient(
+                useParallelPool = useParallelPool,
+                network = networkProvider?.invoke(),
+                allowLoopback = allowLoopback,
+            )
+            val resp = client.newCall(buildRequest(curUrl)).execute()
+            if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                val loc = resp.header("Location")
+                val nextUrl = if (loc != null) resp.request.url.resolve(loc)?.toString() else null
+                resp.close()
+                if (nextUrl == null || !isAllowedRedirectUrl(nextUrl, allowLoopback)) {
+                    throw SecurityException("Blocked unsafe redirect target (hop=${hop + 1})")
+                }
+                curUrl = nextUrl
+                continue
+            }
+            return resp
+        }
+        throw java.io.IOException("Too many redirects (>$MAX_REDIRECT_HOPS)")
+    }
 
     data class ChunkRange(
         val index: Int,
@@ -277,19 +524,32 @@ object ResumableHttpDownloader {
      * following redirects manually to capture the final signed CDN URL + exact file size
      * + `Accept-Ranges: bytes` capability using only ONE HF resolver request.
      */
-    fun resolveEndpointOnce(sourceUrl: String): ResolvedEndpoint? {
+    fun resolveEndpointOnce(
+        sourceUrl: String,
+        allowLoopback: Boolean = isInitialLoopbackUrl(sourceUrl),
+        networkProvider: (() -> Network?)? = null,
+    ): ResolvedEndpoint? {
         var curUrl = sourceUrl
         for (hop in 0 until MAX_REDIRECT_HOPS) {
+            if (!isAllowedRedirectUrl(curUrl, allowLoopback)) {
+                return null
+            }
+            val client = resolveClient(
+                useParallelPool = false,
+                network = networkProvider?.invoke(),
+                allowLoopback = allowLoopback,
+            )
             val req = Request.Builder()
                 .url(curUrl)
                 .header("User-Agent", "HarmonyQwen4-Android/1.0")
                 .header("Range", "bytes=0-0")
                 .get()
                 .build()
-            noRedirectClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (resp.code in listOf(301, 302, 303, 307, 308)) {
                     val loc = resp.header("Location") ?: return null
                     val nextUrl = resp.request.url.resolve(loc)?.toString() ?: return null
+                    if (!isAllowedRedirectUrl(nextUrl, allowLoopback)) return null
                     curUrl = nextUrl
                     return@use
                 }
@@ -331,6 +591,8 @@ object ResumableHttpDownloader {
         allowLoopbackForTest: Boolean = false,
         allowCustomValidatedUrl: Boolean = false,
         customExpectedRole: ModelRole? = null,
+        networkProvider: (() -> Network?)? = null,
+        requireExpectedSha256: Boolean = false,
     ): Result {
         val allUrls = (listOf(url) + mirrors).distinct()
         val allowedUrls = allUrls.filter { u ->
@@ -352,12 +614,23 @@ object ResumableHttpDownloader {
                 error = errMsg,
             )
         }
+        if (requireExpectedSha256) {
+            val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
+            if (!SHA256_HEX_64_RE.matches(normExpected)) {
+                return Result(
+                    success = false,
+                    destFile = destFile,
+                    error = "Missing or malformed pinned SHA-256 for ${destFile.name} (required for official downloads).",
+                )
+            }
+        }
 
         var lastError = "Download failed"
         for (candidateUrl in allowedUrls) {
             if (isCancelled()) {
                 return Result(false, destFile, error = "Download paused/cancelled")
             }
+            val allowLoopback = allowLoopbackForTest || isInitialLoopbackUrl(candidateUrl)
             val attempt = downloadFromSingleSource(
                 sourceUrl = candidateUrl,
                 destFile = destFile,
@@ -368,6 +641,9 @@ object ResumableHttpDownloader {
                 maxStreams = maxStreams,
                 chunkSizeBytes = chunkSizeBytes,
                 parallelThresholdBytes = parallelThresholdBytes,
+                allowLoopback = allowLoopback,
+                networkProvider = networkProvider,
+                requireExpectedSha256 = requireExpectedSha256,
             )
             if (attempt.success || isCancelled()) {
                 return attempt
@@ -387,17 +663,26 @@ object ResumableHttpDownloader {
         maxStreams: Int,
         chunkSizeBytes: Long,
         parallelThresholdBytes: Long,
+        allowLoopback: Boolean,
+        networkProvider: (() -> Network?)?,
+        requireExpectedSha256: Boolean,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
         parent.mkdirs()
         val partFile = File(parent, "${destFile.name}.part")
         val metaFile = File(parent, "${destFile.name}.part.meta")
 
-        val resolved = runCatching { resolveEndpointOnce(sourceUrl) }.getOrNull()
+        val resolved = runCatching {
+            resolveEndpointOnce(
+                sourceUrl = sourceUrl,
+                allowLoopback = allowLoopback,
+                networkProvider = networkProvider,
+            )
+        }.getOrNull()
             ?: return Result(
                 success = false,
                 destFile = destFile,
-                error = "Endpoint unavailable for ${destFile.name}",
+                error = "Endpoint unavailable or redirect blocked for ${destFile.name}",
                 usedUrl = sourceUrl,
             )
         val totalBytes = when {
@@ -422,6 +707,9 @@ object ResumableHttpDownloader {
                 onProgress = onProgress,
                 maxStreams = maxStreams.coerceIn(2, 8),
                 chunkSizeBytes = chunkSizeBytes,
+                allowLoopback = allowLoopback,
+                networkProvider = networkProvider,
+                requireExpectedSha256 = requireExpectedSha256,
             )
         }
 
@@ -440,6 +728,9 @@ object ResumableHttpDownloader {
             expectedSha256 = expectedSha256,
             isCancelled = isCancelled,
             onProgress = onProgress,
+            allowLoopback = allowLoopback,
+            networkProvider = networkProvider,
+            requireExpectedSha256 = requireExpectedSha256,
         )
     }
 
@@ -455,6 +746,9 @@ object ResumableHttpDownloader {
         onProgress: (Progress) -> Unit,
         maxStreams: Int,
         chunkSizeBytes: Long,
+        allowLoopback: Boolean,
+        networkProvider: (() -> Network?)?,
+        requireExpectedSha256: Boolean,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid parent dir")
         val chunks = computeChunkRanges(totalBytes, chunkSizeBytes)
@@ -505,13 +799,15 @@ object ResumableHttpDownloader {
             }
         }
 
-        val pendingQueue = ConcurrentLinkedQueue<ChunkRange>()
+        val queueLock = Object()
+        val pendingQueue = ArrayDeque<ChunkRange>()
+        var inFlightChunks = 0
         var alreadyDoneBytes = 0L
         for (c in chunks) {
             if (c.index in completedSet) {
                 alreadyDoneBytes += c.length
             } else {
-                pendingQueue.add(c)
+                pendingQueue.addLast(c)
             }
         }
 
@@ -573,124 +869,175 @@ object ResumableHttpDownloader {
                                     runCatching { Thread.sleep(minOf(waitMs, 500L)) }
                                     continue
                                 }
-                                val chunk = pendingQueue.poll() ?: break
+                                // Wait while other workers still hold in-flight chunks so workerIdx == 0
+                                // never exits prematurely before a higher-index worker steps down on 429/503
+                                // and re-queues its chunk!
+                                val chunk: ChunkRange = synchronized(queueLock) {
+                                    var nextChunk: ChunkRange? = null
+                                    while (true) {
+                                        if (isCancelled() || fatalError.get() != null) break
+                                        if (workerIdx >= rateLimiter.currentLimit) break
+                                        if (pendingQueue.isNotEmpty()) {
+                                            inFlightChunks++
+                                            nextChunk = pendingQueue.removeFirst()
+                                            break
+                                        }
+                                        if (inFlightChunks == 0) break
+                                        runCatching { queueLock.wait(250L) }
+                                    }
+                                    nextChunk
+                                } ?: break
+
                                 var chunkOk = false
-                                var refreshedCdnOnce = false
-                                var attempts = 0
-                                var rateLimitHits = 0
-                                while (attempts < 5 && rateLimitHits < 8 && !isCancelled() && fatalError.get() == null) {
-                                    val backoff = rateLimiter.remainingBackoffMs()
-                                    if (backoff > 0L) {
-                                        runCatching { Thread.sleep(minOf(backoff, 1000L)) }
-                                        continue
-                                    }
-                                    if (workerIdx >= rateLimiter.currentLimit) {
-                                        break
-                                    }
-                                    activeWorkers.incrementAndGet()
-                                    var chunkBytesCommitted = 0L
-                                    try {
-                                        val targetUrl = cdnUrlRef.get()
-                                        val req = Request.Builder()
-                                            .url(targetUrl)
-                                            .header("User-Agent", "HarmonyQwen4-Android/1.0")
-                                            .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
-                                            .get()
-                                            .build()
-                                        parallelClient.newCall(req).execute().use { resp ->
-                                            if ((resp.code == 401 || resp.code == 403) && !refreshedCdnOnce) {
-                                                refreshedCdnOnce = true
-                                                synchronized(cdnRefreshLock) {
-                                                    if (cdnUrlRef.get() == targetUrl) {
-                                                        val fresh = runCatching { resolveEndpointOnce(sourceUrl) }.getOrNull()
-                                                        if (fresh != null) {
-                                                            cdnUrlRef.set(fresh.resolvedUrl)
-                                                        }
-                                                    }
-                                                }
-                                                return@use
-                                            }
-                                            if (resp.code == 429 || resp.code == 503) {
-                                                rateLimitHits++
-                                                rateLimiter.onRateLimited(resp.header("Retry-After"))
-                                                if (rateLimitHits >= 8 && !isCancelled()) {
-                                                    fatalError.compareAndSet(
-                                                        null,
-                                                        "Chunk ${chunk.index} rate-limited (HTTP ${resp.code}) after $rateLimitHits retries",
-                                                    )
-                                                }
-                                                return@use
-                                            }
-                                            if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
-                                                throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
-                                            }
-                                            val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
-                                            var filePos = chunk.start
-                                            var remaining = chunk.length
-                                            body.byteStream().use { ins ->
-                                                while (remaining > 0L) {
-                                                    if (isCancelled()) {
-                                                        if (chunkBytesCommitted > 0L) {
-                                                            totalWrittenBytes.addAndGet(-chunkBytesCommitted)
-                                                            chunkBytesCommitted = 0L
-                                                        }
-                                                        return@use
-                                                    }
-                                                    val want = minOf(buf.size.toLong(), remaining).toInt()
-                                                    val n = ins.read(buf, 0, want)
-                                                    if (n <= 0) break
-                                                    val bb = ByteBuffer.wrap(buf, 0, n)
-                                                    while (bb.hasRemaining()) {
-                                                        filePos += ch.write(bb, filePos)
-                                                    }
-                                                    remaining -= n
-                                                    chunkBytesCommitted += n
-                                                    totalWrittenBytes.addAndGet(n.toLong())
-                                                    emitProgress(force = false)
-                                                }
-                                            }
-                                            if (isCancelled()) {
-                                                return@use
-                                            }
-                                            if (remaining != 0L) {
-                                                if (chunkBytesCommitted > 0L) {
-                                                    totalWrittenBytes.addAndGet(-chunkBytesCommitted)
-                                                    chunkBytesCommitted = 0L
-                                                }
-                                                throw IllegalStateException("Short read on chunk ${chunk.index} ($remaining B short)")
-                                            }
-                                            chunkOk = true
+                                var requeueOnStepDown = false
+                                try {
+                                    var refreshedCdnOnce = false
+                                    var attempts = 0
+                                    var rateLimitHits = 0
+                                    while (attempts < 5 && rateLimitHits < 8 && !isCancelled() && fatalError.get() == null) {
+                                        val backoff = rateLimiter.remainingBackoffMs()
+                                        if (backoff > 0L) {
+                                            runCatching { Thread.sleep(minOf(backoff, 1000L)) }
+                                            continue
                                         }
-                                    } catch (t: Throwable) {
-                                        attempts++
-                                        if (chunkBytesCommitted > 0L && !chunkOk) {
-                                            totalWrittenBytes.addAndGet(-chunkBytesCommitted)
-                                            chunkBytesCommitted = 0L
+                                        if (workerIdx >= rateLimiter.currentLimit) {
+                                            break
                                         }
-                                        if (attempts >= 5 && !isCancelled()) {
-                                            fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
-                                        } else {
-                                            runCatching { Thread.sleep((250L * attempts).coerceAtMost(2000L)) }
-                                        }
-                                    } finally {
-                                        activeWorkers.decrementAndGet()
-                                    }
-                                    if (chunkOk) break
-                                }
-                                if (chunkOk) {
-                                    downloadedChunkCount.incrementAndGet()
-                                    synchronized(metaLock) {
-                                        completedSet.add(chunk.index)
+                                        activeWorkers.incrementAndGet()
+                                        var chunkBytesCommitted = 0L
                                         try {
-                                            ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, completedSet.toSet(), sourceUrl))
+                                            val targetUrl = cdnUrlRef.get()
+                                            executeWithValidatedRedirects(
+                                                useParallelPool = true,
+                                                initialUrl = targetUrl,
+                                                allowLoopback = allowLoopback,
+                                                networkProvider = networkProvider,
+                                            ) { hopUrl ->
+                                                Request.Builder()
+                                                    .url(hopUrl)
+                                                    .header("User-Agent", "HarmonyQwen4-Android/1.0")
+                                                    .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
+                                                    .get()
+                                                    .build()
+                                            }.use { resp ->
+                                                if ((resp.code == 401 || resp.code == 403) && !refreshedCdnOnce) {
+                                                    refreshedCdnOnce = true
+                                                    synchronized(cdnRefreshLock) {
+                                                        if (cdnUrlRef.get() == targetUrl) {
+                                                            val fresh = runCatching {
+                                                                resolveEndpointOnce(
+                                                                    sourceUrl = sourceUrl,
+                                                                    allowLoopback = allowLoopback,
+                                                                    networkProvider = networkProvider,
+                                                                )
+                                                            }.getOrNull()
+                                                            if (fresh != null) {
+                                                                cdnUrlRef.set(fresh.resolvedUrl)
+                                                            }
+                                                        }
+                                                    }
+                                                    return@use
+                                                }
+                                                if (resp.code == 429 || resp.code == 503) {
+                                                    rateLimitHits++
+                                                    rateLimiter.onRateLimited(resp.header("Retry-After"))
+                                                    synchronized(queueLock) { queueLock.notifyAll() }
+                                                    if (rateLimitHits >= 8 && !isCancelled()) {
+                                                        fatalError.compareAndSet(
+                                                            null,
+                                                            "Chunk ${chunk.index} rate-limited (HTTP ${resp.code}) after $rateLimitHits retries",
+                                                        )
+                                                        synchronized(queueLock) { queueLock.notifyAll() }
+                                                    }
+                                                    return@use
+                                                }
+                                                if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
+                                                    throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
+                                                }
+                                                val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
+                                                var filePos = chunk.start
+                                                var remaining = chunk.length
+                                                body.byteStream().use { ins ->
+                                                    while (remaining > 0L) {
+                                                        if (isCancelled()) {
+                                                            if (chunkBytesCommitted > 0L) {
+                                                                totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                                chunkBytesCommitted = 0L
+                                                            }
+                                                            return@use
+                                                        }
+                                                        val want = minOf(buf.size.toLong(), remaining).toInt()
+                                                        val n = ins.read(buf, 0, want)
+                                                        if (n <= 0) break
+                                                        val bb = ByteBuffer.wrap(buf, 0, n)
+                                                        while (bb.hasRemaining()) {
+                                                            filePos += ch.write(bb, filePos)
+                                                        }
+                                                        remaining -= n
+                                                        chunkBytesCommitted += n
+                                                        totalWrittenBytes.addAndGet(n.toLong())
+                                                        emitProgress(force = false)
+                                                    }
+                                                }
+                                                if (isCancelled()) {
+                                                    return@use
+                                                }
+                                                if (remaining != 0L) {
+                                                    if (chunkBytesCommitted > 0L) {
+                                                        totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                        chunkBytesCommitted = 0L
+                                                    }
+                                                    throw IllegalStateException("Short read on chunk ${chunk.index} ($remaining B short)")
+                                                }
+                                                chunkOk = true
+                                            }
+                                        } catch (se: SecurityException) {
+                                            if (chunkBytesCommitted > 0L && !chunkOk) {
+                                                totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                chunkBytesCommitted = 0L
+                                            }
+                                            fatalError.compareAndSet(null, se.message ?: "Blocked unsafe redirect")
+                                            synchronized(queueLock) { queueLock.notifyAll() }
+                                            break
                                         } catch (t: Throwable) {
-                                            fatalError.compareAndSet(null, "Failed persisting chunk metadata: ${t.message ?: t::class.java.simpleName}")
+                                            attempts++
+                                            if (chunkBytesCommitted > 0L && !chunkOk) {
+                                                totalWrittenBytes.addAndGet(-chunkBytesCommitted)
+                                                chunkBytesCommitted = 0L
+                                            }
+                                            if (attempts >= 5 && !isCancelled()) {
+                                                fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
+                                                synchronized(queueLock) { queueLock.notifyAll() }
+                                            } else {
+                                                runCatching { Thread.sleep((250L * attempts).coerceAtMost(2000L)) }
+                                            }
+                                        } finally {
+                                            activeWorkers.decrementAndGet()
                                         }
+                                        if (chunkOk) break
                                     }
-                                    emitProgress(force = false)
-                                } else if (!isCancelled() && fatalError.get() == null) {
-                                    // Re-queue if this worker stepped down
-                                    pendingQueue.add(chunk)
+                                    if (chunkOk) {
+                                        downloadedChunkCount.incrementAndGet()
+                                        synchronized(metaLock) {
+                                            completedSet.add(chunk.index)
+                                            try {
+                                                ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, completedSet.toSet(), sourceUrl))
+                                            } catch (t: Throwable) {
+                                                fatalError.compareAndSet(null, "Failed persisting chunk metadata: ${t.message ?: t::class.java.simpleName}")
+                                            }
+                                        }
+                                        emitProgress(force = false)
+                                    } else if (!isCancelled() && fatalError.get() == null) {
+                                        requeueOnStepDown = true
+                                    }
+                                } finally {
+                                    synchronized(queueLock) {
+                                        if (requeueOnStepDown) {
+                                            pendingQueue.addFirst(chunk)
+                                        }
+                                        inFlightChunks--
+                                        queueLock.notifyAll()
+                                    }
                                 }
                             }
                             runCatching { raf.fd.sync() }
@@ -698,6 +1045,7 @@ object ResumableHttpDownloader {
                     } catch (t: Throwable) {
                         if (!isCancelled()) {
                             fatalError.compareAndSet(null, "Storage I/O error: ${t.message ?: t::class.java.simpleName}")
+                            synchronized(queueLock) { queueLock.notifyAll() }
                         }
                     }
                 }
@@ -732,6 +1080,7 @@ object ResumableHttpDownloader {
             usedUrl = sourceUrl,
             parallelUsed = true,
             chunksDownloaded = downloadedChunkCount.get(),
+            requireExpectedSha256 = requireExpectedSha256,
         )
     }
 
@@ -767,6 +1116,9 @@ object ResumableHttpDownloader {
         expectedSha256: String,
         isCancelled: () -> Boolean,
         onProgress: (Progress) -> Unit,
+        allowLoopback: Boolean,
+        networkProvider: (() -> Network?)?,
+        requireExpectedSha256: Boolean,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
@@ -790,17 +1142,24 @@ object ResumableHttpDownloader {
                 runCatching { partFile.delete() }
                 existingBytes = 0L
             }
-            val reqBuilder = Request.Builder()
-                .url(sourceUrl)
-                .header("User-Agent", "HarmonyQwen4-Android/1.0")
-            if (existingBytes > 0L) {
-                reqBuilder.header("Range", "bytes=$existingBytes-")
-            }
 
             var retryFromScratch = false
             var transientRetryError: String? = null
             try {
-                parallelClient.newCall(reqBuilder.build()).execute().use { resp ->
+                executeWithValidatedRedirects(
+                    useParallelPool = true,
+                    initialUrl = sourceUrl,
+                    allowLoopback = allowLoopback,
+                    networkProvider = networkProvider,
+                ) { hopUrl ->
+                    val reqBuilder = Request.Builder()
+                        .url(hopUrl)
+                        .header("User-Agent", "HarmonyQwen4-Android/1.0")
+                    if (existingBytes > 0L) {
+                        reqBuilder.header("Range", "bytes=$existingBytes-")
+                    }
+                    reqBuilder.build()
+                }.use { resp ->
                     if (resp.code == 416 && existingBytes > 0L) {
                         when (
                             StoragePreflight.resolveHttp416(
@@ -941,10 +1300,16 @@ object ResumableHttpDownloader {
                     usedUrl = sourceUrl,
                 )
             } catch (se: SecurityException) {
+                val msg = se.message.orEmpty()
+                val errText = if (msg.contains("Blocked unsafe", ignoreCase = true)) {
+                    msg
+                } else {
+                    "Storage permission error writing ${destFile.name}: ${msg.ifBlank { "Permission denied" }}"
+                }
                 return Result(
                     false,
                     destFile,
-                    error = "Storage permission error writing ${destFile.name}: ${se.message ?: "Permission denied"}",
+                    error = errText,
                     usedUrl = sourceUrl,
                 )
             } catch (t: Throwable) {
@@ -977,6 +1342,7 @@ object ResumableHttpDownloader {
             usedUrl = sourceUrl,
             parallelUsed = false,
             chunksDownloaded = 1,
+            requireExpectedSha256 = requireExpectedSha256,
         )
     }
 
@@ -988,11 +1354,25 @@ object ResumableHttpDownloader {
         usedUrl: String,
         parallelUsed: Boolean,
         chunksDownloaded: Int,
+        requireExpectedSha256: Boolean = false,
     ): Result {
         return try {
             val actualSha = computeSha256(partFile)
             val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
-            // Fail closed on any malformed/truncated non-blank expected SHA-256 (e.g. 63 chars or non-hex)
+            // Fail closed on missing SHA-256 when pinned hash is required (official downloads),
+            // or any malformed/truncated non-blank expected SHA-256 (e.g. 63 chars or non-hex).
+            if (requireExpectedSha256 && !SHA256_HEX_64_RE.matches(normExpected)) {
+                partFile.delete()
+                if (metaFile.exists()) metaFile.delete()
+                return Result(
+                    success = false,
+                    destFile = destFile,
+                    sha256 = actualSha,
+                    error = "Missing or malformed pinned SHA-256 for ${destFile.name} (required for official downloads).",
+                    usedUrl = usedUrl,
+                    parallelUsed = parallelUsed,
+                )
+            }
             if (normExpected.isNotEmpty() && !SHA256_HEX_64_RE.matches(normExpected)) {
                 partFile.delete()
                 if (metaFile.exists()) metaFile.delete()

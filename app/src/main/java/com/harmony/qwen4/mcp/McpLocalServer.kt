@@ -6,6 +6,7 @@ import com.harmony.qwen4.quran.QuranMetadataCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -23,9 +24,12 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Capability host backing Harmony's local Streamable-HTTP `/mcp` server tools:
@@ -53,6 +57,13 @@ interface HarmonyMcpToolHost {
         aspectRatio: String?,
         qualityMode: String?,
     ): McpToolCallResult
+
+    suspend fun harmonyGenerateImage(
+        prompt: String,
+        aspectRatio: String?,
+        qualityMode: String?,
+        transparentRgbaOverride: Boolean?,
+    ): McpToolCallResult = harmonyGenerateImage(prompt, aspectRatio, qualityMode)
 
     suspend fun harmonyStatus(): McpToolCallResult
 
@@ -1198,6 +1209,8 @@ class McpLocalServerHandler(
                     isError = true,
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             McpToolCallResult(
                 content = listOf(McpContentBlock.Text("Tool '$toolName' execution failed: ${redactSecrets(t.message ?: t.javaClass.simpleName)}")),
@@ -1651,7 +1664,7 @@ class McpLocalHttpServer(
     private val handler: McpLocalServerHandler,
 ) {
     private val lock = Any()
-    private val connectionSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
+    private val activeClientSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
@@ -1672,6 +1685,7 @@ class McpLocalHttpServer(
             serverSocket?.let { !it.isClosed } == true && !isLoopbackBindHost(boundHost)
         }
 
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     fun start(
         bindHost: String = "127.0.0.1",
         port: Int = ApiHubConfig.DEFAULT_MCP_PORT,
@@ -1692,6 +1706,9 @@ class McpLocalHttpServer(
         boundHost = cleanHost
         boundPort = ss.localPort
 
+        // Fresh per-start semaphore + ATOMIC launch + active-socket tracking eliminate permit/FD
+        // leaks across stop()/reconfigure races (#202 item 10).
+        val sessionSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
         val connExHandler = CoroutineExceptionHandler { _, _ -> }
         val srvScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + connExHandler)
         scope = srvScope
@@ -1702,7 +1719,7 @@ class McpLocalHttpServer(
                 } catch (_: Throwable) {
                     break
                 }
-                if (!connectionSemaphore.tryAcquire()) {
+                if (!sessionSemaphore.tryAcquire()) {
                     runCatching {
                         client.use { sock ->
                             sock.soTimeout = 2_000
@@ -1721,17 +1738,25 @@ class McpLocalHttpServer(
                     }
                     continue
                 }
-                srvScope.launch {
-                    try {
-                        handleConnection(client)
-                    } catch (ce: CancellationException) {
-                        runCatching { client.close() }
-                        throw ce
-                    } catch (_: Throwable) {
-                        runCatching { client.close() }
-                    } finally {
-                        connectionSemaphore.release()
+                activeClientSockets.add(client)
+                try {
+                    srvScope.launch(start = CoroutineStart.ATOMIC) {
+                        try {
+                            handleConnection(client)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Closed/malformed client handled cleanly in finally
+                        } finally {
+                            activeClientSockets.remove(client)
+                            runCatching { client.close() }
+                            sessionSemaphore.release()
+                        }
                     }
+                } catch (_: Throwable) {
+                    activeClientSockets.remove(client)
+                    runCatching { client.close() }
+                    sessionSemaphore.release()
                 }
             }
         }
@@ -1747,6 +1772,11 @@ class McpLocalHttpServer(
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        val snapshot = activeClientSockets.toList()
+        activeClientSockets.clear()
+        for (sock in snapshot) {
+            runCatching { sock.close() }
+        }
         scope?.cancel()
         scope = null
         boundPort = 0
@@ -1757,9 +1787,19 @@ class McpLocalHttpServer(
             sock.soTimeout = SOCKET_TIMEOUT_MS
             val input = BufferedInputStream(sock.getInputStream(), 8192)
             val output = sock.getOutputStream()
+            // Total wall-clock header deadline independent of per-read soTimeout so slow-loris /
+            // trickled bytes cannot hold connection slots indefinitely (#202 item 3).
+            val headerDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEADER_READ_DEADLINE_MS)
+
+            fun applyRemainingHeaderTimeout() {
+                val remMs = TimeUnit.NANOSECONDS.toMillis(headerDeadlineNanos - System.nanoTime())
+                if (remMs <= 0L) throw SocketTimeoutException("HTTP header deadline exceeded")
+                sock.soTimeout = remMs.coerceIn(1L, SOCKET_TIMEOUT_MS.toLong()).toInt()
+            }
 
             val requestLine = try {
-                readAsciiLine(input)
+                applyRemainingHeaderTimeout()
+                readAsciiLine(input, headerDeadlineNanos)
             } catch (e: HeaderLineTooLargeException) {
                 writeHttpResponse(
                     output,
@@ -1767,6 +1807,26 @@ class McpLocalHttpServer(
                         431,
                         "Request Header Fields Too Large",
                         bodyBytes = JSONObject().put("error", e.message ?: "Request line too large").toString().toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                return
+            } catch (e: MalformedHttpLineException) {
+                writeHttpResponse(
+                    output,
+                    McpHttpResponse(
+                        400,
+                        "Bad Request",
+                        bodyBytes = JSONObject().put("error", e.message ?: "Malformed HTTP request line").toString().toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                return
+            } catch (_: SocketTimeoutException) {
+                writeHttpResponse(
+                    output,
+                    McpHttpResponse(
+                        408,
+                        "Request Timeout",
+                        bodyBytes = JSONObject().put("error", "Request headers timed out").toString().toByteArray(Charsets.UTF_8),
                     ),
                 )
                 return
@@ -1786,7 +1846,8 @@ class McpLocalHttpServer(
             var sawHeaderTerminator = false
             while (headerCount < MAX_HEADERS) {
                 val line = try {
-                    readAsciiLine(input)
+                    applyRemainingHeaderTimeout()
+                    readAsciiLine(input, headerDeadlineNanos)
                 } catch (e: HeaderLineTooLargeException) {
                     writeHttpResponse(
                         output,
@@ -1794,6 +1855,26 @@ class McpLocalHttpServer(
                             431,
                             "Request Header Fields Too Large",
                             bodyBytes = JSONObject().put("error", e.message ?: "Header line exceeds byte cap").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
+                } catch (e: MalformedHttpLineException) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            400,
+                            "Bad Request",
+                            bodyBytes = JSONObject().put("error", e.message ?: "Malformed HTTP header line").toString().toByteArray(Charsets.UTF_8),
+                        ),
+                    )
+                    return
+                } catch (_: SocketTimeoutException) {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            408,
+                            "Request Timeout",
+                            bodyBytes = JSONObject().put("error", "Request headers timed out").toString().toByteArray(Charsets.UTF_8),
                         ),
                     )
                     return
@@ -1955,24 +2036,43 @@ class McpLocalHttpServer(
         }
     }
 
-    private fun readAsciiLine(input: InputStream): String? {
+    /**
+     * Reads a single CRLF/LF-delimited ASCII HTTP line with strict raw-byte counting, RFC 9112 §2.2
+     * bare-CR rejection (`\r` MUST be immediately followed by `\n`), and wall-clock deadline checks
+     * so unauthenticated `\r` flood / slow-loris peers can never spin CPU or exhaust slots (#202 item 3).
+     */
+    internal fun readAsciiLine(input: InputStream, deadlineNanos: Long = 0L): String? {
         val buf = ByteArrayOutputStream(128)
+        var rawRead = 0
         var b = input.read()
         if (b == -1) return null
         while (b != -1) {
-            if (b == '\n'.code) break
-            if (b != '\r'.code) {
-                if (buf.size() >= MAX_HEADER_LINE_BYTES) {
-                    throw HeaderLineTooLargeException("HTTP header line exceeds $MAX_HEADER_LINE_BYTES byte cap")
-                }
-                buf.write(b)
+            if (deadlineNanos != 0L && System.nanoTime() > deadlineNanos) {
+                throw SocketTimeoutException("HTTP header deadline exceeded")
             }
+            if (++rawRead > MAX_HEADER_LINE_BYTES + 2) {
+                throw HeaderLineTooLargeException("HTTP header line exceeds $MAX_HEADER_LINE_BYTES byte cap")
+            }
+            if (b == '\n'.code) break
+            if (b == '\r'.code) {
+                val next = input.read()
+                if (next == '\n'.code) {
+                    break
+                }
+                throw MalformedHttpLineException("Bare CR without LF rejected (RFC 9112 §2.2)")
+            }
+            if (buf.size() >= MAX_HEADER_LINE_BYTES) {
+                throw HeaderLineTooLargeException("HTTP header line exceeds $MAX_HEADER_LINE_BYTES byte cap")
+            }
+            buf.write(b)
             b = input.read()
         }
         return buf.toString(Charsets.ISO_8859_1.name())
     }
 
     private class HeaderLineTooLargeException(message: String) : IOException(message)
+
+    private class MalformedHttpLineException(message: String) : IOException(message)
 
     private class ChunkPayloadTooLargeException(message: String) : IOException(message)
 
@@ -2051,6 +2151,7 @@ class McpLocalHttpServer(
 
     companion object {
         private const val SOCKET_TIMEOUT_MS = 30_000
+        private const val HEADER_READ_DEADLINE_MS = 10_000L
         private const val MAX_CONCURRENT_CONNECTIONS = 16
         private const val MAX_HEADERS = 64
         private const val MAX_HEADER_LINE_BYTES = 8192

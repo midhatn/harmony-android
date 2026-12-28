@@ -19,6 +19,7 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ForegroundInfo
+import androidx.work.WorkInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
@@ -43,6 +44,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
 
 /**
  * WorkManager CoroutineWorker for API 31–33 (and fallback when UIDT is unavailable).
@@ -109,6 +112,7 @@ class ModelDownloadWorker(
                 mirrors = mirrors,
                 allowCustomValidatedUrl = !isOfficialDownload,
                 customExpectedRole = if (isOfficialDownload) null else expectedRole,
+                requireExpectedSha256 = isOfficialDownload,
                 isCancelled = { isStopped },
                 onProgress = { prog ->
                     val pct = if (prog.totalBytes > 0L) {
@@ -159,21 +163,18 @@ class ModelDownloadWorker(
             )
         } finally {
             releaseWifiLock(wifiLock)
+            notificationRateLimiter.clearJob(notifId)
         }
 
-        notificationRateLimiter.clearJob(notifId)
         if (result.success) {
-            // Strict supplemental SHA-256 gate for official DFlash2 / Vision / Overlay artifacts
-            if (isOfficialDownload &&
-                (expectedRole == ModelRole.DFLASH2 || expectedRole == ModelRole.VISION || expectedRole == ModelRole.OVERLAY) &&
-                !filename.endsWith(".json", ignoreCase = true)
-            ) {
+            // Strict supplemental SHA-256 gate for all official binary artifacts (#198 P1-3)
+            if (isOfficialDownload && !filename.endsWith(".json", ignoreCase = true)) {
                 val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
                     filename = filename,
                     role = expectedRole,
                     expectedSha256 = expectedSha,
                     actualSha256 = result.sha256,
-                    requirePinnedHash = expectedRole == ModelRole.DFLASH2 || expectedSha.isNotBlank(),
+                    requirePinnedHash = true,
                 )
                 if (!shaGate.ok) {
                     if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
@@ -237,15 +238,21 @@ class ModelDownloadWorker(
             cancelDownloadNotification(applicationContext, notifId)
             val errData = workDataOf(KEY_FILENAME to filename, KEY_ERROR to result.error)
             if (isStopped) {
-                DownloadProgressBus.update(
-                    DownloadTransferStatus(
-                        filename = filename,
-                        state = "CANCELLED",
-                        backend = "workmanager",
-                        profileId = byomProfileId,
-                    ),
-                )
-                Result.retry()
+                val stopCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) stopReason else 0
+                if (shouldRetryStoppedWork(filename, byomProfileId, stopCode)) {
+                    DownloadProgressBus.update(
+                        DownloadTransferStatus(
+                            filename = filename,
+                            state = "CANCELLED",
+                            backend = "workmanager",
+                            profileId = byomProfileId,
+                        ),
+                    )
+                    Result.retry()
+                } else {
+                    DownloadProgressBus.remove(filename)
+                    Result.failure(errData)
+                }
             } else if (isRetryableDownloadError(result.error) && runAttemptCount < MAX_TRANSIENT_WORK_RETRIES) {
                 DownloadProgressBus.update(
                     DownloadTransferStatus(
@@ -294,6 +301,43 @@ class ModelDownloadWorker(
         const val SMALL_COMPANION_MAX_BYTES: Long = 1L * 1024L * 1024L // 1 MiB
         const val MAX_TRANSIENT_WORK_RETRIES: Int = 3
         val notificationRateLimiter = DownloadNotificationRateLimiter()
+        internal val userCancelledWorkKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        internal fun cancelKey(filename: String, profileId: String = ""): String {
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+            return if (safeProfile.isNotBlank()) "${safeProfile}_$safeFile" else safeFile
+        }
+
+        fun markUserCancelled(filename: String, profileId: String = "") {
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            userCancelledWorkKeys.add(safeFile)
+            userCancelledWorkKeys.add(cancelKey(safeFile, profileId))
+        }
+
+        fun clearUserCancelled(filename: String, profileId: String = "") {
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            userCancelledWorkKeys.remove(safeFile)
+            userCancelledWorkKeys.remove(cancelKey(safeFile, profileId))
+        }
+
+        internal fun consumeUserCancelledFlag(filename: String, profileId: String = ""): Boolean {
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            val removedExact = userCancelledWorkKeys.remove(cancelKey(safeFile, profileId))
+            val removedBare = userCancelledWorkKeys.remove(safeFile)
+            return removedExact || removedBare
+        }
+
+        internal fun shouldRetryStoppedWork(
+            filename: String,
+            profileId: String = "",
+            stopReason: Int = 0,
+        ): Boolean {
+            val explicit = consumeUserCancelledFlag(filename, profileId)
+            val cancelledByApp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                stopReason == WorkInfo.STOP_REASON_CANCELLED_BY_APP
+            return !explicit && !cancelledByApp
+        }
 
         /**
          * Pure transient-error classifier (`[P1-6]`): distinguishes recoverable socket / TCP RST /
@@ -612,10 +656,10 @@ class ModelDownloadWorker(
                 }
 
                 ModelRole.REFLEX -> {
-                    if (!fileName.endsWith(".q4rf", ignoreCase = true) || magic == HarmonyBinaryValidator.MAGIC_GGUF) {
+                    if (!fileName.endsWith(".q4rf", ignoreCase = true) || magic != HarmonyBinaryValidator.MAGIC_Q4RF) {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = false,
-                            errorMessage = "Invalid Reflex (.q4rf) artifact header or extension: $fileName",
+                            errorMessage = "Invalid Q4RF Reflex (.q4rf) artifact header or extension: $fileName",
                         )
                     } else {
                         HarmonyBinaryValidator.ValidationResult(
@@ -643,31 +687,41 @@ class ModelDownloadWorker(
                             )
                         }
                     } else if (fileName.endsWith(".q4ep", ignoreCase = true)) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4EP) {
+                        if (magic != HarmonyBinaryValidator.MAGIC_Q4EP) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4EP expert permutation header in $fileName",
+                            )
+                        } else if (destFile.length() < HarmonyBinaryValidator.MIN_Q4EP_HEADER_BYTES) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Truncated Q4EP expert permutation header (< ${HarmonyBinaryValidator.MIN_Q4EP_HEADER_BYTES} bytes) in $fileName",
+                            )
+                        } else {
                             HarmonyBinaryValidator.ValidationResult(
                                 valid = true,
                                 detectedRole = ModelRole.PROFILE,
                                 magicTag = "Q4EP",
                                 badgeLabel = "Q4EP Expert Permutation (.q4ep)",
                             )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4EP expert permutation header in $fileName",
-                            )
                         }
                     } else if (fileName.endsWith(".q4p", ignoreCase = true)) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4PR) {
+                        if (magic != HarmonyBinaryValidator.MAGIC_Q4PR) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid Q4PR expert routing profile header in $fileName",
+                            )
+                        } else if (destFile.length() < HarmonyBinaryValidator.MIN_Q4PR_HEADER_BYTES) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Truncated Q4PR expert routing profile header (< ${HarmonyBinaryValidator.MIN_Q4PR_HEADER_BYTES} bytes) in $fileName",
+                            )
+                        } else {
                             HarmonyBinaryValidator.ValidationResult(
                                 valid = true,
                                 detectedRole = ModelRole.PROFILE,
                                 magicTag = "Q4PR",
                                 badgeLabel = "Q4PR Routing Profile (.q4p)",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4PR expert routing profile header in $fileName",
                             )
                         }
                     } else if (fileName.endsWith(".bin", ignoreCase = true) &&
@@ -778,15 +832,20 @@ class ModelDownloadWorker(
             activeStreams: Int = 1,
             maxStreams: Int = 1,
             done: Boolean,
+            queued: Boolean = false,
         ): Notification {
             val speedMb = bytesPerSec / (1024.0 * 1024.0)
-            val streamTag = if (maxStreams > 1) " • $activeStreams/$maxStreams streams" else ""
-            val contentText = if (done) {
-                DOWNLOAD_DONE_CONTENT_TEXT
-            } else if (speedMb > 0.05) {
-                String.format("%d%% • %.1f MB/s%s", percent, speedMb, streamTag)
-            } else {
-                "$percent%$streamTag"
+            val streamTag = if (maxStreams > 1 && !queued) " • $activeStreams/$maxStreams streams" else ""
+            val contentText = when {
+                done -> DOWNLOAD_DONE_CONTENT_TEXT
+                queued -> "Queued"
+                speedMb > 0.05 -> String.format("%d%% • %.1f MB/s%s", percent, speedMb, streamTag)
+                else -> "$percent%$streamTag"
+            }
+            val title = when {
+                done -> "Downloaded $filename"
+                queued -> "Queued $filename"
+                else -> "Downloading $filename"
             }
             val publicVersion = HarmonyNotificationPrivacy.buildRedactedCompatPublicVersion(
                 context = context,
@@ -803,14 +862,14 @@ class ModelDownloadWorker(
             )
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_tile_harmony)
-                .setContentTitle(if (done) "Downloaded $filename" else "Downloading $filename")
+                .setContentTitle(title)
                 .setContentText(contentText)
                 .setOnlyAlertOnce(true)
                 .setOngoing(!done)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(publicVersion)
-                .setProgress(100, percent, !done && percent == 0)
+                .setProgress(100, if (queued) 0 else percent, !done && (queued || percent == 0))
                 .build()
         }
 
@@ -911,6 +970,7 @@ class ModelTransferJobService : JobService() {
         }
         val notifId = ModelDownloadWorker.notifIdFor(filename, byomProfileId)
         val endNotifPolicy = ModelDownloadWorker.uidtEndNotificationPolicyFor(filename, expectedSize)
+        runCatching { params.network }.getOrNull()?.let { activeJobNetworks[params.jobId] = it }
 
         ModelDownloadWorker.ensureDownloadChannel(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -919,9 +979,10 @@ class ModelTransferJobService : JobService() {
                 filename = filename,
                 percent = 0,
                 bytesPerSec = 0L,
-                activeStreams = 1,
+                activeStreams = 0,
                 maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
                 done = false,
+                queued = true,
             )
             runCatching { setNotification(params, notifId, initNotif, endNotifPolicy) }
         }
@@ -977,6 +1038,24 @@ class ModelTransferJobService : JobService() {
                             profileId = byomProfileId,
                         ),
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                        !stoppedFlag.get() &&
+                        ModelDownloadWorker.notificationRateLimiter.tryAcquire(notifId)
+                    ) {
+                        val activeNotif = ModelDownloadWorker.buildDownloadNotification(
+                            context = this@ModelTransferJobService,
+                            filename = filename,
+                            percent = 0,
+                            bytesPerSec = 0L,
+                            activeStreams = 1,
+                            maxStreams = if (expectedSize >= 64L * 1024L * 1024L) 8 else 1,
+                            done = false,
+                            queued = false,
+                        )
+                        runCatching { setNotification(params, notifId, activeNotif, endNotifPolicy) }
+                    }
+                    var lastReportedNetBytes = 0L
+                    var lastReportedNetMs = 0L
                     val wifiLock = ModelDownloadWorker.acquireDownloadWifiLock(this@ModelTransferJobService)
                     val res = try {
                         ResumableHttpDownloader.download(
@@ -987,12 +1066,31 @@ class ModelTransferJobService : JobService() {
                             mirrors = mirrors,
                             allowCustomValidatedUrl = !isOfficialDownload,
                             customExpectedRole = if (isOfficialDownload) null else expectedRole,
+                            networkProvider = {
+                                activeJobNetworks[params.jobId] ?: runCatching { params.network }.getOrNull()
+                            },
+                            requireExpectedSha256 = isOfficialDownload,
                             isCancelled = { stoppedFlag.get() || !coroutineContext.isActive },
                             onProgress = { prog ->
                                 val pct = if (prog.totalBytes > 0L) {
                                     ((prog.bytesDownloaded * 100L) / prog.totalBytes).toInt().coerceIn(0, 100)
                                 } else {
                                     0
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !stoppedFlag.get()) {
+                                    val nowMs = System.currentTimeMillis()
+                                    val deltaBytes = prog.bytesDownloaded - lastReportedNetBytes
+                                    if (deltaBytes >= 1024L * 1024L || (deltaBytes > 0L && nowMs - lastReportedNetMs >= 2_000L)) {
+                                        lastReportedNetBytes = prog.bytesDownloaded
+                                        lastReportedNetMs = nowMs
+                                        runCatching {
+                                            updateTransferredNetworkBytes(
+                                                params,
+                                                prog.bytesDownloaded.coerceAtLeast(0L),
+                                                0L,
+                                            )
+                                        }
+                                    }
                                 }
                                 DownloadProgressBus.update(
                                     DownloadTransferStatus(
@@ -1035,16 +1133,13 @@ class ModelTransferJobService : JobService() {
                     ModelDownloadWorker.notificationRateLimiter.clearJob(notifId)
                     if (res.success) {
                         var validationFailedMsg: String? = null
-                        if (isOfficialDownload &&
-                            (expectedRole == ModelRole.DFLASH2 || expectedRole == ModelRole.VISION || expectedRole == ModelRole.OVERLAY) &&
-                            !filename.endsWith(".json", ignoreCase = true)
-                        ) {
+                        if (isOfficialDownload && !filename.endsWith(".json", ignoreCase = true)) {
                             val shaGate = StoragePreflight.verifySupplementalArtifactStrict(
                                 filename = filename,
                                 role = expectedRole,
                                 expectedSha256 = expectedSha,
                                 actualSha256 = res.sha256,
-                                requirePinnedHash = expectedRole == ModelRole.DFLASH2 || expectedSha.isNotBlank(),
+                                requirePinnedHash = true,
                             )
                             if (!shaGate.ok) {
                                 if (shaGate.mustDeleteCorruptFile) runCatching { destFile.delete() }
@@ -1176,6 +1271,9 @@ class ModelTransferJobService : JobService() {
                 }
                 if (!stoppedFlag.get()) {
                     runCatching { jobFinished(params, wantsReschedule) }
+                    if (!wantsReschedule) {
+                        onUidtSlotReleased(applicationContext, params.jobId)
+                    }
                 }
             }
         }
@@ -1217,6 +1315,7 @@ class ModelTransferJobService : JobService() {
                 params.stopReason == JobParameters.STOP_REASON_CANCELLED_BY_APP)
         if (cancelledByApp) {
             clearTransientRetryCount(params.jobId)
+            onUidtSlotReleased(applicationContext, params.jobId)
         }
         if (filename.isNotBlank()) {
             ModelDownloadWorker.notificationRateLimiter.clearJob(ModelDownloadWorker.notifIdFor(filename, byomProfileId))
@@ -1242,14 +1341,79 @@ class ModelTransferJobService : JobService() {
         super.onDestroy()
     }
 
+    data class PendingUidtTransfer(
+        val jobId: Int,
+        val url: String,
+        val mirrors: List<String>,
+        val filename: String,
+        val sizeBytes: Long,
+        val sha256: String,
+        val destSubdir: String,
+        val expectedRole: ModelRole,
+        val wifiOnly: Boolean,
+        val profileId: String = "",
+        val isCorePack: Boolean = false,
+        val enqueuedSeq: Long = 0L,
+    )
+
     companion object {
         const val MAX_CONCURRENT_TRANSFERS: Int = 2
         const val MAX_UIDT_TRANSIENT_RETRIES: Int = 3
+        const val SMALL_PRIORITY_MAX_BYTES: Long = 64L * 1024L * 1024L
         internal val transferSemaphore: Semaphore = Semaphore(MAX_CONCURRENT_TRANSFERS)
         internal val userCancelledJobIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         internal val activeByomProfilesByFilename = ConcurrentHashMap<String, MutableSet<String>>()
         internal val transientRetryCounts = ConcurrentHashMap<Int, Int>()
         internal val activeJobNetworks = ConcurrentHashMap<Int, android.net.Network>()
+        private val queueLock = Any()
+        private val enqueueSeqGen = AtomicLong(0L)
+        internal val pendingTransferQueue = LinkedHashMap<Int, PendingUidtTransfer>()
+        internal val scheduledActiveJobIds = LinkedHashSet<Int>()
+
+        private val corePackFilenames: Set<String> by lazy {
+            HarmonyPackCatalog.CORE_PACK.artifacts.flatMap { art ->
+                buildList {
+                    add(ModelCatalog.sanitizeFilename(art.filename))
+                    if (art.companionFilename.isNotBlank()) add(ModelCatalog.sanitizeFilename(art.companionFilename))
+                }
+            }.toSet()
+        }
+
+        private val catalogJobIds: Map<String, Int> by lazy {
+            val names = LinkedHashSet<String>()
+            fun addName(raw: String) {
+                val clean = ModelCatalog.sanitizeFilename(raw)
+                if (clean.isNotBlank()) names += clean
+            }
+            ModelCatalog.defaultArtifacts.forEach { art ->
+                addName(art.filename)
+                if (art.companionFilename.isNotBlank()) addName(art.companionFilename)
+            }
+            HarmonyPackCatalog.CORE_PACK.artifacts.forEach { art ->
+                addName(art.filename)
+                if (art.companionFilename.isNotBlank()) addName(art.companionFilename)
+            }
+            ImageModelCatalog.allCatalogPacks.forEach { pack ->
+                ImageModelCatalog.allKnownFilenamesForPack(pack).forEach { fname ->
+                    addName(fname)
+                    addName("$fname.json")
+                }
+            }
+            AudioModelCatalog.VOICE_PACK_ARTIFACTS.forEach { addName(it.filename) }
+            AudioModelCatalog.ALL_KNOWN_PACKS.forEach { addName(it.filename) }
+            listOf(
+                "V4_fitq_10g_base.q4rm",
+                "Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm",
+                "dflash2_harmony_v7_bilingual.q4d",
+                "expert_freq.q4p",
+                "expert_perm.q4ep",
+                "flux1_vae_bf16.q4img",
+                "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc",
+                "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc.json",
+                AudioModelCatalog.LEGACY_SMART_TURN_V3_FILENAME,
+            ).forEach { addName(it) }
+            names.withIndex().associate { (idx, name) -> name to (7100 + idx) }
+        }
 
         internal fun consumeUidtTransientRetrySlot(jobId: Int): Boolean {
             val next = transientRetryCounts.compute(jobId) { _, cur -> (cur ?: 0) + 1 } ?: 1
@@ -1267,7 +1431,106 @@ class ModelTransferJobService : JobService() {
             return !explicitlyCancelled && !appCancelledReason
         }
 
-        fun jobIdFor(filename: String): Int = 7100 + (ModelCatalog.sanitizeFilename(filename).hashCode() and 0x3FF)
+        fun jobIdFor(filename: String): Int {
+            val safe = ModelCatalog.sanitizeFilename(filename)
+            catalogJobIds[safe]?.let { return it }
+            val crc = CRC32()
+            crc.update(safe.toByteArray(Charsets.UTF_8))
+            return 0x0010_0000 + (crc.value.toInt() and 0x000F_FFFF)
+        }
+
+        internal fun prioritizePendingTransfers(items: Collection<PendingUidtTransfer>): List<PendingUidtTransfer> =
+            items.sortedWith(
+                compareBy<PendingUidtTransfer>(
+                    { t ->
+                        when {
+                            t.sizeBytes in 1L..SMALL_PRIORITY_MAX_BYTES -> 0
+                            t.isCorePack -> 1
+                            else -> 2
+                        }
+                    },
+                    { t -> if (t.isCorePack) 0 else 1 },
+                    { t -> if (t.sizeBytes > 0L) t.sizeBytes else Long.MAX_VALUE },
+                    { t -> t.enqueuedSeq },
+                ),
+            )
+
+        internal fun resetQueueForTest() = synchronized(queueLock) {
+            pendingTransferQueue.clear()
+            scheduledActiveJobIds.clear()
+        }
+
+        internal fun buildUidtNetworkRequest(wifiOnly: Boolean): NetworkRequest {
+            val builder = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (wifiOnly) {
+                builder.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            }
+            return builder.build()
+        }
+
+        private fun submitToJobScheduler(context: Context, req: PendingUidtTransfer): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+            val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
+            val extras = PersistableBundle().apply {
+                putString(ModelDownloadWorker.KEY_URL, req.url)
+                putStringArray(ModelDownloadWorker.KEY_MIRRORS, req.mirrors.toTypedArray())
+                putString(ModelDownloadWorker.KEY_FILENAME, req.filename)
+                putLong(ModelDownloadWorker.KEY_SIZE_BYTES, req.sizeBytes)
+                putString(ModelDownloadWorker.KEY_SHA256, req.sha256)
+                putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, req.expectedRole.wire)
+                if (req.destSubdir.isNotBlank()) {
+                    putString(ModelDownloadWorker.KEY_DEST_SUBDIR, req.destSubdir)
+                }
+            }
+            val estDownloadBytes = if (req.sizeBytes > 0L) {
+                req.sizeBytes.coerceAtLeast(1024L * 1024L)
+            } else {
+                64L * 1024L * 1024L
+            }
+            val info = JobInfo.Builder(req.jobId, ComponentName(context, ModelTransferJobService::class.java))
+                .setUserInitiated(true)
+                .setRequiredNetwork(buildUidtNetworkRequest(req.wifiOnly))
+                .setEstimatedNetworkBytes(estDownloadBytes, 1024L * 1024L)
+                .setExtras(extras)
+                .build()
+            return scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
+        }
+
+        private fun syncActiveSlotsWithScheduler(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+            val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+            val liveIds = runCatching { scheduler.allPendingJobs.map { it.id }.toSet() }.getOrNull() ?: return
+            scheduledActiveJobIds.retainAll { it in liveIds }
+        }
+
+        private fun pumpTransferQueue(context: Context): Int {
+            var promoted = 0
+            synchronized(queueLock) {
+                syncActiveSlotsWithScheduler(context)
+                while (scheduledActiveJobIds.size < MAX_CONCURRENT_TRANSFERS && pendingTransferQueue.isNotEmpty()) {
+                    val next = prioritizePendingTransfers(pendingTransferQueue.values).firstOrNull() ?: break
+                    pendingTransferQueue.remove(next.jobId)
+                    if (next.jobId in scheduledActiveJobIds) continue
+                    val ok = runCatching { submitToJobScheduler(context, next) }.getOrDefault(false)
+                    if (ok) {
+                        userCancelledJobIds.remove(next.jobId)
+                        scheduledActiveJobIds.add(next.jobId)
+                        promoted++
+                    }
+                }
+            }
+            return promoted
+        }
+
+        internal fun onUidtSlotReleased(context: Context, finishedJobId: Int) {
+            synchronized(queueLock) {
+                scheduledActiveJobIds.remove(finishedJobId)
+                pendingTransferQueue.remove(finishedJobId)
+            }
+            pumpTransferQueue(context)
+        }
 
         fun buildTransferMetadata(artifact: ModelArtifact): Map<String, String> = buildMap {
             put(ModelDownloadWorker.KEY_URL, artifact.downloadUrl)
@@ -1289,35 +1552,47 @@ class ModelTransferJobService : JobService() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
             return try {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
-                val jobId = jobIdFor(artifact.filename)
-                val extras = PersistableBundle().apply {
-                    putString(ModelDownloadWorker.KEY_URL, artifact.downloadUrl)
-                    putStringArray(ModelDownloadWorker.KEY_MIRRORS, artifact.mirrors.toTypedArray())
-                    putString(ModelDownloadWorker.KEY_FILENAME, artifact.filename)
-                    putLong(ModelDownloadWorker.KEY_SIZE_BYTES, artifact.sizeBytes)
-                    putString(ModelDownloadWorker.KEY_SHA256, artifact.sha256)
-                    putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, artifact.role.wire)
-                    when (artifact.role) {
-                        ModelRole.IMAGE_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
-                        ModelRole.AUDIO_PACK -> putString(ModelDownloadWorker.KEY_DEST_SUBDIR, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
-                        else -> Unit
+                val safeFile = ModelCatalog.sanitizeFilename(artifact.filename)
+                val jobId = jobIdFor(safeFile)
+                val destSubdir = when (artifact.role) {
+                    ModelRole.IMAGE_PACK -> ImageModelCatalog.IMAGE_MODELS_SUBDIR
+                    ModelRole.AUDIO_PACK -> AudioModelCatalog.AUDIO_MODELS_SUBDIR
+                    else -> ""
+                }
+                val req = PendingUidtTransfer(
+                    jobId = jobId,
+                    url = artifact.downloadUrl,
+                    mirrors = artifact.mirrors,
+                    filename = safeFile,
+                    sizeBytes = artifact.sizeBytes,
+                    sha256 = artifact.sha256,
+                    destSubdir = destSubdir,
+                    expectedRole = artifact.role,
+                    wifiOnly = wifiOnly,
+                    profileId = "",
+                    isCorePack = destSubdir.isBlank() && (safeFile in corePackFilenames || artifact.required),
+                    enqueuedSeq = enqueueSeqGen.incrementAndGet(),
+                )
+                var accepted = false
+                synchronized(queueLock) {
+                    syncActiveSlotsWithScheduler(context)
+                    if (jobId in scheduledActiveJobIds) {
+                        accepted = true
+                    } else if (scheduledActiveJobIds.size < MAX_CONCURRENT_TRANSFERS && pendingTransferQueue.isEmpty()) {
+                        val ok = submitToJobScheduler(context, req)
+                        if (ok) {
+                            userCancelledJobIds.remove(jobId)
+                            scheduledActiveJobIds.add(jobId)
+                            accepted = true
+                        }
+                    } else {
+                        userCancelledJobIds.remove(jobId)
+                        pendingTransferQueue[jobId] = req
+                        accepted = true
                     }
                 }
-                val netReqBuilder = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (wifiOnly) {
-                    netReqBuilder.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                }
-                val info = JobInfo.Builder(jobId, ComponentName(context, ModelTransferJobService::class.java))
-                    .setUserInitiated(true)
-                    .setRequiredNetwork(netReqBuilder.build())
-                    .setEstimatedNetworkBytes(artifact.sizeBytes.coerceAtLeast(1024L * 1024L), 1024L * 1024L)
-                    .setExtras(extras)
-                    .build()
-                val ok = scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
-                if (ok) {
-                    userCancelledJobIds.remove(jobId)
+                if (accepted) {
+                    pumpTransferQueue(context)
                     DownloadProgressBus.update(
                         DownloadTransferStatus(
                             filename = artifact.filename,
@@ -1328,7 +1603,7 @@ class ModelTransferJobService : JobService() {
                         ),
                     )
                 }
-                ok
+                accepted
             } catch (_: Throwable) {
                 false
             }
@@ -1349,30 +1624,40 @@ class ModelTransferJobService : JobService() {
             return try {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
                 val jobId = jobIdFor("${safeProfile}_$safeFile")
-                val extras = PersistableBundle().apply {
-                    putString(ModelDownloadWorker.KEY_URL, url)
-                    putStringArray(ModelDownloadWorker.KEY_MIRRORS, emptyArray())
-                    putString(ModelDownloadWorker.KEY_FILENAME, safeFile)
-                    putLong(ModelDownloadWorker.KEY_SIZE_BYTES, 0L)
-                    putString(ModelDownloadWorker.KEY_SHA256, "")
-                    putString(ModelDownloadWorker.KEY_DEST_SUBDIR, safeProfile)
-                    putString(ModelDownloadWorker.KEY_EXPECTED_ROLE, expectedRole.wire)
+                val req = PendingUidtTransfer(
+                    jobId = jobId,
+                    url = url,
+                    mirrors = emptyList(),
+                    filename = safeFile,
+                    sizeBytes = 0L,
+                    sha256 = "",
+                    destSubdir = safeProfile,
+                    expectedRole = expectedRole,
+                    wifiOnly = wifiOnly,
+                    profileId = safeProfile,
+                    isCorePack = false,
+                    enqueuedSeq = enqueueSeqGen.incrementAndGet(),
+                )
+                var accepted = false
+                synchronized(queueLock) {
+                    syncActiveSlotsWithScheduler(context)
+                    if (jobId in scheduledActiveJobIds) {
+                        accepted = true
+                    } else if (scheduledActiveJobIds.size < MAX_CONCURRENT_TRANSFERS && pendingTransferQueue.isEmpty()) {
+                        val ok = submitToJobScheduler(context, req)
+                        if (ok) {
+                            userCancelledJobIds.remove(jobId)
+                            scheduledActiveJobIds.add(jobId)
+                            accepted = true
+                        }
+                    } else {
+                        userCancelledJobIds.remove(jobId)
+                        pendingTransferQueue[jobId] = req
+                        accepted = true
+                    }
                 }
-                val netReqBuilder = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (wifiOnly) {
-                    netReqBuilder.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                }
-                val info = JobInfo.Builder(jobId, ComponentName(context, ModelTransferJobService::class.java))
-                    .setUserInitiated(true)
-                    .setRequiredNetwork(netReqBuilder.build())
-                    .setEstimatedNetworkBytes(64L * 1024L * 1024L, 1024L * 1024L)
-                    .setExtras(extras)
-                    .build()
-                val ok = scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
-                if (ok) {
-                    userCancelledJobIds.remove(jobId)
+                if (accepted) {
+                    pumpTransferQueue(context)
                     activeByomProfilesByFilename
                         .computeIfAbsent(safeFile) { ConcurrentHashMap.newKeySet() }
                         .add(safeProfile)
@@ -1387,7 +1672,7 @@ class ModelTransferJobService : JobService() {
                         ),
                     )
                 }
-                ok
+                accepted
             } catch (_: Throwable) {
                 false
             }
@@ -1410,11 +1695,18 @@ class ModelTransferJobService : JobService() {
                 activeByomProfilesByFilename.remove(safeFile)
             }
             idsToCancel.forEach { userCancelledJobIds.add(it) }
+            synchronized(queueLock) {
+                idsToCancel.forEach { id ->
+                    pendingTransferQueue.remove(id)
+                    scheduledActiveJobIds.remove(id)
+                }
+            }
             runCatching {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
                 idsToCancel.forEach { scheduler?.cancel(it) }
             }
             DownloadProgressBus.remove(safeFile)
+            pumpTransferQueue(context)
         }
     }
 }

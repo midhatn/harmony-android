@@ -100,6 +100,7 @@ import com.harmony.qwen4.models.HarmonyPackProgress
 import com.harmony.qwen4.models.HarmonyPackStatus
 import com.harmony.qwen4.models.HarmonyPackTransferSnapshot
 import com.harmony.qwen4.models.ImageModelCatalog
+import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
@@ -152,7 +153,10 @@ internal fun resolvePackDownloadGate(
     storageSummary: StorageSummary,
     strings: AppStrings,
 ): PackDownloadGate? {
-    if (progress.status == HarmonyPackStatus.INSTALLED || progress.status == HarmonyPackStatus.DOWNLOADING) {
+    if (progress.status == HarmonyPackStatus.INSTALLED ||
+        progress.status == HarmonyPackStatus.DOWNLOADING ||
+        progress.status == HarmonyPackStatus.QUEUED
+    ) {
         return null
     }
     if (packId == HarmonyPackId.CORE_AI && hardwareCompatibility.blocksOfficial35bDownload) {
@@ -206,6 +210,7 @@ fun ModelsScreen(
     backContentDescription: String? = null,
 ) {
     var showCellularConfirm by rememberSaveable { mutableStateOf(false) }
+    var meteredWifiNoticeShown by rememberSaveable { mutableStateOf(false) }
     var pendingMobileDataPackWire by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingMobileDataSizeLabel by rememberSaveable {
         mutableStateOf("~${HarmonyPackCatalog.formatPackGib(HarmonyPackCatalog.CORE_AI_DESCRIPTOR.defaultSizeBytes)}")
@@ -318,18 +323,32 @@ fun ModelsScreen(
         } else if (networkStatus == NetworkStatus.OFFLINE) {
             onToast(strings.offlineDownloadBlockedToast)
         } else if (
-            NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, neededBytes) ||
-            (packId == HarmonyPackId.CORE_AI && (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered()))
+            state.wifiOnlyDownloads &&
+            (NetworkMonitor.shouldConfirmMobileDataDownload(networkStatus, neededBytes) ||
+                (packId == HarmonyPackId.CORE_AI && networkStatus == NetworkStatus.CELLULAR_OR_METERED))
         ) {
             pendingMobileDataPackWire = packId.wire
             pendingMobileDataSizeLabel = "~${HarmonyPackCatalog.formatPackGib(neededBytes)}"
         } else {
             onRequestNotifications()
-            onToast(vm.startPackDownload(packId))
+            val startMsg = vm.startPackDownload(packId)
+            if (networkStatus == NetworkStatus.WIFI_METERED && !meteredWifiNoticeShown) {
+                meteredWifiNoticeShown = true
+                onToast(strings.meteredWifiDownloadNotice)
+            } else {
+                onToast(startMsg)
+            }
         }
     }
 
-    val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
+    val liveUsedBytes = remember(state.storageSummary.usedBytes, state.localFiles, state.downloads) {
+        computeLiveStorageUsedBytes(
+            summaryUsedBytes = state.storageSummary.usedBytes,
+            localFiles = state.localFiles,
+            downloads = state.downloads,
+        )
+    }
+    val usedGb = liveUsedBytes / (1024.0 * 1024.0 * 1024.0)
     val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -934,6 +953,7 @@ private fun HarmonyThreePackCard(
 ) {
     val strings = LocalAppStrings.current
     val isPackDownloading = progress.status == HarmonyPackStatus.DOWNLOADING
+    val isPackQueued = progress.status == HarmonyPackStatus.QUEUED
     val isInstalled = progress.status == HarmonyPackStatus.INSTALLED
     val isPartial = progress.status == HarmonyPackStatus.PAUSED_PARTIAL
 
@@ -944,7 +964,7 @@ private fun HarmonyThreePackCard(
             width = if (isInstalled) 1.5.dp else 1.dp,
             color = when {
                 isInstalled -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
-                isPackDownloading -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                isPackDownloading || isPackQueued -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
                 else -> MaterialTheme.colorScheme.outlineVariant
             },
         ),
@@ -1075,6 +1095,38 @@ private fun HarmonyThreePackCard(
                     Spacer(Modifier.width(6.dp))
                     Text(strings.packActionPause)
                 }
+            } else if (isPackQueued) {
+                LinearProgressIndicator(
+                    progress = { progress.fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                )
+                Text(
+                    text = if (progress.percent > 0) {
+                        if (strings.isArabic) {
+                            "${strings.packStatusQueuedLabel} · \u2066${progress.percent}%\u2069"
+                        } else {
+                            "${strings.packStatusQueuedLabel} · ${progress.percent}%"
+                        }
+                    } else {
+                        strings.packStatusQueuedLabel
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = onPause,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.packActionPause)
+                }
             } else if (isInstalled) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1155,6 +1207,32 @@ private fun HarmonyThreePackCard(
             }
         }
     }
+}
+
+internal fun computeLiveStorageUsedBytes(
+    summaryUsedBytes: Long,
+    localFiles: List<LocalModelFile>,
+    downloads: Map<String, DownloadUiState>,
+): Long {
+    val active = downloads.values.filter { it.state == "RUNNING" || it.state == "ENQUEUED" }
+    if (active.isEmpty()) return summaryUsedBytes.coerceAtLeast(0L)
+    val partialSizesByName = localFiles
+        .filter { it.isPartial }
+        .associate { it.file.name.removeSuffix(".part") to it.sizeBytes.coerceAtLeast(0L) }
+    val completeNames = localFiles
+        .filter { !it.isPartial }
+        .map { it.file.name }
+        .toSet()
+    var liveDelta = 0L
+    for (dl in active) {
+        if (dl.filename in completeNames) continue
+        val recordedPartial = partialSizesByName[dl.filename] ?: 0L
+        val currentDone = dl.bytesDone.coerceAtLeast(0L)
+        if (currentDone > recordedPartial) {
+            liveDelta += (currentDone - recordedPartial)
+        }
+    }
+    return (summaryUsedBytes.coerceAtLeast(0L) + liveDelta).coerceAtLeast(0L)
 }
 
 internal fun sanitizeManifestNotice(raw: String, isArabic: Boolean): String {

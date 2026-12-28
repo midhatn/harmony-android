@@ -13,8 +13,10 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.harmony.qwen4.mcp.McpToolBridge
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -388,6 +390,30 @@ object WebViewCuaSecurity {
         return envelope.isDomainAllowed(u)
     }
 
+    /**
+     * Enforces BOTH [isSafeWebUrl] AND [BANKING_OR_PAYMENT_PATH_RE] upfront inside WebView
+     * `shouldOverrideUrlLoading` and `shouldInterceptRequest` so redirects to `/login`, `/signin`,
+     * `/checkout`, `/payment`, or `/oauth/authorize` NEVER load or execute before snapshot checks (#202 item 5).
+     */
+    fun isAllowedCuaNavigationUrl(rawUrl: String, envelope: TaskCapabilityEnvelope): Boolean =
+        isSafeWebUrl(rawUrl, envelope) && !BANKING_OR_PAYMENT_PATH_RE.containsMatchIn(rawUrl)
+
+    /**
+     * Purges first-party WebView cookies and WebStorage synchronously/safely across CUA teardown,
+     * Incognito exit, and 1-Tap Clear All Local Data (#202 item 6).
+     */
+    fun clearProcessWebViewStorage() {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(false)
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
+        runCatching {
+            WebStorage.getInstance().deleteAllData()
+        }
+    }
+
     fun isSensitiveInputOrField(
         tag: String,
         inputType: String = "",
@@ -508,7 +534,8 @@ object WebViewCuaSecurity {
 
     /**
      * Wraps compact Set-of-Mark DOM text inside randomized-nonce `<untrusted_web_output nonce="...">`
-     * boundaries, defusing any prompt-injected closing tags and enforcing [AgentBoundedLedger.EVIDENCE_MAX_CHARS].
+     * boundaries, defusing Qwen4 ChatML control tokens, XML tool-call breakout tags, invisible
+     * Unicode `Cf`/`Cc` poisoning chars, and attribute-quote breakout (#202 item 11).
      */
     fun wrapUntrustedWebDom(
         tabId: String,
@@ -518,7 +545,11 @@ object WebViewCuaSecurity {
         bodyExcerpt: String = "",
         nonceOverride: String? = null,
     ): Pair<String, String> {
-        val nonce = nonceOverride?.takeIf { it.isNotBlank() } ?: generateFenceNonce()
+        val nonce = McpToolBridge.sanitizeBoundaryAttr(
+            nonceOverride?.takeIf { it.isNotBlank() } ?: generateFenceNonce(),
+        ).ifBlank { generateFenceNonce() }
+        val safeTabId = McpToolBridge.sanitizeBoundaryAttr(tabId)
+        val safeUrl = McpToolBridge.sanitizeBoundaryAttr(url.take(200))
         val rawInner = buildString {
             appendLine("Title: ${normalizeBilingualLabel(title, 120)}")
             appendLine("Interactive elements (${elements.size}):")
@@ -530,12 +561,16 @@ object WebViewCuaSecurity {
                 appendLine("Text: $cleanExcerpt")
             }
         }
-        val defused = rawInner.replace(
+        val defusedWebTag = rawInner.replace(
             Regex("</?untrusted_web_output[^>]*>", RegexOption.IGNORE_CASE),
             "[filtered_tag]",
         )
-        val bounded = AgentBoundedLedger.compactEvidence(defused)
-        val wrapped = "<untrusted_web_output nonce=\"$nonce\" tab=\"$tabId\" url=\"${url.take(200)}\">\n" +
+        val sanitized = McpToolBridge.capAndSanitizeOutput(
+            defusedWebTag,
+            maxChars = AgentBoundedLedger.EVIDENCE_MAX_CHARS,
+        )
+        val bounded = AgentBoundedLedger.compactEvidence(sanitized)
+        val wrapped = "<untrusted_web_output nonce=\"$nonce\" tab=\"$safeTabId\" url=\"$safeUrl\">\n" +
             bounded + "\n</untrusted_web_output>"
         return wrapped to nonce
     }
@@ -590,8 +625,10 @@ object WebViewCuaSecurity {
 
     /**
      * Builds a sandboxed JS snippet executing an explicitly user-approved DOM action (`CLICK_ACTION`,
-     * `TYPE_TEXT`, or `FORM_SUBMIT`) on Set-of-Mark element `[element.markId]`, re-verifying in JS
-     * that password/hidden fields are never targeted.
+     * `TYPE_TEXT`, or `FORM_SUBMIT`) on Set-of-Mark element `[element.markId]`, failing closed with
+     * `element_mismatch` if DOM shifted after reload (TOCTOU defense), blocking sensitive
+     * `autocomplete`/`name`/label OTP/card/banking/password inputs, and blocking `javascript:`/`data:`
+     * `href` targets (#202 item 5).
      */
     fun buildActionDispatchJs(
         actionKind: WebCuaActionKind,
@@ -601,14 +638,43 @@ object WebViewCuaSecurity {
         val zeroBasedIdx = (element.markId - 1).coerceAtLeast(0)
         val quotedText = JSONObject.quote(textValue.take(2048))
         val kindWire = JSONObject.quote(actionKind.wire)
+        val expectedTag = JSONObject.quote(element.tag.trim().lowercase(Locale.ROOT))
+        val expectedName = JSONObject.quote(element.nameAttr.trim())
+        val expectedHref = JSONObject.quote(element.href.trim())
+        val expectedLabel = JSONObject.quote(normalizeBilingualLabel(element.label, 120))
         return """
             (function() {
               var sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"]';
               var nodes = document.querySelectorAll(sel);
               var el = nodes[$zeroBasedIdx];
               if (!el) return JSON.stringify({ok:false, reason:'element_not_found'});
+              var tag = (el.tagName || '').toLowerCase();
               var t = (el.getAttribute('type') || '').toLowerCase();
-              if (t === 'password' || t === 'hidden') return JSON.stringify({ok:false, reason:'sensitive_blocked'});
+              var nm = (el.getAttribute('name') || el.id || '').trim();
+              var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+              var isBtnInput = (tag === 'input') && (t === 'submit' || t === 'button' || t === 'reset');
+              var rawLbl = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || (isBtnInput ? (el.value || '') : '');
+              var normLbl = String(rawLbl).replace(/[\u0640\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+              var href = (el.getAttribute('href') || '').trim();
+              var hrefLo = href.toLowerCase();
+              if (hrefLo.indexOf('javascript:') === 0 || hrefLo.indexOf('data:') === 0 || hrefLo.indexOf('vbscript:') === 0) {
+                return JSON.stringify({ok:false, reason:'javascript_href_blocked'});
+              }
+              var expTag = $expectedTag;
+              var expName = $expectedName;
+              var expHref = $expectedHref;
+              var expLabel = $expectedLabel;
+              if (expTag && tag !== expTag) return JSON.stringify({ok:false, reason:'element_mismatch'});
+              if (expName && nm !== expName) return JSON.stringify({ok:false, reason:'element_mismatch'});
+              if (expHref && href !== expHref) return JSON.stringify({ok:false, reason:'element_mismatch'});
+              if (expLabel && normLbl && normLbl.indexOf(expLabel.replace(/…$/, '')) !== 0 && expLabel.indexOf(normLbl.replace(/…$/, '')) !== 0) {
+                return JSON.stringify({ok:false, reason:'element_mismatch'});
+              }
+              var sensAc = /(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp|cc-name)/i;
+              var sensField = /(password|passwd|passcode|pwd|cvv|cvc|card.?num|credit.?card|debit.?card|expir|iban|routing.?num|account.?num|bank.?acc|swift|ssn|tax.?id|otp|one[-_ ]?time|2fa|mfa|pin.?code|security.?code|secret|token|كلمة\s*المرور|الرقم\s*السري|رمز\s*التحقق|بطاقة|الائتمان|حساب\s*بنكي|آيبان)/i;
+              if (t === 'password' || t === 'hidden' || sensAc.test(ac) || sensField.test(nm + ' ' + normLbl)) {
+                return JSON.stringify({ok:false, reason:'sensitive_blocked'});
+              }
               var kind = $kindWire;
               if (kind === 'type_text') {
                 el.focus();
@@ -681,8 +747,8 @@ class AndroidSandboxedWebViewDriver(
         url: String,
         envelope: TaskCapabilityEnvelope,
     ): RawWebTabExtract {
-        require(WebViewCuaSecurity.isSafeWebUrl(url, envelope)) {
-            "Blocked navigation outside TaskCapabilityEnvelope: $url"
+        require(WebViewCuaSecurity.isAllowedCuaNavigationUrl(url, envelope)) {
+            "Blocked navigation outside TaskCapabilityEnvelope or sensitive auth/payment path: $url"
         }
         val deferred = CompletableDeferred<RawWebTabExtract>()
         val cancelledBeforeInit = AtomicBoolean(false)
@@ -730,8 +796,8 @@ class AndroidSandboxedWebViewDriver(
         textValue: String,
         envelope: TaskCapabilityEnvelope,
     ): RawWebTabExtract {
-        require(WebViewCuaSecurity.isSafeWebUrl(url, envelope)) {
-            "Blocked action outside TaskCapabilityEnvelope: $url"
+        require(WebViewCuaSecurity.isAllowedCuaNavigationUrl(url, envelope)) {
+            "Blocked action outside TaskCapabilityEnvelope or sensitive auth/payment path: $url"
         }
         val deferred = CompletableDeferred<RawWebTabExtract>()
         val cancelledBeforeInit = AtomicBoolean(false)
@@ -816,8 +882,13 @@ class AndroidSandboxedWebViewDriver(
     ): WebView {
         val settled = AtomicBoolean(false)
         return WebView(appContext).apply {
-            // Isolate third-party cookies strictly per WebView without mutating process-global cookie policy.
-            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
+            // Disable BOTH first-party and third-party cookies so Lane 4 CUA tabs never persist
+            // session cookies on disk or leak auth across unrelated tabs/Incognito (#202 item 6).
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(false)
+                cm.setAcceptThirdPartyCookies(this, false)
+            }
             settings.apply {
                 javaScriptEnabled = true // Strictly sandboxed inside envelope-allowlisted read/SoM tab
                 domStorageEnabled = false
@@ -840,16 +911,16 @@ class AndroidSandboxedWebViewDriver(
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val target = request?.url?.toString().orEmpty()
-                    val blocked = !WebViewCuaSecurity.isSafeWebUrl(target, envelope)
+                    val blocked = !WebViewCuaSecurity.isAllowedCuaNavigationUrl(target, envelope)
                     if (blocked && request?.isForMainFrame == true && settled.compareAndSet(false, true)) {
-                        onPageError(SecurityException("Blocked redirect outside TaskCapabilityEnvelope: $target"))
+                        onPageError(SecurityException("Blocked redirect outside TaskCapabilityEnvelope or to auth/payment path: $target"))
                     }
                     return blocked
                 }
 
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                     val target = request?.url?.toString().orEmpty()
-                    if (WebViewCuaSecurity.isSafeWebUrl(target, envelope)) {
+                    if (WebViewCuaSecurity.isAllowedCuaNavigationUrl(target, envelope)) {
                         return super.shouldInterceptRequest(view, request)
                     }
                     return WebResourceResponse(
@@ -898,10 +969,10 @@ class AndroidSandboxedWebViewDriver(
                     val v = view ?: return
                     val u = finishedUrl.orEmpty()
                     if (!settled.compareAndSet(false, true)) return
-                    if (WebViewCuaSecurity.isSafeWebUrl(u, envelope)) {
+                    if (WebViewCuaSecurity.isAllowedCuaNavigationUrl(u, envelope)) {
                         onPageReady(u, v)
                     } else {
-                        onPageError(SecurityException("Final URL outside TaskCapabilityEnvelope: $u"))
+                        onPageError(SecurityException("Final URL outside TaskCapabilityEnvelope or auth/payment path: $u"))
                     }
                 }
 
@@ -925,6 +996,7 @@ class AndroidSandboxedWebViewDriver(
             wv.clearCache(true)
             wv.destroy()
         }
+        WebViewCuaSecurity.clearProcessWebViewStorage()
     }
 
     private fun parseJsResult(rawEvaluated: String?, fallbackUrl: String): RawWebTabExtract {

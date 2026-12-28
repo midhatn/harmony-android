@@ -296,8 +296,8 @@ jobs:
           print(f"PLAY_RELEASE_PERMS={perms}")
           print(f"PLAY_PERMS={len(perms)}")
           print(f"FORBIDDEN_PERMS_COUNT={len(found_forbidden)}")
-          if len(perms) != 11:
-              print(f"ERROR: Expected PLAY_PERMS=11, got {len(perms)}: {perms}", file=sys.stderr)
+          if len(perms) != 12:
+              print(f"ERROR: Expected PLAY_PERMS=12, got {len(perms)}: {perms}", file=sys.stderr)
               sys.exit(1)
           if found_forbidden:
               print(f"ERROR: Forbidden permissions present in Play manifest: {found_forbidden}", file=sys.stderr)

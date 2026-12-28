@@ -909,14 +909,32 @@ class McpEndpointRoamer(
             val primaryFailedEarly = CompletableDeferred<Unit>()
             val primaryErrorRef = AtomicReference<Throwable?>(null)
             val errors = ConcurrentLinkedQueue<Throwable>()
-            val activeJobs = CopyOnWriteArrayList<Job>()
+            val jobsLock = Any()
+            var raceClosed = false
+            val activeJobs = mutableListOf<Job>()
             val existingKeys = buildSet {
                 add(cleanPrimary.trimEnd('/').lowercase(Locale.ROOT))
                 for (fb in validFallbacks) add(fb.trimEnd('/').lowercase(Locale.ROOT))
             }
 
+            fun registerOrCancel(job: Job) {
+                val shouldCancel = synchronized(jobsLock) {
+                    if (raceClosed) {
+                        true
+                    } else {
+                        activeJobs += job
+                        false
+                    }
+                }
+                if (shouldCancel) job.cancel()
+            }
+
             fun cancelAllJobs() {
-                for (j in activeJobs) j.cancel()
+                val snapshot = synchronized(jobsLock) {
+                    raceClosed = true
+                    activeJobs.toList().also { activeJobs.clear() }
+                }
+                for (j in snapshot) j.cancel()
             }
 
             fun tryCommitWinner(
@@ -964,7 +982,7 @@ class McpEndpointRoamer(
                     recordFailure(t, isPrimary = true)
                 }
             }
-            activeJobs += primaryJob
+            registerOrCancel(primaryJob)
 
             val fallbackCoordinatorJob = launch {
                 if (headStart > 0L) {
@@ -976,6 +994,7 @@ class McpEndpointRoamer(
 
                 val fallbackJobs = mutableListOf<Job>()
                 for (fbUrl in validFallbacks) {
+                    if (winnerClaimed.get() || !currentCoroutineContext().isActive) break
                     val job = launch {
                         try {
                             val value = operation(fbUrl)
@@ -985,10 +1004,10 @@ class McpEndpointRoamer(
                             recordFailure(t, isPrimary = false)
                         }
                     }
-                    activeJobs += job
+                    registerOrCancel(job)
                     fallbackJobs += job
                 }
-                if (canReResolveMdns) {
+                if (canReResolveMdns && !winnerClaimed.get() && currentCoroutineContext().isActive) {
                     val mdnsJob = launch {
                         try {
                             val refreshedUrl = resolveSafeMdnsEndpoint(
@@ -1005,12 +1024,12 @@ class McpEndpointRoamer(
                             recordFailure(t, isPrimary = false)
                         }
                     }
-                    activeJobs += mdnsJob
+                    registerOrCancel(mdnsJob)
                     fallbackJobs += mdnsJob
                 }
                 for (j in fallbackJobs) j.join()
             }
-            activeJobs += fallbackCoordinatorJob
+            registerOrCancel(fallbackCoordinatorJob)
 
             val completionWatcher = launch {
                 primaryJob.join()
@@ -1163,23 +1182,23 @@ class McpEndpointRoamer(
         val key = candidateUrl.trimEnd('/').lowercase(Locale.ROOT)
         if (key in existingUrls) return null
 
-        // Anti-hijack guard: if primaryUrl had a pinned TOFU cert fingerprint, NEVER downgrade
-        // to HTTP and NEVER accept a different advertised fingerprint from unauthenticated mDNS!
-        val pinStore = tofuPinStore
-        if (pinStore != null) {
-            val existingPrimaryPin = pinStore.getPinnedSha256(primaryUrl)
-            if (existingPrimaryPin != null) {
-                val parsedCand = candidateUrl.toHttpUrlOrNull() ?: return null
-                if (!parsedCand.isHttps) return null
-                val advertisedFp = resolved.tlsFingerprintSha256.trim()
-                if (advertisedFp.isNotEmpty()) {
-                    val normAdv = McpTofuTlsPinStore.normalizeSha256Hex(advertisedFp) ?: return null
-                    if (normAdv != existingPrimaryPin) return null
-                }
-                if (pinStore.getPinnedSha256(candidateUrl) == null) {
-                    pinStore.prePinFromPairing(candidateUrl, existingPrimaryPin)
-                }
-            }
+        // Anti-hijack guard (#199 P1-1): unauthenticated LAN mDNS MUST NEVER roam without a
+        // pinned primary TLS fingerprint, NEVER downgrade to HTTP, and NEVER trust a candidate
+        // that carries a different server's pin!
+        val pinStore = tofuPinStore ?: return null
+        val existingPrimaryPin = pinStore.getPinnedSha256(primaryUrl) ?: return null
+        val parsedCand = candidateUrl.toHttpUrlOrNull() ?: return null
+        if (!parsedCand.isHttps) return null
+        val advertisedFp = resolved.tlsFingerprintSha256.trim()
+        if (advertisedFp.isNotEmpty()) {
+            val normAdv = McpTofuTlsPinStore.normalizeSha256Hex(advertisedFp) ?: return null
+            if (normAdv != existingPrimaryPin) return null
+        }
+        val existingCandPin = pinStore.getPinnedSha256(candidateUrl)
+        if (existingCandPin == null) {
+            pinStore.prePinFromPairing(candidateUrl, existingPrimaryPin)
+        } else if (existingCandPin != existingPrimaryPin) {
+            return null
         }
         return candidateUrl
     }
@@ -1458,6 +1477,10 @@ class McpStreamableHttpClient(
 
         fun registerPending(id: Long): CompletableFuture<JSONObject> =
             pending.computeIfAbsent(id) { CompletableFuture() }
+
+        fun unregisterPending(id: Long) {
+            pending.remove(id)
+        }
 
         fun markDead(cause: Throwable? = null) {
             closed.set(true)
@@ -1746,6 +1769,7 @@ class McpStreamableHttpClient(
         val endpointFuture = CompletableFuture<String>()
         val pendingMap = ConcurrentHashMap<Long, CompletableFuture<JSONObject>>()
         val channelRef = AtomicReference<LegacySseChannel?>(null)
+        val readerFinished = AtomicBoolean(false)
 
         val readerThread = Thread {
             var exitCause: Throwable? = null
@@ -1822,6 +1846,7 @@ class McpStreamableHttpClient(
                 if (!endpointFuture.isDone) endpointFuture.completeExceptionally(t)
                 for (f in pendingMap.values) f.completeExceptionally(t)
             } finally {
+                readerFinished.set(true)
                 val ch = channelRef.get()
                 if (ch != null) {
                     ch.markDead(exitCause)
@@ -1871,7 +1896,9 @@ class McpStreamableHttpClient(
 
         val channel = LegacySseChannel(postEndpointUrl = postUrl, call = call, pending = pendingMap)
         channelRef.set(channel)
-        if (!readerThread.isAlive) {
+        // Atomic race check (#199 P1-3): if readerThread exited between endpointFuture.complete
+        // and channelRef.set(channel), markDead() missed the channel — detect via readerFinished!
+        if (readerFinished.get() || !readerThread.isAlive) {
             channel.markDead()
             throw McpProtocolException("Legacy SSE channel closed immediately after endpoint negotiation")
         }
@@ -2457,24 +2484,30 @@ class McpStreamableHttpClient(
             legacyChannel?.registerPending(id)
 
             try {
-                val httpResp = executeWithAuthRetry(
-                    endpointUrl = targetUrl,
-                    sessionKey = sessionKey,
-                    payloadJson = payload.toString(),
-                    auth = auth,
-                    customHeaders = customHeaders,
-                    includeSession = includeSession,
-                    expectBody = legacyChannel == null,
-                    expectedId = id,
-                    streamListener = streamListener,
-                    callTimeoutSec = callTimeoutSec,
-                )
+                val httpResp = try {
+                    executeWithAuthRetry(
+                        endpointUrl = targetUrl,
+                        sessionKey = sessionKey,
+                        payloadJson = payload.toString(),
+                        auth = auth,
+                        customHeaders = customHeaders,
+                        includeSession = includeSession,
+                        expectBody = legacyChannel == null,
+                        expectedId = id,
+                        streamListener = streamListener,
+                        callTimeoutSec = callTimeoutSec,
+                    )
+                } catch (t: Throwable) {
+                    legacyChannel?.unregisterPending(id)
+                    throw t
+                }
                 if (!httpResp.sessionId.isNullOrBlank()) {
                     val prev = sessions[sessionKey]
                     sessions[sessionKey] = (prev ?: SessionState(baseEndpointUrl = baseEndpointUrl)).copy(sessionId = httpResp.sessionId)
                 }
 
                 val parsed = if (httpResp.streamedRpcResponse != null) {
+                    legacyChannel?.unregisterPending(id)
                     val err = httpResp.streamedRpcResponse.optJSONObject("error")
                     if (err != null) {
                         throw McpProtocolException(
@@ -2494,6 +2527,7 @@ class McpStreamableHttpClient(
                     }
                     msg
                 } else {
+                    legacyChannel?.unregisterPending(id)
                     McpStreamableParser.extractJsonRpcResponse(
                         contentType = httpResp.contentType,
                         rawBody = httpResp.body,

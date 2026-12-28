@@ -77,13 +77,13 @@ jobs:
               sha = art.get("sha256", "")
               assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower()), f"Invalid SHA-256 for {key}"
 
-          # 2. Audit Play Release merged manifest (PLAY_PERMS=11, FORBIDDEN_PERMS_COUNT=0)
+          # 2. Audit Play Release merged manifest (PLAY_PERMS=12, FORBIDDEN_PERMS_COUNT=0)
           mpath = root / "app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml"
           mroot = ET.parse(mpath).getroot()
           AN = "{http://schemas.android.com/apk/res/android}"
           perms = sorted(e.attrib.get(AN + "name", "") for e in mroot.findall("uses-permission"))
           print("PLAY_RELEASE_PERMS:", perms)
-          assert len(perms) == 11, f"Expected PLAY_PERMS=11, got {len(perms)}: {perms}"
+          assert len(perms) == 12, f"Expected PLAY_PERMS=12, got {len(perms)}: {perms}"
           banned = [
               "android.permission.MANAGE_EXTERNAL_STORAGE",
               "android.permission.REQUEST_INSTALL_PACKAGES",
