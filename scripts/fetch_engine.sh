@@ -137,7 +137,7 @@ for waraqa_art in (
         "filename": "libharmony_ocr_engine.so",
         "local_relpath": "src_ocr/build/libharmony_ocr_engine.so",
         "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so",
-        "sha256": "1c847b31b57e0664af7718e2219f87aeb2a7a9435ceb14adca01388829a12ff9",
+        "sha256": "b4bda787fb6e4e9a3f4fcf835b40daa73c3e37205cf506f855bcf7e553e0fd86",
         "required": True,
     },
     {

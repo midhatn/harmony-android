@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.0.1)
+CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.1.0)
 ================================================================================
 
 This Android application repository is clean-room Apache-2.0 software with ZERO
@@ -22,11 +22,12 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
-   - Release:  v4.0.1 (`80b489fc8f462ec526782bde09bd260f776461d3`)
+   - Release:  v4.1.0 (`ce2d073deafc20d478c156e0fb0473e6a786986c`)
    - License:  Apache License, Version 2.0
    - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
                `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
-               `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`),
+               `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`,
+               `libharmony_av_video_engine.so`),
                Hexagon DSP skeletons (`libq4_dsp_skel.so` v81,
                `libq4_dsp_skel_v79.so` v79, `libq4_dsp_skel_v85.so` v85,
                `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79,
